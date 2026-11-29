@@ -1,3 +1,13 @@
+## 1.99.5 - 2026-11-29
+
+### Changed
+
+- Cache warming now reads each model's cache-read multiplier from droid's own registry instead of a short built-in table (fixing Sonnet 5.5 at 0.05x and tracking new models such as Fable 5.2 automatically), deducts a session's 1-hour system and tools prefix when estimating 5-minute refresh savings, and schedules 5-minute refreshes 20 seconds before expiry (4m40s instead of 4m30s) so 250-second tool chunks trigger fewer premature refreshes.
+- Smart cache warming skips unattended Automation, Memory, subagent and exec sessions when learning your return times, and keeps 2-to-4-minute waits so long generation turns do not overestimate refresh value.
+
+### Fixed
+
+- Cache-warming requests now record their Session ID in the request log so Settings → Usage → Observability attributes them to the Session, while Session credit reconciliation still ignores them to match the Daemon's counts.
 ## 1.99.4 - 2026-11-28
 
 ### Added
