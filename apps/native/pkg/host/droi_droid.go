@@ -165,12 +165,15 @@ func (h *Host) readDroidModels(version string) {
 		return
 	}
 	var core []string
+	cacheRead := make(map[string]float64, len(ms.Models))
 	for _, m := range ms.Models {
 		if m.BillingPool == keys.PoolCore {
 			core = append(core, m.ID)
 		}
+		cacheRead[m.ID] = m.CacheReadMultiplier()
 	}
 	keys.UseCoreModels(core)
+	proxy.UseCacheReadMultipliers(cacheRead)
 	h.changed()
 }
 

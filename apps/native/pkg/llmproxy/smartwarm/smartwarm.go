@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -52,8 +53,10 @@ const (
 	// minBucket is the fewest waits a bucket needs before it is trusted;
 	// smaller buckets fall back to all waits of the same state.
 	minBucket = 40
-	// minGap drops waits no refresh can affect.
-	minGap = 4 * time.Minute
+	// minGap drops short waits no refresh can reach, while keeping 2m-4m
+	// returns visible when a long generation turn fires a refresh with
+	// Elapsed below 4 minutes.
+	minGap = 2 * time.Minute
 	never  = time.Duration(math.MaxInt64)
 	// rebuildEvery keeps the model current with new sessions.
 	rebuildEvery = time.Hour
@@ -285,9 +288,11 @@ type Advisor struct {
 }
 
 type fileWaits struct {
-	mod   time.Time
-	size  int64
-	waits []wait
+	mod         time.Time
+	size        int64
+	settingsMod time.Time
+	settingsSz  int64
+	waits       []wait
 }
 
 func NewAdvisor(dir string) *Advisor {
@@ -327,9 +332,14 @@ func (a *Advisor) Build() *Model {
 		if err != nil || now.Sub(info.ModTime()) > Window {
 			continue
 		}
+		var sMod time.Time
+		var sSize int64
+		if sInfo, err := os.Stat(settingsPath(p)); err == nil {
+			sMod, sSize = sInfo.ModTime(), sInfo.Size()
+		}
 		fw, ok := prev[p]
-		if !ok || !fw.mod.Equal(info.ModTime()) || fw.size != info.Size() {
-			fw = fileWaits{mod: info.ModTime(), size: info.Size(), waits: readWaits(p)}
+		if !ok || !fw.mod.Equal(info.ModTime()) || fw.size != info.Size() || !fw.settingsMod.Equal(sMod) || fw.settingsSz != sSize {
+			fw = fileWaits{mod: info.ModTime(), size: info.Size(), settingsMod: sMod, settingsSz: sSize, waits: readWaits(p)}
 		}
 		next[p] = fw
 		all = append(all, fw.waits...)
@@ -340,7 +350,44 @@ func (a *Advisor) Build() *Model {
 	return newModel(all, now)
 }
 
+func settingsPath(transcriptPath string) string {
+	return strings.TrimSuffix(transcriptPath, ".jsonl") + ".settings.json"
+}
+
+// isNonUserSession reports whether the transcript's sibling settings file tags
+// it as an unattended session (automation run, memory pass, subagent or exec)
+// that never waits for a user to come back.
+func isNonUserSession(transcriptPath string) bool {
+	b, err := os.ReadFile(settingsPath(transcriptPath))
+	if err != nil {
+		return false
+	}
+	var parsed struct {
+		Tags []struct {
+			Name     string            `json:"name"`
+			Metadata map[string]string `json:"metadata"`
+		} `json:"tags"`
+	}
+	if json.Unmarshal(b, &parsed) != nil {
+		return false
+	}
+	for _, t := range parsed.Tags {
+		switch t.Name {
+		case "droi.memory", "droi.automation", "subagent", "exec", "exec-mission", "mission-worker":
+			return true
+		case "automation":
+			if len(t.Metadata) == 0 || t.Metadata["type"] == "run" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func readWaits(path string) []wait {
+	if isNonUserSession(path) {
+		return nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil

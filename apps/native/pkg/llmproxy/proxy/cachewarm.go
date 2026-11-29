@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -58,6 +59,11 @@ const (
 	warmResponseLimit  = 64 << 20
 	fiveMinuteCacheTTL = 5 * time.Minute
 	oneHourCacheTTL    = time.Hour
+	// fiveMinuteWarmMargin leaves 20s before a 5-minute cache expires: past
+	// Droid's 250s Execute chunk plus typical generation time, while staying
+	// ahead of p95 refresh latency.
+	fiveMinuteWarmMargin = 20 * time.Second
+	maxTrackedPrefix1h   = 256
 )
 
 // SessionStates lists the Droid sessions a Daemon has open.
@@ -121,8 +127,17 @@ type CacheWarmer struct {
 	// credits remembers refreshed sessions until their next real request
 	// shows whether the refresh avoided a rewrite.
 	credits map[string]warmCredit
-	totals  CacheWarmingTotals
-	stopped bool
+	// prefix1h remembers each session's 1h-TTL cache prefix (system + tools)
+	// observed from CacheWrite1h so 5-minute refresh decisions do not count it
+	// as expiring after five minutes.
+	prefix1h map[string]sessionPrefix1h
+	totals   CacheWarmingTotals
+	stopped  bool
+}
+
+type sessionPrefix1h struct {
+	tokens int64
+	at     time.Time
 }
 
 type warmEntry struct {
@@ -137,6 +152,7 @@ type warmEntry struct {
 	provider     string
 	key          string
 	promptTokens int64
+	prefix1h     int64
 	ttl          time.Duration
 	sentAt       time.Time
 	lastRealAt   time.Time
@@ -155,6 +171,7 @@ type warmEntry struct {
 
 type warmCredit struct {
 	promptTokens int64
+	prefix1h     int64
 	model        string
 	lastRealAt   time.Time
 	ttl          time.Duration
@@ -231,8 +248,9 @@ func NewCacheWarmer(cfg CacheWarmingConfig, rotator *keys.KeyRotator, states Ses
 		afterFunc: func(d time.Duration, f func()) timerHandle {
 			return time.AfterFunc(d, f)
 		},
-		entries: map[string]*warmEntry{},
-		credits: map[string]warmCredit{},
+		entries:  map[string]*warmEntry{},
+		credits:  map[string]warmCredit{},
+		prefix1h: map[string]sessionPrefix1h{},
 	}
 	w.mode.Store(cfg.Mode)
 	return w
@@ -260,7 +278,7 @@ func (w *CacheWarmer) RealRequestStarted(h http.Header) {
 		return
 	}
 	if e.refreshes > 0 {
-		w.credits[id] = warmCredit{promptTokens: e.promptTokens, model: e.model, lastRealAt: e.lastRealAt, ttl: e.ttl, refreshes: e.refreshes}
+		w.credits[id] = warmCredit{promptTokens: e.promptTokens, prefix1h: e.prefix1h, model: e.model, lastRealAt: e.lastRealAt, ttl: e.ttl, refreshes: e.refreshes}
 	}
 	w.dropLocked(id, e)
 }
@@ -270,7 +288,9 @@ func (w *CacheWarmer) Observe(c warmCapture) {
 	if w == nil || w.Mode() == CacheWarmingOff || !isMainConversation(c.header) {
 		return
 	}
+	now := w.now()
 	w.settleCredit(c)
+	prefix1h := w.notePrefix1h(c.sessionID, c.usage, now)
 	if c.usage.CacheRead+c.usage.CacheWrite == 0 || c.usage.Input < w.cfg.MinTokens {
 		return
 	}
@@ -284,6 +304,9 @@ func (w *CacheWarmer) Observe(c warmCapture) {
 	}
 	header := c.header.Clone()
 	header.Del("Authorization")
+	if ttl >= oneHourCacheTTL || prefix1h >= c.usage.Input {
+		prefix1h = 0
+	}
 	e := &warmEntry{
 		sessionID:    c.sessionID,
 		upstream:     c.upstream,
@@ -296,10 +319,11 @@ func (w *CacheWarmer) Observe(c warmCapture) {
 		provider:     c.provider,
 		key:          c.key,
 		promptTokens: c.usage.Input,
+		prefix1h:     prefix1h,
 		ttl:          ttl,
 		sentAt:       c.sentAt,
 		lastRealAt:   c.sentAt,
-		endedAt:      w.now(),
+		endedAt:      now,
 	}
 
 	w.mu.Lock()
@@ -317,6 +341,45 @@ func (w *CacheWarmer) Observe(c warmCapture) {
 	w.scheduleLocked(e, e.sentAt.Add(warmDelay(e.ttl)))
 }
 
+// notePrefix1h records the 1h-TTL prefix size (system + tools) seen on a
+// session even on early turns below MinTokens, so later 5-minute turns know
+// how much of the prompt does not expire after five minutes.
+func (w *CacheWarmer) notePrefix1h(sessionID string, u diag.TokenUsage, now time.Time) int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if u.CacheWrite1h > 0 {
+		if len(w.prefix1h) >= maxTrackedPrefix1h {
+			for id, p := range w.prefix1h {
+				if now.Sub(p.at) > 2*oneHourCacheTTL {
+					delete(w.prefix1h, id)
+				}
+			}
+			if len(w.prefix1h) >= maxTrackedPrefix1h {
+				var oldestID string
+				var oldestAt time.Time
+				for id, p := range w.prefix1h {
+					if oldestID == "" || p.at.Before(oldestAt) {
+						oldestID, oldestAt = id, p.at
+					}
+				}
+				delete(w.prefix1h, oldestID)
+			}
+		}
+		w.prefix1h[sessionID] = sessionPrefix1h{tokens: u.CacheWrite1h, at: now}
+		return u.CacheWrite1h
+	}
+	if u.CacheRead == 0 && u.CacheWrite > 0 {
+		delete(w.prefix1h, sessionID)
+		return 0
+	}
+	if p, ok := w.prefix1h[sessionID]; ok {
+		p.at = now
+		w.prefix1h[sessionID] = p
+		return p.tokens
+	}
+	return 0
+}
+
 // settleCredit credits a refresh chain when the next real request, arriving
 // after the original entry would have expired, still read the prefix from
 // the cache.
@@ -331,13 +394,26 @@ func (w *CacheWarmer) settleCredit(c warmCapture) {
 	if c.sentAt.Sub(credit.lastRealAt) <= credit.ttl || c.usage.CacheRead*2 < credit.promptTokens {
 		return
 	}
-	r := cacheReadMultiplier(credit.model)
-	w.totals.SavedUnits += (1.25 - r) * float64(credit.promptTokens)
+	r := CacheReadMultiplier(credit.model)
+	write := 1.25
+	savedTokens := credit.promptTokens
+	if credit.ttl >= oneHourCacheTTL {
+		write = 2
+	} else if credit.prefix1h > 0 && credit.prefix1h < credit.promptTokens && c.sentAt.Sub(credit.lastRealAt) <= oneHourCacheTTL {
+		savedTokens = credit.promptTokens - credit.prefix1h
+	}
+	w.totals.SavedUnits += (write - r) * float64(savedTokens)
 }
 
-// warmDelay matches pi: refresh at 90% of the TTL, at least ten seconds early.
+// warmDelay schedules a refresh before ttl expires: 20 seconds early for a
+// 5-minute cache (past Droid's 250s Execute chunk plus typical generation time,
+// while staying ahead of p95 refresh latency), 90% for longer TTLs (54m for
+// 1h), and at least 10 seconds early for shorter TTLs.
 func warmDelay(ttl time.Duration) time.Duration {
 	d := ttl * 9 / 10
+	if ttl <= fiveMinuteCacheTTL && ttl > fiveMinuteWarmMargin {
+		d = ttl - fiveMinuteWarmMargin
+	}
 	if alt := ttl - 10*time.Second; alt < d {
 		d = alt
 	}
@@ -593,6 +669,7 @@ func (w *CacheWarmer) send(ctx context.Context, e *warmEntry, maxTokens int) war
 	var rec diag.RequestRecord
 	rec.Time = w.now()
 	rec.Kind = "cache_warm"
+	rec.SessionID = e.sessionID
 	rec.Model = e.model
 	rec.Provider = e.provider
 	rec.Key = keys.MaskKey(strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
@@ -635,7 +712,7 @@ func (w *CacheWarmer) finish(e *warmEntry, res warmResult) {
 	if res.found {
 		w.totals.CacheReadTokens += res.usage.CacheRead
 		w.totals.CacheWriteTokens += res.usage.CacheWrite
-		r := cacheReadMultiplier(e.model)
+		r := CacheReadMultiplier(e.model)
 		hour := min(res.usage.CacheWrite1h, res.usage.CacheWrite)
 		w.totals.SpentUnits += r*float64(res.usage.CacheRead) + 1.25*float64(res.usage.CacheWrite-hour) + 2*float64(hour) + float64(res.usage.Input-res.usage.CacheRead-res.usage.CacheWrite)
 	}
@@ -726,12 +803,21 @@ func (w *CacheWarmer) SetSmartAdvisor(a SmartAdvisor) {
 
 // smartQuery describes a due refresh in the wait's own time frame. A return
 // inside the cache saves a rewrite at the write price and pays a read instead;
-// a refresh costs one read.
+// a refresh costs one read of the full prompt. For a 5-minute message cache
+// backed by a 1-hour system/tools prefix, only the non-1h portion would rewrite
+// on a 5-minute expiry.
 func (w *CacheWarmer) smartQuery(e *warmEntry, state smartwarm.State, now time.Time) smartwarm.Query {
-	read := cacheReadMultiplier(e.model)
+	read := CacheReadMultiplier(e.model)
 	write := 1.25
+	expiring := e.promptTokens
 	if e.ttl >= oneHourCacheTTL {
 		write = 2
+	} else if e.prefix1h > 0 && e.prefix1h < e.promptTokens {
+		expiring = e.promptTokens - e.prefix1h
+	}
+	gain := (write - read) / read
+	if e.promptTokens > 0 {
+		gain = (write - read) * float64(expiring) / (read * float64(e.promptTokens))
 	}
 	ended := e.endedAt
 	if ended.IsZero() {
@@ -743,7 +829,7 @@ func (w *CacheWarmer) smartQuery(e *warmEntry, state smartwarm.State, now time.T
 		CoveredUntil: e.sentAt.Add(e.ttl).Sub(ended),
 		Interval:     warmDelay(e.ttl),
 		TTL:          e.ttl,
-		Gain:         (write - read) / read,
+		Gain:         gain,
 	}
 }
 
@@ -899,16 +985,67 @@ func warmReplayBody(plain []byte, maxTokens int) ([]byte, error) {
 	return nil, errors.New("request body has no max_tokens")
 }
 
-// cacheReadMultiplier is Factory's cache-read price relative to input, used
-// only for the savings estimate in /debug/state.
-func cacheReadMultiplier(model string) float64 {
+// droidCacheReadMultipliers holds each model's cache-read price relative to
+// input, fed from droid's own model registry (UseCacheReadMultipliers).
+var droidCacheReadMultipliers atomic.Pointer[map[string]float64]
+
+// UseCacheReadMultipliers updates the cache-read multipliers used by cache
+// warming from droid's model registry. An empty map keeps what was there.
+func UseCacheReadMultipliers(multipliers map[string]float64) {
+	if len(multipliers) == 0 {
+		return
+	}
+	m := make(map[string]float64, len(multipliers))
+	for id, r := range multipliers {
+		if r > 0 && r < 1 && !math.IsNaN(r) && !math.IsInf(r, 0) {
+			m[strings.ToLower(strings.TrimSpace(id))] = r
+		}
+	}
+	if len(m) == 0 {
+		return
+	}
+	droidCacheReadMultipliers.Store(&m)
+}
+
+// CacheReadMultiplier is Factory's cache-read price relative to input, read
+// from droid's registry when loaded and falling back to known built-in rates.
+func CacheReadMultiplier(model string) float64 {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if tbl := droidCacheReadMultipliers.Load(); tbl != nil {
+		if r, ok := (*tbl)[m]; ok {
+			return r
+		}
+		if i := strings.LastIndexByte(m, '-'); i > 0 && datedModelSuffix(m[i:]) {
+			if r, ok := (*tbl)[m[:i]]; ok {
+				return r
+			}
+		}
+		for id, r := range *tbl {
+			if s, ok := strings.CutPrefix(id, m); ok && datedModelSuffix(s) {
+				return r
+			}
+		}
+	}
 	switch {
-	case strings.HasPrefix(model, "claude-opus-5-5"):
+	case strings.HasPrefix(m, "claude-opus-5-5"), strings.HasPrefix(m, "claude-sonnet-5-5"):
 		return 0.05
-	case strings.HasPrefix(model, "claude-fable-5.1"):
+	case strings.HasPrefix(m, "claude-fable-5.1"):
 		return 0.025
 	}
 	return 0.1
+}
+
+// datedModelSuffix matches a numeric date suffix such as "-20250929" or "-1017".
+func datedModelSuffix(s string) bool {
+	if len(s) < 5 || s[0] != '-' {
+		return false
+	}
+	for _, c := range s[1:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func newRequestID() string {

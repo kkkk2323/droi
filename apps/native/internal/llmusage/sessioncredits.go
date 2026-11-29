@@ -24,7 +24,7 @@ func (l *RequestLog) SessionCredits(ids map[string]bool, from, to time.Time) Log
 	defer l.mu.Unlock()
 	var out LoggedCredits
 	for _, r := range l.records {
-		if r.Usage == nil || !ids[r.SessionID] || !from.IsZero() && r.Time.Before(from) || !to.IsZero() && r.Time.After(to) {
+		if r.Kind != "" || r.Usage == nil || !ids[r.SessionID] || !from.IsZero() && r.Time.Before(from) || !to.IsZero() && r.Time.After(to) {
 			continue
 		}
 		c, ok := Credits(r.Model, *r.Usage, r.Time)

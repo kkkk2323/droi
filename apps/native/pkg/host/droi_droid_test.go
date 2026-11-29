@@ -17,6 +17,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/droidhook"
 	"github.com/kkkk2323/droi/apps/native/pkg/keypool"
 	"github.com/kkkk2323/droi/apps/native/pkg/llmproxy/keys"
+	"github.com/kkkk2323/droi/apps/native/pkg/llmproxy/proxy"
 )
 
 // fakeDroid is a made-up droid that writes its environment to out and, like
@@ -298,7 +299,11 @@ func TestThePatchedDroidMovesToDroisDroid(t *testing.T) {
 func TestDroidModelsReadOnceForEachBuild(t *testing.T) {
 	h, _ := droiHost(t, false)
 	runs := 0
-	ms := &droidhook.Models{Models: []droidhook.Model{{ID: "kimi-k9", BillingPool: keys.PoolCore, TokenMultiplier: 1}, {ID: "claude-opus-9", TokenMultiplier: 2}}}
+	cr := 0.025
+	ms := &droidhook.Models{Models: []droidhook.Model{
+		{ID: "kimi-k9", BillingPool: keys.PoolCore, TokenMultiplier: 1},
+		{ID: "claude-opus-9", TokenMultiplier: 2, CacheReadTokenMultiplier: &cr},
+	}}
 	t.Cleanup(droidhook.SetExportForTest(func(_ context.Context, exe, _ string) (*droidhook.Models, error) {
 		runs++
 		if exe != h.droiDroid.store.Path("0.247.0") {
@@ -306,7 +311,10 @@ func TestDroidModelsReadOnceForEachBuild(t *testing.T) {
 		}
 		return ms, nil
 	}))
-	t.Cleanup(func() { keys.UseCoreModels([]string{"deepseek-v4-pro"}) })
+	t.Cleanup(func() {
+		keys.UseCoreModels([]string{"deepseek-v4-pro"})
+		proxy.UseCacheReadMultipliers(map[string]float64{"claude-opus-5-5": 0.05, "claude-sonnet-5-5": 0.05, "claude-fable-5.1": 0.025})
+	})
 	deadline := time.Now().Add(5 * time.Second)
 	for h.DroidModels() != ms {
 		if time.Now().After(deadline) {
@@ -320,6 +328,9 @@ func TestDroidModelsReadOnceForEachBuild(t *testing.T) {
 	}
 	if keys.ModelBillingPool("kimi-k9") != keys.PoolCore || keys.ModelBillingPool("glm-5.3") != keys.PoolStandard {
 		t.Error("the Key Pool does not route droid's Core models")
+	}
+	if got := proxy.CacheReadMultiplier("claude-opus-9"); got != cr {
+		t.Errorf("CacheReadMultiplier(claude-opus-9) = %v, want %v", got, cr)
 	}
 	h.Settings.Update(func(s *Settings) { s.DroidKind = "" })
 	if h.DroidModels() != nil {
