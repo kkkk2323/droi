@@ -188,3 +188,62 @@ func TestAdvisorBuildsAndReadsLiveFeatures(t *testing.T) {
 		t.Fatalf("rebuild did not reuse the cached file: waits = %d", m.Waits)
 	}
 }
+
+func TestAdvisorSkipsAutomationAndMemorySessions(t *testing.T) {
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "-Users-me-dev")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(ws, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oneTurn := transcript(mainStart,
+		step{"user", "text", 0, 10},
+		step{"assistant", "text", time.Minute, 2000},
+	)
+	write("user-11111111.jsonl", oneTurn)
+	write("auto-22222222.jsonl", oneTurn)
+	write("auto-22222222.settings.json", `{"tags":[{"name":"droi.automation"}]}`)
+	write("facr-33333333.jsonl", oneTurn)
+	write("facr-33333333.settings.json", `{"tags":[{"name":"automation","metadata":{"type":"run"}}]}`)
+	write("facc-44444444.jsonl", oneTurn)
+	write("facc-44444444.settings.json", `{"tags":[{"name":"automation","metadata":{"type":"create"}}]}`)
+	write("mem0-55555555.jsonl", oneTurn)
+	write("mem0-55555555.settings.json", `{"tags":[{"name":"droi.memory"}]}`)
+
+	a := NewAdvisor(dir)
+	a.now = func() time.Time { return time.Now() }
+	m := a.Build()
+	// Only user-11111111 and facc-44444444 (automation creation) count.
+	if m.Waits != 2 {
+		t.Fatalf("waits = %d, want 2 (skipping droi.automation, automation run, droi.memory)", m.Waits)
+	}
+
+	// Tagging an existing session later invalidates the cache on rebuild.
+	write("user-11111111.settings.json", `{"tags":[{"name":"droi.automation"}]}`)
+	if m := a.Build(); m.Waits != 1 {
+		t.Fatalf("after tagging automation: waits = %d, want 1", m.Waits)
+	}
+}
+
+func TestWorthSeesShortReturnsAfterLongGeneration(t *testing.T) {
+	// Most waits return at 3m30s (still covered when Elapsed=3m, CoveredUntil=3m30s);
+	// only 1 in 20 returns after expiry at 6m. Keeping 2m-4m waits in the model
+	// stops a long generation turn from overestimating the refresh value.
+	ws := append(repeat(gaps(3.5), 57), repeat(gaps(6), 3)...)
+	m := newModel(ws, t0)
+	q := Query{
+		Features:     Features{State: Idle},
+		Elapsed:      3 * time.Minute,
+		CoveredUntil: 3*time.Minute + 30*time.Second,
+		Interval:     280 * time.Second,
+		TTL:          5 * time.Minute,
+		Gain:         11.5,
+	}
+	if worth, ok := m.Worth(q); !ok || worth {
+		t.Fatalf("Worth = (%v, %v), want (false, true)", worth, ok)
+	}
+}

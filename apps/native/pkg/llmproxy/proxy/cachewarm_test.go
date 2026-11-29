@@ -221,7 +221,7 @@ func TestWarmReplayBodyOnlyChangesMaxTokens(t *testing.T) {
 }
 
 func TestWarmDelay(t *testing.T) {
-	if got := warmDelay(5 * time.Minute); got != 270*time.Second {
+	if got := warmDelay(5 * time.Minute); got != 280*time.Second {
 		t.Errorf("5m -> %v", got)
 	}
 	if got := warmDelay(time.Hour); got != 54*time.Minute {
@@ -308,8 +308,8 @@ func TestCacheWarmerRefreshesWithOnlyMaxTokensChanged(t *testing.T) {
 	w, clock := newTestWarmer(CacheWarmingStreaming, working())
 
 	w.Observe(testCapture(t, srv.URL, "gzip", clock.Now()))
-	if d := clock.last(t).d; d != 270*time.Second {
-		t.Fatalf("first refresh scheduled after %v, want 270s", d)
+	if d := clock.last(t).d; d != 280*time.Second {
+		t.Fatalf("first refresh scheduled after %v, want 280s", d)
 	}
 	clock.fireLast(t)
 
@@ -340,15 +340,15 @@ func TestCacheWarmerRefreshesWithOnlyMaxTokensChanged(t *testing.T) {
 	}
 
 	recs := w.recorder.Requests()
-	if len(recs) != 1 || recs[0].Kind != "cache_warm" || recs[0].Usage == nil || recs[0].Usage.CacheRead != 99990 {
+	if len(recs) != 1 || recs[0].Kind != "cache_warm" || recs[0].SessionID != "s1" || recs[0].Usage == nil || recs[0].Usage.CacheRead != 99990 {
 		t.Fatalf("recorded requests = %+v", recs)
 	}
 	st := w.Status()
 	if len(st.Sessions) != 1 || st.Sessions[0].Refreshes != 1 || st.Totals.Refreshes != 1 {
 		t.Fatalf("status = %+v", st)
 	}
-	if d := clock.last(t).d; d != 270*time.Second {
-		t.Fatalf("next refresh scheduled after %v, want 270s", d)
+	if d := clock.last(t).d; d != 280*time.Second {
+		t.Fatalf("next refresh scheduled after %v, want 280s", d)
 	}
 }
 
@@ -505,11 +505,11 @@ func TestSmartQueryMeasuresTheWait(t *testing.T) {
 	}
 	base := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
 	e := &warmEntry{sessionID: "s1", model: "claude-opus-5-5", ttl: 5 * time.Minute, sentAt: base, lastRealAt: base, endedAt: base.Add(20 * time.Second)}
-	q := w.smartQuery(e, smartwarm.Idle, base.Add(270*time.Second))
+	q := w.smartQuery(e, smartwarm.Idle, base.Add(280*time.Second))
 	want := smartwarm.Query{
 		Features: smartwarm.Features{State: smartwarm.Idle, LongReply: true},
-		Elapsed:  250 * time.Second, CoveredUntil: 280 * time.Second,
-		Interval: 270 * time.Second, TTL: 5 * time.Minute, Gain: 24,
+		Elapsed:  260 * time.Second, CoveredUntil: 280 * time.Second,
+		Interval: 280 * time.Second, TTL: 5 * time.Minute, Gain: 24,
 	}
 	if math.Abs(q.Gain-want.Gain) < 1e-9 {
 		want.Gain = q.Gain
@@ -525,12 +525,114 @@ func TestSmartQueryMeasuresTheWait(t *testing.T) {
 	}
 }
 
+func TestCacheReadMultiplierUsesDroidModels(t *testing.T) {
+	prev := droidCacheReadMultipliers.Load()
+	t.Cleanup(func() { droidCacheReadMultipliers.Store(prev) })
+	droidCacheReadMultipliers.Store(nil)
+
+	for _, tc := range []struct {
+		model string
+		want  float64
+	}{
+		{"claude-opus-5-5", 0.05},
+		{"claude-sonnet-5-5", 0.05},
+		{"claude-fable-5.1", 0.025},
+		{"claude-fable-5.2", 0.1},
+	} {
+		if got := CacheReadMultiplier(tc.model); got != tc.want {
+			t.Errorf("fallback CacheReadMultiplier(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+
+	UseCacheReadMultipliers(map[string]float64{
+		"claude-fable-5.2":   0.04,
+		"claude-sonnet-5-5":  0.05,
+		"claude-haiku-20261": 0.02,
+		"bad-zero":           0,
+		"bad-one":            1,
+		"bad-nan":            math.NaN(),
+	})
+	if got := CacheReadMultiplier("claude-fable-5.2"); got != 0.04 {
+		t.Errorf("registry exact = %v, want 0.04", got)
+	}
+	if got := CacheReadMultiplier("claude-fable-5.2-20261110"); got != 0.04 {
+		t.Errorf("registry dated request = %v, want 0.04", got)
+	}
+	if got := CacheReadMultiplier("claude-haiku"); got != 0.02 {
+		t.Errorf("registry dated entry = %v, want 0.02", got)
+	}
+	if got := CacheReadMultiplier("bad-zero"); got != 0.1 {
+		t.Errorf("invalid multiplier should be ignored, got %v", got)
+	}
+}
+
+func TestSmartQueryAndSavedUnitsDeductOneHourPrefix(t *testing.T) {
+	prev := droidCacheReadMultipliers.Load()
+	t.Cleanup(func() { droidCacheReadMultipliers.Store(prev) })
+	droidCacheReadMultipliers.Store(nil)
+
+	srv := usageServer(t, `{"input_tokens":10,"cache_read_input_tokens":59990,"cache_creation_input_tokens":0,"output_tokens":1}`, nil, nil)
+	w, clock := newTestWarmer(CacheWarmingSmart, working())
+	adv := &fakeAdvisor{worth: true, ok: true}
+	w.SetSmartAdvisor(adv)
+
+	// Turn 1 is below MinTokens (30K < 50K), where the 16K 1h system/tools
+	// prefix is first written.
+	turn1 := testCapture(t, srv.URL, "", clock.Now())
+	turn1.model = "claude-fable-5.2"
+	turn1.usage = diag.TokenUsage{Input: 30000, CacheWrite: 29990, CacheWrite1h: 16000, Output: 50}
+	w.Observe(turn1)
+
+	// Turn 2 crosses MinTokens (60K) and reads the 1h prefix from cache.
+	turn2At := clock.Now().Add(time.Minute)
+	clock.mu.Lock()
+	clock.now = turn2At
+	clock.mu.Unlock()
+	turn2 := testCapture(t, srv.URL, "", turn2At)
+	turn2.model = "claude-fable-5.2"
+	turn2.usage = diag.TokenUsage{Input: 60000, CacheRead: 55000, CacheWrite: 4990, Output: 50}
+	w.Observe(turn2)
+
+	clock.fireLast(t)
+	if len(adv.asked) != 1 {
+		t.Fatalf("smart advisor asked %d times, want 1", len(adv.asked))
+	}
+	wantGain := (1.25 - 0.1) * 44000 / (0.1 * 60000)
+	if math.Abs(adv.asked[0].Gain-wantGain) > 1e-6 {
+		t.Fatalf("Gain = %v, want %v (with 16K 1h prefix deducted)", adv.asked[0].Gain, wantGain)
+	}
+
+	// Returning after 8 minutes (< 1h) avoids rewriting only the 44K 5m portion.
+	next := testCapture(t, srv.URL, "", turn2At.Add(8*time.Minute))
+	next.model = "claude-fable-5.2"
+	next.usage = diag.TokenUsage{Input: 62000, CacheRead: 60000, CacheWrite: 1990, Output: 50}
+	w.RealRequestStarted(next.header)
+	w.Observe(next)
+	wantSaved := (1.25 - 0.1) * 44000
+	if got := w.Status().Totals.SavedUnits; math.Abs(got-wantSaved) > 1e-6 {
+		t.Fatalf("SavedUnits = %v, want %v", got, wantSaved)
+	}
+
+	// A cold rewrite without CacheWrite1h clears the remembered 1h prefix.
+	cold := testCapture(t, srv.URL, "", turn2At.Add(2*time.Hour))
+	cold.model = "claude-fable-5.2"
+	cold.usage = diag.TokenUsage{Input: 60000, CacheRead: 0, CacheWrite: 59990, Output: 50}
+	w.RealRequestStarted(cold.header)
+	w.Observe(cold)
+	w.mu.Lock()
+	e := w.entries[cold.sessionID]
+	w.mu.Unlock()
+	if e == nil || e.prefix1h != 0 {
+		t.Fatalf("cold rewrite kept prefix1h = %+v", e)
+	}
+}
+
 func TestCacheWarmerKeepsRefreshingWhileLocked(t *testing.T) {
 	srv := usageServer(t, `{"input_tokens":10,"cache_read_input_tokens":99990,"cache_creation_input_tokens":0,"output_tokens":1}`, nil, nil)
 	w, clock := newTestWarmer(CacheWarmingStreaming, working())
 	w.lock = fakeLock{locked: true}
 	w.Observe(testCapture(t, srv.URL, "", clock.Now()))
-	// The first check sees the lock at 4m30s; refreshes go on every 4m30s
+	// The first check sees the lock at 4m40s; refreshes go on every 4m40s
 	// until the lock is older than the 30 minute idle limit.
 	for i := 0; i < 8; i++ {
 		clock.fireLast(t)

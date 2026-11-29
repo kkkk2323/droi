@@ -32,6 +32,10 @@ func TestSessionCreditsPriceWhatFactoryBills(t *testing.T) {
 			Usage: &diag.TokenUsage{Input: 12_918, CacheWrite: 12_914, CacheWrite1h: 10_399, Output: 194}},
 		{Time: at.Add(time.Minute), Model: "claude-haiku-5-5", Provider: "anthropic", SessionID: "haiku", Status: 200,
 			Usage: &diag.TokenUsage{Input: 15_555, CacheRead: 10_399, CacheWrite: 5_154, Output: 258}},
+		// Cache-warming refreshes carry the SessionID for Observability, but
+		// the Daemon never counts them so SessionCredits must ignore them.
+		{Time: at.Add(5 * time.Minute), Kind: "cache_warm", Model: "claude-haiku-5-5", Provider: "anthropic", SessionID: "haiku", Status: 200,
+			Usage: &diag.TokenUsage{Input: 15_555, CacheRead: 15_553, Output: 1}},
 		{Time: at, Model: "mystery-1", SessionID: "mixed", Status: 200, Usage: &diag.TokenUsage{Input: 10, Output: 5}},
 		{Time: at, Model: "claude-haiku-5-5", SessionID: "mixed", Status: 200, Usage: &diag.TokenUsage{Input: 10, Output: 5}},
 	}
