@@ -303,12 +303,8 @@ func SummarizeWindow(pool []keys.KeyState, p Pool, w Window, now time.Time) Wind
 	return s
 }
 
-// Shares of one key's monthly Standard quota that one weekly and one 5-hour
-// window hold.
-var (
-	weeklyShare   = float64(WeeklyStandardCredits) / MonthlyStandardCredits * 100
-	fiveHourShare = float64(FiveHourStandardCredits) / MonthlyStandardCredits * 100
-)
+// Share of one key's monthly Standard quota that one weekly window holds.
+var weeklyShare = float64(WeeklyStandardCredits) / MonthlyStandardCredits * 100
 
 // MonthlyOutlook is a live monthly Standard window: what is left, when it
 // ends, and the most of it the weekly and 5-hour caps still let through
@@ -322,6 +318,12 @@ type MonthlyOutlook struct {
 }
 
 func MonthlyOutlookOf(p *keys.PoolLimits, now time.Time, rest time.Duration) (MonthlyOutlook, bool) {
+	return MonthlyOutlookForPlan(p, "", now, rest)
+}
+
+// MonthlyOutlookForPlan computes MonthlyOutlook using plan's 5-hour cap and
+// bounding each weekly segment by the 5-hour windows that fit within it.
+func MonthlyOutlookForPlan(p *keys.PoolLimits, plan string, now time.Time, rest time.Duration) (MonthlyOutlook, bool) {
 	if p == nil || !IsLive(p.Monthly, now) {
 		return MonthlyOutlook{}, false
 	}
@@ -330,11 +332,39 @@ func MonthlyOutlookOf(p *keys.PoolLimits, now time.Time, rest time.Duration) (Mo
 		return MonthlyOutlook{}, false
 	}
 	left := Remaining(p.Monthly)
+	fiveShare := FiveHourShare(plan)
 	usable := func(from time.Time) float64 {
-		return math.Min(left, math.Min(
-			capacityUntil(p.Weekly, weeklyShare, Weekly.Length(), from, end),
-			capacityUntil(p.FiveHour, fiveHourShare, FiveHour.Length(), from, end),
-		))
+		if !end.After(from) {
+			return 0
+		}
+		total := 0.0
+		t := from
+		if IsLive(p.Weekly, t) {
+			if wReset, _ := ResetAt(p.Weekly); wReset.After(t) {
+				segEnd := wReset
+				if end.Before(segEnd) {
+					segEnd = end
+				}
+				wCap := Remaining(p.Weekly) / 100 * weeklyShare
+				fCap := capacityUntil(p.FiveHour, fiveShare, FiveHour.Length(), t, segEnd)
+				total += math.Min(wCap, fCap)
+				t = segEnd
+			}
+		}
+		for t.Before(end) {
+			segEnd := t.Add(Weekly.Length())
+			if end.Before(segEnd) {
+				segEnd = end
+			}
+			var fWin *keys.BucketLimit
+			if t.Equal(from) {
+				fWin = p.FiveHour
+			}
+			fCap := capacityUntil(fWin, fiveShare, FiveHour.Length(), t, segEnd)
+			total += math.Min(weeklyShare, fCap)
+			t = segEnd
+		}
+		return math.Min(left, total)
 	}
 	return MonthlyOutlook{Left: left, Usable: usable(now), UsableAfterRest: usable(now.Add(rest)), End: end}, true
 }

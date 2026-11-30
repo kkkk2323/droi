@@ -61,7 +61,7 @@ func BuildCycle(pool []keys.KeyState, spend *Spend, now time.Time) CycleView {
 			waiting++
 			continue
 		}
-		o, ok := MonthlyOutlookOf(limits, now, 0)
+		o, ok := MonthlyOutlookForPlan(limits, key.Plan, now, 0)
 		gone, paced := Elapsed(monthly, Monthly, now)
 		if !ok || !paced {
 			continue

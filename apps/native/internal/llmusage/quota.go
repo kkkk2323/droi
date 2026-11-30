@@ -17,10 +17,29 @@ import (
 // a month shifted from two weeks of quota to three); a bigger plan's are its
 // keys.PlanScale times them.
 const (
-	FiveHourStandardCredits = 8_570_000
-	WeeklyStandardCredits   = 25_700_000
-	MonthlyStandardCredits  = 77_100_000
+	FiveHourStandardCredits     = 8_570_000
+	PlusFiveHourStandardCredits = 15_000_000
+	MaxFiveHourStandardCredits  = 20_000_000
+	WeeklyStandardCredits       = 25_700_000
+	MonthlyStandardCredits      = 77_100_000
 )
+
+// FiveHourShare is the percent of a key's monthly Standard quota that one
+// 5-hour window holds. Unlike the weekly and monthly windows, Factory's
+// 5-hour burst cap grows slower than PlanScale: a Pro key's holds about a
+// third of a week (~8.57M / 77.1M ≈ 11.1%), while on a Max key (2026-11
+// request log) it holds about 20M of the 771M month (≈ 2.6%), so draining a
+// full Max week takes ~13 five-hour windows (~65 hours).
+func FiveHourShare(plan string) float64 {
+	switch plan {
+	case "pro_plus":
+		return float64(PlusFiveHourStandardCredits) / (5 * MonthlyStandardCredits) * 100
+	case "max", "ultra":
+		return float64(MaxFiveHourStandardCredits) / (10 * MonthlyStandardCredits) * 100
+	default:
+		return float64(FiveHourStandardCredits) / MonthlyStandardCredits * 100
+	}
+}
 
 // WindowCredits is the Standard credits behind percent of a window; ok is
 // false for the 5-hour window, whose size is the least certain.

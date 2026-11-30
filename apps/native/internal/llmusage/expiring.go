@@ -20,7 +20,7 @@ const (
 	expiringHorizon = keys.ExpiringWithin
 	// alertRest is the warning lead: a key is flagged when resting it this
 	// long would lose part of its month.
-	alertRest = 48 * time.Hour
+	alertRest = 72 * time.Hour
 	// minLossPercent hides losses too small to act on.
 	minLossPercent = 1.0
 	// expiringGroupSpan merges deadlines this close into one group within
@@ -141,7 +141,7 @@ func (it expiringItem) atRisk(now time.Time) bool {
 // gives the recent spend per day to compare the pace with.
 func BuildExpiring(pool []keys.KeyState, now time.Time, spend *Spend) ExpiringView {
 	v := ExpiringView{
-		Help:  l10n.L("What each key's monthly quota still holds before it is lost. Spending a key lowers it; a key leaves the list once it is used up or its month is over.\nThe weekly quota caps what a key can spend each week, so a key with much left has to start early. A key that loses part of its month unless it is used within 2 days is marked.\nOnly the Standard pool is counted."),
+		Help:  l10n.L("What each key's monthly quota still holds before it is lost. Spending a key lowers it; a key leaves the list once it is used up or its month is over.\nThe weekly quota caps what a key can spend each week, so a key with much left has to start early. A key that loses part of its month unless it is used within 3 days is marked.\nOnly the Standard pool is counted."),
 		Empty: l10n.L("No monthly quota is lost in the next 7 days."),
 	}
 	var items []expiringItem
@@ -150,7 +150,7 @@ func BuildExpiring(pool []keys.KeyState, now time.Time, spend *Spend) ExpiringVi
 		if key.Status != "ok" {
 			continue
 		}
-		o, ok := MonthlyOutlookOf(PoolOf(key, Standard), now, alertRest)
+		o, ok := MonthlyOutlookForPlan(PoolOf(key, Standard), key.Plan, now, alertRest)
 		if !ok || o.Left <= minExpiringPercent {
 			continue
 		}
@@ -199,7 +199,7 @@ func BuildExpiring(pool []keys.KeyState, now time.Time, spend *Spend) ExpiringVi
 	v.SummaryTone = expiringTone(first, now)
 	if alerts > 0 {
 		v.Alert = true
-		v.Summary = l10n.L("%s must start within 2 days", KeyCount(alerts))
+		v.Summary = l10n.L("%s must start within 3 days", KeyCount(alerts))
 		v.SummaryTone = ToneDanger
 	}
 	return v
@@ -332,12 +332,12 @@ func expiringChip(it expiringItem, now time.Time) ExpiringChipView {
 		chip.Note, chip.NoteTone = l10n.L("%s will be lost", monthCredits(it.loss())), ToneDanger
 		chip.Bar.Tone = ToneDanger
 		if it.atRisk(now) {
-			help = append(help, l10n.L("Unless used within 2 days, %s will be lost", monthCredits(it.restLoss())))
+			help = append(help, l10n.L("Unless used within 3 days, %s will be lost", monthCredits(it.restLoss())))
 		}
 	case it.atRisk(now):
-		chip.Note, chip.NoteTone = l10n.L("Start within 2 days"), ToneWarning
+		chip.Note, chip.NoteTone = l10n.L("Start within 3 days"), ToneWarning
 		chip.Bar.Tone = ToneWarning
-		help = append(help, l10n.L("Unless used within 2 days, %s will be lost", monthCredits(it.restLoss())))
+		help = append(help, l10n.L("Unless used within 3 days, %s will be lost", monthCredits(it.restLoss())))
 	}
 	chip.Help = strings.Join(help, "\n")
 	return chip
