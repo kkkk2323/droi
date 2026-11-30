@@ -884,17 +884,17 @@ func TestSelectActiveKey_MonthlyDeadlineFirst(t *testing.T) {
 		usages: make(map[string]*KeyUsage),
 		clock:  func() time.Time { return now },
 	}
-	// recent was just used: its 5h window ends in 1h, its month in 400h.
+	// recent was just used: its 5h window ends in 1h, its month in 420h.
 	r.usages["recent"] = &KeyUsage{Key: "recent", StandardPercent: used(40), LastCheckedAt: now, StandardLimits: &PoolLimits{
 		FiveHour: &BucketLimit{UsedPercent: 40, WindowEnd: at(time.Hour)},
 		Weekly:   &BucketLimit{UsedPercent: 20, WindowEnd: at(72 * time.Hour)},
-		Monthly:  &BucketLimit{UsedPercent: 40, WindowEnd: at(400 * time.Hour)},
+		Monthly:  &BucketLimit{UsedPercent: 40, WindowEnd: at(420 * time.Hour)},
 	}}
 	// lateMonth's week ends in 4h, but three more weeks fit before its
 	// month ends, so nothing is lost when this week ends unused.
 	r.usages["lateMonth"] = &KeyUsage{Key: "lateMonth", StandardPercent: used(40), LastCheckedAt: now, StandardLimits: &PoolLimits{
 		Weekly:  &BucketLimit{UsedPercent: 40, WindowEnd: at(4 * time.Hour)},
-		Monthly: &BucketLimit{UsedPercent: 30, WindowEnd: at(360 * time.Hour)},
+		Monthly: &BucketLimit{UsedPercent: 30, WindowEnd: at(380 * time.Hour)},
 	}}
 	// earlyMonth has no week yet; its month ends first.
 	r.usages["earlyMonth"] = &KeyUsage{Key: "earlyMonth", StandardPercent: used(70), LastCheckedAt: now, StandardLimits: &PoolLimits{
@@ -918,24 +918,26 @@ func TestQuotaDeadlineMs(t *testing.T) {
 	ms := func(d time.Duration) float64 { return float64(now.Add(d).UnixMilli()) }
 	cases := []struct {
 		name   string
+		plan   string
 		limits *PoolLimits
 		want   float64
 	}{
-		{"nil", nil, 0},
-		{"weekly", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(5 * time.Hour)}, Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(50 * time.Hour)}}, ms(5 * time.Hour)},
-		{"monthly first", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(50 * time.Hour)}, Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(5 * time.Hour)}}, ms(5 * time.Hour)},
-		{"no week yet", &PoolLimits{Weekly: &BucketLimit{}, Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(50 * time.Hour)}}, ms(50 * time.Hour)},
-		{"week used up", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 100, WindowEnd: at(5 * time.Hour)}, Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(50 * time.Hour)}}, ms(50 * time.Hour)},
-		{"all ended", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(-time.Hour)}}, 0},
-		{"harmless week", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(5 * time.Hour)}, Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(400 * time.Hour)}}, ms(400 * time.Hour)},
-		{"week holds the overflow", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(5 * time.Hour)}, Monthly: &BucketLimit{UsedPercent: 70, WindowEnd: at(100 * time.Hour)}}, ms(100 * time.Hour)},
-		{"unstarted week 3-week cliff", &PoolLimits{Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(15 * 24 * time.Hour)}}, ms(24 * time.Hour)},
-		{"unstarted week 2-week cliff", &PoolLimits{Monthly: &BucketLimit{UsedPercent: 50, WindowEnd: at(15 * 24 * time.Hour)}}, ms(8 * 24 * time.Hour)},
-		{"unstarted week fits in 1 week", &PoolLimits{Monthly: &BucketLimit{UsedPercent: 70, WindowEnd: at(15 * 24 * time.Hour)}}, ms(15 * 24 * time.Hour)},
-		{"weekly only", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(5 * time.Hour)}}, ms(5 * time.Hour)},
+		{"nil", "", nil, 0},
+		{"weekly", "", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(5 * time.Hour)}, Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(50 * time.Hour)}}, ms(5 * time.Hour)},
+		{"monthly first", "", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(50 * time.Hour)}, Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(5 * time.Hour)}}, ms(5 * time.Hour)},
+		{"no week yet", "", &PoolLimits{Weekly: &BucketLimit{}, Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(50 * time.Hour)}}, ms(50 * time.Hour)},
+		{"week used up", "", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 100, WindowEnd: at(5 * time.Hour)}, Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(50 * time.Hour)}}, ms(50 * time.Hour)},
+		{"all ended", "", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(-time.Hour)}}, 0},
+		{"harmless week", "", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(5 * time.Hour)}, Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(400 * time.Hour)}}, ms(400 * time.Hour)},
+		{"week holds the overflow", "", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(5 * time.Hour)}, Monthly: &BucketLimit{UsedPercent: 70, WindowEnd: at(100 * time.Hour)}}, ms(100 * time.Hour)},
+		{"unstarted week 3-week cliff", "", &PoolLimits{Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(15 * 24 * time.Hour)}}, ms(14 * time.Hour)},
+		{"unstarted week 2-week cliff", "", &PoolLimits{Monthly: &BucketLimit{UsedPercent: 50, WindowEnd: at(15 * 24 * time.Hour)}}, ms(8*24*time.Hour - 5*time.Hour)},
+		{"unstarted week 3-week cliff on max", "max", &PoolLimits{Monthly: &BucketLimit{UsedPercent: 10, WindowEnd: at(17 * 24 * time.Hour)}}, ms(32 * time.Hour)},
+		{"unstarted week fits in 1 week", "", &PoolLimits{Monthly: &BucketLimit{UsedPercent: 70, WindowEnd: at(15 * 24 * time.Hour)}}, ms(15 * 24 * time.Hour)},
+		{"weekly only", "", &PoolLimits{Weekly: &BucketLimit{UsedPercent: 10, WindowEnd: at(5 * time.Hour)}}, ms(5 * time.Hour)},
 	}
 	for _, tc := range cases {
-		if got := quotaDeadlineMs(tc.limits, now); got != tc.want {
+		if got := quotaDeadlineMs(tc.limits, tc.plan, now); got != tc.want {
 			t.Errorf("%s: got %v want %v", tc.name, got, tc.want)
 		}
 	}

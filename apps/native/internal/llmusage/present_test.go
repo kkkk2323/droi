@@ -263,11 +263,11 @@ func TestExpiring(t *testing.T) {
 		// Ten minutes after b: same group, more left first.
 		{Index: 6, Key: "f", Status: "ok", Limits: month(69, 2*time.Hour+10*time.Minute)},
 		// Beyond the horizon, and one week covers it.
-		{Index: 7, Key: "g", Status: "ok", Limits: month(70, 8*24*time.Hour)},
+		{Index: 7, Key: "g", Status: "ok", Limits: month(70, 9*24*time.Hour)},
 	}
 	v := BuildExpiring(pool, now, nil)
-	if len(v.Pools) != 1 || v.Pools[0].Note != "4 把 key" || v.Alert {
-		t.Fatalf("pools = %+v", v.Pools)
+	if len(v.Pools) != 1 || v.Pools[0].Note != "4 把 key" || !v.Alert || v.Summary != "1 把 key 要在 3 天内开始用" || v.SummaryTone != ToneDanger {
+		t.Fatalf("pools = %+v, alert=%v summary=%q", v.Pools, v.Alert, v.Summary)
 	}
 	p := v.Pools[0]
 	if len(p.Groups) != 2 || len(p.Groups[0].Keys) != 2 || p.Groups[0].Keys[0].Index != 6 || p.Groups[0].Keys[1].Index != 2 {
@@ -281,17 +281,14 @@ func TestExpiring(t *testing.T) {
 	if later.Tone != ToneWarning || later.At != "2 天 22 小时后作废" || len(later.Keys) != 2 || later.Keys[0].Index != 1 || later.Keys[0].Credits != "≈ "+FormatCredits(0.8*MonthlyStandardCredits) || !strings.Contains(later.Keys[0].Tokens, "Opus 5.5") {
 		t.Errorf("later group = %+v", later)
 	}
-	if a, c := later.Keys[0], later.Keys[1]; a.Note != "会作废 "+FormatCredits(MonthlyStandardCredits*(80-week)/100) || a.NoteTone != ToneDanger || c.Note != "" {
-		t.Errorf("notes = %q %q", a.Note, c.Note)
+	if a, c := later.Keys[0], later.Keys[1]; a.Note != "会作废 "+FormatCredits(MonthlyStandardCredits*(80-week)/100) || a.NoteTone != ToneDanger || c.Note != "3 天内要开始用" || c.NoteTone != ToneWarning {
+		t.Errorf("notes = %q (%v) / %q (%v)", a.Note, a.NoteTone, c.Note, c.NoteTone)
 	}
 	if b := p.Buckets; b[0].Value != FormatCredits(MonthlyStandardCredits*0.61) || !strings.HasPrefix(b[0].Note, "2 把 key · 会作废 ") || !strings.HasSuffix(b[0].Note, " · 最早 2 小时后作废") || b[1].Value != FormatCredits(MonthlyStandardCredits*1.1) || b[1].Note != "2 把 key · "+later.Keys[0].Note+" · 最早 "+FormatShortDate(now.Add(70*time.Hour))+" 作废" || b[2].Value != "—" || b[2].Note != "无" {
 		t.Errorf("buckets = %+v", b)
 	}
 	if v.Credits != FormatCredits(MonthlyStandardCredits*1.71) || !strings.HasPrefix(v.Loss, "会作废 ") {
 		t.Errorf("credits = %q, loss = %q", v.Credits, v.Loss)
-	}
-	if v.SummaryTone != ToneDanger || v.Summary != "4 把 key · 最早 2 小时后作废" {
-		t.Errorf("summary = %q", v.Summary)
 	}
 
 	// A key at 98% still has spendable quota and stays listed until 100%.
@@ -311,27 +308,27 @@ func TestExpiringAlertAndPace(t *testing.T) {
 		return &keys.KeyLimits{Standard: &keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: used, WindowEnd: at(end)}}}
 	}
 	pool := []keys.KeyState{
-		// Fifteen days and 90% left: three weeks fit now, two after two idle days.
-		{Index: 1, Key: "a", Status: "ok", Limits: month(10, 15*24*time.Hour)},
-		// Ends within the two days: idle, all of it is lost.
+		// Seventeen days and 90% left: three weeks fit now, two after three idle days.
+		{Index: 1, Key: "a", Status: "ok", Limits: month(10, 17*24*time.Hour)},
+		// Ends within the three days: idle, all of it is lost.
 		{Index: 2, Key: "b", Status: "ok", Limits: month(80, 24*time.Hour)},
 	}
 	// Fresh months beyond the horizon are not listed, so the pace leaves
 	// them out: counted, they would need 60% a day.
 	for i := 3; i <= 7; i++ {
-		pool = append(pool, keys.KeyState{Index: i, Key: string(rune('a' + i - 1)), Status: "ok", Limits: month(1, 20*24*time.Hour)})
+		pool = append(pool, keys.KeyState{Index: i, Key: string(rune('a' + i - 1)), Status: "ok", Limits: month(1, 22*24*time.Hour)})
 	}
 	spend := &Spend{Recent: 15, HasRecent: true}
 	v := BuildExpiring(pool, now, spend)
-	if !v.Alert || v.Summary != "2 把 key 要在 2 天内开始用" || v.SummaryTone != ToneDanger {
+	if !v.Alert || v.Summary != "2 把 key 要在 3 天内开始用" || v.SummaryTone != ToneDanger {
 		t.Fatalf("alert = %v %q", v.Alert, v.Summary)
 	}
 	p := v.Pools[0]
 	chip := p.Groups[1].Keys[0]
-	if chip.Index != 1 || chip.Note != "2 天内要开始用" || chip.NoteTone != ToneWarning || !strings.Contains(chip.Help, "2 天内不开始用，会作废") {
+	if chip.Index != 1 || chip.Note != "3 天内要开始用" || chip.NoteTone != ToneWarning || !strings.Contains(chip.Help, "3 天内不开始用，会作废") {
 		t.Errorf("chip = %+v", chip)
 	}
-	// b needs 20% within a day; a and b together 110% within 15 days.
+	// b needs 20% within a day; a and b together 110% within 17 days.
 	if p.Pace != "每天至少用 "+FormatCredits(MonthlyStandardCredits*0.2)+" 才不作废" || p.Recent != "近 7 天平均每天 "+FormatCredits(MonthlyStandardCredits*0.15) || p.PaceTone != ToneDanger {
 		t.Errorf("pace = %q %q %v", p.Pace, p.Recent, p.PaceTone)
 	}
@@ -343,17 +340,51 @@ func TestExpiringAlertAndPace(t *testing.T) {
 		t.Errorf("no log: %q %v", p.Recent, p.PaceTone)
 	}
 
-	// Eight days and 90% left: already lost the 3rd week (loss > 0), and
-	// resting 2 days crosses the 7-day cliff and loses the 2nd week too.
+	// Nine days and 90% left: already lost the 3rd week (loss > 0), and
+	// resting 3 days crosses the 7-day cliff and loses the 2nd week too.
 	multi := BuildExpiring([]keys.KeyState{
-		{Index: 1, Key: "m", Status: "ok", Limits: month(10, 8*24*time.Hour)},
+		{Index: 1, Key: "m", Status: "ok", Limits: month(10, 9*24*time.Hour)},
 	}, now, nil)
 	if !multi.Alert || len(multi.Pools) != 1 {
 		t.Fatalf("multi-cliff alert = %+v", multi)
 	}
 	mchip := multi.Pools[0].Groups[0].Keys[0]
-	if !strings.HasPrefix(mchip.Note, "会作废 ") || mchip.NoteTone != ToneDanger || !strings.Contains(mchip.Help, "2 天内不开始用，会作废") {
+	if !strings.HasPrefix(mchip.Note, "会作废 ") || mchip.NoteTone != ToneDanger || !strings.Contains(mchip.Help, "3 天内不开始用，会作废") {
 		t.Errorf("multi-cliff chip = %+v", mchip)
+	}
+}
+
+func TestMaxFiveHourOutlookAndAlert(t *testing.T) {
+	chinese(t)
+	now := sampleNow
+	at := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+	if got := FiveHourShare("max"); got >= 3 {
+		t.Fatalf("FiveHourShare(max) = %v, want < 3", got)
+	}
+	if got := FiveHourShare(""); got <= 11 {
+		t.Fatalf("FiveHourShare(pro) = %v, want > 11", got)
+	}
+	limits := &keys.KeyLimits{Standard: &keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 5, WindowEnd: at(18 * 24 * time.Hour)}}}
+	maxKey := []keys.KeyState{{Index: 1, Key: "fk-max...1111", Plan: "max", Status: "ok", Limits: limits}}
+	proKey := []keys.KeyState{{Index: 1, Key: "fk-pro...1111", Status: "ok", Limits: limits}}
+	if v := BuildExpiring(maxKey, now, nil); !v.Alert || v.Summary != "1 把 key 要在 3 天内开始用" {
+		t.Fatalf("max key at 18d should alert for 5h bottleneck, got %+v", v)
+	}
+	if v := BuildExpiring(proKey, now, nil); v.Alert {
+		t.Fatalf("pro key at 18d should not alert, got %+v", v)
+	}
+
+	// Live weekly window with 110h left: after resting 72h, only 38h remain in
+	// the week (8 Max 5-hour windows ≈ 20.8% < 23.3%), so it alerts.
+	live := []keys.KeyState{{
+		Index: 1, Key: "fk-max...2222", Plan: "max", Status: "ok",
+		Limits: &keys.KeyLimits{Standard: &keys.PoolLimits{
+			Weekly:  &keys.BucketLimit{UsedPercent: 0, WindowEnd: at(110 * time.Hour)},
+			Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(12 * 24 * time.Hour)},
+		}},
+	}}
+	if v := BuildExpiring(live, now, nil); !v.Alert {
+		t.Fatalf("max key with 110h left in live week should alert 3 days early, got %+v", v)
 	}
 }
 

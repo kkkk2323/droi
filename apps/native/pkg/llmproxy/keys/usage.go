@@ -237,15 +237,45 @@ func bucketBurn(bucket *BucketLimit, nominalHours float64, now time.Time) float6
 // (three since 2026-11, up from two in 2026-10).
 const weeksPerMonth = 3
 
+// fiveHourMonthlyShare is the percent of a key's monthly Standard quota one
+// 5-hour window holds for tier (matching llmusage.FiveHourShare).
+func fiveHourMonthlyShare(tier string) float64 {
+	switch tier {
+	case "pro_plus":
+		return 15_000_000.0 / (5 * 77_100_000.0) * 100
+	case "max", "ultra":
+		return 20_000_000.0 / (10 * 77_100_000.0) * 100
+	default:
+		return 8_570_000.0 / 77_100_000.0 * 100
+	}
+}
+
+// futureWeeksCapacity is the monthly percent that weekly windows starting at
+// weekEnd can carry before monthEnd, each week capped by its 5-hour windows.
+func futureWeeksCapacity(weekEnd, monthEnd time.Time, fiveShare float64) float64 {
+	const weekShare = 100.0 / weeksPerMonth
+	total := 0.0
+	for t := weekEnd; t.Before(monthEnd); {
+		segEnd := t.Add(weeklyWindowHours * time.Hour)
+		if monthEnd.Before(segEnd) {
+			segEnd = monthEnd
+		}
+		fCap := math.Ceil(segEnd.Sub(t).Hours()/fiveHourWindowHours) * fiveShare
+		total += math.Min(weekShare, fCap)
+		t = segEnd
+	}
+	return total
+}
+
 // quotaDeadlineMs is when this pool's leftover quota is lost. That is the end
 // of the monthly window, or an earlier weekly cliff when waiting longer would
-// leave too few weekly windows to carry the monthly remainder (either a live
-// weekly window whose following weeks cannot fit it, or an unstarted week's
-// latest start cliff). With no monthly window the weekly end is used. The
-// 5-hour window is left out: it ends within hours of any use. Ends already
-// past are skipped, so stale usage data never pins a key to the front. 0 means
-// no deadline is known.
-func quotaDeadlineMs(limits *PoolLimits, now time.Time) float64 {
+// leave too few weekly (or 5-hour) windows to carry the monthly remainder
+// (either a live weekly window whose following weeks cannot fit it, or an
+// unstarted week's latest start cliff). With no monthly window the weekly end
+// is used. The 5-hour window is left out: it ends within hours of any use.
+// Ends already past are skipped, so stale usage data never pins a key to the
+// front. 0 means no deadline is known.
+func quotaDeadlineMs(limits *PoolLimits, plan string, now time.Time) float64 {
 	if limits == nil {
 		return 0
 	}
@@ -260,15 +290,23 @@ func quotaDeadlineMs(limits *PoolLimits, now time.Time) float64 {
 	monthly, mok := end(limits.Monthly)
 	var deadline time.Time
 	switch {
-	case mok && wok && weekly.Before(monthly) && monthlyAtRisk(limits.Monthly.UsedPercent, weekly, monthly):
+	case mok && wok && weekly.Before(monthly) && monthlyAtRisk(limits.Monthly.UsedPercent, weekly, monthly, plan):
 		deadline = weekly
 	case mok:
 		deadline = monthly
 		if !wok && (limits.Weekly == nil || limits.Weekly.UsedPercent < 100) {
+			rem := 100 - limits.Monthly.UsedPercent
 			availWeeks := math.Ceil(monthly.Sub(now).Hours() / weeklyWindowHours)
-			needWeeks := math.Ceil((100 - limits.Monthly.UsedPercent) * weeksPerMonth / 100)
+			needWeeks := math.Ceil(rem * weeksPerMonth / 100)
 			if w := math.Min(needWeeks, availWeeks); w > 1 {
-				if cliff := monthly.Add(-time.Duration(w-1) * weeklyWindowHours * time.Hour); cliff.After(now) {
+				tailPct := rem - (w-1)*(100.0/weeksPerMonth)
+				tailHours := 0.0
+				if tailPct > 0 {
+					if n := math.Ceil(tailPct / fiveHourMonthlyShare(plan)); n > 1 {
+						tailHours = (n - 1) * fiveHourWindowHours
+					}
+				}
+				if cliff := monthly.Add(-time.Duration((w-1)*weeklyWindowHours+tailHours) * time.Hour); cliff.After(now) {
 					deadline = cliff
 				}
 			}
@@ -283,9 +321,8 @@ func quotaDeadlineMs(limits *PoolLimits, now time.Time) float64 {
 
 // monthlyAtRisk reports whether the weekly windows that can open between
 // weekEnd and monthEnd hold less than the monthly remainder.
-func monthlyAtRisk(monthlyUsed float64, weekEnd, monthEnd time.Time) bool {
-	weeks := math.Ceil(monthEnd.Sub(weekEnd).Hours() / weeklyWindowHours)
-	return (100-monthlyUsed)*weeksPerMonth > weeks*100
+func monthlyAtRisk(monthlyUsed float64, weekEnd, monthEnd time.Time, plan string) bool {
+	return 100-monthlyUsed > futureWeeksCapacity(weekEnd, monthEnd, fiveHourMonthlyShare(plan))+1e-9
 }
 
 // poolResetMs returns the real reset timestamp (ms) of the given pool when it
@@ -330,6 +367,7 @@ const (
 	// yields to the rest of the pool. Mirrors dproxy-apps'
 	// CoreConcentrationPaceCap.
 	coreConcentrationPaceCap = 1.6
+	fiveHourWindowHours      = 5.0
 	weeklyWindowHours        = 7 * 24
 	// minBurnElapsedHours floors the elapsed window time so the first hours of
 	// a fresh window do not report a huge burn rate off a tiny sample.
@@ -872,7 +910,7 @@ func (u *KeyUsage) standardQuotaDeadline(now time.Time) (time.Time, bool) {
 	if _, ok := u.standardMonthEnd(); !ok {
 		return time.Time{}, false
 	}
-	ms := quotaDeadlineMs(u.poolLimitsFor(PoolStandard), now)
+	ms := quotaDeadlineMs(u.poolLimitsFor(PoolStandard), u.Plan, now)
 	if ms <= 0 {
 		return time.Time{}, false
 	}
@@ -1078,7 +1116,7 @@ func (r *KeyRotator) buildCandidatesForPool(requestPool string, excluded map[str
 			continue
 		}
 		expiresTsMs := math.Inf(1)
-		if deadline := quotaDeadlineMs(usage.poolLimitsFor(chosen), r.nowTime()); deadline > 0 {
+		if deadline := quotaDeadlineMs(usage.poolLimitsFor(chosen), usage.Plan, r.nowTime()); deadline > 0 {
 			expiresTsMs = deadline
 		} else if reset := usage.poolResetMs(chosen); reset > 0 {
 			expiresTsMs = reset
