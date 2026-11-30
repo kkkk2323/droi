@@ -1,3 +1,9 @@
+## 1.99.7 - 2026-11-30
+
+### Changed
+
+- Settings → Usage and the Key Pool now apply each plan's own 5-hour burst limit per weekly window (about 8.57M credits on Pro, 15M on Plus, and 20M on Max/Ultra, where draining a full week takes about 13 five-hour windows) and factor tail-week 5-hour windows into weekly cliffs.
+- Widened the expiring-quota lead warning from 2 days to 3 days so Max keys alert well before 5-hour burst limits prevent spending a week or tail slice in time.
 ## 1.99.6 - 2026-11-30
 
 ### Changed
