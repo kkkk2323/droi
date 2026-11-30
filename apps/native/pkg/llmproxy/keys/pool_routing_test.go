@@ -262,8 +262,12 @@ func TestSelectKeyForModel_PresentedKeyYieldsToExpiringMonth(t *testing.T) {
 		}, "key-expiring"},
 		{"a month beyond the horizon does not", []*KeyUsage{
 			usageWithMonth("key-sent", 4, 25*day, 30),
-			usageWithMonth("key-other", 53, 8*day, 0),
+			usageWithMonth("key-other", 68, 8*day, 0),
 		}, "key-sent"},
+		{"a month beyond 7 days whose weekly cliff is within 7 days wins", []*KeyUsage{
+			usageWithMonth("key-sent", 4, 25*day, 30),
+			usageWithMonth("key-cliff", 10, 16*day, 0),
+		}, "key-cliff"},
 		{"a nearly full 5-hour bucket waits", []*KeyUsage{
 			usageWithMonth("key-sent", 4, 25*day, 30),
 			usageWithMonth("key-expiring", 61, 3*day, 92),
