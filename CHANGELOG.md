@@ -1,3 +1,13 @@
+## 1.99.6 - 2026-11-30
+
+### Changed
+
+- Updated Settings → Usage and Key Pool quota calculations from two weekly windows per month to three (about 25.7M credits per Pro weekly window and 8.57M per 5-hour window, keeping 77.1M per Pro monthly window), matching Factory's 2026-11 quota structure.
+- Preempting a sticky key now checks each Standard key's next quota-loss deadline (including unstarted-week cliffs at 14 and 7 days before month-end), moving droid onto heavy months before an unused week drops a third of the monthly quota.
+
+### Fixed
+
+- Multi-cliff waste alerts stay active across earlier weekly cliffs: a key that has already lost part of its month still raises the 2-day alert and tooltip warning whenever resting another 2 days would forfeit a second weekly slice.
 ## 1.99.5 - 2026-11-29
 
 ### Changed
