@@ -233,18 +233,18 @@ func bucketBurn(bucket *BucketLimit, nominalHours float64, now time.Time) float6
 	return (bucket.UsedPercent / 100) / (elapsed / nominalHours)
 }
 
-// weeklyMonthlyShare is how much of the monthly window one full weekly
-// window lets through. Fitted from the request log in 2026-10: the same
-// traffic moves the weekly window twice as far as the monthly one.
-const weeklyMonthlyShare = 0.5
+// weeksPerMonth is how many full weekly windows one monthly window holds
+// (three since 2026-11, up from two in 2026-10).
+const weeksPerMonth = 3
 
 // quotaDeadlineMs is when this pool's leftover quota is lost. That is the end
-// of the monthly window: an unused week only loses quota when the weeks left
-// after it cannot carry the monthly remainder, so the weekly end wins only
-// then. With no monthly window the weekly end is used. The 5-hour window is
-// left out: it ends within hours of any use. Ends already past are skipped,
-// so stale usage data never pins a key to the front. 0 means no deadline is
-// known.
+// of the monthly window, or an earlier weekly cliff when waiting longer would
+// leave too few weekly windows to carry the monthly remainder (either a live
+// weekly window whose following weeks cannot fit it, or an unstarted week's
+// latest start cliff). With no monthly window the weekly end is used. The
+// 5-hour window is left out: it ends within hours of any use. Ends already
+// past are skipped, so stale usage data never pins a key to the front. 0 means
+// no deadline is known.
 func quotaDeadlineMs(limits *PoolLimits, now time.Time) float64 {
 	if limits == nil {
 		return 0
@@ -264,6 +264,15 @@ func quotaDeadlineMs(limits *PoolLimits, now time.Time) float64 {
 		deadline = weekly
 	case mok:
 		deadline = monthly
+		if !wok && (limits.Weekly == nil || limits.Weekly.UsedPercent < 100) {
+			availWeeks := math.Ceil(monthly.Sub(now).Hours() / weeklyWindowHours)
+			needWeeks := math.Ceil((100 - limits.Monthly.UsedPercent) * weeksPerMonth / 100)
+			if w := math.Min(needWeeks, availWeeks); w > 1 {
+				if cliff := monthly.Add(-time.Duration(w-1) * weeklyWindowHours * time.Hour); cliff.After(now) {
+					deadline = cliff
+				}
+			}
+		}
 	case wok:
 		deadline = weekly
 	default:
@@ -276,7 +285,7 @@ func quotaDeadlineMs(limits *PoolLimits, now time.Time) float64 {
 // weekEnd and monthEnd hold less than the monthly remainder.
 func monthlyAtRisk(monthlyUsed float64, weekEnd, monthEnd time.Time) bool {
 	weeks := math.Ceil(monthEnd.Sub(weekEnd).Hours() / weeklyWindowHours)
-	return 100-monthlyUsed > weeks*weeklyMonthlyShare*100
+	return (100-monthlyUsed)*weeksPerMonth > weeks*100
 }
 
 // poolResetMs returns the real reset timestamp (ms) of the given pool when it
@@ -851,23 +860,40 @@ func (r *KeyRotator) selectKeyForModel(presentedKey, modelID string, excluded ma
 	return "", pool
 }
 
-// ExpiringWithin is how soon a Standard month has to end for its key to be
-// expiring: the Key Pool moves droid onto it, and the Usage page lists it.
+// ExpiringWithin is how soon a Standard month's quota-loss deadline has to be
+// for its key to be expiring: the Key Pool moves droid onto it, and the Usage
+// page lists months ending that soon or already at risk.
 const ExpiringWithin = 7 * 24 * time.Hour
 
+// standardQuotaDeadline is when this key's live Standard month next loses
+// quota: its month end, or an earlier weekly cliff when the remaining weeks
+// would no longer carry the monthly remainder.
+func (u *KeyUsage) standardQuotaDeadline(now time.Time) (time.Time, bool) {
+	if _, ok := u.standardMonthEnd(); !ok {
+		return time.Time{}, false
+	}
+	ms := quotaDeadlineMs(u.poolLimitsFor(PoolStandard), now)
+	if ms <= 0 {
+		return time.Time{}, false
+	}
+	t := time.UnixMilli(int64(ms))
+	return t, t.After(now)
+}
+
 // expiringKeyFor is the key droid should leave the presented key for, or "":
-// the routable key whose Standard month ends first within ExpiringWithin and
-// before the presented key's. Droid otherwise stays on the key it sent until
-// that one runs out, while another month ends and loses what is left of it. A
-// key with a nearly full 5-hour bucket is passed over, so droid comes back to
-// it once the bucket resets. A presented key that serves Core stays.
+// the routable key whose Standard quota-loss deadline comes first within
+// ExpiringWithin and before the presented key's. Droid otherwise stays on the
+// key it sent until that one runs out, while another month ends or misses a
+// weekly cliff and loses what is left of it. A key with a nearly full 5-hour
+// bucket is passed over, so droid comes back to it once the bucket resets. A
+// presented key that serves Core stays.
 func (r *KeyRotator) expiringKeyFor(presented string, presentedUsage *KeyUsage, presentedPool, requestPool string, excluded map[string]struct{}) string {
 	if presentedPool != PoolStandard {
 		return ""
 	}
 	now := r.nowTime()
 	limit := now.Add(ExpiringWithin)
-	if end, ok := presentedUsage.standardMonthEnd(); ok && end.After(now) && end.Before(limit) {
+	if end, ok := presentedUsage.standardQuotaDeadline(now); ok && end.Before(limit) {
 		limit = end
 	}
 	r.mu.RLock()
@@ -879,8 +905,8 @@ func (r *KeyRotator) expiringKeyFor(presented string, presentedUsage *KeyUsage, 
 		if c.key == presented || c.pool != PoolStandard || c.hot() || c.unopened || c.usedRatio >= config.SpilloverThreshold {
 			continue
 		}
-		end, ok := r.usages[c.key].standardMonthEnd()
-		if ok && end.After(now) && end.Before(limit) {
+		end, ok := r.usages[c.key].standardQuotaDeadline(now)
+		if ok && end.Before(limit) {
 			best, limit = c.key, end
 		}
 	}

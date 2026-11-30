@@ -12,13 +12,13 @@ import (
 //
 // Factory does not publish the size of a window. These sizes, a Pro key's,
 // were fitted from droid-proxy's request log against the keys' usedPercent
-// snapshots (2026-10, 9 to 15 windows each, error under 4%); a bigger plan's
-// are its keys.PlanScale times them. The same traffic moves
-// the weekly window twice as far as the monthly one, so a month holds about
-// two weeks of quota, not four.
+// snapshots (MonthlyStandardCredits from 2026-10, error under 4%;
+// WeeklyStandardCredits and FiveHourStandardCredits updated for 2026-11, when
+// a month shifted from two weeks of quota to three); a bigger plan's are its
+// keys.PlanScale times them.
 const (
-	FiveHourStandardCredits = 12_950_000
-	WeeklyStandardCredits   = 38_900_000
+	FiveHourStandardCredits = 8_570_000
+	WeeklyStandardCredits   = 25_700_000
 	MonthlyStandardCredits  = 77_100_000
 )
 

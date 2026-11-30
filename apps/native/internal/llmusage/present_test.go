@@ -256,14 +256,14 @@ func TestExpiring(t *testing.T) {
 			Weekly:  &keys.BucketLimit{UsedPercent: 0, WindowEnd: at(120 * time.Hour)},
 		})},
 		{Index: 2, Key: "b", Status: "ok", Limits: month(70, 2*time.Hour)},
-		{Index: 3, Key: "c", Status: "ok", Limits: month(50, 70*time.Hour)},
+		{Index: 3, Key: "c", Status: "ok", Limits: month(70, 70*time.Hour)},
 		{Index: 4, Key: "d", Status: "http_403", Limits: month(0, time.Hour)},
 		// Used up: the Key Pool no longer routes it.
 		{Index: 5, Key: "e", Status: "ok", Limits: month(100, time.Hour)},
 		// Ten minutes after b: same group, more left first.
 		{Index: 6, Key: "f", Status: "ok", Limits: month(69, 2*time.Hour+10*time.Minute)},
 		// Beyond the horizon, and one week covers it.
-		{Index: 7, Key: "g", Status: "ok", Limits: month(60, 8*24*time.Hour)},
+		{Index: 7, Key: "g", Status: "ok", Limits: month(70, 8*24*time.Hour)},
 	}
 	v := BuildExpiring(pool, now, nil)
 	if len(v.Pools) != 1 || v.Pools[0].Note != "4 把 key" || v.Alert {
@@ -284,10 +284,10 @@ func TestExpiring(t *testing.T) {
 	if a, c := later.Keys[0], later.Keys[1]; a.Note != "会作废 "+FormatCredits(MonthlyStandardCredits*(80-week)/100) || a.NoteTone != ToneDanger || c.Note != "" {
 		t.Errorf("notes = %q %q", a.Note, c.Note)
 	}
-	if b := p.Buckets; b[0].Value != FormatCredits(MonthlyStandardCredits*0.61) || !strings.HasPrefix(b[0].Note, "2 把 key · 会作废 ") || !strings.HasSuffix(b[0].Note, " · 最早 2 小时后作废") || b[1].Value != FormatCredits(MonthlyStandardCredits*1.3) || b[1].Note != "2 把 key · "+later.Keys[0].Note+" · 最早 "+FormatShortDate(now.Add(70*time.Hour))+" 作废" || b[2].Value != "—" || b[2].Note != "无" {
+	if b := p.Buckets; b[0].Value != FormatCredits(MonthlyStandardCredits*0.61) || !strings.HasPrefix(b[0].Note, "2 把 key · 会作废 ") || !strings.HasSuffix(b[0].Note, " · 最早 2 小时后作废") || b[1].Value != FormatCredits(MonthlyStandardCredits*1.1) || b[1].Note != "2 把 key · "+later.Keys[0].Note+" · 最早 "+FormatShortDate(now.Add(70*time.Hour))+" 作废" || b[2].Value != "—" || b[2].Note != "无" {
 		t.Errorf("buckets = %+v", b)
 	}
-	if v.Credits != FormatCredits(MonthlyStandardCredits*1.91) || !strings.HasPrefix(v.Loss, "会作废 ") {
+	if v.Credits != FormatCredits(MonthlyStandardCredits*1.71) || !strings.HasPrefix(v.Loss, "会作废 ") {
 		t.Errorf("credits = %q, loss = %q", v.Credits, v.Loss)
 	}
 	if v.SummaryTone != ToneDanger || v.Summary != "4 把 key · 最早 2 小时后作废" {
@@ -311,15 +311,15 @@ func TestExpiringAlertAndPace(t *testing.T) {
 		return &keys.KeyLimits{Standard: &keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: used, WindowEnd: at(end)}}}
 	}
 	pool := []keys.KeyState{
-		// Eight days and 90% left: two weeks fit now, one after two idle days.
-		{Index: 1, Key: "a", Status: "ok", Limits: month(10, 8*24*time.Hour)},
+		// Fifteen days and 90% left: three weeks fit now, two after two idle days.
+		{Index: 1, Key: "a", Status: "ok", Limits: month(10, 15*24*time.Hour)},
 		// Ends within the two days: idle, all of it is lost.
 		{Index: 2, Key: "b", Status: "ok", Limits: month(80, 24*time.Hour)},
 	}
 	// Fresh months beyond the horizon are not listed, so the pace leaves
 	// them out: counted, they would need 60% a day.
 	for i := 3; i <= 7; i++ {
-		pool = append(pool, keys.KeyState{Index: i, Key: string(rune('a' + i - 1)), Status: "ok", Limits: month(1, 10*24*time.Hour)})
+		pool = append(pool, keys.KeyState{Index: i, Key: string(rune('a' + i - 1)), Status: "ok", Limits: month(1, 20*24*time.Hour)})
 	}
 	spend := &Spend{Recent: 15, HasRecent: true}
 	v := BuildExpiring(pool, now, spend)
@@ -331,7 +331,7 @@ func TestExpiringAlertAndPace(t *testing.T) {
 	if chip.Index != 1 || chip.Note != "2 天内要开始用" || chip.NoteTone != ToneWarning || !strings.Contains(chip.Help, "2 天内不开始用，会作废") {
 		t.Errorf("chip = %+v", chip)
 	}
-	// b needs 20% within a day; a and b together 110% within 8 days.
+	// b needs 20% within a day; a and b together 110% within 15 days.
 	if p.Pace != "每天至少用 "+FormatCredits(MonthlyStandardCredits*0.2)+" 才不作废" || p.Recent != "近 7 天平均每天 "+FormatCredits(MonthlyStandardCredits*0.15) || p.PaceTone != ToneDanger {
 		t.Errorf("pace = %q %q %v", p.Pace, p.Recent, p.PaceTone)
 	}
@@ -341,6 +341,19 @@ func TestExpiringAlertAndPace(t *testing.T) {
 	}
 	if p := BuildExpiring(pool, now, nil).Pools[0]; p.Recent != "" || p.PaceTone != ToneSecondary {
 		t.Errorf("no log: %q %v", p.Recent, p.PaceTone)
+	}
+
+	// Eight days and 90% left: already lost the 3rd week (loss > 0), and
+	// resting 2 days crosses the 7-day cliff and loses the 2nd week too.
+	multi := BuildExpiring([]keys.KeyState{
+		{Index: 1, Key: "m", Status: "ok", Limits: month(10, 8*24*time.Hour)},
+	}, now, nil)
+	if !multi.Alert || len(multi.Pools) != 1 {
+		t.Fatalf("multi-cliff alert = %+v", multi)
+	}
+	mchip := multi.Pools[0].Groups[0].Keys[0]
+	if !strings.HasPrefix(mchip.Note, "会作废 ") || mchip.NoteTone != ToneDanger || !strings.Contains(mchip.Help, "2 天内不开始用，会作废") {
+		t.Errorf("multi-cliff chip = %+v", mchip)
 	}
 }
 
@@ -355,9 +368,14 @@ func TestMonthlyOutlook(t *testing.T) {
 	if !ok || o.Left != 90 || !near(o.Usable, week) || !near(o.UsableAfterRest, week) {
 		t.Errorf("five days: %+v", o)
 	}
+	// Fifteen days left: three weeks fit now, two after resting two days.
+	o, _ = MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(360)}}, now, 48*time.Hour)
+	if o.Usable != 90 || !near(o.UsableAfterRest, 2*week) {
+		t.Errorf("fifteen days: %+v", o)
+	}
 	// Eight days left: two weeks fit now, one after resting two days.
 	o, _ = MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(192)}}, now, 48*time.Hour)
-	if o.Usable != 90 || !near(o.UsableAfterRest, week) {
+	if !near(o.Usable, 2*week) || !near(o.UsableAfterRest, week) {
 		t.Errorf("eight days: %+v", o)
 	}
 	// The current week has 40% left and resets before the month ends.
@@ -366,8 +384,8 @@ func TestMonthlyOutlook(t *testing.T) {
 		t.Errorf("live week: %+v", o)
 	}
 	// Resting past the end leaves nothing.
-	o, _ = MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 50, WindowEnd: at(24)}}, now, 48*time.Hour)
-	if o.Usable != 50 || o.UsableAfterRest != 0 {
+	o, _ = MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 70, WindowEnd: at(24)}}, now, 48*time.Hour)
+	if o.Usable != 30 || o.UsableAfterRest != 0 {
 		t.Errorf("rest past the end: %+v", o)
 	}
 	if _, ok := MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{}}, now, 0); ok {

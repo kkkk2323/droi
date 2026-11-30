@@ -34,7 +34,7 @@ func keyPoolTestHost(t *testing.T) *host.Host {
 	t.Helper()
 	home, data := t.TempDir(), t.TempDir()
 	ends := time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)
-	monthEnds := time.Now().Add(12 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	monthEnds := time.Now().Add(17 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	factory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		five, week := 5, 12
 		if strings.HasSuffix(r.Header.Get("Authorization"), "1111") {
