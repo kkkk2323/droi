@@ -1,3 +1,13 @@
+## 1.99.8 - 2026-12-01
+
+### Changed
+
+- Clarified Settings → Usage → Expiring copy so remaining monthly balances at reset read as pending/expiring (`Credits 待消耗` / `到期`) instead of wasted (`作废`), reserving `作废` for unspendable quota.
+- Replaced the vague `Start within 3 days` (`3 天内要开始用`) chip note with `3d idle loses %s` (`3 天不用作废 %s`) so key cards immediately show only the capped tail slice at risk.
+
+### Fixed
+
+- Evaluated `minLossPercent` (`1%`) against each key's own monthly quota percentage rather than Pro-scaled percent, preventing sub-1% Max-key slices from raising premature expiring alerts.
 ## 1.99.7 - 2026-11-30
 
 ### Changed
