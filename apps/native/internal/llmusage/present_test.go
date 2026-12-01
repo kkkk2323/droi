@@ -278,13 +278,13 @@ func TestExpiring(t *testing.T) {
 		t.Errorf("soon group = %+v", soon)
 	}
 	later := p.Groups[1]
-	if later.Tone != ToneWarning || later.At != "2 天 22 小时后作废" || len(later.Keys) != 2 || later.Keys[0].Index != 1 || later.Keys[0].Credits != "≈ "+FormatCredits(0.8*MonthlyStandardCredits) || !strings.Contains(later.Keys[0].Tokens, "Opus 5.5") {
+	if later.Tone != ToneWarning || later.At != "2 天 22 小时后到期" || len(later.Keys) != 2 || later.Keys[0].Index != 1 || later.Keys[0].Credits != "≈ "+FormatCredits(0.8*MonthlyStandardCredits) || !strings.Contains(later.Keys[0].Tokens, "Opus 5.5") {
 		t.Errorf("later group = %+v", later)
 	}
-	if a, c := later.Keys[0], later.Keys[1]; a.Note != "会作废 "+FormatCredits(MonthlyStandardCredits*(80-week)/100) || a.NoteTone != ToneDanger || c.Note != "3 天内要开始用" || c.NoteTone != ToneWarning {
+	if a, c := later.Keys[0], later.Keys[1]; a.Note != "会作废 "+FormatCredits(MonthlyStandardCredits*(80-week)/100) || a.NoteTone != ToneDanger || c.Note != "3 天不用作废 "+FormatCredits(MonthlyStandardCredits*0.3) || c.NoteTone != ToneWarning {
 		t.Errorf("notes = %q (%v) / %q (%v)", a.Note, a.NoteTone, c.Note, c.NoteTone)
 	}
-	if b := p.Buckets; b[0].Value != FormatCredits(MonthlyStandardCredits*0.61) || !strings.HasPrefix(b[0].Note, "2 把 key · 会作废 ") || !strings.HasSuffix(b[0].Note, " · 最早 2 小时后作废") || b[1].Value != FormatCredits(MonthlyStandardCredits*1.1) || b[1].Note != "2 把 key · "+later.Keys[0].Note+" · 最早 "+FormatShortDate(now.Add(70*time.Hour))+" 作废" || b[2].Value != "—" || b[2].Note != "无" {
+	if b := p.Buckets; b[0].Value != FormatCredits(MonthlyStandardCredits*0.61) || !strings.HasPrefix(b[0].Note, "2 把 key · 会作废 ") || !strings.HasSuffix(b[0].Note, " · 最早 2 小时后到期") || b[1].Value != FormatCredits(MonthlyStandardCredits*1.1) || b[1].Note != "2 把 key · "+later.Keys[0].Note+" · 最早 "+FormatShortDate(now.Add(70*time.Hour))+" 到期" || b[2].Value != "—" || b[2].Note != "无" {
 		t.Errorf("buckets = %+v", b)
 	}
 	if v.Credits != FormatCredits(MonthlyStandardCredits*1.71) || !strings.HasPrefix(v.Loss, "会作废 ") {
@@ -324,8 +324,9 @@ func TestExpiringAlertAndPace(t *testing.T) {
 		t.Fatalf("alert = %v %q", v.Alert, v.Summary)
 	}
 	p := v.Pools[0]
+	week := float64(WeeklyStandardCredits) / MonthlyStandardCredits * 100
 	chip := p.Groups[1].Keys[0]
-	if chip.Index != 1 || chip.Note != "3 天内要开始用" || chip.NoteTone != ToneWarning || !strings.Contains(chip.Help, "3 天内不开始用，会作废") {
+	if chip.Index != 1 || chip.Note != "3 天不用作废 "+FormatCredits(MonthlyStandardCredits*(90-2*week)/100) || chip.NoteTone != ToneWarning || !strings.Contains(chip.Help, "3 天内不开始用，会作废") {
 		t.Errorf("chip = %+v", chip)
 	}
 	// b needs 20% within a day; a and b together 110% within 17 days.
@@ -385,6 +386,27 @@ func TestMaxFiveHourOutlookAndAlert(t *testing.T) {
 	}}
 	if v := BuildExpiring(live, now, nil); !v.Alert {
 		t.Fatalf("max key with 110h left in live week should alert 3 days early, got %+v", v)
+	}
+
+	// Sub-1% idle loss on a Max key (~586M left at 17d 14h, < 1% of its own
+	// month at risk) stays quiet rather than pulling the whole 586M balance
+	// into Expiring; when > 1% is at risk (17d 10h), the chip spells out the
+	// ~25M loss rather than suggesting the whole 586M would be lost.
+	subPct := []keys.KeyState{{
+		Index: 1, Key: "fk-max...3333", Plan: "max", Status: "ok",
+		Limits: &keys.KeyLimits{Standard: &keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 24.9, WindowEnd: at(17*24*time.Hour + 14*time.Hour)}}},
+	}}
+	if v := BuildExpiring(subPct, now, nil); v.Alert || len(v.Pools) != 0 {
+		t.Fatalf("max key with < 1%% own-month idle loss should stay quiet, got %+v", v)
+	}
+	overPct := []keys.KeyState{{
+		Index: 1, Key: "fk-max...4444", Plan: "max", Status: "ok",
+		Limits: &keys.KeyLimits{Standard: &keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 24.9, WindowEnd: at(17*24*time.Hour + 10*time.Hour)}}},
+	}}
+	if v := BuildExpiring(overPct, now, nil); !v.Alert || len(v.Pools) != 1 {
+		t.Fatalf("max key with > 1%% own-month idle loss should alert, got %+v", v)
+	} else if note := v.Pools[0].Groups[0].Keys[0].Note; !strings.HasPrefix(note, "3 天不用作废 ") || strings.Contains(note, "579M") {
+		t.Fatalf("chip note should spell out the small idle loss, got %q", note)
 	}
 }
 
