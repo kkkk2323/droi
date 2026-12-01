@@ -122,19 +122,21 @@ func (it expiringItem) usable() float64 { return it.o.Usable * it.scale }
 // loss is what is lost even if use starts now.
 func (it expiringItem) loss() float64 { return (it.o.Left - it.o.Usable) * it.scale }
 
+// hasLoss reports whether at least minLossPercent of this key's own month
+// is already unspendable even if use starts now.
+func (it expiringItem) hasLoss() bool {
+	return it.o.Left-it.o.Usable >= minLossPercent
+}
+
 // restLoss is what resting the key for alertRest would lose.
 func (it expiringItem) restLoss() float64 { return (it.o.Left - it.o.UsableAfterRest) * it.scale }
 
-// avoidableLoss is the usable quota that resting the key for alertRest would lose.
-func (it expiringItem) avoidableLoss() float64 {
-	return (it.o.Usable - it.o.UsableAfterRest) * it.scale
-}
-
-// atRisk: resting the key for alertRest loses usable quota. A key already
-// within alertRest of its month end whose quota is already capped shows its
-// loss and countdown directly rather than "start within 2 days".
+// atRisk: resting the key for alertRest loses at least minLossPercent of
+// this key's own usable monthly quota. A key already within alertRest of
+// its month end whose quota is already capped shows its loss and countdown
+// directly rather than the 3-day idle warning.
 func (it expiringItem) atRisk(now time.Time) bool {
-	return it.avoidableLoss() >= minLossPercent && (it.loss() < minLossPercent || it.o.End.Sub(now) > alertRest)
+	return it.o.Usable-it.o.UsableAfterRest >= minLossPercent && (!it.hasLoss() || it.o.End.Sub(now) > alertRest)
 }
 
 // BuildExpiring lists the keys whose month ends soon. spend, when known,
@@ -158,7 +160,7 @@ func BuildExpiring(pool []keys.KeyState, now time.Time, spend *Spend) ExpiringVi
 		if it.atRisk(now) {
 			alerts++
 		}
-		if o.End.Sub(now) <= expiringHorizon || it.atRisk(now) || it.loss() >= minLossPercent {
+		if o.End.Sub(now) <= expiringHorizon || it.atRisk(now) || it.hasLoss() {
 			items = append(items, it)
 		}
 	}
@@ -187,7 +189,7 @@ func BuildExpiring(pool []keys.KeyState, now time.Time, spend *Spend) ExpiringVi
 	left, loss := 0.0, 0.0
 	for _, it := range items {
 		left += it.left()
-		if it.loss() >= minLossPercent {
+		if it.hasLoss() {
 			loss += it.loss()
 		}
 	}
@@ -224,9 +226,9 @@ func expiringBuckets(items []expiringItem, now time.Time) []ExpiringBucketView {
 		until time.Duration
 		tone  Tone
 	}{
-		{l10n.L("Lost within 24 hours"), 24 * time.Hour, ToneDanger},
-		{l10n.L("Lost within 3 days"), 72 * time.Hour, ToneWarning},
-		{l10n.L("Lost later"), 1 << 62, TonePrimary},
+		{l10n.L("Expires within 24 hours"), 24 * time.Hour, ToneDanger},
+		{l10n.L("Expires within 3 days"), 72 * time.Hour, ToneWarning},
+		{l10n.L("Expires later"), 1 << 62, TonePrimary},
 	}
 	out := make([]ExpiringBucketView, len(buckets))
 	from := time.Duration(-1)
@@ -240,7 +242,7 @@ func expiringBuckets(items []expiringItem, now time.Time) []ExpiringBucketView {
 				}
 				n++
 				sum += it.left()
-				if it.loss() >= minLossPercent {
+				if it.hasLoss() {
 					loss += it.loss()
 				}
 			}
@@ -258,13 +260,13 @@ func expiringBuckets(items []expiringItem, now time.Time) []ExpiringBucketView {
 	return out
 }
 
-// whenLost is when a month is lost: "lost in 3 h 5 min" within a day, else
-// "lost 10/24 11:56".
+// whenLost is when a month expires: "expires in 3 h 5 min" within a day, else
+// "expires 10/24 11:56".
 func whenLost(t, now time.Time) string {
 	if t.Sub(now) < 24*time.Hour {
-		return l10n.L("lost in %s", FormatCountdown(t, now))
+		return l10n.L("expires in %s", FormatCountdown(t, now))
 	}
-	return l10n.L("lost %s", FormatShortDate(t))
+	return l10n.L("expires %s", FormatShortDate(t))
 }
 
 // sameGroup: within the next day deadlines group by a short span, later by
@@ -293,13 +295,13 @@ func expiringGroups(items []expiringItem, now time.Time) []ExpiringGroupView {
 		}
 		g := ExpiringGroupView{
 			Countdown: first.Local().Format("1/2"),
-			At:        l10n.L("lost in %d d %d h", int(left.Hours())/24, int(left.Hours())%24),
+			At:        l10n.L("expires in %d d %d h", int(left.Hours())/24, int(left.Hours())%24),
 			Note:      KeyCount(len(members)) + " · " + monthCredits(sum),
 			Tone:      expiringTone(first, now),
 		}
 		if left < 24*time.Hour {
 			g.Countdown = l10n.L("in %s", FormatCountdown(first, now))
-			g.At = l10n.L("lost at %s", first.Local().Format("15:04"))
+			g.At = l10n.L("expires at %s", first.Local().Format("15:04"))
 		}
 		for _, it := range members {
 			g.Keys = append(g.Keys, expiringChip(it, now))
@@ -324,18 +326,18 @@ func expiringChip(it expiringItem, now time.Time) ExpiringChipView {
 	}
 	help := []string{
 		it.key.Key,
-		l10n.L("%s of the monthly quota left (about %s credits), lost %s", FormatPercent(o.Left), monthCredits(it.left()), o.End.Local().Format("1/2 15:04")),
+		l10n.L("%s of the monthly quota left (about %s credits), expires %s", FormatPercent(o.Left), monthCredits(it.left()), o.End.Local().Format("1/2 15:04")),
 		l10n.L("The weekly and 5-hour quotas let at most %s through before then", monthCredits(it.usable())),
 	}
 	switch {
-	case it.loss() >= minLossPercent:
+	case it.hasLoss():
 		chip.Note, chip.NoteTone = l10n.L("%s will be lost", monthCredits(it.loss())), ToneDanger
 		chip.Bar.Tone = ToneDanger
 		if it.atRisk(now) {
 			help = append(help, l10n.L("Unless used within 3 days, %s will be lost", monthCredits(it.restLoss())))
 		}
 	case it.atRisk(now):
-		chip.Note, chip.NoteTone = l10n.L("Start within 3 days"), ToneWarning
+		chip.Note, chip.NoteTone = l10n.L("3d idle loses %s", monthCredits(it.restLoss())), ToneWarning
 		chip.Bar.Tone = ToneWarning
 		help = append(help, l10n.L("Unless used within 3 days, %s will be lost", monthCredits(it.restLoss())))
 	}
