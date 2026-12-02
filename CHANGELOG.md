@@ -1,3 +1,9 @@
+## 1.99.9 - 2026-12-02
+
+### Added
+
+- Added `DroidVersion` to `host.Config`, `droiapp.Options`, and `hostrun.Options` so downstream builds can pin Droi's droid to a specific release instead of following `LATEST`, aligning existing installs in the background once no Session is busy and hiding manual droid update controls in Settings → About.
+
 ## 1.99.8 - 2026-12-01
 
 ### Changed
