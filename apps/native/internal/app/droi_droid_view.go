@@ -83,34 +83,42 @@ func (a *App) droiDroidAboutRow(c *ui.Context, p host.DroiDroid) {
 	if p.UpdateAvailable() {
 		desc = L("Updating restarts the Daemon, which interrupts running sessions.")
 	}
-	a.settingRow(c, L("Droi's droid %s", p.Version), desc, func() {
-		ui.Row(c).Gap(k.Px(12)).AlignItems(ui.Center).Children(func() {
-			status, color := "", t.MutedForeground
-			switch {
-			case p.Preparing:
-			case p.Checking:
-				status = L("Checking…")
-			case p.CheckErr != "":
-				status, color = p.CheckErr, t.DestructiveForeground
-			case p.UpdateAvailable():
-				status = L("%s is available", p.Latest)
-			case p.Checked:
-				status = L("Up to date")
-			}
-			if status != "" {
-				k.Text(c, status, 12, 16).Role(ui.RoleStatus).TextColor(color).MaxWidth(k.Px(260)).MaxLines(2)
-			}
-			if p.UpdateAvailable() {
-				if a.smallButton(c, kit.Primary, L("Update to %s", p.Latest), "arrow-down-to-line", p.Preparing).Label(L("Update Droi's droid")).Clicked() {
-					h.UpdateDroiDroid()
+	ver := p.Version
+	if ver == "" {
+		ver = p.Pinned
+	}
+	var control func()
+	if p.Pinned == "" {
+		control = func() {
+			ui.Row(c).Gap(k.Px(12)).AlignItems(ui.Center).Children(func() {
+				status, color := "", t.MutedForeground
+				switch {
+				case p.Preparing:
+				case p.Checking:
+					status = L("Checking…")
+				case p.CheckErr != "":
+					status, color = p.CheckErr, t.DestructiveForeground
+				case p.UpdateAvailable():
+					status = L("%s is available", p.Latest)
+				case p.Checked:
+					status = L("Up to date")
 				}
-				return
-			}
-			if a.smallButton(c, kit.Outline, L("Check for updates"), "", p.Checking || p.Preparing).Label(L("Check for Droi's droid updates")).Clicked() {
-				h.CheckDroiDroid()
-			}
-		})
-	}, func() {
+				if status != "" {
+					k.Text(c, status, 12, 16).Role(ui.RoleStatus).TextColor(color).MaxWidth(k.Px(260)).MaxLines(2)
+				}
+				if p.UpdateAvailable() {
+					if a.smallButton(c, kit.Primary, L("Update to %s", p.Latest), "arrow-down-to-line", p.Preparing).Label(L("Update Droi's droid")).Clicked() {
+						h.UpdateDroiDroid()
+					}
+					return
+				}
+				if a.smallButton(c, kit.Outline, L("Check for updates"), "", p.Checking || p.Preparing).Label(L("Check for Droi's droid updates")).Clicked() {
+					h.CheckDroiDroid()
+				}
+			})
+		}
+	}
+	a.settingRow(c, L("Droi's droid %s", ver), desc, control, func() {
 		if p.Preparing {
 			a.droiDroidProgress(c, p)
 		}
