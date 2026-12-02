@@ -47,6 +47,8 @@ type Options struct {
 	// OwnFactoryHome runs the Daemon on a Factory home of the Host's own,
 	// <ConfigDir>/factory/.factory, instead of the droid CLI's ~/.factory.
 	OwnFactoryHome bool
+	// DroidVersion, optional, pins Droi's droid (ADR 0033) to this build.
+	DroidVersion string
 	// Out gets the pairing link and, when Terminal is set, its QR code.
 	Out      io.Writer
 	Terminal bool
@@ -74,12 +76,12 @@ func Run(ctx context.Context, o Options) error {
 	trash := &host.FreedesktopTrash{Dir: TrashDir(env, o.Home)}
 	var h *host.Host
 	cfg := host.Config{
-		UserData:   ConfigDir(env, o.Home),
-		Home:       o.Home,
-		Version:    o.Version,
-		Env:        env,
-		Executable: o.Executable,
-
+		UserData:           ConfigDir(env, o.Home),
+		Home:               o.Home,
+		Version:            o.Version,
+		Env:                env,
+		Executable:         o.Executable,
+		DroidVersion:       o.DroidVersion,
 		AppendSystemPrompt: o.AppendSystemPrompt,
 	}
 	if o.OwnFactoryHome {

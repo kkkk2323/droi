@@ -43,6 +43,11 @@ type Config struct {
 	// DroidDownloads replaces Factory's droid releases for Droi's droid
 	// (for tests); LATEST is read next to it (droidhook.LatestURLFor).
 	DroidDownloads string
+	// DroidVersion, optional, pins Droi's droid (ADR 0033) to this Factory
+	// build instead of following LATEST: while the Key Pool is on, the Host
+	// prepares this version, keeps a ready build running until the pinned one
+	// is ready and no Session is busy, and checks for no newer droid.
+	DroidVersion string
 	// ScriptModels reports the models Settings lets use Script in addition
 	// to Factory's list; nil adds none.
 	ScriptModels func() []string

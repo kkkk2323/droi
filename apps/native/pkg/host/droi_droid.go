@@ -33,8 +33,9 @@ type DroiDroid struct {
 	// Enabled: the Daemon starts from Droi's droid.
 	Enabled bool
 	// Version is Droi's droid in use; Latest the newest droid Factory
-	// offers, "" until Droi has asked.
-	Version, Latest string
+	// offers, "" until Droi has asked. Pinned is Config.DroidVersion when
+	// the build pins a specific droid release.
+	Version, Latest, Pinned string
 	// Supported: Factory builds droid for this computer.
 	Supported bool
 	// Preparing: a download or a check of the hook runs; Done/Total count
@@ -55,6 +56,9 @@ type PatchedDroid = DroiDroid
 
 // UpdateAvailable reports a newer droid than the one in use.
 func (p DroiDroid) UpdateAvailable() bool {
+	if p.Pinned != "" {
+		return false
+	}
 	return p.Enabled && p.Latest != "" && droidhook.CompareVersions(p.Latest, p.Version) > 0
 }
 
@@ -88,6 +92,9 @@ func (h *Host) droi() *droiDroidState {
 			h.droiDroid.store.DownloadBase = h.cfg.DroidDownloads
 			h.droiDroid.store.LatestURL = droidhook.LatestURLFor(h.cfg.DroidDownloads)
 		}
+		if h.cfg.DroidVersion != "" {
+			h.droiDroid.latest = h.cfg.DroidVersion
+		}
 		h.droiDroid.pool = keypool.Open(keypool.Options{
 			Dir:          filepath.Join(h.cfg.UserData, "llm"),
 			Upstream:     h.keyPoolUpstream(),
@@ -111,7 +118,7 @@ func (h *Host) usesDroiDroid() bool {
 // DroiDroidState is where Droi's droid stands.
 func (h *Host) DroiDroidState() DroiDroid {
 	p := h.droi()
-	out := DroiDroid{Enabled: h.usesDroiDroid(), Version: h.Settings.Get().DroiDroidVersion, Supported: droidhook.Supported(p.store.Platform)}
+	out := DroiDroid{Enabled: h.usesDroiDroid(), Version: h.Settings.Get().DroiDroidVersion, Pinned: h.cfg.DroidVersion, Supported: droidhook.Supported(p.store.Platform)}
 	p.mu.Lock()
 	out.Preparing, out.Done, out.Total, out.Err = p.preparing, p.progress.Done, p.progress.Total, p.err
 	out.Checking, out.Checked, out.CheckErr, out.Latest = p.checking, p.checked, p.checkErr, p.latest
@@ -230,6 +237,10 @@ func (h *Host) setDroiErr(err string) {
 }
 
 func (h *Host) prepareDroiDroid(restart bool) {
+	h.prepareDroiDroidWait(restart, false)
+}
+
+func (h *Host) prepareDroiDroidWait(restart, waitIdle bool) {
 	p := h.droi()
 	p.mu.Lock()
 	if p.preparing {
@@ -251,20 +262,32 @@ func (h *Host) prepareDroiDroid(restart bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	local := LocateDroid(deref(h.Settings.Get().DroidPath), h.cfg.Env("PATH"), h.cfg.Home)
-	version, err := p.store.Latest(ctx)
-	if err == nil {
+	version := h.cfg.DroidVersion
+	if version != "" {
 		p.mu.Lock()
 		p.latest = version
 		p.mu.Unlock()
-	} else if version = droidVersionAt(local); version == "" {
-		h.setDroiErr(l10n.L("Droi could not find Factory's newest droid: %s", strings.TrimPrefix(err.Error(), "droidhook: ")))
-		return
+	} else {
+		var err error
+		version, err = p.store.Latest(ctx)
+		if err == nil {
+			p.mu.Lock()
+			p.latest = version
+			p.mu.Unlock()
+		} else if version = droidVersionAt(local); version == "" {
+			h.setDroiErr(l10n.L("Droi could not find Factory's newest droid: %s", strings.TrimPrefix(err.Error(), "droidhook: ")))
+			return
+		}
 	}
 	if OlderThanMinDroid(version) {
-		h.setDroiErr(l10n.L("Factory's newest droid is %s, but Droi needs %s or newer.", version, MinDroid))
+		if h.cfg.DroidVersion != "" {
+			h.setDroiErr(l10n.L("Droi's droid is pinned to %s, but Droi needs %s or newer.", version, MinDroid))
+		} else {
+			h.setDroiErr(l10n.L("Factory's newest droid is %s, but Droi needs %s or newer.", version, MinDroid))
+		}
 		return
 	}
-	_, err = p.store.Prepare(ctx, version, local, func(pr droidhook.Progress) {
+	_, err := p.store.Prepare(ctx, version, local, func(pr droidhook.Progress) {
 		p.mu.Lock()
 		p.progress = pr
 		p.mu.Unlock()
@@ -280,10 +303,47 @@ func (h *Host) prepareDroiDroid(restart bool) {
 	})
 	h.setDroiErr("")
 	if restart {
+		if waitIdle && !h.waitDaemonIdle(p.stopChan(), version) {
+			return
+		}
 		h.RestartDaemon()
 	}
 	p.store.Prune(version)
 	h.DroidModels()
+}
+
+func (h *Host) waitDaemonIdle(stop <-chan struct{}, version string) bool {
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for h.daemonBusy() {
+		select {
+		case <-stop:
+			return false
+		case <-t.C:
+			if !h.usesDroiDroid() || h.Settings.Get().DroiDroidVersion != version {
+				return false
+			}
+		}
+	}
+	return h.usesDroiDroid() && h.Settings.Get().DroiDroidVersion == version
+}
+
+func (h *Host) daemonBusy() bool {
+	if h.Daemon.State().URL() == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sessions, err := (daemonSessions{h}).ListOpenedSessions(ctx)
+	if err != nil {
+		return false
+	}
+	for _, s := range sessions {
+		if s.WorkingState != "" && s.WorkingState != string(protocol.DroidWorkingStateIdle) {
+			return true
+		}
+	}
+	return false
 }
 
 // droidVersionAt is what `droid --version` prints for path, "" when it
@@ -325,6 +385,9 @@ func (h *Host) AddPoolKey(ctx context.Context, key string) error {
 // RefreshDroiDroid asks Factory for its newest droid at most once an hour,
 // so Settings can offer it.
 func (h *Host) RefreshDroiDroid() {
+	if h.cfg.DroidVersion != "" {
+		return
+	}
 	p := h.droi()
 	p.mu.Lock()
 	if time.Since(p.refreshed) < time.Hour {
@@ -348,6 +411,9 @@ func (h *Host) RefreshDroiDroid() {
 // CheckDroiDroid asks Factory for its newest droid now, however recently it
 // asked, so Settings can say whether a newer one exists.
 func (h *Host) CheckDroiDroid() {
+	if h.cfg.DroidVersion != "" {
+		return
+	}
 	p := h.droi()
 	p.mu.Lock()
 	if p.checking {
@@ -376,21 +442,41 @@ func (h *Host) CheckDroiDroid() {
 
 // watchDroiDroid asks for a newer droid every hour while Droi's droid runs,
 // so the window offers it without Settings being open. A Host whose droid
-// is missing, such as one that ran the Patched Droid, prepares it first.
+// is missing, such as one that ran the Patched Droid, prepares it first;
+// when Config.DroidVersion pins a release, it aligns to that build instead.
 func (h *Host) watchDroiDroid() {
 	p := h.droi()
 	stop := p.stopChan()
 	p.watch.Do(func() {
 		go func() {
-			if h.usesDroiDroid() && h.droiDroidPath() == "" {
-				h.prepareDroiDroid(true)
+			align := func() {
+				if !h.usesDroiDroid() {
+					return
+				}
+				cur := h.droiDroidPath()
+				if pinned := h.cfg.DroidVersion; pinned != "" {
+					if cur == "" || h.Settings.Get().DroiDroidVersion != pinned {
+						h.prepareDroiDroidWait(true, cur != "")
+					} else {
+						p.store.Prune(pinned)
+					}
+					return
+				}
+				if cur == "" {
+					h.prepareDroiDroidWait(true, false)
+				}
 			}
+			align()
 			h.DroidModels()
 			t := time.NewTicker(time.Hour)
 			defer t.Stop()
 			for {
 				if h.usesDroiDroid() {
-					h.RefreshDroiDroid()
+					if h.cfg.DroidVersion != "" {
+						align()
+					} else {
+						h.RefreshDroiDroid()
+					}
 				}
 				select {
 				case <-t.C:

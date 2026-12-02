@@ -337,3 +337,74 @@ func TestDroidModelsReadOnceForEachBuild(t *testing.T) {
 		t.Error("the computer's droid has Droi's droid's models")
 	}
 }
+
+// Config.DroidVersion pins Droi's droid to that build: LATEST is never
+// asked, UpdateAvailable stays false, and an existing newer or older build on
+// disk moves to the pinned one and is pruned.
+func TestPinnedDroidIgnoresLatestAndAligns(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell")
+	}
+	data := t.TempDir()
+	_ = os.WriteFile(filepath.Join(data, "settings.json"), []byte(`{"droidKind":"droi","droiDroidVersion":"1.26.0"}`), 0o600)
+	newer := filepath.Join(data, "droid", "1.26.0", droidBinary())
+	_ = os.MkdirAll(filepath.Dir(newer), 0o700)
+	_ = os.WriteFile(newer, []byte("newer"), 0o700)
+
+	const pinned = "1.25.0"
+	build := []byte("pinned 1.25.0")
+	sum := sha256.Sum256(build)
+	var latestHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/LATEST":
+			latestHits.Add(1)
+			w.Write([]byte("9.9.9\n"))
+		case strings.HasSuffix(r.URL.Path, "/"+pinned+"/"+platformPath()+".sha256"):
+			w.Write([]byte(hex.EncodeToString(sum[:]) + "  droid\n"))
+		case strings.HasSuffix(r.URL.Path, "/"+pinned+"/"+platformPath()):
+			w.Write(build)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	restore := droidhook.SetVerifyForTest(func(context.Context, string, string) error { return nil })
+	defer restore()
+
+	h := New(Config{
+		UserData:       data,
+		Home:           t.TempDir(),
+		Env:            func(string) string { return "" },
+		DroidDownloads: srv.URL + "/releases",
+		DroidVersion:   pinned,
+	})
+	t.Cleanup(h.Stop)
+
+	h.CheckDroiDroid()
+	h.RefreshDroiDroid()
+	h.watchDroiDroid()
+
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		st := h.DroiDroidState()
+		if st.Version == pinned && !st.Preparing {
+			if _, err := os.Stat(newer); os.IsNotExist(err) {
+				break
+			}
+		}
+	}
+	st := h.DroiDroidState()
+	if st.Err != "" || st.Version != pinned || st.Pinned != pinned || st.UpdateAvailable() {
+		t.Fatalf("after align: %+v", st)
+	}
+	if latestHits.Load() != 0 {
+		t.Fatalf("LATEST requested %d times, want 0", latestHits.Load())
+	}
+	if b, _ := os.ReadFile(h.DroidPath()); string(b) != string(build) {
+		t.Fatalf("DroidPath content %q, want %q", b, build)
+	}
+	if _, err := os.Stat(newer); !os.IsNotExist(err) {
+		t.Fatalf("old build %s was kept", newer)
+	}
+}

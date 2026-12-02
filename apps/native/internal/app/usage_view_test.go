@@ -337,6 +337,30 @@ func TestAboutOffersDroisDroidUpdates(t *testing.T) {
 	h.shoot("settings-about-droi-droid")
 }
 
+// When DroidVersion pins Droi's droid, About shows the version without
+// Check for updates or Update controls.
+func TestAboutHidesDroisDroidUpdatesWhenPinned(t *testing.T) {
+	data, home := t.TempDir(), t.TempDir()
+	token := testJWT(map[string]any{"sub": "ua", "email": "a@x.dev", "org_id": "org_acme", "external_org_id": "org_acme"})
+	if err := host.WriteCliLogin(filepath.Join(home, ".factory"), token, "r"); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(data, "settings.json"), []byte(`{"droidKind":"droi","droiDroidVersion":"1.25.0"}`), 0o600)
+	h0 := host.New(host.Config{UserData: data, Home: home, Env: func(string) string { return "" }, DroidVersion: "1.25.0"})
+	t.Cleanup(h0.Stop)
+	h := newHarnessWith(t, oneSession(), "", func(cfg *Config) { cfg.Host = h0 })
+	h.until("the session list", func() bool { return h.hasText("One") })
+	h.click("Settings")
+	h.click("About")
+	h.until("Droi's droid's row", func() bool { return h.hasText("Droi's droid 1.25.0") })
+	if _, ok := h.tt.Find("Check for Droi's droid updates"); ok {
+		t.Fatalf("unexpected Check for updates button: %q", h.tt.Texts())
+	}
+	if _, ok := h.tt.Find("Update Droi's droid"); ok {
+		t.Fatalf("unexpected Update button: %q", h.tt.Texts())
+	}
+}
+
 // usageSample fills the Usage tab with what a running Key Pool reports, so
 // its pages can be seen with data in them.
 func usageSample(a *App, now time.Time) {

@@ -63,6 +63,9 @@ type Options struct {
 	// the newest version in LATEST next to it (droidhook.LatestURLFor). Each
 	// build is still checked against its checksum and with the hook.
 	DroidDownloads string
+	// DroidVersion, optional, pins Droi's droid (ADR 0033) to this Factory
+	// build instead of following LATEST.
+	DroidVersion string
 	// RecipesURL was where the Patched Droid (ADR 0027) read its recipes.
 	//
 	// Deprecated: Droi no longer patches droid; it is ignored.
@@ -130,6 +133,7 @@ func Run(o Options) {
 				Start:              exts.start,
 				AppendSystemPrompt: exts.systemPrompt,
 				OwnFactoryHome:     o.OwnFactoryHome,
+				DroidVersion:       o.DroidVersion,
 			}))
 		}
 		if cmd := exts.command(os.Args[1]); cmd != nil {
@@ -161,12 +165,14 @@ func Run(o Options) {
 	var h *host.Host
 	var svc *hostrun.Services
 	h = host.New(host.Config{
-		UserData:    userData,
-		Home:        home,
-		Version:     version,
-		Env:         os.Getenv,
-		Executable:  executable(),
-		FactoryRoot: factoryRoot,
+		UserData:       userData,
+		Home:           home,
+		Version:        version,
+		Env:            os.Getenv,
+		Executable:     executable(),
+		FactoryRoot:    factoryRoot,
+		DroidDownloads: o.DroidDownloads,
+		DroidVersion:   o.DroidVersion,
 		ScriptModels: func() []string {
 			return prefs.ScriptModels.Get(userPrefs)
 		},
