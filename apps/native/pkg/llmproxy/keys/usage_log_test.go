@@ -71,3 +71,56 @@ func TestFetchAllUsages_LogsSnapshotsOnlyWhenWindowsChange(t *testing.T) {
 		t.Fatal("snapshot time must be set")
 	}
 }
+
+func TestFetchAllUsages_LogsSnapshotWhenPlanAppears(t *testing.T) {
+	var failOrg atomic.Bool
+	failOrg.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case organizationPath:
+			if failOrg.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(`{"organization":{"subscription":{"factoryTier":"max"}}}`))
+		case whoamiPath:
+			_, _ = w.Write([]byte(`{"orgId":"org-1"}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"usesTokenRateLimitsBilling":true,"limits":{"standard":{"monthly":{"usedPercent":40,"windowEnd":"2026-10-17T08:18:31Z"}}}}`))
+		}
+	}))
+	defer server.Close()
+
+	cfg := config.New()
+	cfg.UsageAPIURL = server.URL + "/api/billing/limits"
+	r := NewKeyRotator(cfg, []string{"key-plan-1234567890"})
+	log := &lineCollector{}
+	r.SetUsageLog(log)
+
+	r.FetchAllUsages(context.Background())
+	if len(log.lines) != 1 {
+		t.Fatalf("first refresh logged %d lines, want 1", len(log.lines))
+	}
+	var first UsageSnapshot
+	if err := json.Unmarshal(log.lines[0], &first); err != nil {
+		t.Fatal(err)
+	}
+	if first.Plan != "" {
+		t.Fatalf("first snapshot plan = %q, want empty", first.Plan)
+	}
+
+	failOrg.Store(false)
+	r.clearFailedOrgLookups()
+	r.FetchAllUsages(context.Background())
+	if len(log.lines) != 2 {
+		t.Fatalf("plan discovery must log a new snapshot even with unchanged limits; got %d lines", len(log.lines))
+	}
+	var second UsageSnapshot
+	if err := json.Unmarshal(log.lines[1], &second); err != nil {
+		t.Fatal(err)
+	}
+	if second.Plan != "max" {
+		t.Fatalf("second snapshot plan = %q, want max", second.Plan)
+	}
+}

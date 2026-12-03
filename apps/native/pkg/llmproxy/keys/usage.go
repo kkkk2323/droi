@@ -427,10 +427,12 @@ type KeyRotator struct {
 	clientVersion atomic.Value
 	clientUA      atomic.Value
 	versionOnce   sync.Once
-	// orgMu guards orgIDs, each key's own org from whoami.
-	orgMu  sync.Mutex
-	orgIDs map[string]orgLookup
-	plans  map[string]planLookup
+	// orgMu guards orgIDs, plans, and plan callbacks.
+	orgMu       sync.Mutex
+	orgIDs      map[string]orgLookup
+	plans       map[string]planLookup
+	onPlan      func(key, tier string)
+	onPlanError func(maskedKey string, status int, detail string)
 	// lastActivity and lastRound are UnixNano times of the last LLM request
 	// and the last full usage round; wake and recheck feed the refresh loop.
 	lastActivity atomic.Int64
@@ -582,9 +584,10 @@ func (r *KeyRotator) StartRefreshLoop(ctx context.Context) {
 				if r.recentlyActive() {
 					r.refreshRound(ctx)
 				} else {
-					// Idle, nothing else can change; a failed check is still
-					// worth another try.
+					// Idle, nothing else can change; a failed check or missing
+					// plan is still worth another try.
 					r.refreshKeys(ctx, r.failedKeys())
+					r.refreshMissingPlans(ctx)
 				}
 			case <-r.wake:
 				r.refreshRound(ctx)
@@ -709,6 +712,14 @@ func (r *KeyRotator) AddCheckedKey(key string, usage *KeyUsage) {
 	r.keys = append(r.keys, key)
 	r.usages[key] = usage
 	r.mu.Unlock()
+	if usage != nil && usage.Plan != "" {
+		r.orgMu.Lock()
+		if r.plans == nil {
+			r.plans = make(map[string]planLookup)
+		}
+		r.plans[key] = planLookup{tier: usage.Plan, ok: true, at: r.nowTime()}
+		r.orgMu.Unlock()
+	}
 	r.reselectActiveKey()
 }
 
@@ -724,6 +735,10 @@ func (r *KeyRotator) RemoveKey(key string) {
 	r.keys = kept
 	delete(r.usages, key)
 	r.mu.Unlock()
+	r.orgMu.Lock()
+	delete(r.orgIDs, key)
+	delete(r.plans, key)
+	r.orgMu.Unlock()
 	if p := r.activeKey.Load(); p != nil && *p == key {
 		r.activeKey.Store(nil)
 	}

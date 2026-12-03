@@ -393,6 +393,8 @@ func eventName(kind string) string {
 		return l10n.L("Started a key")
 	case "key_open_failed":
 		return l10n.L("Could not start a key")
+	case "plan_lookup_failed":
+		return l10n.L("Could not read key plan")
 	case "upstream_error":
 		return l10n.L("Request to Factory failed")
 	case "request_build_error":

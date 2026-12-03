@@ -102,6 +102,7 @@ type State struct {
 type storedKey struct {
 	Key     string    `json:"key"`
 	AddedAt time.Time `json:"addedAt"`
+	Plan    string    `json:"plan,omitempty"`
 }
 
 type storedPool struct {
@@ -263,6 +264,7 @@ func (p *Pool) Start() (string, error) {
 		list = append(list, k.Key)
 	}
 	rotator := keys.NewKeyRotator(cfg, list)
+	p.seedPlansLocked(rotator)
 	p.idle = nil
 	usageSink, err := diag.OpenFileSink(p.UsageLog(), 10<<20, -1)
 	if err != nil {
@@ -274,6 +276,9 @@ func (p *Pool) Start() (string, error) {
 	px := proxy.NewProxy(cfg.UpstreamBaseURL, rotator, p.switchKey)
 	px.SetScriptModels(p.opts.ScriptModels)
 	rec := px.Recorder()
+	rotator.SetOnPlanError(func(masked string, status int, detail string) {
+		rec.RecordEvent(diag.Event{Time: time.Now(), Kind: "plan_lookup_failed", Key: masked, Status: status, Detail: detail})
+	})
 	if sink, err := diag.OpenFileSink(p.RequestLog(), 10<<20, -1); err == nil {
 		rec.PersistRequests(sink)
 		p.sinks = append(p.sinks, sink)
@@ -416,7 +421,7 @@ func (p *Pool) Add(ctx context.Context, key string) error {
 	// Start, or a Stop and Start, can have replaced r while the key was
 	// checked, with a rotator made from the keys stored then.
 	p.readerLocked().AddCheckedKey(key, usage)
-	p.stored.Keys = append(p.stored.Keys, storedKey{Key: key, AddedAt: time.Now().UTC()})
+	p.stored.Keys = append(p.stored.Keys, storedKey{Key: key, AddedAt: time.Now().UTC(), Plan: usage.Plan})
 	err = p.saveLocked()
 	p.mu.Unlock()
 	p.changed()
@@ -532,6 +537,36 @@ func (p *Pool) RefreshUsage(ctx context.Context) {
 	p.changed()
 }
 
+func (p *Pool) seedPlansLocked(r *keys.KeyRotator) {
+	plans := make(map[string]string, len(p.stored.Keys))
+	for _, k := range p.stored.Keys {
+		if k.Plan != "" {
+			plans[k.Key] = k.Plan
+		}
+	}
+	r.SeedPlans(plans)
+	r.SetOnPlan(p.savePlan)
+}
+
+func (p *Pool) savePlan(key, tier string) {
+	p.mu.Lock()
+	var changed bool
+	for i := range p.stored.Keys {
+		if p.stored.Keys[i].Key == key {
+			if p.stored.Keys[i].Plan != tier {
+				p.stored.Keys[i].Plan = tier
+				_ = p.saveLocked()
+				changed = true
+			}
+			break
+		}
+	}
+	p.mu.Unlock()
+	if changed {
+		p.changed()
+	}
+}
+
 // readerLocked is the rotator that knows the keys' quota: the running one,
 // else the idle one, made with the stored keys on first use.
 func (p *Pool) readerLocked() *keys.KeyRotator {
@@ -544,6 +579,7 @@ func (p *Pool) readerLocked() *keys.KeyRotator {
 			list = append(list, k.Key)
 		}
 		p.idle = keys.NewKeyRotator(p.config(), list)
+		p.seedPlansLocked(p.idle)
 	}
 	return p.idle
 }
@@ -610,6 +646,9 @@ func (p *Pool) State() State {
 		ks, ok := byKey[k.Key]
 		if !ok {
 			ks = keys.KeyState{Index: i + 1, Key: keys.MaskKey(k.Key), Status: "no_usage_data"}
+		}
+		if ks.Plan == "" && k.Plan != "" {
+			ks.Plan = k.Plan
 		}
 		ks.Index = i + 1
 		id := keyID(k.Key)

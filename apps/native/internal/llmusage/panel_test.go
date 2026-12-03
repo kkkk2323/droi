@@ -77,6 +77,9 @@ func TestEventNames(t *testing.T) {
 	if got := eventName("prem_host_rewritten"); got != "模型请求改走 Key 池" {
 		t.Errorf("prem event = %q", got)
 	}
+	if got := eventName("plan_lookup_failed"); got != "读取 key 套餐失败" {
+		t.Errorf("plan lookup failed event = %q", got)
+	}
 	if got := eventName("something_new"); got != "something_new" {
 		t.Errorf("unknown event = %q", got)
 	}
