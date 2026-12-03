@@ -1,3 +1,10 @@
+## 1.99.10 - 2026-12-03
+
+### Fixed
+
+- Persisted each Key Pool key's last known plan in `keys.json` and seeded the rotator on startup, so a transient `/api/organization` failure no longer drops a key's plan badge or falls back to Pro (1x) quota scaling for 10 minutes.
+- Retried transient plan lookup failures for keys without a known plan after 30 seconds without re-polling `/api/billing/limits`, cleared failed `whoami` and `/api/organization` backoffs on manual Refresh, logged a `usage.jsonl` snapshot when a key's plan changes, and recorded `plan_lookup_failed` diagnostic events.
+
 ## 1.99.9 - 2026-12-02
 
 ### Added
