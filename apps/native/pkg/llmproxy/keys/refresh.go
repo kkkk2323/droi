@@ -47,6 +47,7 @@ func (r *KeyRotator) refreshRound(ctx context.Context) {
 	}
 	r.lastRound.Store(now.UnixNano())
 	r.refreshKeys(ctx, r.changedKeys(now))
+	r.refreshMissingPlans(ctx)
 }
 
 // manualRefreshMin is how fresh a full round must be for RefreshNow to skip
@@ -59,6 +60,7 @@ func (r *KeyRotator) RefreshNow(ctx context.Context) {
 	if r.nowTime().Sub(time.Unix(0, r.lastFullRound.Load())) < manualRefreshMin {
 		return
 	}
+	r.clearFailedOrgLookups()
 	r.FetchAllUsages(ctx)
 }
 

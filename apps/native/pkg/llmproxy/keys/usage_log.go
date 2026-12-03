@@ -44,7 +44,13 @@ func (r *KeyRotator) changedSnapshotsLocked(fetched []*KeyUsage) []UsageSnapshot
 		if u.Error != "" || (u.StandardLimits == nil && u.CoreLimits == nil) {
 			continue
 		}
-		if prev, ok := r.usages[u.Key]; ok &&
+		prev, ok := r.usages[u.Key]
+		plan := u.Plan
+		if plan == "" && ok {
+			plan = prev.Plan
+		}
+		if ok &&
+			prev.Plan == plan &&
 			reflect.DeepEqual(prev.StandardLimits, u.StandardLimits) &&
 			reflect.DeepEqual(prev.CoreLimits, u.CoreLimits) {
 			continue
@@ -53,7 +59,7 @@ func (r *KeyRotator) changedSnapshotsLocked(fetched []*KeyUsage) []UsageSnapshot
 			Time:     u.LastCheckedAt,
 			Index:    index[u.Key],
 			Key:      MaskKey(u.Key),
-			Plan:     u.Plan,
+			Plan:     plan,
 			Standard: u.StandardLimits,
 			Core:     u.CoreLimits,
 		})

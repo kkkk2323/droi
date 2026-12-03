@@ -294,3 +294,77 @@ func TestAddWhileThePoolStarts(t *testing.T) {
 		t.Fatalf("state = %+v", st.Keys)
 	}
 }
+
+func TestPlanPersistsAcrossRestartAndLogsLookupFailure(t *testing.T) {
+	var failOrg bool
+	var mu sync.Mutex
+	f := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/billing"):
+			io.WriteString(w, usageBody)
+		case r.URL.Path == "/api/cli/whoami":
+			io.WriteString(w, `{"orgId":"org-1"}`)
+		case r.URL.Path == "/api/organization":
+			mu.Lock()
+			down := failOrg
+			mu.Unlock()
+			if down {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			io.WriteString(w, `{"organization":{"subscription":{"factoryTier":"max"}}}`)
+		default:
+			io.WriteString(w, `{}`)
+		}
+	}))
+	t.Cleanup(f.Close)
+
+	dir := filepath.Join(t.TempDir(), "llm")
+	p := Open(Options{Dir: dir, Upstream: f.URL, UsageURL: f.URL + "/billing"})
+	if err := p.Add(context.Background(), "fk-max-0000000000"); err != nil {
+		t.Fatal(err)
+	}
+	if st := p.State(); len(st.Keys) != 1 || st.Keys[0].State.Plan != "max" {
+		t.Fatalf("after Add: %+v", st.Keys)
+	}
+	b, err := os.ReadFile(p.poolFile())
+	if err != nil || !strings.Contains(string(b), `"plan": "max"`) {
+		t.Fatalf("keys.json did not persist plan: %v %s", err, b)
+	}
+	p.Stop()
+
+	// Reopen with /api/organization failing: the persisted plan survives and
+	// the failure is recorded as a diagnostic event.
+	mu.Lock()
+	failOrg = true
+	mu.Unlock()
+	reopened := Open(Options{Dir: dir, Upstream: f.URL, UsageURL: f.URL + "/billing"})
+	t.Cleanup(reopened.Stop)
+	if st := reopened.State(); len(st.Keys) != 1 || st.Keys[0].State.Plan != "max" {
+		t.Fatalf("before Start, State lost persisted plan: %+v", st.Keys)
+	}
+	if _, err := reopened.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		st := reopened.State()
+		var sawEvent bool
+		for _, ev := range st.Events {
+			if ev.Kind == "plan_lookup_failed" && ev.Status == http.StatusBadGateway {
+				sawEvent = true
+				break
+			}
+		}
+		if sawEvent {
+			if st.Keys[0].State.Plan != "max" {
+				t.Fatalf("failed startup org lookup dropped persisted plan: %+v", st.Keys[0].State)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for plan_lookup_failed event; events=%+v", st.Events)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
