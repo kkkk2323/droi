@@ -1,3 +1,11 @@
+## 1.99.11 - 2026-12-04
+
+### Changed
+
+- Bound Key Pool auto-routing per Session (`X-Session-Id`) via a JSON route table so concurrent Sessions keep stable prompt caches on their own key, unbind after 1 hour of inactivity, and batch-evict together when a key hits its quota limit or rejects requests.
+- Clicking "Use this key" in Auto mode now prefers that key for new Sessions without interrupting active Sessions, returning to automatic selection once it is exhausted or preempted.
+- Added a 24-hour margin to 7-day expiring-key preemption to avoid same-day oscillation, and removed scheduled opening of waiting months (including the Settings → Usage → Key Pool toggle), 5-hour 90% hot-key spillover, and Core weekly burn concentration.
+
 ## 1.99.10 - 2026-12-03
 
 ### Fixed
