@@ -86,66 +86,38 @@ func TestSelectKeyForModel_CoreModelPrefersCoreOfStandardExhaustedKey(t *testing
 	}
 }
 
-// usageWithWeekly builds a pool-usage entry whose Standard pool also reports a
-// weekly bucket at weeklyPct% with weeklyHoursLeft remaining, for
-// concentration tests.
-func usageWithWeekly(key string, stdPct, weeklyPct, weeklyHoursLeft float64) *KeyUsage {
-	u := usageWithPools(key, stdPct, 0)
-	u.StandardLimits = &PoolLimits{
-		Weekly: &BucketLimit{
-			UsedPercent: weeklyPct,
-			WindowEnd:   time.Now().Add(time.Duration(weeklyHoursLeft * float64(time.Hour))).UTC().Format(time.RFC3339),
-		},
+// A presented Standard-healthy key switches to an available Core-only key when
+// a Core-capable model is requested, preserving Standard quota.
+func TestSelectKeyForModel_PresentedStandardSwitchesToCoreOnlyKeyForCoreModel(t *testing.T) {
+	r := testRotator("key-fresh", "key-core-only")
+	r.usages["key-fresh"] = usageWithPools("key-fresh", 20, 0)
+	r.usages["key-core-only"] = usageWithPools("key-core-only", 100, 10)
+
+	if key, pool := r.SelectKeyForModel("key-fresh", "glm-5.3", nil); key != "key-core-only" || pool != PoolCore {
+		t.Fatalf("expected key-core-only/core, got %s/%s", key, pool)
 	}
-	return u
-}
-
-// Core-capable traffic concentrates on the Standard-healthy key furthest into
-// its weekly bucket (highest burn under the pace cap) so it reaches the weekly
-// cap and spills into Core, even when another key has higher raw usage.
-func TestSelectKeyForModel_CoreModelConcentratesOnDeepestStandardWeek(t *testing.T) {
-	r := testRotator("key-shallow", "key-deep")
-	r.usages["key-shallow"] = usageWithWeekly("key-shallow", 60, 60, 10) // burn ≈ 0.64
-	r.usages["key-deep"] = usageWithWeekly("key-deep", 55, 55, 100)      // burn ≈ 1.36
-
-	key, pool := r.SelectKeyForModel("", "kimi-k3", nil)
-	if key != "key-deep" || pool != PoolStandard {
-		t.Fatalf("expected key-deep/standard (highest weekly burn under the pace cap), got %s/%s", key, pool)
+	// Standard-only model stays on key-fresh.
+	if key, pool := r.SelectKeyForModel("key-fresh", "claude-opus-5-5", nil); key != "key-fresh" || pool != PoolStandard {
+		t.Fatalf("expected key-fresh/standard, got %s/%s", key, pool)
 	}
 }
 
-// A key burning its weekly Standard bucket faster than the pace cap yields
-// Core-capable traffic to a paced key despite higher raw usage.
-func TestSelectKeyForModel_CoreModelPaceCapYieldsToSlowerKey(t *testing.T) {
-	r := testRotator("key-overcooked", "key-steady")
-	r.usages["key-overcooked"] = usageWithWeekly("key-overcooked", 80, 80, 156) // burn ≈ 11 (fresh window)
-	r.usages["key-steady"] = usageWithWeekly("key-steady", 30, 30, 84)          // burn ≈ 0.6
+// Open keys (with a running Standard month) are preferred over unopened keys,
+// which are only started once open keys have no room left.
+func TestSelectKeyForModel_PrefersOpenOverUnopened(t *testing.T) {
+	r := testRotator("key-waiting", "key-open")
+	waiting := usageWithPools("key-waiting", 0, 0)
+	waiting.StandardLimits = &PoolLimits{Monthly: &BucketLimit{UsedPercent: 0}}
+	r.usages["key-waiting"] = waiting
+	r.usages["key-open"] = usageWithMonth("key-open", 50, 20*24*time.Hour, 10)
 
-	key, _ := r.SelectKeyForModel("", "kimi-k3", nil)
-	if key != "key-steady" {
-		t.Fatalf("expected key-steady (overcooked is past the pace cap), got %q", key)
+	if key, pool := r.SelectKeyForModel("", "claude-opus-5-5", nil); key != "key-open" || pool != PoolStandard {
+		t.Fatalf("expected key-open/standard, got %s/%s", key, pool)
 	}
-}
-
-// The Core-before-Standard preference is soft: a Core-billing key whose
-// 5-hour bucket is nearly full spills new traffic to a calmer Standard-live
-// peer instead of absorbing every Core-capable request.
-func TestSelectKeyForModel_CoreModelHotCoreKeySpillsToStandardPeer(t *testing.T) {
-	r := testRotator("key-spent", "key-fresh")
-	spent := usageWithPools("key-spent", 100, 40)
-	spent.CoreLimits = &PoolLimits{
-		FiveHour: &BucketLimit{UsedPercent: 95, WindowEnd: time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)},
-	}
-	r.usages["key-spent"] = spent
-	fresh := usageWithPools("key-fresh", 50, 0)
-	fresh.StandardLimits = &PoolLimits{
-		FiveHour: &BucketLimit{UsedPercent: 10, WindowEnd: time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)},
-	}
-	r.usages["key-fresh"] = fresh
-
-	key, pool := r.SelectKeyForModel("", "kimi-k3", nil)
-	if key != "key-fresh" || pool != PoolStandard {
-		t.Fatalf("expected key-fresh/standard (key-spent's core 5h bucket is hot), got %s/%s", key, pool)
+	// Once key-open is exhausted, key-waiting is selected.
+	r.usages["key-open"] = usageWithMonth("key-open", 100, 20*24*time.Hour, 10)
+	if key, pool := r.SelectKeyForModel("", "claude-opus-5-5", nil); key != "key-waiting" || pool != PoolStandard {
+		t.Fatalf("expected key-waiting/standard, got %s/%s", key, pool)
 	}
 }
 
@@ -268,15 +240,19 @@ func TestSelectKeyForModel_PresentedKeyYieldsToExpiringMonth(t *testing.T) {
 			usageWithMonth("key-sent", 4, 25*day, 30),
 			usageWithMonth("key-cliff", 10, 16*day, 0),
 		}, "key-cliff"},
-		{"a nearly full 5-hour bucket waits", []*KeyUsage{
+		{"a high 5-hour bucket still preempts when expiring", []*KeyUsage{
 			usageWithMonth("key-sent", 4, 25*day, 30),
 			usageWithMonth("key-expiring", 61, 3*day, 92),
-		}, "key-sent"},
+		}, "key-expiring"},
 		{"an expiring key that is sent stays", []*KeyUsage{
 			usageWithMonth("key-sent", 61, 2*day, 30),
 			usageWithMonth("key-expiring", 40, 5*day, 0),
 		}, "key-sent"},
-		{"a sooner expiring month wins over the sent one", []*KeyUsage{
+		{"a slightly sooner expiring month within 24h margin does not oscillate", []*KeyUsage{
+			usageWithMonth("key-sent", 40, 3*day, 30),
+			usageWithMonth("key-expiring", 61, 2*day+12*time.Hour, 0),
+		}, "key-sent"},
+		{"a sooner expiring month beyond 24h margin wins over the sent one", []*KeyUsage{
 			usageWithMonth("key-sent", 40, 5*day, 30),
 			usageWithMonth("key-expiring", 61, 2*day, 0),
 		}, "key-expiring"},
@@ -284,10 +260,12 @@ func TestSelectKeyForModel_PresentedKeyYieldsToExpiringMonth(t *testing.T) {
 			usageWithMonth("key-sent", 4, 25*day, 30),
 			usageWithMonth("key-expiring", 98, 2*day, 0),
 		}, "key-expiring"},
-		{"a spent month is left", []*KeyUsage{
-			usageWithMonth("key-sent", 4, 25*day, 30),
-			usageWithMonth("key-expiring", 100, 2*day, 0),
-		}, "key-sent"},
+		{"a spent month is left", func() []*KeyUsage {
+			spent := usageWithMonth("key-expiring", 100, 2*day, 0)
+			full := 100.0
+			spent.CorePercent = &full
+			return []*KeyUsage{usageWithMonth("key-sent", 4, 25*day, 30), spent}
+		}(), "key-sent"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var names []string

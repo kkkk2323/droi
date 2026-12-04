@@ -1366,11 +1366,7 @@ var zh = map[string]string{
 	"Started a key":                                         "已启用 key",
 	"Could not start a key":                                 "启用 key 失败",
 	"Could not read key plan":                               "读取 key 套餐失败",
-	"Waiting keys":                                          "等待启用的 key",
-	"Start on a schedule":                                   "定时启用",
-	"From 8:00 each day, Droi starts up to %d waiting Pro keys a day, without waiting for your requests; a Plus key counts as 5 and a Max key as 10, and the first key of a day always starts. Each start sends a one-token Haiku request, and the key's month counts from then. Off: a waiting key starts on the next request.": "每天 8:00 起，Droi 自动启用等待中的 key，每天最多 %d 把 Pro key，不用等你发请求；1 把 Plus key 按 5 把算，1 把 Max key 按 10 把算，每天的第 1 把 key 总会启用。启用时会发一个只生成 1 个 token 的 Haiku 请求，这把 key 的月额度从这时开始计时。关闭时，key 在下次请求时启用。",
-	"%d of %d started today · %d waiting":                 "今天已启用 %d/%d 把 · 还有 %d 把等待",
-	"%s · starts once droid sends a Haiku request":        "%s · droid 发出 Haiku 请求后开始",
+
 	"Request to Factory failed":                           "请求 Factory 失败",
 	"Request could not be made":                           "无法生成请求",
 	"Request could not be read":                           "无法读取请求内容",

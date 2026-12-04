@@ -2,6 +2,7 @@ package keypool
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -174,36 +175,6 @@ func TestStartWritesTheKeyFileAndForwards(t *testing.T) {
 	}
 }
 
-// Scheduled opening is off until it is turned on, and stays as it was set.
-func TestScheduledOpeningIsKept(t *testing.T) {
-	f := newFactory(t)
-	p := openTestPool(t, f)
-	if err := p.Add(context.Background(), "fk-good-0000000000"); err != nil {
-		t.Fatal(err)
-	}
-	if st := p.State(); st.ScheduledOpening || st.Opening != nil {
-		t.Fatalf("a new pool: %+v", st)
-	}
-	if err := p.SetScheduledOpening(true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if st := p.State(); !st.ScheduledOpening || st.Opening == nil || st.Opening.DailyOpens == 0 {
-		t.Fatalf("running: %+v", st)
-	}
-	if !Open(Options{Dir: p.opts.Dir}).State().ScheduledOpening {
-		t.Fatal("the setting was not kept")
-	}
-	if err := p.SetScheduledOpening(false); err != nil {
-		t.Fatal(err)
-	}
-	if Open(Options{Dir: p.opts.Dir}).State().ScheduledOpening {
-		t.Fatal("turning it off was not kept")
-	}
-}
-
 func TestManualModeKeepsTheKey(t *testing.T) {
 	f := newFactory(t)
 	p := openTestPool(t, f)
@@ -366,5 +337,205 @@ func TestPlanPersistsAcrossRestartAndLogsLookupFailure(t *testing.T) {
 			t.Fatalf("timed out waiting for plan_lookup_failed event; events=%+v", st.Events)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func readKeyFileRoutes(t *testing.T, path string) keyFileRoutes {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := strings.TrimSpace(string(b))
+	if !strings.HasPrefix(raw, "{") {
+		return keyFileRoutes{Default: raw}
+	}
+	var routes keyFileRoutes
+	if err := json.Unmarshal([]byte(raw), &routes); err != nil {
+		t.Fatalf("unmarshal key file %q: %v", raw, err)
+	}
+	return routes
+}
+
+func TestSessionRoutingUsePrefersNewSessionsOnlyAndIdleUnbinds(t *testing.T) {
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	curTime := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	keyA := "fk-early-0000000000"
+	keyB := "fk-later-0000000000"
+	earlyEnd := now.Add(10 * 24 * time.Hour).Format(time.RFC3339)
+	laterEnd := now.Add(25 * 24 * time.Hour).Format(time.RFC3339)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/billing"):
+			mEnd := laterEnd
+			if auth == "Bearer "+keyA {
+				mEnd = earlyEnd
+			}
+			// 70% used (30% left) fits in one weekly window, so the deadline is
+			// the monthly windowEnd itself (10d for keyA, 25d for keyB).
+			io.WriteString(w, `{"usesTokenRateLimitsBilling":true,"limits":{"standard":{"fiveHour":{"usedPercent":10,"windowEnd":"`+earlyEnd+`"},"monthly":{"usedPercent":70,"windowEnd":"`+mEnd+`"}}}}`)
+		case strings.HasPrefix(r.URL.Path, "/api/llm/"):
+			io.WriteString(w, `{"usage":{"input_tokens":1,"output_tokens":1}}`)
+		default:
+			io.WriteString(w, `{}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	p := Open(Options{Dir: filepath.Join(t.TempDir(), "llm"), Upstream: srv.URL, UsageURL: srv.URL + "/billing"})
+	p.clock = curTime
+	t.Cleanup(p.Stop)
+	ctx := context.Background()
+	for _, k := range []string{keyA, keyB} {
+		if err := p.Add(ctx, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base, err := p.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait for initial usage fetch so rotator has deadlines for both keys.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st := p.State()
+		if len(st.Keys) == 2 && st.Keys[0].State.Status == "ok" && st.Keys[1].State.Status == "ok" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("usage fetch timed out: %+v", st.Keys)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	p.mu.Lock()
+	p.rotator.SetClockForTest(curTime)
+	p.mu.Unlock()
+
+	post := func(sid, key string) int {
+		req, _ := http.NewRequest("POST", base+"/api/llm/a/v1/messages", strings.NewReader(`{"model":"claude-opus-5-5"}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("X-Session-Id", sid)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Session s1 binds to the pool's best key (keyA, earlier expiry).
+	if code := post("s1", keyA); code != 200 {
+		t.Fatalf("s1 initial: %d", code)
+	}
+	routes := readKeyFileRoutes(t, p.KeyFile())
+	if routes.Default != keyA || routes.Sessions["s1"] != keyA {
+		t.Fatalf("after s1: %+v", routes)
+	}
+
+	// User clicks "Use this key" on keyB: default moves to keyB for new sessions,
+	// while active session s1 stays bound to keyA.
+	if err := p.Use(KeyID(keyB)); err != nil {
+		t.Fatal(err)
+	}
+	routes = readKeyFileRoutes(t, p.KeyFile())
+	if routes.Default != keyB || routes.Sessions["s1"] != keyA {
+		t.Fatalf("after Use(keyB): %+v", routes)
+	}
+
+	// Active s1 keeps keyA; new session s2 starts on preferred keyB.
+	if code := post("s1", keyA); code != 200 {
+		t.Fatalf("s1 follow-up: %d", code)
+	}
+	if code := post("s2", keyB); code != 200 {
+		t.Fatalf("s2 initial: %d", code)
+	}
+	routes = readKeyFileRoutes(t, p.KeyFile())
+	if routes.Sessions["s1"] != keyA || routes.Sessions["s2"] != keyB || routes.Default != keyB {
+		t.Fatalf("after s1+s2: %+v", routes)
+	}
+
+	// Still within 1h idle TTL: s2 stays sticky on keyB even after user preference clears.
+	p.mu.Lock()
+	p.userPreferred = false
+	p.mu.Unlock()
+	advance(30 * time.Minute)
+	if code := post("s2", keyB); code != 200 {
+		t.Fatalf("s2 at 30m: %d", code)
+	}
+	routes = readKeyFileRoutes(t, p.KeyFile())
+	if routes.Sessions["s2"] != keyB {
+		t.Fatalf("s2 should stay bound within 1h: %+v", routes)
+	}
+
+	// Past 1h idle TTL: s2 unbinds and picks the pool's best key (keyA).
+	advance(sessionIdleTTL + time.Minute)
+	if code := post("s2", keyB); code != 200 {
+		t.Fatalf("s2 after idle: %d", code)
+	}
+	routes = readKeyFileRoutes(t, p.KeyFile())
+	if routes.Sessions["s2"] != keyA {
+		t.Fatalf("s2 should pick best key (keyA) after idle TTL: %+v", routes)
+	}
+}
+
+func TestSessionEvictionMovesAllConcurrentSessionsOffExhaustedKey(t *testing.T) {
+	f := newFactory(t)
+	p := openTestPool(t, f)
+	ctx := context.Background()
+	spent := "fk-spent-0000000000"
+	fresh := "fk-fresh-0000000000"
+	for _, k := range []string{spent, fresh} {
+		if err := p.Add(ctx, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base, err := p.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-bind two concurrent sessions to spent.
+	p.mu.Lock()
+	p.sessions = map[string]sessionBinding{
+		"s1": {key: spent, pool: "standard", lastSeen: p.now()},
+		"s2": {key: spent, pool: "standard", lastSeen: p.now()},
+	}
+	if err := p.writeKeyFileLocked(); err != nil {
+		p.mu.Unlock()
+		t.Fatal(err)
+	}
+	p.mu.Unlock()
+
+	// s1 hits 402 on spent: s1 is rebound to fresh, s2 is evicted off spent,
+	// and default moves to fresh so s2's next call lands directly on fresh.
+	req, _ := http.NewRequest("POST", base+"/api/llm/a/v1/messages", strings.NewReader(`{"model":"claude-opus-5-5"}`))
+	req.Header.Set("Authorization", "Bearer "+spent)
+	req.Header.Set("X-Session-Id", "s1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("exhausted key status = %d, want 429", resp.StatusCode)
+	}
+	routes := readKeyFileRoutes(t, p.KeyFile())
+	if routes.Default != fresh || routes.Sessions["s1"] != fresh {
+		t.Fatalf("routes after eviction: %+v", routes)
+	}
+	if _, stillBound := routes.Sessions["s2"]; stillBound {
+		t.Fatalf("concurrent session s2 was not evicted off exhausted key: %+v", routes)
 	}
 }

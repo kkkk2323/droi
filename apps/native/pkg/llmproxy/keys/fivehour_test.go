@@ -45,21 +45,14 @@ func TestSelectKeyForModel_StandardFiveHourExhaustedKeyIsSkipped(t *testing.T) {
 	}
 }
 
-// A key whose Standard 5-hour bucket is hot (>= 90%) yields new traffic to a
-// cooler peer even though it would otherwise be preferred (sooner window end).
-func TestSelectKeyForModel_StandardFiveHourHotKeySpillsToPeer(t *testing.T) {
+// A key whose 5-hour bucket is still below 100% stays preferred (burn down to
+// 100% rather than spilling early at 90%).
+func TestSelectKeyForModel_StandardFiveHourStaysUntilFull(t *testing.T) {
 	r := testRotator("key-hot", "key-cool")
 	r.usages["key-hot"] = parseUsageResponse("key-hot", limitsBody(92, 30))
 	r.usages["key-cool"] = parseUsageResponse("key-cool", limitsBody(0, 30))
 
-	if key, _ := r.SelectKeyForModel("", "claude-fable-5.1", nil); key != "key-cool" {
-		t.Fatalf("expected key-cool (key-hot's 5h bucket is past the spill ratio), got %s", key)
-	}
-
-	// Below the spill ratio the active 5h window keeps the key preferred, so
-	// traffic stays concentrated instead of opening windows on fresh keys.
-	r.usages["key-hot"] = parseUsageResponse("key-hot", limitsBody(50, 30))
 	if key, _ := r.SelectKeyForModel("", "claude-fable-5.1", nil); key != "key-hot" {
-		t.Fatalf("expected key-hot below the spill ratio, got %s", key)
+		t.Fatalf("expected key-hot (under 100%%, burn down first), got %s", key)
 	}
 }

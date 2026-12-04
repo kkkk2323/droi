@@ -65,25 +65,6 @@ func TestPlanNamesAndScales(t *testing.T) {
 	}
 }
 
-// A day's openings are counted in Pro months: a Max key's month is worth ten,
-// so after it nothing else opens that day, though it opens as the day's
-// first.
-func TestOpeningCountsABiggerPlanAsSeveralKeys(t *testing.T) {
-	now := time.Date(2026, 10, 16, 10, 0, 0, 0, time.Local)
-	r := openingRotator(t, now)
-	r.usages["never"].Plan = "max"
-	r.SetScheduledOpening(true)
-	if key, ok := r.ClaimNextOpening(); !ok || key != "never" {
-		t.Fatalf("claim = %s %v", key, ok)
-	}
-	if key, ok := r.ClaimNextOpening(); ok {
-		t.Fatalf("opened %s after a Max key's month", key)
-	}
-	if st := r.OpeningStatus(); st.OpenedToday != 10 {
-		t.Fatalf("status = %+v", st)
-	}
-}
-
 func TestUnknownPlanRetriesSoonerAndReportsFailure(t *testing.T) {
 	var down atomic.Bool
 	down.Store(true)

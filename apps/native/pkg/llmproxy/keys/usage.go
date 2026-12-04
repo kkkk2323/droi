@@ -210,29 +210,6 @@ func (u *KeyUsage) poolLimitsFor(pool string) *PoolLimits {
 	return u.StandardLimits
 }
 
-// bucketBurn is the bucket's consumption rate relative to the even pace that
-// would land on 100% exactly at window close: 1.0 is on pace, 2.0 would
-// exhaust the bucket halfway through. Buckets without a live window burn 0.
-// Mirrors dproxy-apps' bucketBurn.
-func bucketBurn(bucket *BucketLimit, nominalHours float64, now time.Time) float64 {
-	if bucket == nil || bucket.WindowEnd == "" {
-		return 0
-	}
-	end, err := time.Parse(time.RFC3339, bucket.WindowEnd)
-	if err != nil {
-		return 0
-	}
-	hoursLeft := end.Sub(now).Hours()
-	if hoursLeft <= 0 {
-		return 0
-	}
-	elapsed := nominalHours - hoursLeft
-	if elapsed < minBurnElapsedHours {
-		elapsed = minBurnElapsedHours
-	}
-	return (bucket.UsedPercent / 100) / (elapsed / nominalHours)
-}
-
 // weeksPerMonth is how many full weekly windows one monthly window holds
 // (three since 2026-11, up from two in 2026-10).
 const weeksPerMonth = 3
@@ -357,21 +334,8 @@ func (u *KeyUsage) setPoolCooldown(pool string, until time.Time) {
 }
 
 const (
-	// fiveHourSpillRatio: a pool whose 5-hour bucket is past this ratio is hot
-	// and spills new traffic to cooler keys, even across the Core/Standard
-	// tier preference. Mirrors dproxy-apps' FiveHourSpillRatio.
-	fiveHourSpillRatio = 0.9
-	// coreConcentrationPaceCap bounds how fast a key may burn its weekly
-	// Standard bucket (relative to the even pace, see bucketBurn) while
-	// Core-capable traffic is being concentrated on it; a key burning faster
-	// yields to the rest of the pool. Mirrors dproxy-apps'
-	// CoreConcentrationPaceCap.
-	coreConcentrationPaceCap = 1.6
-	fiveHourWindowHours      = 5.0
-	weeklyWindowHours        = 7 * 24
-	// minBurnElapsedHours floors the elapsed window time so the first hours of
-	// a fresh window do not report a huge burn rate off a tiny sample.
-	minBurnElapsedHours = 12
+	fiveHourWindowHours = 5.0
+	weeklyWindowHours   = 7 * 24
 )
 
 type candidate struct {
@@ -380,25 +344,12 @@ type candidate struct {
 	usedRatio   float64
 	remaining   float64
 	total       float64
-	pool        string  // billing pool this key would serve (standard or core)
-	tier        int     // preference rank of pool for this request (0 = preferred)
-	fiveHour    float64 // used ratio of the pool's 5-hour bucket
-	weeklyBurn  float64 // burn rate of the pool's weekly bucket relative to even pace
-	// concentrate marks a Core-capable request landing on Standard quota, the
-	// only case where draining one key early unlocks extra (Core) quota.
-	concentrate bool
+	pool        string // billing pool this key would serve (standard or core)
+	tier        int    // preference rank of pool for this request (0 = preferred)
 	// unopened: serving this request would start the key's Standard month.
-	unopened     bool
-	waitingSince time.Time
-	order        int // index in configuration order
+	unopened bool
+	order    int // index in configuration order
 }
-
-func (c candidate) hot() bool { return c.fiveHour >= fiveHourSpillRatio }
-
-// paced reports whether this candidate is a concentration target whose weekly
-// burn is still under the pace cap. Candidates over the cap fall back to
-// deadline balancing.
-func (c candidate) paced() bool { return c.concentrate && c.weeklyBurn <= coreConcentrationPaceCap }
 
 type KeyRotator struct {
 	cfg                  *config.Config
@@ -415,13 +366,7 @@ type KeyRotator struct {
 	clock       func() time.Time
 	stopCh      chan struct{}
 	usageLog    UsageLineWriter
-	// openMu guards openedAt and serializes month openings.
-	openMu sync.Mutex
-	// openedAt is when a request was last routed to a key whose month was
-	// not running.
-	openedAt map[string]time.Time
-	// scheduledOpening: a scheduled opener starts the planned months.
-	scheduledOpening atomic.Bool
+	onRefresh   func()
 	// clientVersion and clientUA are droid's X-Client-Version and User-Agent
 	// as last seen in its own traffic (see client_headers.go).
 	clientVersion atomic.Value
@@ -450,16 +395,32 @@ type KeyRotator struct {
 
 func NewKeyRotator(cfg *config.Config, keys []string) *KeyRotator {
 	r := &KeyRotator{
-		cfg:      cfg,
-		keys:     keys,
-		usages:   make(map[string]*KeyUsage),
-		client:   &http.Client{Transport: netproxy.Transport(), Timeout: time.Duration(config.UsageFetchTimeoutSec) * time.Second},
-		stopCh:   make(chan struct{}),
-		openedAt: make(map[string]time.Time),
-		wake:     make(chan struct{}, 1),
-		recheck:  make(chan string, 64),
+		cfg:     cfg,
+		keys:    keys,
+		usages:  make(map[string]*KeyUsage),
+		client:  &http.Client{Transport: netproxy.Transport(), Timeout: time.Duration(config.UsageFetchTimeoutSec) * time.Second},
+		stopCh:  make(chan struct{}),
+		wake:    make(chan struct{}, 1),
+		recheck: make(chan string, 64),
 	}
 	return r
+}
+
+// SetOnRefresh registers a callback invoked (with no locks held) after a usage
+// probe round updates stored quotas.
+func (r *KeyRotator) SetOnRefresh(fn func()) {
+	r.mu.Lock()
+	r.onRefresh = fn
+	r.mu.Unlock()
+}
+
+func (r *KeyRotator) notifyRefresh() {
+	r.mu.RLock()
+	fn := r.onRefresh
+	r.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func (r *KeyRotator) FetchAllUsages(ctx context.Context) {
@@ -509,6 +470,7 @@ func (r *KeyRotator) FetchAllUsages(ctx context.Context) {
 	r.lastRound.Store(r.nowTime().UnixNano())
 	writeSnapshots(logTo, snapshots)
 	r.reselectActiveKey()
+	r.notifyRefresh()
 }
 
 // storeUsageLocked replaces a key's usage with a fresh probe. It keeps the
@@ -856,18 +818,41 @@ func (r *KeyRotator) ResolveKeyForRequest(presentedKey string) string {
 // pool is exhausted (which would return a 402 and make droid switch the session
 // to a Droid Core model), while Core-capable models may fall back to Core.
 func (r *KeyRotator) SelectKeyForModel(presentedKey, modelID string, excluded map[string]struct{}) (string, string) {
-	key, pool := r.selectKeyForModel(presentedKey, modelID, excluded, openRoute)
+	key, pool := r.selectKeyForModel(presentedKey, modelID, excluded)
 	r.noteKeyUsed(key)
 	return key, pool
 }
 
 // PreviewKeyForModel is the key the next request for modelID would get,
-// without counting it as a request: it never records a month opening.
+// without counting it as a request.
 func (r *KeyRotator) PreviewKeyForModel(modelID string) (string, string) {
-	return r.selectKeyForModel("", modelID, nil, openPreview)
+	return r.selectKeyForModel("", modelID, nil)
 }
 
-func (r *KeyRotator) selectKeyForModel(presentedKey, modelID string, excluded map[string]struct{}, mode openMode) (string, string) {
+// CanServePool reports whether key currently has usable quota (not errored,
+// not cooled down, and under 100%) for the given billing pool.
+func (r *KeyRotator) CanServePool(key, pool string) bool {
+	if key == "" {
+		return false
+	}
+	r.mu.RLock()
+	usage := r.usages[key]
+	r.mu.RUnlock()
+	if usage == nil {
+		// No usage data yet: treat as usable until probed.
+		return r.Has(key)
+	}
+	if usage.Error != "" {
+		return false
+	}
+	chosen := r.usablePoolFor(usage, pool)
+	if chosen == "" {
+		return false
+	}
+	return usage.poolRatio(chosen) < config.SpilloverThreshold && usage.poolRemaining(chosen) > 0
+}
+
+func (r *KeyRotator) selectKeyForModel(presentedKey, modelID string, excluded map[string]struct{}) (string, string) {
 	pool := ModelBillingPool(modelID)
 
 	if presentedKey != "" {
@@ -878,6 +863,14 @@ func (r *KeyRotator) selectKeyForModel(presentedKey, modelID string, excluded ma
 			if usage != nil && usage.Error == "" {
 				if chosen := r.usablePoolFor(usage, pool); chosen != "" {
 					if usage.poolRatio(chosen) < config.SpilloverThreshold && usage.poolRemaining(chosen) > 0 {
+						// If a Core-capable request is on a Standard-healthy key but a
+						// Core-only key (Standard exhausted, Core available) exists,
+						// prefer the Core-only key so Standard quota is preserved.
+						if pool == PoolCore && chosen == PoolStandard {
+							if coreKey := r.coreOnlyKeyFor(presentedKey, excluded); coreKey != "" {
+								return coreKey, PoolCore
+							}
+						}
 						if expiring := r.expiringKeyFor(presentedKey, usage, chosen, pool, excluded); expiring != "" {
 							return expiring, PoolStandard
 						}
@@ -888,7 +881,7 @@ func (r *KeyRotator) selectKeyForModel(presentedKey, modelID string, excluded ma
 		}
 	}
 
-	if key, keyPool := r.selectActiveKeyForPool(pool, excluded, mode); key != "" {
+	if key, keyPool := r.selectActiveKeyForPool(pool, excluded); key != "" {
 		return key, keyPool
 	}
 
@@ -913,10 +906,47 @@ func (r *KeyRotator) selectKeyForModel(presentedKey, modelID string, excluded ma
 	return "", pool
 }
 
+// coreOnlyKeyFor returns the best available Core-only key (tier 0: Standard
+// exhausted, Core healthy) other than presented, or "".
+func (r *KeyRotator) coreOnlyKeyFor(presented string, excluded map[string]struct{}) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, c := range r.buildCandidatesForPool(PoolCore, excluded) {
+		if c.pool != PoolCore {
+			break
+		}
+		if c.key != presented && c.usedRatio < config.SpilloverThreshold {
+			return c.key
+		}
+	}
+	return ""
+}
+
 // ExpiringWithin is how soon a Standard month's quota-loss deadline has to be
 // for its key to be expiring: the Key Pool moves droid onto it, and the Usage
 // page lists months ending that soon or already at risk.
 const ExpiringWithin = 7 * 24 * time.Hour
+
+// ExpiringPreemptMargin is how much sooner another expiring key's deadline
+// must be to preempt a presented key that is already within ExpiringWithin.
+// It prevents oscillation between two keys expiring hours apart.
+const ExpiringPreemptMargin = 24 * time.Hour
+
+func (u *KeyUsage) standardMonthEnd() (time.Time, bool) {
+	if u == nil || u.StandardLimits == nil || u.StandardLimits.Monthly == nil || u.StandardLimits.Monthly.WindowEnd == "" {
+		return time.Time{}, false
+	}
+	end, err := time.Parse(time.RFC3339, u.StandardLimits.Monthly.WindowEnd)
+	return end, err == nil
+}
+
+func isUnopenedStandard(usage *KeyUsage, now time.Time) bool {
+	if usage == nil || usage.Error != "" || usage.StandardLimits == nil || usage.StandardLimits.Monthly == nil {
+		return false
+	}
+	end, ok := usage.standardMonthEnd()
+	return !ok || !end.After(now)
+}
 
 // standardQuotaDeadline is when this key's live Standard month next loses
 // quota: its month end, or an earlier weekly cliff when the remaining weeks
@@ -934,33 +964,43 @@ func (u *KeyUsage) standardQuotaDeadline(now time.Time) (time.Time, bool) {
 }
 
 // expiringKeyFor is the key droid should leave the presented key for, or "":
-// the routable key whose Standard quota-loss deadline comes first within
-// ExpiringWithin and before the presented key's. Droid otherwise stays on the
-// key it sent until that one runs out, while another month ends or misses a
-// weekly cliff and loses what is left of it. A key with a nearly full 5-hour
-// bucket is passed over, so droid comes back to it once the bucket resets. A
-// presented key that serves Core stays.
+// the routable open key whose Standard quota-loss deadline comes first within
+// ExpiringWithin and (when the presented key is itself expiring) at least
+// ExpiringPreemptMargin earlier than the presented key's. A presented key that
+// serves Core stays.
 func (r *KeyRotator) expiringKeyFor(presented string, presentedUsage *KeyUsage, presentedPool, requestPool string, excluded map[string]struct{}) string {
 	if presentedPool != PoolStandard {
 		return ""
 	}
 	now := r.nowTime()
-	limit := now.Add(ExpiringWithin)
-	if end, ok := presentedUsage.standardQuotaDeadline(now); ok && end.Before(limit) {
-		limit = end
+	horizon := now.Add(ExpiringWithin)
+	limit := horizon
+	if end, ok := presentedUsage.standardQuotaDeadline(now); ok && end.Before(horizon) {
+		limit = end.Add(-ExpiringPreemptMargin)
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	r.openMu.Lock()
-	defer r.openMu.Unlock()
 	best := ""
+	bestEnd := limit
 	for _, c := range r.buildCandidatesForPool(requestPool, excluded) {
-		if c.key == presented || c.pool != PoolStandard || c.hot() || c.unopened || c.usedRatio >= config.SpilloverThreshold {
+		if c.key == presented || c.pool != PoolStandard || c.unopened || c.usedRatio >= config.SpilloverThreshold {
 			continue
 		}
 		end, ok := r.usages[c.key].standardQuotaDeadline(now)
-		if ok && end.Before(limit) {
-			best, limit = c.key, end
+		if !ok || !end.Before(horizon) {
+			continue
+		}
+		if best == "" {
+			if !end.After(limit) && end.Before(horizon) {
+				// Strictly before limit when presented is outside the horizon,
+				// or at least ExpiringPreemptMargin before presented's deadline.
+				if limit.Equal(horizon) && !end.Before(limit) {
+					continue
+				}
+				best, bestEnd = c.key, end
+			}
+		} else if end.Before(bestEnd) {
+			best, bestEnd = c.key, end
 		}
 	}
 	return best
@@ -1024,54 +1064,27 @@ func (r *KeyRotator) reselectActiveKey() {
 // selectActiveKey is the pool-agnostic entry point used by the refresh loop to
 // keep the sticky "active" key. Model-aware callers use selectActiveKeyForPool.
 func (r *KeyRotator) selectActiveKey() string {
-	key, _ := r.selectActiveKeyForPool(PoolAny, nil, openNone)
+	key, _ := r.selectActiveKeyForPool(PoolAny, nil)
 	return key
 }
 
 // selectActiveKeyForPool returns the best key that can serve requestPool and the
-// billing pool that key will serve. A key whose month is not running is
-// chosen first while today's openings leave room (mayOpenLocked; unless
-// mode is openNone), otherwise only when no open key has room; see opening.go.
-func (r *KeyRotator) selectActiveKeyForPool(requestPool string, excluded map[string]struct{}, mode openMode) (string, string) {
+// billing pool that key will serve. Open keys (with a running Standard month)
+// are preferred over unopened ones so waiting keys are only started when no
+// open key has headroom.
+func (r *KeyRotator) selectActiveKeyForPool(requestPool string, excluded map[string]struct{}) (string, string) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	r.openMu.Lock()
-	defer r.openMu.Unlock()
 
 	candidates := r.buildCandidatesForPool(requestPool, excluded)
 	if len(candidates) == 0 {
 		return r.firstUsableKeyLockedForPool(requestPool, excluded), requestPool
 	}
 
-	var open, waiting []candidate
 	for _, c := range candidates {
-		if c.unopened {
-			waiting = append(waiting, c)
-		} else {
-			open = append(open, c)
-		}
-	}
-	sortOpeningQueue(waiting)
-	now := r.nowTime()
-	opening := func(c candidate) (string, string) {
-		if mode == openRoute {
-			if r.openedAt == nil {
-				r.openedAt = make(map[string]time.Time)
-			}
-			r.openedAt[c.key] = now
-		}
-		return c.key, c.pool
-	}
-	if mode != openNone && !r.scheduledOpening.Load() && len(waiting) > 0 && r.mayOpenLocked(now) {
-		return opening(waiting[0])
-	}
-	for _, c := range open {
 		if c.usedRatio < config.SpilloverThreshold {
 			return c.key, c.pool
 		}
-	}
-	if len(waiting) > 0 {
-		return opening(waiting[0])
 	}
 
 	best := candidates[0]
@@ -1103,7 +1116,7 @@ func (r *KeyRotator) firstUsableKeyLockedForPool(requestPool string, excluded ma
 	return ""
 }
 
-// buildCandidatesForPool: caller holds r.mu (read) and r.openMu.
+// buildCandidatesForPool: caller holds r.mu (read).
 func (r *KeyRotator) buildCandidatesForPool(requestPool string, excluded map[string]struct{}) []candidate {
 	var candidates []candidate
 	now := r.nowTime()
@@ -1131,63 +1144,33 @@ func (r *KeyRotator) buildCandidatesForPool(requestPool string, excluded map[str
 			continue
 		}
 		expiresTsMs := math.Inf(1)
-		if deadline := quotaDeadlineMs(usage.poolLimitsFor(chosen), usage.Plan, r.nowTime()); deadline > 0 {
+		if deadline := quotaDeadlineMs(usage.poolLimitsFor(chosen), usage.Plan, now); deadline > 0 {
 			expiresTsMs = deadline
 		} else if reset := usage.poolResetMs(chosen); reset > 0 {
 			expiresTsMs = reset
 		} else if usage.ExpiresTsMs != nil {
 			expiresTsMs = *usage.ExpiresTsMs
 		}
-		fiveHour := 0.0
-		weeklyBurn := 0.0
-		if limits := usage.poolLimitsFor(chosen); limits != nil {
-			if limits.FiveHour != nil {
-				fiveHour = limits.FiveHour.UsedPercent / 100
-			}
-			weeklyBurn = bucketBurn(limits.Weekly, weeklyWindowHours, r.nowTime())
-		}
 		candidates = append(candidates, candidate{
-			key:          key,
-			expiresTsMs:  expiresTsMs,
-			usedRatio:    percent / 100,
-			remaining:    remaining,
-			total:        100,
-			pool:         chosen,
-			tier:         poolTier(requestPool, chosen),
-			fiveHour:     fiveHour,
-			weeklyBurn:   weeklyBurn,
-			concentrate:  requestPool == PoolCore && chosen == PoolStandard,
-			unopened:     chosen == PoolStandard && r.waitingToOpenLocked(key, usage, now),
-			waitingSince: usage.waitingSince(),
-			order:        i,
+			key:         key,
+			expiresTsMs: expiresTsMs,
+			usedRatio:   percent / 100,
+			remaining:   remaining,
+			total:       100,
+			pool:        chosen,
+			tier:        poolTier(requestPool, chosen),
+			unopened:    chosen == PoolStandard && isUnopenedStandard(usage, now),
+			order:       i,
 		})
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
 		ci, cj := candidates[i], candidates[j]
 		if ci.tier != cj.tier {
-			// Core-before-Standard (tier 0 vs 1 on a Core-capable request) is a
-			// preference between two healthy pools, so a nearly full 5-hour
-			// bucket still spills across it: a lone Core-billing key must not
-			// absorb every Core-capable request while Standard-live peers idle.
-			if ci.hot() != cj.hot() {
-				return !ci.hot()
-			}
 			return ci.tier < cj.tier
 		}
-		if ci.hot() != cj.hot() {
-			return !ci.hot()
-		}
-		if ci.concentrate && cj.concentrate {
-			// Concentrate Core-capable traffic on the key furthest into its
-			// Standard week (highest burn under the pace cap) so it reaches the
-			// weekly cap and spills into Core, while fresh keys rest.
-			if ci.paced() != cj.paced() {
-				return ci.paced()
-			}
-			if ci.paced() && ci.weeklyBurn != cj.weeklyBurn {
-				return ci.weeklyBurn > cj.weeklyBurn
-			}
+		if ci.unopened != cj.unopened {
+			return !ci.unopened
 		}
 		if ci.expiresTsMs != cj.expiresTsMs {
 			return ci.expiresTsMs < cj.expiresTsMs
@@ -1197,7 +1180,10 @@ func (r *KeyRotator) buildCandidatesForPool(requestPool string, excluded map[str
 		if ci.usedRatio != cj.usedRatio {
 			return ci.usedRatio > cj.usedRatio
 		}
-		return ci.remaining < cj.remaining
+		if ci.remaining != cj.remaining {
+			return ci.remaining < cj.remaining
+		}
+		return ci.order < cj.order
 	})
 
 	return candidates

@@ -140,4 +140,5 @@ func (r *KeyRotator) refreshKeys(ctx context.Context, keyList []string) {
 	r.mu.Unlock()
 	writeSnapshots(logTo, snapshots)
 	r.reselectActiveKey()
+	r.notifyRefresh()
 }

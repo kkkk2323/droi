@@ -96,6 +96,14 @@ func copyResponseHeaders(src http.Header) http.Header {
 // in manual mode, or the file could not be written).
 type KeySwitcher func(key, reason string) bool
 
+// SessionRouter maintains per-session key bindings in the key file that
+// Droi's droid reads. When set on a Proxy, it handles routing and error
+// eviction in place of the global KeySwitcher.
+type SessionRouter interface {
+	Route(sessionID, presentedKey, model string) (wantKey, pool string, switched bool)
+	EvictAndSwitch(sessionID, failedKey, model, reason string, evictAll bool) string
+}
+
 // retryAfterSwitch is the delay a converted 402 asks droid to wait before it
 // retries with the new key. droid waits at least 5 s on a 429 anyway.
 const retryAfterSwitch = "500"
@@ -104,6 +112,7 @@ type Proxy struct {
 	upstreamBaseURL string
 	rotator         *keys.KeyRotator
 	switchKey       KeySwitcher
+	router          SessionRouter
 	server          *http.Server
 	listener        net.Listener
 	baseURL         string
@@ -115,7 +124,6 @@ type Proxy struct {
 	// as of factoryScriptSeen.
 	factoryScript     []string
 	factoryScriptSeen bool
-	keyOpener         *keyOpener
 	recorder          *diag.Recorder
 	startedAt         time.Time
 	mu                sync.Mutex
@@ -131,15 +139,20 @@ type liveCall struct {
 // NewProxy forwards to upstreamBaseURL (https://api.factory.ai say).
 // switchKey may be nil: the proxy then only records.
 func NewProxy(upstreamBaseURL string, rotator *keys.KeyRotator, switchKey KeySwitcher) *Proxy {
-	p := &Proxy{
+	return &Proxy{
 		upstreamBaseURL: strings.TrimRight(upstreamBaseURL, "/"),
 		rotator:         rotator,
 		switchKey:       switchKey,
 		recorder:        diag.NewRecorder(diag.DefaultCapacity),
 		startedAt:       time.Now(),
 	}
-	p.keyOpener = &keyOpener{rotator: rotator, recorder: p.recorder, transport: p.outboundTransport, now: time.Now}
-	return p
+}
+
+// SetSessionRouter attaches a per-session key router; call it before Start.
+func (p *Proxy) SetSessionRouter(r SessionRouter) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.router = r
 }
 
 // SetTransport replaces the transport to the upstreams (for tests).
@@ -281,11 +294,13 @@ func (p *Proxy) handleRequest(w http.ResponseWriter, req *http.Request) {
 	var bodyReader io.Reader = req.Body
 	model := ""
 	key := ""
+	sid := ""
 	pool := keys.PoolAny
 	requestedPool := keys.PoolAny
 	if llm {
 		p.rotator.NoteLLMActivity(start)
 		key = keys.NormalizeBearerToken(req.Header.Get("Authorization"))
+		sid = strings.TrimSpace(req.Header.Get(sessionIDHeader))
 		p.rotator.NoteKeyUsed(key)
 		var err error
 		raw, err = io.ReadAll(req.Body)
@@ -307,7 +322,14 @@ func (p *Proxy) handleRequest(w http.ResponseWriter, req *http.Request) {
 		// The key this request would get from the Key Pool. When it is not
 		// the one droid sent, the next requests get it: this one keeps its
 		// key, since the proxy never rewrites a credential.
-		if want, wantPool := p.rotator.SelectKeyForModel(key, model, nil); want != "" {
+		if p.router != nil {
+			if want, wantPool, switched := p.router.Route(sid, key, model); want != "" {
+				pool = wantPool
+				if switched {
+					p.event(diag.Event{Kind: "key_switched", Key: keys.MaskKey(want), Pool: wantPool, Model: model, Detail: "from " + keys.MaskKey(key)})
+				}
+			}
+		} else if want, wantPool := p.rotator.SelectKeyForModel(key, model, nil); want != "" {
 			pool = wantPool
 			if want != key && p.switchKey != nil && p.switchKey(want, "the Key Pool prefers another key for "+model) {
 				p.event(diag.Event{Kind: "key_switched", Key: keys.MaskKey(want), Pool: wantPool, Model: model, Detail: "from " + keys.MaskKey(key)})
@@ -396,7 +418,7 @@ func (p *Proxy) handleRequest(w http.ResponseWriter, req *http.Request) {
 			_, _ = io.Copy(io.Discard, io.LimitReader(respBody, 1<<16))
 			// droid reads a 401 or 403 as its own login having expired, and asks
 			// to sign in again; this one is about the pool's key.
-			if next := p.switchAway(key, model, "credential rejected"); next != "" {
+			if next := p.switchAway(sid, key, model, "credential rejected", true); next != "" {
 				p.event(diag.Event{Kind: "key_cooled", Key: keys.MaskKey(key), Pool: pool, Model: model, Status: resp.StatusCode, Detail: "credential rejected; switched to " + keys.MaskKey(next) + "; droid retries"})
 				w.Header().Set("Retry-After-Ms", retryAfterSwitch)
 				writeLLMError(w, http.StatusTooManyRequests, "rate_limit_error", "Factory rejected a Key Pool key; Droi moved to another key and retries")
@@ -409,7 +431,7 @@ func (p *Proxy) handleRequest(w http.ResponseWriter, req *http.Request) {
 			return
 		case isCapacityStatus(resp.StatusCode):
 			p.rotator.MarkKeyPoolError(key, pool, resp.StatusCode)
-			if next := p.switchAway(key, model, fmt.Sprintf("HTTP %d", resp.StatusCode)); next != "" {
+			if next := p.switchAway(sid, key, model, fmt.Sprintf("HTTP %d", resp.StatusCode), false); next != "" {
 				p.event(diag.Event{Kind: "key_exhausted", Key: keys.MaskKey(key), Pool: pool, Model: model, Status: resp.StatusCode, Detail: "switched to " + keys.MaskKey(next) + "; droid retries"})
 				// droid does not retry a 402. A 429 it retries, and its retry
 				// reads the key file anew.
@@ -481,12 +503,9 @@ func (p *Proxy) handleRequest(w http.ResponseWriter, req *http.Request) {
 		usage = &u
 	}
 	p.recordRequest(req, upstreamPath, upstreamName, model, requestedPool, pool, key, resp.StatusCode, start, headersAt, raw, written, usage, observer, false, logErr, errorDetail)
-	if resp.StatusCode == http.StatusOK && logErr == "" {
-		p.keyOpener.observe(upstreamURL, outHeaders, req.Header.Get("Content-Encoding"), raw, model, providerForRequest(req, upstreamPath))
-	}
 	if warmer := p.cacheWarmer(); warmer != nil && resp.StatusCode == http.StatusOK && logErr == "" && usage != nil {
 		warmer.Observe(warmCapture{
-			sessionID: strings.TrimSpace(req.Header.Get(sessionIDHeader)),
+			sessionID: sid,
 			upstream:  upstreamBase,
 			path:      upstreamPath,
 			rawQuery:  req.URL.RawQuery,
@@ -504,7 +523,10 @@ func (p *Proxy) handleRequest(w http.ResponseWriter, req *http.Request) {
 
 // switchAway moves droid off key when the Key Pool has another key for
 // model; it answers that key, or "".
-func (p *Proxy) switchAway(key, model, why string) string {
+func (p *Proxy) switchAway(sessionID, key, model, why string, evictAll bool) string {
+	if p.router != nil {
+		return p.router.EvictAndSwitch(sessionID, key, model, why, evictAll)
+	}
 	if p.switchKey == nil {
 		return ""
 	}

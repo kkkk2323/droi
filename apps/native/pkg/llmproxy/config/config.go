@@ -23,11 +23,6 @@ const (
 	// the proxy switches keys and lets droid retry.
 	SpilloverThreshold = 1.0
 
-	// DailyKeyOpens is how many Pro keys' Standard months the rotator starts
-	// per local day before it would rather wait, so the months end on
-	// different days; a bigger plan's month counts as several (PlanScale).
-	DailyKeyOpens = 2
-
 	// DefaultLLMErrorCooldownSec is how long a key that received an HTTP 4xx
 	// (401/403) from the upstream LLM endpoint is kept out of rotation. The
 	// billing/limits refresh can answer 200 for a key the LLM endpoint still
