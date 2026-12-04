@@ -31,11 +31,25 @@ if (keyFile && isDroid) {
     (hosts.has(u.host) || factoryHost(u.hostname)) &&
     route.test(u.pathname) &&
     !/\/api\/llm\/custom\//.test(u.pathname)
-  const readKey = () => {
-    let k = ''
+  const readKey = (sessionId) => {
+    let raw = ''
     try {
-      k = fs.readFileSync(keyFile, 'utf8').trim()
+      raw = fs.readFileSync(keyFile, 'utf8').trim()
     } catch {}
+    let k = raw
+    if (raw.startsWith('{')) {
+      try {
+        const routes = JSON.parse(raw)
+        const bySession =
+          sessionId && routes && routes.sessions && typeof routes.sessions[sessionId] === 'string'
+            ? routes.sessions[sessionId]
+            : ''
+        k = bySession || (routes && typeof routes.default === 'string' ? routes.default : '')
+      } catch {
+        k = ''
+      }
+    }
+    k = typeof k === 'string' ? k.trim() : ''
     // Never the login instead: that would bill the signed-in account.
     if (!/^fk-\S+$/.test(k))
       throw Object.assign(new Error("Droi's LLM key file is missing or holds no Factory API key"), {
@@ -52,20 +66,18 @@ if (keyFile && isDroid) {
       return origFetch(input, init)
     }
     if (!isLLM(url)) return origFetch(input, init)
+    const h = new Headers(input instanceof Request ? input.headers : undefined)
+    if (init?.headers) new Headers(init.headers).forEach((v, n) => h.set(n, v))
     let key
     try {
-      key = readKey()
+      key = readKey((h.get('x-session-id') || '').trim())
     } catch (e) {
       return Promise.reject(e)
     }
+    h.set('Authorization', `Bearer ${key}`)
     if (input instanceof Request) {
-      const h = new Headers(input.headers)
-      if (init?.headers) new Headers(init.headers).forEach((v, n) => h.set(n, v))
-      h.set('Authorization', `Bearer ${key}`)
       return origFetch(new Request(input, { ...init, headers: h }))
     }
-    const h = new Headers(init?.headers)
-    h.set('Authorization', `Bearer ${key}`)
     return origFetch(input, { ...init, headers: h })
   }
   Object.assign(wrapped, origFetch)
@@ -80,7 +92,7 @@ if (keyFile && isDroid) {
         } catch {}
         if (u && isLLM(u) && opts && typeof opts === 'object' && !Array.isArray(opts)) {
           const h = new Headers(opts.headers)
-          h.set('Authorization', `Bearer ${readKey()}`)
+          h.set('Authorization', `Bearer ${readKey((h.get('x-session-id') || '').trim())}`)
           opts = { ...opts, headers: Object.fromEntries(h) }
         }
         super(url, opts)

@@ -274,3 +274,83 @@ func TestWritePrivateWhileTheFileIsRead(t *testing.T) {
 		t.Fatalf("key file %q", b)
 	}
 }
+
+// TestHookSessionRouting verifies llm-hook.js picks per-session keys from a
+// JSON route file, falls back to default, keeps plain single-key files working,
+// and rejects malformed or missing keys without leaking the login credential.
+func TestHookSessionRouting(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no node on PATH")
+	}
+	dir := t.TempDir()
+	hookPath, err := WriteHook(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(dir, "llm-key")
+	driver := filepath.Join(dir, "driver.js")
+	script := `
+const fs = require('fs');
+const assert = require('assert');
+globalThis.Bun = { main: '/$bunfs/root/droid' };
+const seen = [];
+globalThis.fetch = async (input, init) => {
+  const req = input instanceof Request ? input : null;
+  const h = new Headers(req ? req.headers : init?.headers);
+  seen.push({ url: req ? req.url : String(input), auth: h.get('Authorization') });
+  return { ok: true };
+};
+require(process.env.HOOK_PATH);
+
+(async () => {
+  const llmURL = 'https://api.factory.ai/api/llm/a/v1/messages';
+  // 1. Plain single key file.
+  fs.writeFileSync(process.env.DROI_LLM_KEY_FILE, 'fk-plain-1');
+  await fetch(llmURL, { headers: { Authorization: 'Bearer login-jwt', 'X-Session-Id': 's1' } });
+  assert.strictEqual(seen.pop().auth, 'Bearer fk-plain-1');
+
+  // 2. JSON route table: per-session + default fallback + Request object.
+  fs.writeFileSync(process.env.DROI_LLM_KEY_FILE, JSON.stringify({
+    default: 'fk-default-0',
+    sessions: { s1: 'fk-sess-1', s2: 'fk-sess-2' },
+  }));
+  await fetch(llmURL, { headers: { Authorization: 'Bearer login-jwt', 'X-Session-Id': 's1' } });
+  assert.strictEqual(seen.pop().auth, 'Bearer fk-sess-1');
+
+  await fetch(new Request(llmURL, { headers: { Authorization: 'Bearer login-jwt', 'x-session-id': 's2' } }));
+  assert.strictEqual(seen.pop().auth, 'Bearer fk-sess-2');
+
+  await fetch(llmURL, { headers: { Authorization: 'Bearer login-jwt', 'X-Session-Id': 'unknown' } });
+  assert.strictEqual(seen.pop().auth, 'Bearer fk-default-0');
+
+  await fetch(llmURL, { headers: { Authorization: 'Bearer login-jwt' } });
+  assert.strictEqual(seen.pop().auth, 'Bearer fk-default-0');
+
+  // Non-LLM and BYOK keep original auth.
+  await fetch('https://api.factory.ai/api/cli/whoami', { headers: { Authorization: 'Bearer login-jwt' } });
+  assert.strictEqual(seen.pop().auth, 'Bearer login-jwt');
+  await fetch('https://api.factory.ai/api/llm/custom/v1/messages', { headers: { Authorization: 'Bearer byok-key' } });
+  assert.strictEqual(seen.pop().auth, 'Bearer byok-key');
+
+  // 3. Corrupted JSON rejects instead of sending login.
+  fs.writeFileSync(process.env.DROI_LLM_KEY_FILE, '{bad json');
+  let rejected = false;
+  try {
+    await fetch(llmURL, { headers: { Authorization: 'Bearer login-jwt', 'X-Session-Id': 's1' } });
+  } catch (e) {
+    rejected = e && e.status === 400;
+  }
+  assert.strictEqual(rejected, true, 'corrupted key file must reject');
+  assert.strictEqual(seen.length, 0, 'rejected request must not call fetch');
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	if err := os.WriteFile(driver, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, driver)
+	cmd.Env = append(os.Environ(), "HOOK_PATH="+hookPath, KeyFileEnv+"="+keyFile)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("hook routing test failed: %v\n%s", err, out)
+	}
+}

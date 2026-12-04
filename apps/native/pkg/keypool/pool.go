@@ -26,6 +26,11 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/llmproxy/smartwarm"
 )
 
+// sessionIdleTTL is how long an idle session keeps its bound key. Beyond
+// this (past Anthropic's 1-hour prompt cache TTL), the session's next
+// request picks the pool's best key anew.
+const sessionIdleTTL = time.Hour
+
 // Options say where the Key Pool keeps its files and what it talks to.
 type Options struct {
 	// Dir holds keys.json, the key file and the logs; created mode 0700.
@@ -65,8 +70,9 @@ func (p *Pool) config() *config.Config {
 type Mode string
 
 const (
-	// Auto moves droid to another key when the current one runs out or the
-	// pool prefers another for a model.
+	// Auto binds each active session to a key and moves sessions to another
+	// key when one runs out, fails, switches pools, or an expiring key needs
+	// priority.
 	Auto Mode = "auto"
 	// Manual keeps the key the user chose; an exhausted key's errors reach
 	// the Session.
@@ -93,10 +99,6 @@ type State struct {
 	Err          string
 	CacheWarming *proxy.CacheWarmingStatus
 	Events       []diag.Event
-	// ScheduledOpening is whether Droi opens waiting keys' months on its
-	// own; Opening is how today's openings stand, nil while not running.
-	ScheduledOpening bool
-	Opening          *keys.OpeningStatus
 }
 
 type storedKey struct {
@@ -106,10 +108,20 @@ type storedKey struct {
 }
 
 type storedPool struct {
-	Mode             Mode        `json:"mode"`
-	Current          string      `json:"current,omitempty"`
-	ScheduledOpening bool        `json:"scheduledOpening,omitempty"`
-	Keys             []storedKey `json:"keys"`
+	Mode    Mode        `json:"mode"`
+	Current string      `json:"current,omitempty"`
+	Keys    []storedKey `json:"keys"`
+}
+
+type sessionBinding struct {
+	key      string
+	pool     string
+	lastSeen time.Time
+}
+
+type keyFileRoutes struct {
+	Default  string            `json:"default"`
+	Sessions map[string]string `json:"sessions,omitempty"`
 }
 
 // Pool is safe for concurrent use.
@@ -127,6 +139,11 @@ type Pool struct {
 	sinks  []*diag.FileSink
 	cancel context.CancelFunc
 	err    string
+
+	sessions      map[string]sessionBinding
+	userPreferred bool
+	lastWritten   string
+	clock         func() time.Time
 }
 
 // ErrNoKeys is why Start refuses an empty pool.
@@ -142,6 +159,13 @@ func Open(opts Options) *Pool {
 		p.stored.Mode = Auto
 	}
 	return p
+}
+
+func (p *Pool) now() time.Time {
+	if p.clock != nil {
+		return p.clock()
+	}
+	return time.Now()
 }
 
 func (p *Pool) poolFile() string { return filepath.Join(p.opts.Dir, "keys.json") }
@@ -196,14 +220,62 @@ func (p *Pool) currentKeyLocked() string {
 	return ""
 }
 
-// useLocked makes key the one the key file holds.
-func (p *Pool) useLocked(key string) error {
-	if err := droidhook.WritePrivate(p.KeyFile(), []byte(key)); err != nil {
+func (p *Pool) pruneSessionsLocked(now time.Time) {
+	if p.stored.Mode == Manual {
+		p.sessions = nil
+		return
+	}
+	for sid, b := range p.sessions {
+		if now.Sub(b.lastSeen) > sessionIdleTTL || p.keyByIDLocked(keyID(b.key)) == "" {
+			delete(p.sessions, sid)
+		}
+	}
+}
+
+// writeKeyFileLocked writes the default key (or JSON route table when active
+// sessions are bound) to KeyFile, skipping disk writes when unchanged.
+func (p *Pool) writeKeyFileLocked() error {
+	p.pruneSessionsLocked(p.now())
+	def := p.currentKeyLocked()
+	if def == "" {
+		return nil
+	}
+	var payload []byte
+	if len(p.sessions) == 0 {
+		payload = []byte(def)
+	} else {
+		routes := keyFileRoutes{
+			Default:  def,
+			Sessions: make(map[string]string, len(p.sessions)),
+		}
+		for sid, b := range p.sessions {
+			routes.Sessions[sid] = b.key
+		}
+		var err error
+		payload, err = json.Marshal(routes)
+		if err != nil {
+			p.err = err.Error()
+			return err
+		}
+	}
+	if string(payload) == p.lastWritten {
+		return nil
+	}
+	if err := droidhook.WritePrivate(p.KeyFile(), payload); err != nil {
 		p.err = err.Error()
 		return err
 	}
 	p.err = ""
+	p.lastWritten = string(payload)
+	return nil
+}
+
+// useLocked makes key the default key in the key file and persists Current.
+func (p *Pool) useLocked(key string) error {
 	p.stored.Current = keyID(key)
+	if err := p.writeKeyFileLocked(); err != nil {
+		return err
+	}
 	return p.saveLocked()
 }
 
@@ -253,6 +325,8 @@ func (p *Pool) Start() (string, error) {
 		p.err = l10n.L("The Key Pool has no key yet. It starts once you add one.")
 		return "", ErrNoKeys
 	}
+	p.lastWritten = ""
+	p.sessions = nil
 	if err := p.useLocked(current); err != nil {
 		return "", err
 	}
@@ -265,6 +339,7 @@ func (p *Pool) Start() (string, error) {
 	}
 	rotator := keys.NewKeyRotator(cfg, list)
 	p.seedPlansLocked(rotator)
+	rotator.SetOnRefresh(p.afterUsage)
 	p.idle = nil
 	usageSink, err := diag.OpenFileSink(p.UsageLog(), 10<<20, -1)
 	if err != nil {
@@ -273,7 +348,8 @@ func (p *Pool) Start() (string, error) {
 	}
 	rotator.SetUsageLog(usageSink)
 	p.sinks = []*diag.FileSink{usageSink}
-	px := proxy.NewProxy(cfg.UpstreamBaseURL, rotator, p.switchKey)
+	px := proxy.NewProxy(cfg.UpstreamBaseURL, rotator, nil)
+	px.SetSessionRouter(p)
 	px.SetScriptModels(p.opts.ScriptModels)
 	rec := px.Recorder()
 	rotator.SetOnPlanError(func(masked string, status int, detail string) {
@@ -307,8 +383,6 @@ func (p *Pool) Start() (string, error) {
 		}
 	}
 	px.SetCacheWarmer(warmer)
-	px.SetKeyOpening(p.stored.ScheduledOpening)
-	px.StartKeyOpener(ctx)
 	p.rotator, p.px, p.warmer, p.cancel = rotator, px, warmer, cancel
 	go func() {
 		rotator.FetchAllUsages(ctx)
@@ -318,44 +392,169 @@ func (p *Pool) Start() (string, error) {
 	return base, nil
 }
 
-// afterUsage moves an Auto pool off a current key that cannot serve at all
-// once the usage is known.
+// afterUsage keeps an Auto pool's default key pointed at the best available
+// key and evicts sessions bound to keys whose pool is no longer usable.
 func (p *Pool) afterUsage() {
 	p.mu.Lock()
 	r := p.rotator
-	if r == nil || p.stored.Mode != Auto {
+	px := p.px
+	if r == nil || px == nil || p.stored.Mode != Auto {
 		p.mu.Unlock()
 		p.changed()
 		return
 	}
-	cur := p.currentKeyLocked()
-	if want, _ := r.SelectKeyForModel(cur, "", nil); want != "" && want != cur {
-		// droid keeps the old key when the key file was not replaced.
-		if p.useLocked(want) != nil {
-			p.mu.Unlock()
-			p.changed()
-			return
+	p.pruneSessionsLocked(p.now())
+	for sid, b := range p.sessions {
+		if !r.CanServePool(b.key, b.pool) {
+			delete(p.sessions, sid)
 		}
-		p.mu.Unlock()
-		r.NoteKeyUsed(want)
-		p.px.Recorder().RecordEvent(diag.Event{Time: time.Now(), Kind: "key_switched", Key: keys.MaskKey(want), Detail: "the current key cannot serve"})
+	}
+	cur := p.currentKeyLocked()
+	var want string
+	if p.userPreferred {
+		want, _ = r.SelectKeyForModel(cur, "", nil)
 	} else {
-		p.mu.Unlock()
+		want, _ = r.SelectKeyForModel("", "", nil)
+	}
+	switched := false
+	if want != "" && want != cur && p.keyByIDLocked(keyID(want)) != "" {
+		p.userPreferred = false
+		if p.useLocked(want) == nil {
+			switched = true
+		}
+	} else {
+		_ = p.writeKeyFileLocked()
+	}
+	p.mu.Unlock()
+	if switched {
+		r.NoteKeyUsed(want)
+		px.Recorder().RecordEvent(diag.Event{Time: time.Now(), Kind: "key_switched", Key: keys.MaskKey(want), Detail: "updated default key after usage refresh"})
 	}
 	p.changed()
 }
 
-// switchKey is the proxy's KeySwitcher.
-func (p *Pool) switchKey(key, _ string) bool {
+// Route implements proxy.SessionRouter. It keeps each active session bound to
+// its key (until idle past sessionIdleTTL, exhausted, pool-mismatched, or
+// preempted by an expiring key) while new sessions pick the pool's best key
+// (or the user's preferred key after Use in Auto mode).
+func (p *Pool) Route(sessionID, presentedKey, model string) (wantKey, pool string, switched bool) {
 	p.mu.Lock()
-	if p.stored.Mode != Auto || p.keyByIDLocked(keyID(key)) == "" {
+	r := p.rotator
+	if r == nil {
 		p.mu.Unlock()
-		return false
+		return presentedKey, keys.ModelBillingPool(model), false
 	}
-	err := p.useLocked(key)
+	if p.stored.Mode != Auto {
+		p.mu.Unlock()
+		return presentedKey, keys.ModelBillingPool(model), false
+	}
+	now := p.now()
+	cur := p.currentKeyLocked()
+
+	if sessionID == "" {
+		if p.userPreferred && presentedKey == cur {
+			wantKey, pool = r.SelectKeyForModel(presentedKey, model, nil)
+		} else {
+			wantKey, pool = r.SelectKeyForModel("", model, nil)
+		}
+		if wantKey == "" || p.keyByIDLocked(keyID(wantKey)) == "" {
+			wantKey = presentedKey
+		}
+		var err error
+		if wantKey != "" && wantKey != cur {
+			if p.userPreferred && presentedKey == cur && wantKey != presentedKey {
+				p.userPreferred = false
+			}
+			err = p.useLocked(wantKey)
+		} else {
+			err = p.writeKeyFileLocked()
+		}
+		p.mu.Unlock()
+		if wantKey != "" && wantKey != presentedKey && err == nil {
+			p.changed()
+			return wantKey, pool, true
+		}
+		return wantKey, pool, false
+	}
+
+	b, hasBinding := p.sessions[sessionID]
+	active := hasBinding && now.Sub(b.lastSeen) <= sessionIdleTTL && p.keyByIDLocked(keyID(b.key)) != ""
+	if active {
+		wantKey, pool = r.SelectKeyForModel(presentedKey, model, nil)
+	} else if p.userPreferred && presentedKey == cur {
+		wantKey, pool = r.SelectKeyForModel(presentedKey, model, nil)
+		if wantKey != "" && wantKey != presentedKey {
+			p.userPreferred = false
+		}
+	} else {
+		wantKey, pool = r.SelectKeyForModel("", model, nil)
+	}
+	if wantKey == "" || p.keyByIDLocked(keyID(wantKey)) == "" {
+		wantKey = presentedKey
+	}
+	if p.sessions == nil {
+		p.sessions = make(map[string]sessionBinding)
+	}
+	p.sessions[sessionID] = sessionBinding{key: wantKey, pool: pool, lastSeen: now}
+	defaultChanged := false
+	if !p.userPreferred && pool == keys.PoolStandard && wantKey != "" && wantKey != cur {
+		p.stored.Current = keyID(wantKey)
+		defaultChanged = true
+	}
+	err := p.writeKeyFileLocked()
+	if err == nil && defaultChanged {
+		_ = p.saveLocked()
+	}
+	p.mu.Unlock()
+	if defaultChanged || (wantKey != "" && wantKey != presentedKey && err == nil) {
+		p.changed()
+	}
+	return wantKey, pool, err == nil && wantKey != "" && wantKey != presentedKey
+}
+
+// EvictAndSwitch implements proxy.SessionRouter. When failedKey hits a runtime
+// error (401/403/402/429), it selects a replacement key, evicts sessions bound
+// to failedKey so concurrent sessions do not each hit the same wall, binds
+// sessionID to the replacement, and updates KeyFile.
+func (p *Pool) EvictAndSwitch(sessionID, failedKey, model, _ string, evictAll bool) string {
+	p.mu.Lock()
+	r := p.rotator
+	if r == nil || p.stored.Mode != Auto {
+		p.mu.Unlock()
+		return ""
+	}
+	next, nextPool := r.SelectKeyForModel("", model, map[string]struct{}{failedKey: {}})
+	if next == "" || next == failedKey || p.keyByIDLocked(keyID(next)) == "" {
+		p.mu.Unlock()
+		return ""
+	}
+	for sid, b := range p.sessions {
+		if b.key == failedKey && (evictAll || !r.CanServePool(failedKey, b.pool)) {
+			delete(p.sessions, sid)
+		}
+	}
+	if sessionID != "" {
+		if p.sessions == nil {
+			p.sessions = make(map[string]sessionBinding)
+		}
+		p.sessions[sessionID] = sessionBinding{key: next, pool: nextPool, lastSeen: p.now()}
+	}
+	defaultChanged := false
+	if p.currentKeyLocked() == failedKey {
+		p.userPreferred = false
+		p.stored.Current = keyID(next)
+		defaultChanged = true
+	}
+	err := p.writeKeyFileLocked()
+	if err == nil && defaultChanged {
+		_ = p.saveLocked()
+	}
 	p.mu.Unlock()
 	p.changed()
-	return err == nil
+	if err != nil {
+		return ""
+	}
+	return next
 }
 
 func (p *Pool) closeSinksLocked() {
@@ -370,6 +569,8 @@ func (p *Pool) Stop() {
 	p.mu.Lock()
 	px, warmer, rotator, cancel := p.px, p.warmer, p.rotator, p.cancel
 	p.px, p.warmer, p.rotator, p.cancel = nil, nil, nil, nil
+	p.sessions = nil
+	p.lastWritten = ""
 	p.mu.Unlock()
 	if px == nil {
 		return
@@ -449,6 +650,11 @@ func (p *Pool) Remove(id string) error {
 		}
 	}
 	p.stored.Keys = kept
+	for sid, b := range p.sessions {
+		if b.key == key {
+			delete(p.sessions, sid)
+		}
+	}
 	if p.rotator != nil {
 		p.rotator.RemoveKey(key)
 	}
@@ -458,15 +664,19 @@ func (p *Pool) Remove(id string) error {
 	var err error
 	if p.stored.Current == id {
 		p.stored.Current = ""
+		p.userPreferred = false
 		next := p.currentKeyLocked()
 		if p.rotator != nil {
 			if want := p.rotator.GetActiveKey(); want != "" {
 				next = want
 			}
 		}
-		if next != "" && p.px != nil {
-			err = p.useLocked(next)
+		if next != "" {
+			p.stored.Current = keyID(next)
 		}
+	}
+	if p.px != nil {
+		err = p.writeKeyFileLocked()
 	}
 	if err == nil {
 		err = p.saveLocked()
@@ -476,7 +686,10 @@ func (p *Pool) Remove(id string) error {
 	return err
 }
 
-// Use makes the key with id the current one at once.
+// Use makes the key with id the default key at once. In Auto mode, active
+// sessions keep their bound keys and new sessions start on this key until it
+// runs out or is preempted by an expiring key. In Manual mode, all requests
+// use this key.
 func (p *Pool) Use(id string) error {
 	p.mu.Lock()
 	key := p.keyByIDLocked(id)
@@ -484,11 +697,18 @@ func (p *Pool) Use(id string) error {
 		p.mu.Unlock()
 		return errors.New(l10n.L("This key is no longer in the Key Pool."))
 	}
+	p.stored.Current = id
+	if p.stored.Mode == Auto {
+		p.userPreferred = true
+	} else {
+		p.userPreferred = false
+		p.sessions = nil
+	}
 	var err error
 	if p.px != nil {
-		err = p.useLocked(key)
-	} else {
-		p.stored.Current = id
+		err = p.writeKeyFileLocked()
+	}
+	if err == nil {
 		err = p.saveLocked()
 	}
 	p.mu.Unlock()
@@ -503,22 +723,22 @@ func (p *Pool) SetMode(m Mode) error {
 	}
 	p.mu.Lock()
 	p.stored.Mode = m
-	err := p.saveLocked()
+	p.userPreferred = false
+	if m == Manual {
+		p.sessions = nil
+	}
+	running := p.px != nil
+	var err error
+	if running && m == Manual {
+		err = p.writeKeyFileLocked()
+	}
+	if err == nil {
+		err = p.saveLocked()
+	}
 	p.mu.Unlock()
-	p.changed()
-	return err
-}
-
-// SetScheduledOpening turns the scheduled opening of waiting keys on or off
-// and keeps it.
-func (p *Pool) SetScheduledOpening(on bool) error {
-	p.mu.Lock()
-	p.stored.ScheduledOpening = on
-	err := p.saveLocked()
-	px := p.px
-	p.mu.Unlock()
-	if px != nil {
-		px.SetKeyOpening(on)
+	if running && m == Auto {
+		p.afterUsage()
+		return err
 	}
 	p.changed()
 	return err
@@ -625,13 +845,13 @@ func (p *Pool) Session(id string) (calls diag.SessionCalls, live *diag.LiveCall,
 // State is a snapshot for the window.
 func (p *Pool) State() State {
 	p.mu.Lock()
-	st := State{Running: p.px != nil, Mode: p.stored.Mode, Err: p.err, ScheduledOpening: p.stored.ScheduledOpening}
+	st := State{Running: p.px != nil, Mode: p.stored.Mode, Err: p.err}
 	if cur := p.currentKeyLocked(); cur != "" {
 		// The key the key file gets on the next Start, when none was chosen.
 		st.CurrentID = keyID(cur)
 	}
 	stored := append([]storedKey(nil), p.stored.Keys...)
-	r, px, w, rotator := p.readerLocked(), p.px, p.warmer, p.rotator
+	r, px, w := p.readerLocked(), p.px, p.warmer
 	p.mu.Unlock()
 	byKey := map[string]keys.KeyState{}
 	if r != nil {
@@ -660,10 +880,6 @@ func (p *Pool) State() State {
 	}
 	if px != nil {
 		st.Events = px.Recorder().Events()
-	}
-	if rotator != nil {
-		o := rotator.OpeningStatus()
-		st.Opening = &o
 	}
 	return st
 }

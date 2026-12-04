@@ -11,7 +11,6 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/dashkit"
 	"github.com/kkkk2323/droi/apps/native/pkg/keypool"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
-	"github.com/kkkk2323/droi/apps/native/pkg/llmproxy/config"
 	"github.com/kkkk2323/droi/apps/native/pkg/llmproxy/keys"
 )
 
@@ -353,43 +352,7 @@ func (a *App) keysPage(c *ui.Context, u usageLook, st keypool.State, m *usageMod
 		u.expiring(c, m.expiring)
 		ui.Box(c).Height(u.Px(6))
 		a.keyList(c, u, st, m)
-		ui.Box(c).Height(u.Px(6))
-		a.keyOpening(c, u, st)
 	})
-}
-
-// keyOpening is whether Droi starts waiting keys' months on its own, and
-// how today's openings stand.
-func (a *App) keyOpening(c *ui.Context, u usageLook, st keypool.State) {
-	p := u.P
-	title := L("Start on a schedule")
-	u.SectionHead(c, L("Waiting keys"), openingNote(st), nil)
-	u.Card(c).Padding(u.Px(12), u.Px(16)).Children(func() {
-		ui.Row(c).Gap(u.Px(12)).Children(func() {
-			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(u.Px(3)).Children(func() {
-				u.Text(c, title, 13).FontWeight(500)
-				u.Text(c, L("From 8:00 each day, Droi starts up to %d waiting Pro keys a day, without waiting for your requests; a Plus key counts as 5 and a Max key as 10, and the first key of a day always starts. Each start sends a one-token Haiku request, and the key's month counts from then. Off: a waiting key starts on the next request.", config.DailyKeyOpens), 12).TextColor(p.Secondary)
-			})
-			if u.K.Toggle(c, title, st.ScheduledOpening, a.usage.acting != "") {
-				pool, on := a.keyPool(), !st.ScheduledOpening
-				a.poolAct("opening", func() error { return pool.SetScheduledOpening(on) })
-			}
-		})
-	})
-}
-
-// openingNote is how many keys opened today and how many wait; empty while
-// the Key Pool is not running.
-func openingNote(st keypool.State) string {
-	o := st.Opening
-	if o == nil {
-		return ""
-	}
-	note := L("%d of %d started today · %d waiting", int(o.OpenedToday), o.DailyOpens, len(o.Queue))
-	if st.ScheduledOpening && !o.Scheduled && len(o.Queue) > 0 {
-		note = L("%s · starts once droid sends a Haiku request", note)
-	}
-	return note
 }
 
 // runwaySection is today's spend, the last days' spend against the daily
