@@ -9,6 +9,12 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 )
 
+type viewedEntry struct {
+	at    int64
+	gen   uint64
+	acked bool
+}
+
 // timesState is the Session Times the window follows through its Gateway
 // (ADR 0032). Guarded by App.mu.
 type timesState struct {
@@ -17,9 +23,10 @@ type timesState struct {
 	// unread marks.
 	ok    bool
 	times map[string]sessions.Times
-	// viewed are the Sessions this window showed, at when, ahead of the
-	// Gateway's answer that has them.
-	viewed map[string]int64
+	// viewed are the Sessions this window showed, anchored to the Host's
+	// EndedAt/ViewedAt so client clock skew never suppresses future turns.
+	viewed  map[string]viewedEntry
+	viewSeq uint64
 	// gen counts the changes of times and viewed, for what is built from them.
 	gen uint64
 }
@@ -53,6 +60,11 @@ func (a *App) followTimes() {
 		a.times.ok = true
 		if changed || first {
 			a.times.times = times
+			for id, v := range a.times.viewed {
+				if t := times[id]; v.acked && t.ViewedAt >= v.at {
+					delete(a.times.viewed, id)
+				}
+			}
 			a.times.gen++
 		}
 		a.mu.Unlock()
@@ -78,10 +90,10 @@ func (a *App) sessionTimes() (map[string]sessions.Times, bool, uint64) {
 		if merged == nil {
 			merged = map[string]sessions.Times{}
 		}
-		for id, at := range st.viewed {
+		for id, v := range st.viewed {
 			t := merged[id]
-			if at > t.ViewedAt {
-				t.ViewedAt = at
+			if v.at > t.ViewedAt {
+				t.ViewedAt = v.at
 				merged[id] = t
 			}
 		}
@@ -98,13 +110,31 @@ func (a *App) viewed(id string) {
 	}
 	a.mu.Lock()
 	if a.times.viewed == nil {
-		a.times.viewed = map[string]int64{}
+		a.times.viewed = map[string]viewedEntry{}
 	}
-	a.times.viewed[id] = a.cfg.Now().UnixMilli()
+	a.times.viewSeq++
+	gen := a.times.viewSeq
+	cur := a.times.times[id]
+	seenAt := max(cur.EndedAt, cur.ViewedAt)
+	a.times.viewed[id] = viewedEntry{at: seenAt, gen: gen}
 	a.times.gen++
 	a.mu.Unlock()
 	if gw := a.cfg.Gateway; gw != nil {
-		go func() { _ = gw.SessionViewed(a.ctx, id) }()
+		go func() {
+			if err := gw.SessionViewed(a.ctx, id); err == nil {
+				a.mu.Lock()
+				if v, ok := a.times.viewed[id]; ok && v.gen == gen {
+					if a.times.times[id].ViewedAt >= v.at {
+						delete(a.times.viewed, id)
+					} else {
+						v.acked = true
+						a.times.viewed[id] = v
+					}
+					a.times.gen++
+				}
+				a.mu.Unlock()
+			}
+		}()
 	}
 }
 

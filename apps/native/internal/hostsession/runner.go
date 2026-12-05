@@ -393,11 +393,14 @@ func (r *Runner) Open(ctx context.Context, s Spec) (Opened, error) {
 	if w := res.Worktree; w != nil {
 		o.WorktreePath, o.WorktreeBranch = w.Path, w.Branch
 	}
-	if s.SkipPermissions {
+	if s.SkipPermissions || s.DisableInactivityTimeout {
 		// The Controller keeps a Session's spawn options from its loads, not
 		// from initialize_session: without this load, the worker a reload
-		// spawns would ask for permissions. The Daemon keeps the live worker.
-		lp := protocol.LoadSessionParams{SessionID: o.SessionID, SkipPermissionsUnsafe: &yes}
+		// spawns would lose them. The Daemon keeps the live worker.
+		lp := protocol.LoadSessionParams{SessionID: o.SessionID}
+		if s.SkipPermissions {
+			lp.SkipPermissionsUnsafe = &yes
+		}
 		if s.DisableInactivityTimeout {
 			lp.DisableInactivityTimeout = &yes
 		}
@@ -423,6 +426,17 @@ func (r *Runner) prompt(ctx context.Context, sessionID, text string) error {
 	}
 	r.mu.Unlock()
 	_, err := r.ctl.AddUserMessage(ctx, protocol.AddUserMessageParams{SessionID: sessionID, MessageID: id, Text: text})
+	r.mu.Lock()
+	if f := r.following[sessionID]; f != nil && f.turnID == id && !f.inTurn {
+		if err != nil {
+			f.turnID = ""
+		} else {
+			// Mark the turn started once AddUserMessage succeeds so a fast
+			// disconnect before DroidWorkingStateChanged still probes outcome.
+			f.inTurn = true
+		}
+	}
+	r.mu.Unlock()
 	return err
 }
 
@@ -523,6 +537,9 @@ func (r *Runner) StopTurn(ctx context.Context, sessionID string) error {
 			return ctx.Err()
 		case <-time.After(50 * time.Millisecond):
 		}
+	}
+	if r.working(sessionID) {
+		r.log("stop turn " + sessionID + ": still marked working after interrupt")
 	}
 	return nil
 }

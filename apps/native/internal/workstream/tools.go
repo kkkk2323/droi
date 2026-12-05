@@ -131,7 +131,7 @@ func (c *Coordinator) Call(ctx context.Context, tool string, args map[string]any
 		if text == "" {
 			return mcpserver.Result{}, errors.New("message is empty.")
 		}
-		if err := c.report(ctx, w, a, kind, text); err != nil {
+		if err := c.inOrder(ctx, a, func(ctx context.Context) error { return c.report(ctx, w, a, kind, text) }); err != nil {
 			return mcpserver.Result{}, fmt.Errorf("The report did not reach the orchestrator: %v", err)
 		}
 		return mcpserver.Text("The orchestrator has your report.", false), nil

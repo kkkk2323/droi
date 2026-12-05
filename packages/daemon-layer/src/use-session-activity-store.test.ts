@@ -153,4 +153,21 @@ describe('reading the counts again after a rest', () => {
     expect(s.reads()).toBe(3)
     expect(s.store.getSnapshot().get('agent')).toBe('needs-input')
   })
+
+  test('live events arriving during a reset read are not wiped out when the RPC resolves', async () => {
+    const first = deferred<Opened[]>()
+    const s = standIn(() => first.promise)
+    // While initial listOpenedSessions() is in flight, the agent starts working and asks a question.
+    s.working('agent', 'executing_tool')
+    s.held.push({ sessionId: 'agent' })
+    s.controller.emit('askUserRequested', { sessionId: 'agent' })
+
+    first.resolve([{ sessionId: 'agent', workingState: 'idle' }])
+    await settle()
+    expect(s.store.getSnapshot().get('agent')).toBe('working')
+
+    // When it rests, the in-flight askUserRequested kept it in `followed`, so held count applies.
+    s.working('agent', 'idle')
+    expect(s.store.getSnapshot().get('agent')).toBe('needs-input')
+  })
 })

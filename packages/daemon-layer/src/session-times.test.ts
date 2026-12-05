@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import type { SessionTimesSnapshot } from './gateway'
 import {
   applySnapshot,
@@ -79,7 +79,7 @@ test('a Session is unread when its turn ended after it was last shown', () => {
 })
 
 /** A Gateway the test answers by hand: each read waits for answer(). */
-function fakeGateway() {
+function fakeGateway(options: { viewedRejects?: boolean } = {}) {
   const reads: number[] = []
   const viewed: string[] = []
   let pending: ((snapshot: SessionTimesSnapshot | null) => void) | null = null
@@ -92,6 +92,7 @@ function fakeGateway() {
       }),
     viewed: async (sessionId) => {
       viewed.push(sessionId)
+      if (options.viewedRejects) throw new Error('network error')
     },
   }
   const connection = {
@@ -154,5 +155,25 @@ describe('the Session Times store', () => {
     // A turn that ends after the view is unread, though this clock is ahead of it.
     await gw.answer({ rev: 3, sessions: { a: { endedAt: 130, viewedAt: 120 } } })
     expect(isUnread(gw.store.getSnapshot().times.get('a'))).toBe(true)
+  })
+
+  test('phone clock far ahead of computer never suppresses a later turn’s unread mark', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(9_999_999)
+    try {
+      const gw = fakeGateway({ viewedRejects: true })
+      gw.store.subscribe(() => {})
+      await gw.answer({ rev: 1, full: true, sessions: { a: { endedAt: 100, viewedAt: 50 } } })
+      expect(isUnread(gw.store.getSnapshot().times.get('a'))).toBe(true)
+
+      gw.store.viewed('a')
+      expect(isUnread(gw.store.getSnapshot().times.get('a'))).toBe(false)
+      await settle()
+
+      // Even after failed viewed POST, a later turn on the computer (130 < 9_999_999) is unread.
+      await gw.answer({ rev: 2, sessions: { a: { endedAt: 130, viewedAt: 50 } } })
+      expect(isUnread(gw.store.getSnapshot().times.get('a'))).toBe(true)
+    } finally {
+      nowSpy.mockRestore()
+    }
   })
 })

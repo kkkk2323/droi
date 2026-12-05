@@ -430,7 +430,7 @@ func (p *Proxy) handleRequest(w http.ResponseWriter, req *http.Request) {
 			p.recordRequest(req, upstreamPath, upstreamName, model, requestedPool, pool, key, resp.StatusCode, start, headersAt, raw, 0, nil, nil, false, "", errorDetail)
 			return
 		case isCapacityStatus(resp.StatusCode):
-			p.rotator.MarkKeyPoolError(key, pool, resp.StatusCode)
+			p.rotator.MarkKeyPoolError(key, requestedPool, resp.StatusCode)
 			if next := p.switchAway(sid, key, model, fmt.Sprintf("HTTP %d", resp.StatusCode), false); next != "" {
 				p.event(diag.Event{Kind: "key_exhausted", Key: keys.MaskKey(key), Pool: pool, Model: model, Status: resp.StatusCode, Detail: "switched to " + keys.MaskKey(next) + "; droid retries"})
 				// droid does not retry a 402. A 429 it retries, and its retry

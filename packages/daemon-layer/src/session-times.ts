@@ -131,13 +131,15 @@ export function createTimesStore(
   let rev = 0
   let kept = false
   /**
-   * The Sessions shown here, at when by this phone's clock, ahead of the computer's answer
-   * that has them. Once the computer has noted one (noted), its next answer with that
-   * Session replaces the guess: the two clocks need not agree, and a turn that ends just
-   * after must still read as unread.
+   * The Sessions shown here, anchored to the computer's own last known timestamp
+   * (never the phone's wall clock, which can sit ahead of the computer and suppress
+   * later turns' unread state). Once the computer has noted one (`noted`), its
+   * next answer with that Session replaces the guess; if the POST fails, the
+   * temporary guess is cleared.
    */
-  const shown = new Map<string, number>()
+  const shown = new Map<string, { at: number; seq: number }>()
   const noted = new Set<string>()
+  let viewSeq = 0
   let snapshot: SessionTimesState | null = null
   let loop: AbortController | null = null
   let detach: (() => void) | null = null
@@ -146,6 +148,22 @@ export function createTimesStore(
     snapshot = null
     for (const listener of listeners) listener()
   }
+  const waitRetry = (signal: AbortSignal) =>
+    new Promise<void>((resolve) => {
+      if (signal.aborted) {
+        resolve()
+        return
+      }
+      const onAbort = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, RETRY_MS)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
   const follow = async (signal: AbortSignal) => {
     while (!signal.aborted) {
       try {
@@ -173,7 +191,7 @@ export function createTimesStore(
         }
       } catch {
         if (signal.aborted) return
-        await new Promise((resolve) => setTimeout(resolve, RETRY_MS))
+        await waitRetry(signal)
       }
     }
   }
@@ -215,23 +233,30 @@ export function createTimesStore(
         return snapshot
       }
       const merged = new Map(times)
-      for (const [id, at] of shown) {
+      for (const [id, entry] of shown) {
         const t = merged.get(id) ?? {}
-        if (at > (t.viewedAt ?? 0)) merged.set(id, { ...t, viewedAt: at })
+        if (entry.at > (t.viewedAt ?? 0)) merged.set(id, { ...t, viewedAt: entry.at })
       }
       snapshot = { times: merged, kept }
       return snapshot
     },
     viewed(sessionId) {
-      const at = Date.now()
-      shown.set(sessionId, at)
+      const seq = ++viewSeq
+      const known = times.get(sessionId)
+      const anchor = Math.max(known?.endedAt ?? 0, known?.viewedAt ?? 0)
+      shown.set(sessionId, { at: anchor, seq })
       noted.delete(sessionId)
       changed()
       void connection.sessionTimes.viewed(sessionId).then(
         () => {
-          if (shown.get(sessionId) === at) noted.add(sessionId)
+          if (shown.get(sessionId)?.seq === seq) noted.add(sessionId)
         },
-        () => {},
+        () => {
+          if (shown.get(sessionId)?.seq === seq) {
+            shown.delete(sessionId)
+            changed()
+          }
+        },
       )
     },
   }

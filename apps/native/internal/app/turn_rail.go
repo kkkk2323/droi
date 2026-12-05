@@ -183,18 +183,23 @@ func (v *sessionView) userMessages(s *session.Session) []*transcript.Entry {
 }
 
 // loadUntil pages older messages in until messageID is loaded or none are
-// left, then calls done on the main thread.
-func (v *sessionView) loadUntil(messageID string, done func()) {
+// left, then calls done on the main thread with whether the target is reachable.
+func (v *sessionView) loadUntil(messageID string, done func(ok bool)) {
 	ctl := v.a.ctl
 	go func() {
-		defer v.a.cfg.Update(done)
+		reached := false
+		defer func() {
+			ok := reached
+			v.a.cfg.Update(func() { done(ok) })
+		}()
 		cl, err := ctl.Client()
 		if err != nil {
 			return
 		}
-		for {
+		for v.a.ctx.Err() == nil {
 			s := ctl.Store().Session(v.id)
 			if s == nil || !s.HasOlderMessages() {
+				reached = s != nil
 				return
 			}
 			cursor, ok := s.OlderMessagesCursor()
@@ -214,6 +219,7 @@ func (v *sessionView) loadUntil(messageID string, done func()) {
 			}
 			ctl.Store().PrependOlderMessages(v.id, page, res.HasMore)
 			if found || !res.HasMore {
+				reached = true
 				return
 			}
 		}
@@ -335,9 +341,13 @@ func (v *sessionView) jumpTo(it railItem) {
 		return
 	}
 	r.jumpingTo = it.id
-	v.loadUntil(it.id, func() {
+	v.SetRailBusy(true)
+	v.loadUntil(it.id, func(ok bool) {
 		r.jumpingTo = ""
-		// The loaded messages reach the transcript at its next build.
-		v.JumpTo(it.id)
+		v.SetRailBusy(false)
+		if ok {
+			// The loaded messages reach the transcript at its next build.
+			v.JumpTo(it.id)
+		}
 	})
 }

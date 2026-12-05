@@ -126,11 +126,26 @@ func queuedRecords(messages []protocol.FactoryDroidMessage) (map[string][]Queued
 		if states == nil {
 			records, states = map[string][]QueuedRecord{}, map[string]QueuedState{}
 		}
-		state := QueuedAnswered
-		if len(recs) > 0 && recs[0].Dismissed {
-			state = QueuedDismissed
+		if len(recs) > 0 {
+			for _, rec := range recs {
+				st := QueuedAnswered
+				if rec.Dismissed {
+					st = QueuedDismissed
+				}
+				if rec.ToolCallID != "" {
+					states[rec.ToolCallID] = st
+				}
+			}
+			if _, ok := states[call]; !ok {
+				state := QueuedAnswered
+				if recs[0].Dismissed {
+					state = QueuedDismissed
+				}
+				states[call] = state
+			}
+		} else {
+			states[call] = QueuedAnswered
 		}
-		states[call] = state
 		if isRecord && len(recs) > 0 {
 			records[m.ID] = recs
 		}

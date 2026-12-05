@@ -131,9 +131,10 @@ type NoticeReader struct {
 }
 
 type seenNotice struct {
-	gen    uint64
-	blocks []rawRef
-	n      Notice
+	gen      uint64
+	blocks   []rawRef
+	afterIdx int
+	n        Notice
 }
 
 // Read is the Notices among messages, in their order. messages are the
@@ -156,8 +157,21 @@ func (nr *NoticeReader) Read(messages []protocol.FactoryDroidMessage) []Notice {
 			for j, b := range m.Content {
 				s.blocks[j] = refOf(b)
 			}
-			s.n.after = shownBefore(messages, i)
+			s.n.after, s.afterIdx = shownBeforeIdx(messages, i)
 			nr.seen[m.ID] = s
+		} else if s.n.after != "" && (s.afterIdx < 0 || s.afterIdx >= i || messages[s.afterIdx].ID != s.n.after) {
+			found := -1
+			for j := i - 1; j >= 0; j-- {
+				if messages[j].ID == s.n.after {
+					found = j
+					break
+				}
+			}
+			if found >= 0 {
+				s.afterIdx = found
+			} else {
+				s.n.after, s.afterIdx = shownBeforeIdx(messages, i)
+			}
 		}
 		s.gen = nr.gen
 		nr.out = append(nr.out, s.n)
@@ -173,15 +187,20 @@ func (nr *NoticeReader) Read(messages []protocol.FactoryDroidMessage) []Notice {
 // shownBefore is the id of the last message before messages[i] that a
 // transcript shows.
 func shownBefore(messages []protocol.FactoryDroidMessage, i int) string {
+	id, _ := shownBeforeIdx(messages, i)
+	return id
+}
+
+func shownBeforeIdx(messages []protocol.FactoryDroidMessage, i int) (string, int) {
 	for j := i - 1; j >= 0; j-- {
 		if _, _, ok := noticeOf(messages[j].ID); ok {
 			continue
 		}
 		if len(session.FilterMessagesForUI(messages[j:j+1])) > 0 {
-			return messages[j].ID
+			return messages[j].ID, j
 		}
 	}
-	return ""
+	return "", -1
 }
 
 // IsWake is whether e is what woke the Session while no one spoke to it:

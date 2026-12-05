@@ -35,43 +35,92 @@ type Snapshot struct {
 }
 
 type Log struct {
+	notifyMu sync.Mutex
 	mu       sync.Mutex
 	snapshot Snapshot
+	pending  map[string]uint64
 	changed  map[int]func()
 	done     map[int]func(Finished)
 	next     int
+	nextRun  uint64
 }
 
 func NewLog() *Log {
 	return &Log{
 		snapshot: Snapshot{Pending: map[string]bool{}, Finished: map[string]Done{}},
+		pending:  map[string]uint64{},
 		changed:  map[int]func(){},
 		done:     map[int]func(Finished){},
 	}
 }
 
 func (l *Log) Start(sessionID string) {
-	l.update(func(s *Snapshot) { s.Pending[sessionID] = true }, nil)
+	_ = l.StartRun(sessionID)
+}
+
+// StartRun marks sessionID as compacting and returns a monotonic run ID that
+// FinishRun and FailRun match so stale callbacks cannot clobber a newer run.
+func (l *Log) StartRun(sessionID string) uint64 {
+	var runID uint64
+	l.update(func(s *Snapshot) {
+		l.nextRun++
+		runID = l.nextRun
+		l.pending[sessionID] = runID
+		s.Pending[sessionID] = true
+	}, nil)
+	return runID
 }
 
 // Finish ends a run; shownIn is where the user lands: the Session itself, or
 // the child of a handoff. nowMs is Unix milliseconds.
 func (l *Log) Finish(sessionID, shownIn string, removedCount int, nowMs int64) {
+	l.FinishRun(0, sessionID, shownIn, removedCount, nowMs)
+}
+
+// FinishRun ends the run identified by runID (or any active run if runID == 0).
+func (l *Log) FinishRun(runID uint64, sessionID, shownIn string, removedCount int, nowMs int64) {
 	done := Done{RemovedCount: removedCount, FinishedAt: nowMs}
-	l.update(func(s *Snapshot) {
+	l.updateWith(func(s *Snapshot) *Finished {
+		cur, ok := l.pending[sessionID]
+		if runID != 0 && (!ok || cur != runID) {
+			return nil
+		}
+		delete(l.pending, sessionID)
 		delete(s.Pending, sessionID)
 		s.Finished[shownIn] = done
-	}, &Finished{SessionID: sessionID, ShownIn: shownIn, Done: done})
+		return &Finished{SessionID: sessionID, ShownIn: shownIn, Done: done}
+	})
 }
 
 func (l *Log) Fail(sessionID string) {
-	l.update(func(s *Snapshot) { delete(s.Pending, sessionID) }, nil)
+	l.FailRun(0, sessionID)
+}
+
+// FailRun clears Pending for sessionID iff runID matches (or runID == 0).
+func (l *Log) FailRun(runID uint64, sessionID string) {
+	l.update(func(s *Snapshot) {
+		cur, ok := l.pending[sessionID]
+		if runID != 0 && (!ok || cur != runID) {
+			return
+		}
+		delete(l.pending, sessionID)
+		delete(s.Pending, sessionID)
+	}, nil)
 }
 
 func (l *Log) update(edit func(*Snapshot), finished *Finished) {
+	l.updateWith(func(s *Snapshot) *Finished {
+		edit(s)
+		return finished
+	})
+}
+
+func (l *Log) updateWith(edit func(*Snapshot) *Finished) {
+	l.notifyMu.Lock()
+	defer l.notifyMu.Unlock()
 	l.mu.Lock()
 	next := Snapshot{Pending: maps.Clone(l.snapshot.Pending), Finished: maps.Clone(l.snapshot.Finished)}
-	edit(&next)
+	finished := edit(&next)
 	l.snapshot = next
 	changed := make([]func(), 0, len(l.changed))
 	for _, fn := range l.changed {

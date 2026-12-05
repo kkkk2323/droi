@@ -44,24 +44,70 @@ func StartMemory(h *host.Host, home string, changed func()) *memorywork.Controll
 		Log:      func(s string) { log.Println("[memory]", s) },
 		Home:     home,
 	})
-	var mu sync.Mutex
-	on, up := false, false
-	follow := func() {
-		nowOn := h.Settings.Get().MemoryEnabled
-		nowUp := h.Daemon.State().URL() != ""
-		mu.Lock()
-		start, stop, back := nowOn && !on, !nowOn && on, nowOn && nowUp && !up
-		on, up = nowOn, nowUp
-		mu.Unlock()
-		switch {
-		case stop:
-			go m.Stop()
-		case start:
-			m.Start()
-		case back:
-			// The pass that waited for the Daemon.
-			m.Poke()
+	var (
+		mu          sync.Mutex
+		reconciling bool
+		dirty       bool
+		active      bool
+		wasUp       bool
+	)
+	reconcile := func() {
+		for {
+			nowOn := h.Settings.Get().MemoryEnabled
+			nowUp := h.Daemon.State().URL() != ""
+			mu.Lock()
+			needStop := !nowOn && active
+			needStart := nowOn && !active
+			needPoke := nowOn && active && nowUp && !wasUp
+			switch {
+			case needStop:
+				active = false
+				wasUp = nowUp
+			case needStart:
+				active = true
+				wasUp = nowUp
+			case needPoke:
+				wasUp = true
+			default:
+				wasUp = nowUp
+				if !dirty {
+					reconciling = false
+					mu.Unlock()
+					return
+				}
+				dirty = false
+				mu.Unlock()
+				continue
+			}
+			dirty = false
+			mu.Unlock()
+			switch {
+			case needStop:
+				m.Stop()
+			case needStart:
+				m.Start()
+			case needPoke:
+				// The pass that waited for the Daemon.
+				m.Poke()
+			}
 		}
+	}
+	follow := func() {
+		mu.Lock()
+		dirty = true
+		startLoop := !reconciling
+		if startLoop {
+			reconciling = true
+		}
+		mu.Unlock()
+		if startLoop {
+			go reconcile()
+		}
+	}
+	if h.Settings.Get().MemoryEnabled {
+		active = true
+		wasUp = h.Daemon.State().URL() != ""
+		m.Start()
 	}
 	h.OnChange(follow)
 	follow()

@@ -262,3 +262,23 @@ func TestUnlistedTaskCalls(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkForResumedSubagentIgnoresStaleCompletedRunWhileRunning(t *testing.T) {
+	first := task("done", false, nil)
+	first.Use.ID = "c1"
+	resumed := task("", false, map[string]any{"resume": "s-1"})
+	resumed.Use.ID = "c2"
+	entries := []*transcript.Entry{{ID: "e", Blocks: []transcript.Block{
+		{Kind: transcript.Subagent, ID: "e:0", Call: first},
+		{Kind: transcript.Subagent, ID: "e:1", Call: resumed},
+	}}}
+	by := map[string]sessions.Summary{"c1": summary("s-1", nil)}
+	links := &Links{
+		ByToolUse: by,
+		Latest:    LatestCalls(entries, by),
+		Runs:      map[string]Run{"s-1": run(Completed)},
+	}
+	if l := LinkFor(resumed, links); l.State != TaskState(Running) {
+		t.Fatalf("resumed running call with stale Completed Run = %q, want %q", l.State, Running)
+	}
+}

@@ -296,6 +296,9 @@ func (s Store) Save(a Automation) (Automation, error) {
 		return Automation{}, err
 	}
 	if a.ID == "" {
+		if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+			return Automation{}, err
+		}
 		id, err := s.newID(a.Name)
 		if err != nil {
 			return Automation{}, err
@@ -304,9 +307,20 @@ func (s Store) Save(a Automation) (Automation, error) {
 		if a.CreatedAt.IsZero() {
 			a.CreatedAt = time.Now()
 		}
-		if err := os.Mkdir(s.Folder(a.ID), 0o755); err != nil {
+		a.CreatedAt = a.CreatedAt.Truncate(time.Second)
+		tmp, err := os.MkdirTemp(s.Dir, ".new-*")
+		if err != nil {
 			return Automation{}, err
 		}
+		if err := writeAtomic(filepath.Join(tmp, heartbeatFile), []byte(formatHeartbeat(a))); err != nil {
+			_ = os.RemoveAll(tmp)
+			return Automation{}, err
+		}
+		if err := rename(tmp, s.Folder(a.ID)); err != nil {
+			_ = os.RemoveAll(tmp)
+			return Automation{}, err
+		}
+		return a, nil
 	} else {
 		// Saving over an unreadable HEARTBEAT.md repairs it.
 		old, err := s.Get(a.ID)

@@ -67,16 +67,19 @@ type automationsState struct {
 	// did.
 	factoryErr string
 	// zone is the time zone of the Host's computer, "" until read.
-	zone string
+	zone    string
+	loadGen uint64
 
 	runs     map[string][]gateway.AutomationRun
 	runsErr  map[string]string
 	runsAt   map[string]time.Time
 	runsBusy map[string]bool
+	runsGen  map[string]uint64
 	// runsAgain is listAgain for the runs of each Automation.
 	runsAgain map[string]bool
 
-	form automationForm
+	form    automationForm
+	formGen uint64
 	// formFor is the Automation the form was filled from, newAutomationTab
 	// for a new one.
 	formFor string
@@ -124,7 +127,6 @@ func (a *App) noteLiveRuns(listed []sessions.Summary, busy map[string]activity.A
 		}
 		if id, _ := sessions.AutomationRun(x.Tags); id != "" && x.ArchivedAt == "" {
 			s.live = append(s.live, x)
-			ids = append(ids, x.SessionID)
 			if busy[x.SessionID] == activity.NeedsInput {
 				if s.waiting == nil {
 					s.waiting = map[string]bool{}
@@ -134,6 +136,9 @@ func (a *App) noteLiveRuns(listed []sessions.Summary, busy map[string]activity.A
 		}
 	}
 	slices.SortStableFunc(s.live, newestFirst)
+	for _, x := range s.live {
+		ids = append(ids, x.SessionID)
+	}
 	key := strings.Join(ids, ",")
 	if key == s.liveKey {
 		return
@@ -256,6 +261,7 @@ func (a *App) enterAutomations(r Route) {
 	s.confirmDelete, s.confirmMove, s.menuOpen, s.promptOpen, s.notice = false, false, false, false, ""
 	if r.Tab != "" {
 		s.formFor = ""
+		s.formGen++
 	}
 }
 
@@ -272,6 +278,8 @@ func (a *App) loadAutomations(force bool) {
 		return
 	}
 	s.loading = true
+	s.loadGen++
+	gen := s.loadGen
 	needZone := s.zone == ""
 	go func() {
 		list, err := gw.Automations(a.ctx)
@@ -286,6 +294,9 @@ func (a *App) loadAutomations(force bool) {
 			}
 		}
 		a.cfg.Update(func() {
+			if gw != a.cfg.Gateway || gen != s.loadGen {
+				return
+			}
 			s.loading = false
 			s.listAt = a.cfg.Now()
 			trouble := troubleOf(err)
@@ -335,7 +346,7 @@ func (a *App) loadRuns(id string, force bool) {
 	s := &a.automations
 	if s.runs == nil {
 		s.runs, s.runsErr, s.runsAt, s.runsBusy = map[string][]gateway.AutomationRun{}, map[string]string{}, map[string]time.Time{}, map[string]bool{}
-		s.runsAgain = map[string]bool{}
+		s.runsAgain, s.runsGen = map[string]bool{}, map[string]uint64{}
 	}
 	every := a.runsEvery(id)
 	if s.runsBusy[id] {
@@ -347,9 +358,14 @@ func (a *App) loadRuns(id string, force bool) {
 		return
 	}
 	s.runsBusy[id] = true
+	s.runsGen[id]++
+	gen := s.runsGen[id]
 	go func() {
 		runs, err := gw.AutomationRuns(a.ctx, id)
 		a.cfg.Update(func() {
+			if gw != a.cfg.Gateway || gen != s.runsGen[id] {
+				return
+			}
 			s.runsBusy[id] = false
 			s.runsAt[id] = a.cfg.Now()
 			if err != nil {
@@ -1619,6 +1635,7 @@ func (a *App) automationEditor(c *ui.Context, e *gateway.Automation) {
 	if s.formFor != key {
 		a.fillForm(e)
 		s.formFor = key
+		s.formGen++
 	}
 	f := &s.form
 	var choices []models.Choice
@@ -1744,12 +1761,17 @@ func (a *App) automationEditor(c *ui.Context, e *gateway.Automation) {
 			ui.Row(c).Gap(k.Px(8)).Children(func() {
 				a.field(c, &f.workdir, L("Automation workspace"), "/Users/you/project", true, false)
 				if !a.following() && a.smallButton(c, kit.Outline, L("Choose…"), "folder-open", false).Height(k.Px(36)).Label(L("Choose a workspace")).Clicked() {
+					formGen := s.formGen
 					go func() {
 						paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: L("Choose a workspace"), Directory: true})
 						if err != nil || len(paths) == 0 {
 							return
 						}
-						a.cfg.Update(func() { f.workdir = paths[0] })
+						a.cfg.Update(func() {
+							if s.formGen == formGen {
+								f.workdir = paths[0]
+							}
+						})
 					}()
 				}
 			})
@@ -1791,6 +1813,8 @@ func (a *App) saveAutomation(e *gateway.Automation) {
 		Autonomy: f.autonomy, WorkingDirectory: workdir,
 	}
 	gw := a.cfg.Gateway
+	formGen := s.formGen
+	wasRoute := a.route
 	var saved gateway.Automation
 	save := func() (err error) {
 		saved, err = gw.SaveAutomation(a.ctx, in)
@@ -1798,7 +1822,9 @@ func (a *App) saveAutomation(e *gateway.Automation) {
 	}
 	opened := func() {
 		a.putAutomation(saved)
-		a.Go(Route{Name: "automations", Automation: saved.ID})
+		if a.route == wasRoute && s.formGen == formGen {
+			a.Go(Route{Name: "automations", Automation: saved.ID})
+		}
 	}
 	if e != nil {
 		in.ID, in.Paused = e.ID, e.Paused

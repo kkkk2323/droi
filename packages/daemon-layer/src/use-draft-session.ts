@@ -7,7 +7,7 @@
 // A draft in a Scratch Workspace takes its folder along when it is closed
 // (the Gateway only removes it while it is empty).
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { DaemonConnection } from './connection'
 import { useConnectionState, useDaemonConnection } from './connection-context'
 import { LOAD_STATE } from './sdk-enums'
@@ -30,13 +30,68 @@ interface Draft {
   opened: Promise<Opened | null>
   /** Set once the Daemon answered. */
   settled?: Opened | null
+  /** Marked if the transport dropped while this draft was in flight or open. */
+  stale?: boolean
 }
 
 const NO_TAGS: SessionTag[] = []
 const drafts = new WeakMap<DaemonConnection, Draft>()
+const unclaimedScratches = new WeakMap<DaemonConnection, Set<string>>()
+const scratchRequests = new WeakMap<DaemonConnection, Set<{ cancelled: boolean }>>()
+const observedConnections = new WeakSet<DaemonConnection>()
+
+function ensureConnectionWatcher(connection: DaemonConnection): void {
+  if (observedConnections.has(connection)) return
+  observedConnections.add(connection)
+  connection.subscribe(() => {
+    if (connection.getState().status !== 'connected') {
+      const current = drafts.get(connection)
+      if (current) current.stale = true
+    }
+  })
+}
+
+function trackScratch(connection: DaemonConnection, path: string): void {
+  let paths = unclaimedScratches.get(connection)
+  if (!paths) {
+    paths = new Set()
+    unclaimedScratches.set(connection, paths)
+  }
+  paths.add(path)
+}
+
+/** Marks a Scratch Workspace folder as claimed by a real Session so closeDraftSession will not trash it. */
+export function claimScratchFolder(connection: DaemonConnection, path: string): void {
+  unclaimedScratches.get(connection)?.delete(path)
+}
+
+/** Creates a Scratch Workspace folder tied to this New Session flow; trashes it if cancelled before completion. */
+export async function createScratchFolder(connection: DaemonConnection): Promise<string | null> {
+  const token = { cancelled: false }
+  let tokens = scratchRequests.get(connection)
+  if (!tokens) {
+    tokens = new Set()
+    scratchRequests.set(connection, tokens)
+  }
+  tokens.add(token)
+  try {
+    const path = await connection.scratch.create()
+    if (token.cancelled) {
+      await connection.scratch.trash(path).catch(() => {})
+      return null
+    }
+    trackScratch(connection, path)
+    return path
+  } finally {
+    tokens.delete(token)
+  }
+}
 
 function discard(connection: DaemonConnection, draft: Draft, keepFolder = false): void {
   if (drafts.get(connection) === draft) drafts.delete(connection)
+  if (!keepFolder && isScratch(draft.tags)) {
+    unclaimedScratches.get(connection)?.delete(draft.path)
+  }
   void draft.opened.then(async (opened) => {
     if (opened) await connection.controller.closeSession(opened.sessionId).catch(() => {})
     if (!keepFolder && isScratch(draft.tags)) {
@@ -51,10 +106,27 @@ export function scratchDraftFolder(connection: DaemonConnection): string | null 
   return current && isScratch(current.tags) ? current.path : null
 }
 
+/** Cancels pending scratch folder creation and trashes any unclaimed scratch folders. */
+export function discardUnclaimedScratches(connection: DaemonConnection): void {
+  const tokens = scratchRequests.get(connection)
+  if (tokens) {
+    for (const token of tokens) token.cancelled = true
+    tokens.clear()
+  }
+  const current = drafts.get(connection)
+  if (current && isScratch(current.tags)) discard(connection, current)
+  const paths = unclaimedScratches.get(connection)
+  if (paths) {
+    for (const path of paths) void connection.scratch.trash(path).catch(() => {})
+    paths.clear()
+  }
+}
+
 /** Closes the connection's draft, if any: the New session page was left without sending. */
 export function closeDraftSession(connection: DaemonConnection): void {
   const current = drafts.get(connection)
   if (current) discard(connection, current)
+  discardUnclaimedScratches(connection)
 }
 
 /** The draft for this Workspace, opened (or reopened) when there is none usable. */
@@ -63,11 +135,16 @@ function draftFor(
   path: string,
   tags: SessionTag[],
 ): Promise<Opened | null> {
+  ensureConnectionWatcher(connection)
   const current = drafts.get(connection)
-  // A drop marks every Session not loaded; the Daemon may have restarted without it.
+  const failed = current !== undefined && 'settled' in current && current.settled === null
+  // A drop marks every Session not loaded; the Daemon may have restarted without it,
+  // or the drop may have landed before the first Loaded event arrived.
   const lost =
-    current?.settled &&
-    connection.sessionState.getSessionLoadState(current.settled.sessionId) !== LOAD_STATE.loaded
+    Boolean(current?.stale) ||
+    failed ||
+    (current?.settled != null &&
+      connection.sessionState.getSessionLoadState(current.settled.sessionId) !== LOAD_STATE.loaded)
   const requested = defaultToolMode.get()
   if (current && current.path === path && current.requested === requested && !lost) {
     return current.opened
@@ -78,6 +155,7 @@ function draftFor(
     path,
     tags,
     requested,
+    stale: false,
     // An unusable directory is reported by the ordinary create on send.
     opened: openSession(connection, path, {
       tags: [{ name: DRAFT_TAG }, ...tags],
@@ -122,6 +200,7 @@ export function useDraftSession(path: string | null, tags: SessionTag[] = NO_TAG
   const queryClient = useQueryClient()
   // Once taken, the draft must not be reopened while the page is on its way out.
   const [taken, setTaken] = useState(false)
+  const taking = useRef(false)
 
   const query = useQuery({
     queryKey: ['draft-session', path],
@@ -136,6 +215,7 @@ export function useDraftSession(path: string | null, tags: SessionTag[] = NO_TAG
   const toolMode = taken ? null : (query.data?.toolMode ?? null)
 
   const take = async (target: string, settings: NewSessionSettings): Promise<string | null> => {
+    if (taking.current) return null
     const draft = drafts.get(connection)
     if (!draft) return null
     const wanted = settings.toolExecutionMode
@@ -151,6 +231,7 @@ export function useDraftSession(path: string | null, tags: SessionTag[] = NO_TAG
       discard(connection, draft, draft.path === target)
       return null
     }
+    taking.current = true
     drafts.delete(connection)
     setTaken(true)
     const id = draft.settled.sessionId
@@ -163,9 +244,11 @@ export function useDraftSession(path: string | null, tags: SessionTag[] = NO_TAG
       })
     } catch {
       discard(connection, draft, true)
+      taking.current = false
       setTaken(false)
       return null
     }
+    claimScratchFolder(connection, target)
     await queryClient.invalidateQueries({ queryKey: SESSIONS_QUERY_KEY })
     return id
   }

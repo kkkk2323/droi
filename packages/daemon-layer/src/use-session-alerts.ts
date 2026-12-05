@@ -7,14 +7,41 @@
 // (session-times.ts): a Session shown on any Client reads on every one, and
 // this Client tells the computer when it shows one, as it opens or as its
 // turn ends on screen. Without them the marks are this Client's own.
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { AlertTracker, type AlertEvent } from './alerts'
-import { compactions } from './compaction'
+import { compactionsFor } from './compaction'
 import { useDaemonConnection } from './connection-context'
 import { LOAD_STATE, SESSION_EVENT } from './sdk-enums'
 import { isUnread, useSessionTimes } from './session-times'
 
 const NONE: ReadonlySet<string> = new Set()
+
+function createLocalUnread() {
+  let set: ReadonlySet<string> = NONE
+  const listeners = new Set<() => void>()
+  const emit = () => {
+    for (const listener of listeners) listener()
+  }
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    },
+    getSnapshot: () => set,
+    markUnread(sessionId: string) {
+      if (set.has(sessionId)) return
+      set = new Set(set).add(sessionId)
+      emit()
+    },
+    markRead(sessionId: string) {
+      if (!set.has(sessionId)) return
+      const next = new Set(set)
+      next.delete(sessionId)
+      set = next.size > 0 ? next : NONE
+      emit()
+    },
+  }
+}
 
 export function useSessionAlerts({
   selectedId,
@@ -23,9 +50,16 @@ export function useSessionAlerts({
   selectedId: string | null
   onAlert: (sessionId: string, alert: AlertEvent) => void
 }): ReadonlySet<string> {
-  const { sessionState } = useDaemonConnection()
+  const connection = useDaemonConnection()
+  const { sessionState } = connection
+  const compactions = compactionsFor(connection)
   const { times, kept, viewed } = useSessionTimes()
-  const [unread, setUnread] = useState<ReadonlySet<string>>(NONE)
+  const [localStore] = useState(createLocalUnread)
+  const unread = useSyncExternalStore(
+    localStore.subscribe,
+    localStore.getSnapshot,
+    localStore.getSnapshot,
+  )
   // The subscription outlives renders; it reads the latest values from here.
   const latest = useRef({ selectedId, onAlert, viewed })
   useEffect(() => {
@@ -38,7 +72,7 @@ export function useSessionAlerts({
       if (now.selectedId === sessionId) {
         now.viewed(sessionId)
       } else {
-        setUnread((prev) => (prev.has(sessionId) ? prev : new Set(prev).add(sessionId)))
+        localStore.markUnread(sessionId)
       }
       now.onAlert(sessionId, alert)
     }
@@ -66,17 +100,14 @@ export function useSessionAlerts({
       unsubscribe()
       offDone()
     }
-  }, [sessionState])
+  }, [sessionState, compactions, localStore])
 
   // Opening a Session reads it, here and on the computer.
   useEffect(() => {
-    if (selectedId) viewed(selectedId)
-  }, [selectedId, viewed])
-  if (selectedId && unread.has(selectedId)) {
-    const next = new Set(unread)
-    next.delete(selectedId)
-    setUnread(next)
-  }
+    if (!selectedId) return
+    viewed(selectedId)
+    localStore.markRead(selectedId)
+  }, [selectedId, viewed, localStore])
 
   // The Session on screen is never unread: the end of its turn can reach the
   // Session Times before this Client notes it seen.

@@ -45,4 +45,19 @@ describe('CompactionLog', () => {
     log.fail('s')
     expect(changed).toHaveBeenCalledTimes(1)
   })
+
+  test('stale runId from an earlier compaction cannot finish or fail a newer run', () => {
+    const log = new CompactionLog()
+    const run1 = log.start('s')
+    const run2 = log.start('s')
+    log.fail('s', run1)
+    expect(log.snapshot().pending.has('s')).toBe(true)
+    log.finish('s', 's', 3, 1000, run1)
+    expect(log.snapshot().pending.has('s')).toBe(true)
+    expect(log.snapshot().finished.has('s')).toBe(false)
+
+    log.finish('s', 's', 5, 2000, run2)
+    expect(log.snapshot().pending.has('s')).toBe(false)
+    expect(log.snapshot().finished.get('s')).toEqual({ removedCount: 5, finishedAt: 2000 })
+  })
 })

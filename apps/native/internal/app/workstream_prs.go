@@ -42,6 +42,7 @@ type prCache struct {
 	byAgent map[string][]workstreamPR
 	have    bool
 	reading bool
+	gen     uint64
 }
 
 var prURLRe = regexp.MustCompile(`https?://[^\s"<>)\]\\]+/(?:pull|merge_requests)/(\d+)`)
@@ -530,12 +531,14 @@ func (a *App) loadWorkstreamPRs(ctx *wsContext, force bool) {
 	if !force && !stale {
 		return
 	}
-	if len(plan.subjects) == 0 {
-		pc.have, pc.wsID, pc.sig, pc.at = true, ctx.id, plan.sig, now
-		pc.list, pc.byAgent = nil, nil
+	if pc.reading && pc.wsID == ctx.id && !force {
 		return
 	}
-	if pc.reading {
+	if len(plan.subjects) == 0 {
+		pc.gen++
+		pc.reading = false
+		pc.have, pc.wsID, pc.sig, pc.at = true, ctx.id, plan.sig, now
+		pc.list, pc.byAgent = nil, nil
 		return
 	}
 	resolve := a.workstreams.resolvePRs
@@ -547,7 +550,10 @@ func (a *App) loadWorkstreamPRs(ctx *wsContext, force bool) {
 	}
 	wsID := ctx.id
 	shouldInvalidate := force || sigChanged
+	pc.gen++
+	gen := pc.gen
 	pc.reading = true
+	pc.wsID = wsID
 	go func() {
 		lookups := make([]protocol.DaemonPullRequestLookup, 0, len(plan.subjects))
 		for _, sub := range plan.subjects {
@@ -606,6 +612,9 @@ func (a *App) loadWorkstreamPRs(ctx *wsContext, force bool) {
 		}
 		list, byAgent := mergeWorkstreamPRs(resolved, plan.fallback, plan.agents, false, failedURLs)
 		a.cfg.Update(func() {
+			if pc.gen != gen {
+				return
+			}
 			pc.reading, pc.have = false, true
 			pc.wsID, pc.sig, pc.at = wsID, plan.sig, a.cfg.Now()
 			pc.list, pc.byAgent = list, byAgent
