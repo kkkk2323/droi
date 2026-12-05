@@ -46,6 +46,10 @@ func (g *Gateway) ReconcileRelay() {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	active := g.remote && !g.closed
+	if !active {
+		want = RelayConfig{}
+	}
 	if g.relay != nil && g.relay.cfg == want && want.usable() {
 		return
 	}
@@ -53,7 +57,7 @@ func (g *Gateway) ReconcileRelay() {
 		g.relay.cancel()
 		g.relay = nil
 	}
-	if g.closed || !want.usable() {
+	if !active || !want.usable() {
 		g.changed()
 		return
 	}

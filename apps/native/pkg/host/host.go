@@ -86,14 +86,20 @@ type Host struct {
 
 	adding *FactoryAuth
 
-	mu      sync.Mutex
-	readers map[string]*CliLoginReader
-	build   *DroidBuild
+	mu        sync.Mutex
+	stopped   bool
+	restartMu sync.Mutex
+	accountMu sync.Mutex
+	bgWG      sync.WaitGroup
+	readers   map[string]*CliLoginReader
+	build     *DroidBuild
 	// hookReady is the file the running Daemon's hook checks in at, "" for
 	// a Daemon without the hook.
 	hookReady string
-	// anchors are the Daemons' anchors on Windows, by the Daemon's process.
+	// anchors are the Daemons' anchors on Windows, by the Daemon's process;
+	// pipes holds the liveness pipe write-ends on Unix until each child exits.
 	anchors   map[*exec.Cmd]*anchor
+	pipes     map[*exec.Cmd]*os.File
 	updating  DroidUpdate
 	listeners map[int]func()
 	next      int
@@ -147,7 +153,7 @@ func New(cfg Config) *Host {
 		h.wasIn = in
 		h.mu.Unlock()
 		if flip {
-			go h.RestartDaemon()
+			h.triggerRestart()
 		}
 	}
 	h.adding = &FactoryAuth{OnChange: func(LoginState) { h.changed() }, Handoff: h.addAccount, FactoryAPIBaseURL: h.FactoryAPIBaseURL()}
@@ -157,7 +163,7 @@ func New(cfg Config) *Host {
 			return err
 		}
 		h.changed()
-		go h.RestartDaemon()
+		h.triggerRestart()
 		return nil
 	}
 	// A login an earlier Droi kept for itself moves to the CLI when that has
@@ -174,24 +180,70 @@ func New(cfg Config) *Host {
 // Start launches the Daemon, and the first time dates the Sessions by the
 // messages sent before the Session Times were kept.
 func (h *Host) Start() {
+	h.mu.Lock()
+	if h.stopped {
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
 	h.Daemon.Start()
 	h.watchDroiDroid()
 	go func() { _ = h.Times.Backfill(filepath.Join(h.SharedFactoryHome(), "sessions")) }()
 }
 
+func (h *Host) isStopped() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.stopped
+}
+
+func (h *Host) goBG(fn func()) bool {
+	h.mu.Lock()
+	if h.stopped {
+		h.mu.Unlock()
+		return false
+	}
+	h.bgWG.Add(1)
+	h.mu.Unlock()
+	go func() {
+		defer h.bgWG.Done()
+		fn()
+	}()
+	return true
+}
+
+func (h *Host) triggerRestart() {
+	h.goBG(h.RestartDaemon)
+}
+
 // Stop ends the Daemon and writes what the Session Times still hold.
 func (h *Host) Stop() {
+	h.mu.Lock()
+	h.stopped = true
+	h.mu.Unlock()
 	h.stopWatchingDroiDroid()
+	h.bgWG.Wait()
+	h.restartMu.Lock()
+	h.restartMu.Unlock()
 	h.Daemon.Stop()
 	h.Times.Flush()
 }
 
 // RestartDaemon starts a new Daemon from the droid on disk.
 func (h *Host) RestartDaemon() {
+	h.restartMu.Lock()
+	defer h.restartMu.Unlock()
+	if h.isStopped() {
+		return
+	}
 	h.Daemon.Stop()
 	h.mu.Lock()
 	h.build = nil
+	stopped := h.stopped
 	h.mu.Unlock()
+	if stopped {
+		return
+	}
 	h.Daemon.Start()
 }
 
@@ -515,8 +567,12 @@ func (h *Host) spawn(port int) (*exec.Cmd, error) {
 		f.Close()
 	}
 	if pipeW != nil {
-		// Held for the life of the process; it closes when the Host exits.
-		keepAlive(pipeW)
+		h.mu.Lock()
+		if h.pipes == nil {
+			h.pipes = map[*exec.Cmd]*os.File{}
+		}
+		h.pipes[cmd] = pipeW
+		h.mu.Unlock()
 	}
 	if anch != nil {
 		h.mu.Lock()
@@ -539,10 +595,13 @@ func (h *Host) terminateDaemon(cmd *exec.Cmd) {
 	_ = cmd.Process.Signal(terminateSignal())
 }
 
-// daemonExited ends the anchor of a Daemon that is gone.
+// daemonExited ends the anchor and closes the liveness pipe of a Daemon that is gone.
 func (h *Host) daemonExited(cmd *exec.Cmd) {
 	if a := h.takeAnchor(cmd); a != nil {
 		a.end()
+	}
+	if p := h.takePipe(cmd); p != nil {
+		_ = p.Close()
 	}
 }
 
@@ -554,15 +613,12 @@ func (h *Host) takeAnchor(cmd *exec.Cmd) *anchor {
 	return a
 }
 
-var (
-	keptMu sync.Mutex
-	kept   []*os.File
-)
-
-func keepAlive(f *os.File) {
-	keptMu.Lock()
-	defer keptMu.Unlock()
-	kept = append(kept, f)
+func (h *Host) takePipe(cmd *exec.Cmd) *os.File {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.pipes[cmd]
+	delete(h.pipes, cmd)
+	return p
 }
 
 type hostError string
@@ -615,7 +671,7 @@ func (h *Host) SignOut() error {
 		h.Auth.SignOut() // its OnChange restarts the Daemon
 	} else {
 		h.changed()
-		go h.RestartDaemon()
+		h.triggerRestart()
 	}
 	return err
 }
@@ -629,7 +685,7 @@ func (h *Host) SetAPIKey(key string) error {
 	}
 	h.changed()
 	if h.LoginState().Status != SignedIn {
-		go h.RestartDaemon()
+		h.triggerRestart()
 	}
 	return nil
 }

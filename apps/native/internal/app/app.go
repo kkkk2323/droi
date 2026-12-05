@@ -420,6 +420,7 @@ func (a *App) Start() {
 // Controller no more and the calls it makes end. The Controller is the
 // caller's to close, after this. Main thread only.
 func (a *App) Close() {
+	a.dropDraft()
 	a.cancel()
 	for _, fn := range a.unsubscribe {
 		fn()
@@ -437,10 +438,20 @@ func (a *App) onEvent(e controller.Event) {
 	switch ev := e.(type) {
 	case controller.StatusChanged:
 		a.mu.Lock()
+		wasConnected := a.status.Connected
 		a.status = ev.Status
 		a.everConnected = a.everConnected || ev.Status.Connected
+		if ev.Status.Connected != wasConnected {
+			a.loops.gen++
+			a.loops.queued = nil
+		}
 		a.mu.Unlock()
 		if ev.Status.Connected {
+			a.cfg.Update(func() {
+				for _, v := range a.views {
+					v.ClearLoadErr()
+				}
+			})
 			go a.reloadList()
 			go a.readLoops()
 			go a.applyPresets()
@@ -828,6 +839,10 @@ func (a *App) Go(r Route) {
 	if r.Name == "new" {
 		a.newPage.reset(r)
 	} else {
+		a.newPage.mu.Lock()
+		a.newPage.creating = false
+		a.newPage.visitGen++
+		a.newPage.mu.Unlock()
 		a.dropDraft()
 	}
 	if r.Name == "automations" {

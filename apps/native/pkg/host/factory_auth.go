@@ -75,12 +75,17 @@ type FactoryAuth struct {
 	// anyway (WriteCliLogin).
 	Handoff func(accessToken, refreshToken string) error
 
-	mu         sync.Mutex
-	loaded     bool
-	login      *storedLogin
-	state      LoginState
-	cancelPoll context.CancelFunc
-	refreshing chan struct{}
+	mu           sync.Mutex
+	loaded       bool
+	login        *storedLogin
+	loginGen     uint64
+	signInGen    uint64
+	state        LoginState
+	cancelPoll   context.CancelFunc
+	refreshing   chan struct{}
+	eventQ       []LoginState
+	eventWake    chan struct{}
+	eventStarted bool
 }
 
 func (a *FactoryAuth) init() {
@@ -138,8 +143,38 @@ func (a *FactoryAuth) State() LoginState {
 
 func (a *FactoryAuth) setLocked(s LoginState) {
 	a.state = s
-	if a.OnChange != nil {
-		go a.OnChange(s)
+	if a.OnChange == nil {
+		return
+	}
+	a.eventQ = append(a.eventQ, s)
+	if !a.eventStarted {
+		a.eventStarted = true
+		if a.eventWake == nil {
+			a.eventWake = make(chan struct{}, 1)
+		}
+		go a.drainEvents()
+	}
+	select {
+	case a.eventWake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *FactoryAuth) drainEvents() {
+	for range a.eventWake {
+		for {
+			a.mu.Lock()
+			if len(a.eventQ) == 0 {
+				a.mu.Unlock()
+				break
+			}
+			batch := a.eventQ
+			a.eventQ = nil
+			a.mu.Unlock()
+			for _, s := range batch {
+				a.OnChange(s)
+			}
+		}
 	}
 }
 
@@ -178,7 +213,10 @@ func (a *FactoryAuth) SignIn(ctx context.Context) (*LoginPending, error) {
 	a.init()
 	if a.cancelPoll != nil {
 		a.cancelPoll()
+		a.cancelPoll = nil
 	}
+	a.signInGen++
+	myGen := a.signInGen
 	a.mu.Unlock()
 	res, b, err := a.post(ctx, "/authorize/device", url.Values{})
 	if err != nil {
@@ -206,18 +244,23 @@ func (a *FactoryAuth) SignIn(ctx context.Context) (*LoginPending, error) {
 	}
 	pollCtx, cancel := context.WithCancel(context.Background())
 	a.mu.Lock()
+	if a.signInGen != myGen {
+		a.mu.Unlock()
+		cancel()
+		return nil, context.Canceled
+	}
 	a.cancelPoll = cancel
 	a.setLocked(LoginState{Status: Pending, Pending: p})
 	a.mu.Unlock()
-	go a.poll(pollCtx, cancel, body.DeviceCode, max(body.Interval, 1), p.ExpiresAt)
+	go a.poll(pollCtx, cancel, myGen, body.DeviceCode, max(body.Interval, 1), p.ExpiresAt)
 	return p, nil
 }
 
-func (a *FactoryAuth) poll(ctx context.Context, cancel context.CancelFunc, deviceCode string, interval int, expires time.Time) {
+func (a *FactoryAuth) poll(ctx context.Context, cancel context.CancelFunc, myGen uint64, deviceCode string, interval int, expires time.Time) {
 	fail := func(msg string) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || a.signInGen != myGen {
 			return
 		}
 		a.cancelPoll = nil
@@ -248,13 +291,20 @@ func (a *FactoryAuth) poll(ctx context.Context, cancel context.CancelFunc, devic
 				return
 			}
 			t.AccessToken, t.RefreshToken = a.withOrganization(ctx, t.AccessToken, t.RefreshToken)
+			a.mu.Lock()
+			stale := ctx.Err() != nil || a.signInGen != myGen
+			a.mu.Unlock()
+			if stale {
+				return
+			}
 			if a.Handoff != nil {
 				if err := a.Handoff(t.AccessToken, t.RefreshToken); err != nil {
 					fail(l10n.L("Could not save the login (%s).", err.Error()))
 					return
 				}
 				a.mu.Lock()
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && a.signInGen == myGen {
+					a.loginGen++
 					a.persistLocked(nil)
 					a.cancelPoll = nil
 					a.setLocked(LoginState{Status: SignedOut})
@@ -264,7 +314,8 @@ func (a *FactoryAuth) poll(ctx context.Context, cancel context.CancelFunc, devic
 			}
 			acc := a.describe(ctx, t.AccessToken)
 			a.mu.Lock()
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && a.signInGen == myGen {
+				a.loginGen++
 				a.persistLocked(&storedLogin{AccessToken: t.AccessToken, RefreshToken: t.RefreshToken, Account: acc})
 				a.cancelPoll = nil
 				a.setLocked(LoginState{Status: SignedIn, Account: &acc, Source: "droi"})
@@ -387,6 +438,7 @@ func (a *FactoryAuth) CancelSignIn() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.init()
+	a.signInGen++
 	if a.cancelPoll == nil {
 		return
 	}
@@ -409,6 +461,7 @@ func (a *FactoryAuth) handOver(give func(accessToken, refreshToken string) error
 	if a.login == nil || give(a.login.AccessToken, a.login.RefreshToken) != nil {
 		return
 	}
+	a.loginGen++
 	a.persistLocked(nil)
 	a.state = LoginState{Status: SignedOut}
 }
@@ -418,6 +471,8 @@ func (a *FactoryAuth) SignOut() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.init()
+	a.signInGen++
+	a.loginGen++
 	if a.cancelPoll != nil {
 		a.cancelPoll()
 		a.cancelPoll = nil
@@ -433,6 +488,7 @@ func (a *FactoryAuth) AccessToken(ctx context.Context) (string, error) {
 		a.mu.Lock()
 		a.init()
 		cur := a.login
+		gen := a.loginGen
 		if cur == nil {
 			a.mu.Unlock()
 			return "", nil
@@ -453,7 +509,7 @@ func (a *FactoryAuth) AccessToken(ctx context.Context) (string, error) {
 		done := make(chan struct{})
 		a.refreshing = done
 		a.mu.Unlock()
-		token, err := a.refresh(ctx, *cur)
+		token, err := a.refresh(ctx, *cur, gen)
 		a.mu.Lock()
 		a.refreshing = nil
 		close(done)
@@ -462,7 +518,7 @@ func (a *FactoryAuth) AccessToken(ctx context.Context) (string, error) {
 	}
 }
 
-func (a *FactoryAuth) refresh(ctx context.Context, cur storedLogin) (string, error) {
+func (a *FactoryAuth) refresh(ctx context.Context, cur storedLogin, gen uint64) (string, error) {
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
 		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {cur.RefreshToken}}
@@ -477,6 +533,10 @@ func (a *FactoryAuth) refresh(ctx context.Context, cur storedLogin) (string, err
 			}
 			if json.Unmarshal(b, &t) == nil {
 				a.mu.Lock()
+				if a.loginGen != gen || a.login == nil {
+					a.mu.Unlock()
+					return "", nil
+				}
 				cur.AccessToken, cur.RefreshToken = t.AccessToken, t.RefreshToken
 				a.persistLocked(&cur)
 				a.mu.Unlock()
@@ -486,12 +546,21 @@ func (a *FactoryAuth) refresh(ctx context.Context, cur storedLogin) (string, err
 		// A 4xx other than 429: the refresh token is gone for good.
 		if err == nil && res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != 429 {
 			a.mu.Lock()
+			if a.loginGen != gen || a.login == nil {
+				a.mu.Unlock()
+				return "", nil
+			}
+			a.loginGen++
 			a.persistLocked(nil)
 			a.setLocked(LoginState{Status: SignedOut, Error: l10n.L("Your Factory session expired. Sign in again.")})
 			a.mu.Unlock()
 			return "", nil
 		}
-		lastErr = err
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = fmt.Errorf("refresh failed (HTTP %d)", res.StatusCode)
+		}
 		if attempt < 3 {
 			select {
 			case <-time.After(time.Duration(500*attempt) * time.Millisecond):

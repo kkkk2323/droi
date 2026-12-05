@@ -19,6 +19,7 @@ type FileSink struct {
 	keep     int
 	file     *os.File
 	written  int64
+	closed   bool
 }
 
 // OpenFileSink opens (creating if needed) an append-only JSONL sink.
@@ -62,6 +63,9 @@ func (s *FileSink) Write(line []byte) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return os.ErrClosed
+	}
 	if s.file == nil {
 		if err := s.openLocked(); err != nil {
 			return err
@@ -145,6 +149,7 @@ func (s *FileSink) Close() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	if s.file == nil {
 		return nil
 	}

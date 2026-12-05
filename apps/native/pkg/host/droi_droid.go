@@ -63,18 +63,22 @@ func (p DroiDroid) UpdateAvailable() bool {
 }
 
 type droiDroidState struct {
-	once      sync.Once
-	store     *droidhook.Store
-	pool      *keypool.Pool
-	mu        sync.Mutex
-	preparing bool
-	progress  droidhook.Progress
-	err       string
-	latest    string
-	refreshed time.Time
-	checking  bool
-	checked   bool
-	checkErr  string
+	once       sync.Once
+	store      *droidhook.Store
+	pool       *keypool.Pool
+	prepMu     sync.Mutex
+	mu         sync.Mutex
+	gen        uint64
+	prepGen    uint64
+	prepCancel context.CancelFunc
+	preparing  bool
+	progress   droidhook.Progress
+	err        string
+	latest     string
+	refreshed  time.Time
+	checking   bool
+	checked    bool
+	checkErr   string
 	// models is what the droid of modelsFor says of its models (DroidModels);
 	// modelsBusy: the export runs.
 	models     *droidhook.Models
@@ -161,8 +165,9 @@ func (h *Host) readDroidModels(version string) {
 	defer cancel()
 	ms, err := p.store.Models(ctx, version)
 	p.mu.Lock()
-	p.modelsBusy, p.modelsFor = false, version
+	p.modelsBusy = false
 	if err == nil {
+		p.modelsFor = version
 		p.models = ms
 	}
 	p.mu.Unlock()
@@ -208,7 +213,9 @@ func errHookNotLoaded() error {
 // that the hook runs in it, then starts the Daemon from it. With an empty
 // Key Pool the Daemon waits for a key (AddPoolKey), since the hook never
 // falls back to the signed-in account.
-func (h *Host) EnableDroiDroid() { go h.prepareDroiDroid(true) }
+func (h *Host) EnableDroiDroid() {
+	h.goBG(func() { h.prepareDroiDroid(true) })
+}
 
 // EnablePatchedDroid is EnableDroiDroid's old name.
 //
@@ -216,21 +223,35 @@ func (h *Host) EnableDroiDroid() { go h.prepareDroiDroid(true) }
 func (h *Host) EnablePatchedDroid() { h.EnableDroiDroid() }
 
 // UpdateDroiDroid moves to Factory's newest droid and restarts the Daemon.
-func (h *Host) UpdateDroiDroid() { go h.prepareDroiDroid(true) }
+func (h *Host) UpdateDroiDroid() {
+	h.goBG(func() { h.prepareDroiDroid(true) })
+}
 
 // DisableDroiDroid goes back to the computer's droid.
 func (h *Host) DisableDroiDroid() {
-	_ = h.Settings.Update(func(st *Settings) { st.DroidKind = "" })
-	h.changed()
-	go func() {
-		h.RestartDaemon()
-		h.KeyPool().Stop()
-	}()
-}
-
-func (h *Host) setDroiErr(err string) {
 	p := h.droi()
 	p.mu.Lock()
+	p.gen++
+	if p.prepCancel != nil {
+		p.prepCancel()
+	}
+	p.preparing, p.err = false, ""
+	p.mu.Unlock()
+	_ = h.Settings.Update(func(st *Settings) { st.DroidKind = "" })
+	h.changed()
+	h.goBG(func() {
+		h.RestartDaemon()
+		h.KeyPool().Stop()
+	})
+}
+
+func (h *Host) setDroiErr(myGen uint64, err string) {
+	p := h.droi()
+	p.mu.Lock()
+	if p.gen != myGen {
+		p.mu.Unlock()
+		return
+	}
 	p.preparing, p.err = false, err
 	p.mu.Unlock()
 	h.changed()
@@ -242,25 +263,55 @@ func (h *Host) prepareDroiDroid(restart bool) {
 
 func (h *Host) prepareDroiDroidWait(restart, waitIdle bool) {
 	p := h.droi()
+	stop := p.stopChan()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	p.mu.Lock()
-	if p.preparing {
+	if (p.preparing && p.prepGen == p.gen) || h.isStopped() {
 		p.mu.Unlock()
+		cancel()
 		return
 	}
+	p.gen++
+	myGen := p.gen
+	p.prepGen = myGen
+	p.prepCancel = cancel
 	p.preparing, p.err, p.progress = true, "", droidhook.Progress{}
 	p.mu.Unlock()
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	h.changed()
 
+	p.prepMu.Lock()
+	defer p.prepMu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		if p.prepGen == myGen {
+			p.preparing = false
+			p.prepCancel = nil
+		}
+		p.mu.Unlock()
+	}()
+	p.mu.Lock()
+	stale := p.gen != myGen || h.isStopped()
+	p.mu.Unlock()
+	if stale {
+		return
+	}
+
 	if msg := h.baseURLConflict(); msg != "" {
-		h.setDroiErr(msg)
+		h.setDroiErr(myGen, msg)
 		return
 	}
 	if !droidhook.Supported(p.store.Platform) {
-		h.setDroiErr(l10n.L("The Key Pool is not available on this computer (%s): Factory builds droid for macOS, Linux and 64-bit Windows.", p.store.Platform))
+		h.setDroiErr(myGen, l10n.L("The Key Pool is not available on this computer (%s): Factory builds droid for macOS, Linux and 64-bit Windows.", p.store.Platform))
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
 	local := LocateDroid(deref(h.Settings.Get().DroidPath), h.cfg.Env("PATH"), h.cfg.Home)
 	version := h.cfg.DroidVersion
 	if version != "" {
@@ -275,35 +326,49 @@ func (h *Host) prepareDroiDroidWait(restart, waitIdle bool) {
 			p.latest = version
 			p.mu.Unlock()
 		} else if version = droidVersionAt(local); version == "" {
-			h.setDroiErr(l10n.L("Droi could not find Factory's newest droid: %s", strings.TrimPrefix(err.Error(), "droidhook: ")))
+			h.setDroiErr(myGen, l10n.L("Droi could not find Factory's newest droid: %s", strings.TrimPrefix(err.Error(), "droidhook: ")))
 			return
 		}
 	}
 	if OlderThanMinDroid(version) {
 		if h.cfg.DroidVersion != "" {
-			h.setDroiErr(l10n.L("Droi's droid is pinned to %s, but Droi needs %s or newer.", version, MinDroid))
+			h.setDroiErr(myGen, l10n.L("Droi's droid is pinned to %s, but Droi needs %s or newer.", version, MinDroid))
 		} else {
-			h.setDroiErr(l10n.L("Factory's newest droid is %s, but Droi needs %s or newer.", version, MinDroid))
+			h.setDroiErr(myGen, l10n.L("Factory's newest droid is %s, but Droi needs %s or newer.", version, MinDroid))
 		}
 		return
 	}
 	_, err := p.store.Prepare(ctx, version, local, func(pr droidhook.Progress) {
 		p.mu.Lock()
-		p.progress = pr
+		if p.gen == myGen {
+			p.progress = pr
+		}
 		p.mu.Unlock()
 		h.changed()
 	})
 	if err != nil {
-		h.setDroiErr(l10n.L("Droi's droid is not ready: %s", strings.TrimPrefix(err.Error(), "droidhook: ")))
+		h.setDroiErr(myGen, l10n.L("Droi's droid is not ready: %s", strings.TrimPrefix(err.Error(), "droidhook: ")))
+		return
+	}
+	p.mu.Lock()
+	stale = p.gen != myGen || h.isStopped()
+	p.mu.Unlock()
+	if stale {
 		return
 	}
 	_ = h.Settings.Update(func(st *Settings) {
 		st.DroidKind = DroidDroi
 		st.DroiDroidVersion = version
 	})
-	h.setDroiErr("")
+	h.setDroiErr(myGen, "")
 	if restart {
-		if waitIdle && !h.waitDaemonIdle(p.stopChan(), version) {
+		if waitIdle && !h.waitDaemonIdle(stop, version) {
+			return
+		}
+		p.mu.Lock()
+		stale = p.gen != myGen || h.isStopped() || !h.usesDroiDroid()
+		p.mu.Unlock()
+		if stale {
 			return
 		}
 		h.RestartDaemon()
@@ -376,8 +441,10 @@ func (h *Host) AddPoolKey(ctx context.Context, key string) error {
 	if err := pool.Add(ctx, key); err != nil {
 		return err
 	}
-	if first && h.usesDroiDroid() && h.Daemon.State().Status == DaemonRestarting {
-		go h.RestartDaemon()
+	if first && h.usesDroiDroid() {
+		if st := h.Daemon.State().Status; st == DaemonRestarting || st == DaemonStarting {
+			h.triggerRestart()
+		}
 	}
 	return nil
 }

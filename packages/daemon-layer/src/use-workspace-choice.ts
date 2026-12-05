@@ -6,7 +6,11 @@ import { useState } from 'react'
 import { useConnectionState, useDaemonConnection } from './connection-context'
 import { SCRATCH_TAG, type SessionTag } from './sessions'
 import type { RecentWorkspace } from './use-new-session'
-import { scratchDraftFolder } from './use-draft-session'
+import {
+  createScratchFolder,
+  discardUnclaimedScratches,
+  scratchDraftFolder,
+} from './use-draft-session'
 import { uuid } from './uuid'
 
 export type WorkspacePick =
@@ -59,7 +63,7 @@ export function useWorkspaceChoice(
     retry: false,
     queryFn: () => {
       const reuse = round === 0 ? scratchDraftFolder(connection) : null
-      return reuse ?? connection.scratch.create()
+      return reuse ?? createScratchFolder(connection)
     },
   })
   return {
@@ -68,6 +72,9 @@ export function useWorkspaceChoice(
     tags: scratch ? SCRATCH_TAGS : NO_TAGS,
     error: scratch && folder.error ? folder.error.message : null,
     choose(next) {
+      if (next.kind !== 'scratch' && pick?.kind === 'scratch') {
+        discardUnclaimedScratches(connection)
+      }
       if (next.kind === 'scratch' && pick?.kind !== 'scratch') setRound(round + 1)
       setChosen(next)
     },

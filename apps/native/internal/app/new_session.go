@@ -70,6 +70,7 @@ type newSessionState struct {
 
 	mu       sync.Mutex
 	creating bool
+	visitGen uint64
 	draft    *draftSession
 	// repos are the Workspaces' repositories, read again on each visit.
 	repos map[string]*repoInfo
@@ -81,6 +82,8 @@ const scratchPick = "scratch"
 func (s *newSessionState) reset(r Route) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.creating = false
+	s.visitGen++
 	s.pick, s.picked = "", false
 	s.modelID, s.effort, s.autonomy, s.toolMode = "", "", "", ""
 	s.err = ""
@@ -465,6 +468,14 @@ func (a *App) newSessionComposer(c *ui.Context, workspace string, worktree workt
 				return
 			}
 		}
+		s.mu.Lock()
+		if s.creating {
+			s.mu.Unlock()
+			return
+		}
+		s.creating = true
+		visitGen := s.visitGen
+		s.mu.Unlock()
 		p := protocol.InitializeSessionParams{
 			ModelID:           modelID,
 			ReasoningEffort:   protocol.ReasoningEffort(effort),
@@ -473,7 +484,7 @@ func (a *App) newSessionComposer(c *ui.Context, workspace string, worktree workt
 			ToolExecutionMode: protocol.ToolExecutionMode(requestedMode),
 		}
 		worktree.apply(&p, text)
-		go a.startSession(workspace, p, text, images)
+		go a.startSession(visitGen, workspace, p, text, images)
 	}
 	ui.Column(c).Role(ui.RoleGroup).Label(L("Message composer")).Gap(k.Px(6)).Children(func() {
 		card := ui.Column(c).Radius(k.Px(18)).Border(1, t.Input).Background(t.Card)
@@ -580,12 +591,21 @@ func (a *App) newSessionComposer(c *ui.Context, workspace string, worktree workt
 				add := k.Button(c, kit.Ghost, 32, true, L("Add image")).Radius(k.Px(16)).Disabled(!enabled)
 				add.Children(func() { k.Icon(c, "plus", 16, t.MutedForeground) })
 				if add.Clicked() {
+					s.mu.Lock()
+					visitGen := s.visitGen
+					s.mu.Unlock()
 					go func() {
 						paths, err := a.pickImages()
 						if err != nil {
 							return
 						}
 						a.cfg.Update(func() {
+							s.mu.Lock()
+							sameVisit := s.visitGen == visitGen
+							s.mu.Unlock()
+							if !sameVisit {
+								return
+							}
 							for _, p := range paths {
 								if img, ok, _ := attachments.ReadFile(p, p); ok {
 									s.images = append(s.images, img)
@@ -641,17 +661,24 @@ func (a *App) newSessionComposer(c *ui.Context, workspace string, worktree workt
 // startSession validates the Workspace (or makes a Scratch one), asks the
 // Daemon for a Session there and opens it, the first message waiting for
 // it to load.
-func (a *App) startSession(workspace string, p protocol.InitializeSessionParams, text string, images []attachments.Image) {
+func (a *App) startSession(visitGen uint64, workspace string, p protocol.InitializeSessionParams, text string, images []attachments.Image) {
 	s := &a.newPage
 	fail := func(msg string) {
 		s.mu.Lock()
-		s.creating = false
+		sameVisit := s.visitGen == visitGen
+		if sameVisit {
+			s.creating = false
+		}
 		s.mu.Unlock()
-		a.cfg.Update(func() { s.err = msg })
+		a.cfg.Update(func() {
+			s.mu.Lock()
+			ok := s.visitGen == visitGen
+			s.mu.Unlock()
+			if ok {
+				s.err = msg
+			}
+		})
 	}
-	s.mu.Lock()
-	s.creating = true
-	s.mu.Unlock()
 	a.redraw()
 	cl, err := a.ctl.Client()
 	if err != nil {
@@ -690,6 +717,13 @@ func (a *App) startSession(workspace string, p protocol.InitializeSessionParams,
 		}
 		id = res.SessionID
 	}
+	s.mu.Lock()
+	stillHere := s.visitGen == visitGen
+	s.mu.Unlock()
+	if !stillHere {
+		a.closeDraft(id, "")
+		return
+	}
 	if strings.TrimSpace(text) != "" || len(images) > 0 {
 		a.pending.Set(id, drafts.PendingPrompt{Text: text, Images: images})
 	}
@@ -698,8 +732,14 @@ func (a *App) startSession(workspace string, p protocol.InitializeSessionParams,
 	// see no draft and open another.
 	a.cfg.Update(func() {
 		s.mu.Lock()
-		s.creating = false
+		sameVisit := s.visitGen == visitGen
+		if sameVisit {
+			s.creating = false
+		}
 		s.mu.Unlock()
+		if !sameVisit {
+			return
+		}
 		s.text, s.images, s.pasted, s.bitmaps = "", nil, nil, nil
 		a.Go(Route{Name: "session", SessionID: id})
 	})

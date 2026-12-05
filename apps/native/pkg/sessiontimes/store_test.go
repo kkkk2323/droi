@@ -175,3 +175,19 @@ func TestBackfillFindsTheLastTypedMessage(t *testing.T) {
 		t.Fatal("a second backfill ran")
 	}
 }
+
+func TestStoreRelaunchSameMillisecondReturnsFullSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-times.json")
+	c := &clock{ms: 7000}
+	s := Open(path, c.now)
+	s.Sent("a")
+	oldRev := s.Snapshot().Rev
+	s.Flush()
+
+	// Relaunch at the exact same millisecond: base must exceed oldRev.
+	again := Open(path, c.now)
+	snap := again.Since(oldRev)
+	if !snap.Full || snap.Rev <= oldRev {
+		t.Fatalf("expected Full snapshot with Rev > %d, got %+v", oldRev, snap)
+	}
+}

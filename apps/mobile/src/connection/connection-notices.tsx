@@ -3,6 +3,7 @@
 // it runs another Droi version than the one this app was built from.
 import { useConnectionState, useDaemonConnection } from '@droi/daemon-layer/connection-context'
 import { GATEWAY_META_PATH, gatewayEndpoint, type GatewayMeta } from '@droi/daemon-layer/gateway'
+import { RELAY_WAIT_MS } from '@droi/daemon-layer/pairing'
 import { createStringPreference, usePreference } from '@droi/daemon-layer/local-preference'
 import { useQuery } from '@tanstack/react-query'
 import Constants from 'expo-constants'
@@ -135,14 +136,24 @@ function Notices({ computer, reconnecting }: { computer: PairedComputer; reconne
   const colors = useColors()
   const appVersion = Constants.expoConfig?.version ?? ''
   const connection = useDaemonConnection()
+  const status = useConnectionState().status
   const via = connection.gatewayUrl()
   const meta = useQuery({
     queryKey: ['meta', via],
+    enabled: status === 'connected',
     queryFn: async (): Promise<GatewayMeta> => {
-      const response = await fetch(gatewayEndpoint(via, GATEWAY_META_PATH).toString())
-      const answer = (await response.json()) as GatewayMeta
-      followRelay(computer.id, answer)
-      return answer
+      const abort = new AbortController()
+      const timer = setTimeout(() => abort.abort(), RELAY_WAIT_MS)
+      try {
+        const response = await fetch(gatewayEndpoint(via, GATEWAY_META_PATH).toString(), {
+          signal: abort.signal,
+        })
+        const answer = (await response.json()) as GatewayMeta
+        followRelay(computer.id, answer)
+        return answer
+      } finally {
+        clearTimeout(timer)
+      }
     },
     staleTime: Infinity,
   })

@@ -25,7 +25,7 @@ export interface SendOptions {
 }
 
 export interface TurnActions {
-  send(text: string, options?: SendOptions): Promise<void>
+  send(text: string, options?: SendOptions): Promise<boolean>
   cancel(): Promise<void>
   sendError: string | null
 }
@@ -35,10 +35,10 @@ export function useTurn(sessionId: string): TurnActions {
   const [sendError, setSendError] = useState<string | null>(null)
 
   const send = useCallback(
-    async (text: string, options: SendOptions = {}) => {
+    async (text: string, options: SendOptions = {}): Promise<boolean> => {
       const trimmed = text.trim()
       const images = options.images ?? []
-      if (!trimmed && images.length === 0) return
+      if (!trimmed && images.length === 0) return false
       setSendError(null)
       const requestId = uuid()
       const messageId = uuid()
@@ -89,9 +89,11 @@ export function useTurn(sessionId: string): TurnActions {
           },
           requestId,
         )
+        return true
       } catch (error) {
         if (!options.placement) sessionState.cancelOptimisticSubmit(requestId)
         setSendError(error instanceof Error ? error.message : String(error))
+        return false
       }
     },
     [controller, sessionState, sessionId],

@@ -66,13 +66,13 @@ func (a *App) knownSubagents(listed []sessions.Summary, rev uint64) ([]sessions.
 					listed, owned = slices.Clone(listed), true
 				}
 				listed[j].CallingSessionID, listed[j].CallingToolUseID = ch.parent, ch.toolUse
-				sig = append(sig, "caller:"+ch.id)
+				sig = append(sig, "caller:"+ch.id+":"+titles[i]+":"+cwds[i])
 			}
 			continue
 		}
 		extra = append(extra, sessions.Summary{SessionID: ch.id, CallingSessionID: ch.parent, CallingToolUseID: ch.toolUse,
 			UpdatedAt: a.subagentSeen(ch.id), Title: titles[i], Cwd: cwds[i]})
-		sig = append(sig, "added:"+ch.id)
+		sig = append(sig, "added:"+ch.id+":"+titles[i]+":"+cwds[i])
 	}
 	slices.Sort(sig)
 	if k := strings.Join(sig, ","); k != a.subagentKey {

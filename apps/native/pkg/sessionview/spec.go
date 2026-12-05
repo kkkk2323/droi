@@ -202,11 +202,15 @@ func (v *View) specReview(c *ui.Context, p controller.Permission) {
 	if !canNew {
 		st.newSession = false
 	}
+	busy := v.answering[p.RequestID]
 	answer := func(a controller.PermissionAnswer, after func()) {
+		if !v.beginAnswer(p.RequestID) {
+			return
+		}
 		id := p.RequestID
 		go func() {
 			err := v.env.Controller.RespondToPermission(v.env.Ctx, id, a)
-			v.answerFailed(err)
+			v.endAnswer(id, err)
 			if err == nil && after != nil {
 				v.env.Update(after)
 			}
@@ -235,7 +239,7 @@ func (v *View) specReview(c *ui.Context, p controller.Permission) {
 			opt := o
 			row := v.optionRow(c, string(opt.Value), opt.Label, "", false, ui.RoleButton, func() { k.Icon(c, "check", 12, t.Primary) })
 			row.Margin(k.Px(4), 0, 0, 0)
-			if row.Clicked() {
+			if row.Disabled(busy).Clicked() {
 				answer(controller.PermissionAnswer{SelectedOption: opt.Value, Comment: strings.TrimSpace(*st.comment)}, nil)
 			}
 		}
@@ -269,7 +273,7 @@ func (v *View) specReview(c *ui.Context, p controller.Permission) {
 				b.Children(func() { k.Text(c, label, 12, 16).FontWeight(500).TextColor(color) })
 				return b
 			}
-			if cancel != "" && small(kit.Outline, l10n.L("Keep planning")).Clicked() {
+			if cancel != "" && small(kit.Outline, l10n.L("Keep planning")).Disabled(busy).Clicked() {
 				note := strings.TrimSpace(*st.comment)
 				// The Daemon does not hand a declined plan's comment to the
 				// model; it goes as the next message instead.
@@ -284,8 +288,8 @@ func (v *View) specReview(c *ui.Context, p controller.Permission) {
 			if st.newSession {
 				label = l10n.L("Proceed in a new session")
 			}
-			go_ := small(kit.Primary, label).Disabled(!ok).AutoFocus()
-			if go_.Clicked() && ok {
+			go_ := small(kit.Primary, label).Disabled(!ok || busy).AutoFocus()
+			if go_.Clicked() && ok && !busy {
 				answer(controller.PermissionAnswer{SelectedOption: choice, Comment: strings.TrimSpace(*st.comment), ClientStartsHandoffSession: st.newSession}, nil)
 			}
 		})

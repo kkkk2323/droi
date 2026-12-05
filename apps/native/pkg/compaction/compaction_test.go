@@ -65,3 +65,24 @@ func TestNoticeShown(t *testing.T) {
 		t.Error("the notice should last NoticeMs")
 	}
 }
+
+func TestStaleRunIDDoesNotClearNewerPendingOrFinish(t *testing.T) {
+	log := NewLog()
+	var heard []Finished
+	log.OnDone(func(f Finished) { heard = append(heard, f) })
+
+	r1 := log.StartRun("s")
+	r2 := log.StartRun("s")
+	log.FailRun(r1, "s")
+	if !log.Snapshot().Pending["s"] {
+		t.Fatal("stale FailRun cleared newer Pending run")
+	}
+	log.FinishRun(r1, "s", "s", 5, 1000)
+	if !log.Snapshot().Pending["s"] || len(heard) != 0 {
+		t.Fatal("stale FinishRun cleared newer Pending run or fired OnDone")
+	}
+	log.FinishRun(r2, "s", "s", 7, 2000)
+	if log.Snapshot().Pending["s"] || len(heard) != 1 || heard[0].RemovedCount != 7 {
+		t.Fatalf("expected r2 finish, got snap=%+v heard=%+v", log.Snapshot(), heard)
+	}
+}

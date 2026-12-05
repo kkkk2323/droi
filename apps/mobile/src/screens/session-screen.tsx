@@ -1,7 +1,11 @@
 // An open Session: its transcript, and what came before a compaction when
 // the reader asks for it. Loading it subscribes this phone to its
 // notifications, which is also what makes its activity show in the list.
-import { takePendingPrompt } from '@droi/daemon-layer/pending-prompt'
+import {
+  abortPendingPrompt,
+  beginPendingPrompt,
+  commitPendingPrompt,
+} from '@droi/daemon-layer/pending-prompt'
 import { LOAD_STATE } from '@droi/daemon-layer/sdk-enums'
 import { continuationChain, type SessionSummary } from '@droi/daemon-layer/sessions'
 import {
@@ -59,9 +63,13 @@ export function OpenSessionScreen({ sessionId }: { sessionId: string }) {
       if (computerId) lastSessionOf(computerId).set(sessionId)
     }, [computerId, sessionId]),
   )
+  const all = connected?.sessions.sessions ?? []
+  const session = connected?.find(sessionId) ?? null
+  const missingLive = Boolean(connected?.sessions.live && !session)
+  useEffect(() => {
+    if (computerId && missingLive) lastSessionOf(computerId).set(null)
+  }, [computerId, missingLive])
   if (!connected) return null
-  const all = connected.sessions.sessions
-  const session = connected.find(sessionId)
   const chain = session ? continuationChain(all, session) : []
   const workstream = session ? workstreamOf(session.tags) : null
   const lead = session && workstream?.role === 'agent' ? orchestratorOf(all, session) : null
@@ -77,7 +85,19 @@ export function OpenSessionScreen({ sessionId }: { sessionId: string }) {
           subagents={subagentsOf(all, [session.sessionId, ...chain.map((s) => s.sessionId)])}
           agents={workstream?.role === 'orchestrator' ? agentsOf(all, session) : null}
           orchestrator={lead ? { sessionId: lead.sessionId, title: lead.title } : null}
-          onContinued={(next) => router.replace(sessionPath(next))}
+          onContinued={(next) => {
+            if (!connected.find(next)) {
+              connected.started({
+                ...session,
+                sessionId: next,
+                parentId: session.sessionId,
+                updatedAt: Math.floor(Date.now() / 1000),
+                messagesCount: 0,
+                archivedAt: null,
+              })
+            }
+            router.replace(sessionPath(next))
+          }}
         />
       ) : !connected.sessions.live ? (
         <View style={styles.loading}>
@@ -151,17 +171,23 @@ export function SessionScreen({
       images: [...content.images, ...draft.images],
     })
   }
-  // A message typed on the New session page goes out once the Session can take it.
+  // A message typed on the New session page goes out once the Session can take it,
+  // and stays stored if delivery fails so a reconnect can retry it.
   const send = turn.send
   useEffect(() => {
     if (!loaded) return
-    const prompt = takePendingPrompt(session.sessionId)
-    if (prompt) void send(prompt.text, { images: prompt.images })
+    const prompt = beginPendingPrompt(session.sessionId)
+    if (!prompt) return
+    void send(prompt.text, { images: prompt.images }).then((ok) => {
+      if (ok) commitPendingPrompt(session.sessionId, prompt)
+      else abortPendingPrompt(session.sessionId, prompt)
+    })
   }, [loaded, session.sessionId, send])
   const submit = ({ text, images, placement }: Submission) => {
     setSentCount((n) => n + 1)
     const command = COMPACT_COMMAND.exec(text.trim())
-    if (command && images.length === 0) {
+    if (command && images.length === 0 && !placement) {
+      if (compaction.isCompacting) return
       void compaction.compact(command[1]).then((next) => {
         if (next) onContinued(next)
       })

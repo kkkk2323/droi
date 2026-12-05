@@ -208,7 +208,11 @@ func readJobMessage(m protocol.FactoryDroidMessage) *jobMessage {
 		return jm
 	case strings.HasPrefix(m.ID, scriptCompletion):
 		// script-completion:<session>:<run>:<tool use>
-		jm.end = &jobEnd{id: m.ID[strings.LastIndexByte(m.ID, ':')+1:], script: true, status: terminalStatus(messageText(m))}
+		runID := idPart(m.ID[len(scriptCompletion):], 1)
+		if runID == "" {
+			runID = m.ID[strings.LastIndexByte(m.ID, ':')+1:]
+		}
+		jm.end = &jobEnd{id: runID, script: true, status: terminalStatus(messageText(m))}
 		return jm
 	}
 	for _, b := range m.Content {

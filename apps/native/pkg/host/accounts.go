@@ -105,6 +105,8 @@ func (h *Host) Accounts() []AccountInfo {
 // SwitchAccount makes the Daemon run as another account: it restarts, and
 // the Sessions it was running stop.
 func (h *Host) SwitchAccount(id string) error {
+	h.accountMu.Lock()
+	defer h.accountMu.Unlock()
 	if id == h.ActiveAccount() {
 		return nil
 	}
@@ -115,7 +117,7 @@ func (h *Host) SwitchAccount(id string) error {
 		return err
 	}
 	h.changed()
-	go h.RestartDaemon()
+	h.triggerRestart()
 	return nil
 }
 
@@ -141,6 +143,8 @@ func (h *Host) addAccount(access, refresh string) error {
 	org, _ := claims["external_org_id"].(string)
 	// A login an earlier Droi wrote holds the WorkOS organization instead.
 	workosOrg, _ := claims["org_id"].(string)
+	h.accountMu.Lock()
+	defer h.accountMu.Unlock()
 	for _, acc := range h.Accounts() {
 		if acc.Login == nil || acc.Login.Email == nil || email == "" || !strings.EqualFold(*acc.Login.Email, email) || (deref(acc.Login.OrgID) != org && deref(acc.Login.OrgID) != workosOrg) {
 			continue
@@ -149,7 +153,7 @@ func (h *Host) addAccount(access, refresh string) error {
 			return err
 		}
 		if acc.Active {
-			go h.RestartDaemon()
+			h.triggerRestart()
 		}
 		return nil
 	}
@@ -167,6 +171,8 @@ func (h *Host) addAccount(access, refresh string) error {
 // RemoveAccount forgets an added account and deletes its folder; what it
 // shared with the droid CLI's account stays.
 func (h *Host) RemoveAccount(id string) error {
+	h.accountMu.Lock()
+	defer h.accountMu.Unlock()
 	if id == "" || id == h.ActiveAccount() {
 		return errAccountInUse
 	}
