@@ -4,7 +4,7 @@
 import { ConnectionProvider } from '@droi/daemon-layer/connection-context'
 import { createDaemonConnection } from '@droi/daemon-layer/connection'
 import { QueryClientProvider, useQuery } from '@tanstack/react-query'
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { AppState } from 'react-native'
 import { tokenKey, type PairedComputer } from '../computers/store'
 import { keychain } from '../platform/keychain'
@@ -23,13 +23,13 @@ export function ComputerConnection({
     queryKey: [PAIRING_TOKEN_QUERY, computer.id],
     queryFn: () => keychain.get(tokenKey(computer.id)),
   })
-  if (token.isPending) return null
   return (
     <Connected
-      key={`${computer.id} ${computer.address} ${computer.relay ?? ''} ${token.data ?? ''}`}
+      key={computer.id}
       address={computer.address}
       relay={computer.relay ?? null}
       token={token.data ?? null}
+      tokenReady={!token.isPending}
     >
       {children}
     </Connected>
@@ -40,16 +40,17 @@ function Connected({
   address,
   relay,
   token,
+  tokenReady,
   children,
 }: {
   address: string
   relay: string | null
   token: string | null
+  tokenReady: boolean
   children: ReactNode
 }) {
-  // Connected is keyed on the computer, address and token, so one mount is
-  // one connection. (No StrictMode here: a second effect run would reuse a
-  // disposed connection.)
+  // Connected is keyed on computer.id so one mount keeps the navigation stack
+  // and QueryClient alive across Relay discovery and address/token updates.
   const [live] = useState(() => ({
     connection: createDaemonConnection({
       kind: 'remote',
@@ -59,8 +60,10 @@ function Connected({
     }),
     queries: createQueryClient(),
   }))
+  const started = useRef(false)
+  const prev = useRef({ address, token })
+
   useEffect(() => {
-    live.connection.start()
     // iOS suspends a backgrounded app and its socket with it; let go on the
     // way out and reconnect on the way back rather than trust a dead socket.
     const appState = AppState.addEventListener('change', (next) => {
@@ -73,6 +76,20 @@ function Connected({
       live.queries.clear()
     }
   }, [live])
+
+  useEffect(() => {
+    if (!tokenReady) return
+    const endpointChanged = prev.current.address !== address || prev.current.token !== token
+    prev.current = { address, token }
+    if (!started.current) {
+      started.current = true
+      live.connection.updateConfig({ gatewayUrl: address, relayUrl: relay, pairingToken: token })
+      if (!endpointChanged) live.connection.start()
+      return
+    }
+    live.connection.updateConfig({ gatewayUrl: address, relayUrl: relay, pairingToken: token })
+    if (endpointChanged) void live.queries.invalidateQueries()
+  }, [live, address, relay, token, tokenReady])
 
   return (
     <QueryClientProvider client={live.queries}>

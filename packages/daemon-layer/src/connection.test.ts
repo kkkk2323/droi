@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { createDaemonConnection, type DaemonConnection } from './connection'
+import { DIRECT_WAIT_MS, RELAY_WAIT_MS } from './pairing'
 
 const LAN = 'http://192.168.5.123:41417'
 const RELAY = 'https://relay.example.com/c/abcdefghijklmnop'
@@ -75,6 +76,79 @@ describe('a computer with a Relay', () => {
     const { impl } = gateways({ [LAN]: 401, [RELAY]: 204 })
     const c = connectTo(RELAY, impl)
     await expect.poll(() => c.gatewayUrl()).toBe(RELAY)
+  })
+
+  test('remains recoverable (unreachable, never unpaired) when LAN rejects and Relay is unreachable', async () => {
+    let relayStatus: Answer = 'down'
+    const impl = ((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.startsWith(`${LAN}/`)) return Promise.resolve(new Response(null, { status: 401 }))
+      if (relayStatus === 'down') return Promise.reject(new TypeError('Network request failed'))
+      return Promise.resolve(new Response(null, { status: relayStatus as number }))
+    }) as typeof fetch
+    const c = connectTo(RELAY, impl)
+    await expect.poll(() => c.getState().status).toBe('unreachable')
+
+    // Once Relay comes back, recovery must succeed without re-pairing.
+    relayStatus = 204
+    await expect.poll(() => c.gatewayUrl(), { timeout: 5_000 }).toBe(RELAY)
+  })
+
+  test('times out a stalled Relay probe instead of hanging forever', async () => {
+    vi.useFakeTimers()
+    try {
+      const { impl } = gateways({ [LAN]: 'down', [RELAY]: 'hang' })
+      const c = connectTo(RELAY, impl)
+      await vi.advanceTimersByTimeAsync(DIRECT_WAIT_MS + RELAY_WAIT_MS + 100)
+      expect(c.getState().status).toBe('unreachable')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('ignores stale connect() completion after suspend() and resume()', async () => {
+    let releaseFirst!: (r: Response) => void
+    let callCount = 0
+    const impl = ((input: RequestInfo | URL) => {
+      const url = String(input)
+      callCount += 1
+      if (callCount === 1 && url.startsWith(`${LAN}/`)) {
+        return new Promise<Response>((resolve) => {
+          releaseFirst = resolve
+        })
+      }
+      if (url.startsWith(`${RELAY}/`)) return Promise.resolve(new Response(null, { status: 204 }))
+      return Promise.resolve(new Response(null, { status: 204 }))
+    }) as typeof fetch
+
+    open = createDaemonConnection(
+      { kind: 'remote', gatewayUrl: LAN, pairingToken: 'tok', relayUrl: RELAY },
+      impl,
+    )
+    open.start()
+    await expect.poll(() => callCount).toBe(1)
+
+    open.suspend()
+    open.resume()
+    await expect.poll(() => callCount).toBe(2)
+
+    // Stale first probe finishes with 401 after resume() already started epoch 2; must not clobber.
+    releaseFirst(new Response(null, { status: 401 }))
+    await new Promise((r) => setTimeout(r, 30))
+    expect(open.getState().status).not.toBe('unpaired')
+    expect(open.gatewayUrl()).toBe(LAN)
+  })
+
+  test('updateConfig with only relayUrl preserves the active controller and route', async () => {
+    const { impl } = gateways({ [LAN]: 204 })
+    const c = connectTo(null, impl)
+    await expect.poll(() => c.gatewayUrl()).toBe(LAN)
+    const before = c.controller
+    const statuses: string[] = []
+    c.subscribe(() => statuses.push(c.getState().status))
+    c.updateConfig({ relayUrl: RELAY })
+    expect(c.controller).toBe(before)
+    expect(statuses).toEqual([])
   })
 })
 

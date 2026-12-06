@@ -350,11 +350,22 @@ func (a *serverAgent) read() {
 			if t := a.socket(f.ID); t != nil {
 				t.once.Do(func() { close(t.opened) })
 			} else {
-				_ = a.send(frame{T: "wclose", ID: f.ID, Code: 1000})
+				id := f.ID
+				go func() { _ = a.send(frame{T: "wclose", ID: id, Code: 1000}) }()
 			}
 		case "werr":
 			if t := a.removeSocket(f.ID); t != nil {
-				go func() { _ = t.conn.Close(websocket.StatusInternalError, "The computer could not open the socket") }()
+				notYetOpened := false
+				t.once.Do(func() {
+					t.openFailed = true
+					t.openCode = websocket.StatusInternalError
+					t.openReason = "The computer could not open the socket"
+					close(t.opened)
+					notYetOpened = true
+				})
+				if !notYetOpened {
+					go func() { _ = t.conn.Close(websocket.StatusInternalError, "The computer could not open the socket") }()
+				}
 			}
 		case "wmsg":
 			switch {
@@ -371,7 +382,17 @@ func (a *serverAgent) read() {
 				if len(reason) > 120 {
 					reason = reason[:120]
 				}
-				go func() { _ = t.conn.Close(websocket.StatusCode(code), reason) }()
+				notYetOpened := false
+				t.once.Do(func() {
+					t.openFailed = true
+					t.openCode = websocket.StatusCode(code)
+					t.openReason = reason
+					close(t.opened)
+					notYetOpened = true
+				})
+				if !notYetOpened {
+					go func() { _ = t.conn.Close(websocket.StatusCode(code), reason) }()
+				}
 			}
 		case "push":
 			_ = a.send(frame{T: "pushed", ID: f.ID, Unsupported: true})
@@ -431,8 +452,12 @@ func (r *tunnelRequest) refund(n int64) {
 	if n <= 0 {
 		return
 	}
-	if r.credit.Add(n) > bodyWindow {
-		r.credit.Store(bodyWindow)
+	for {
+		cur := r.credit.Load()
+		next := min(cur+n, bodyWindow)
+		if cur == next || r.credit.CompareAndSwap(cur, next) {
+			break
+		}
 	}
 	select {
 	case r.credited <- struct{}{}:
@@ -450,7 +475,7 @@ func (a *serverAgent) toRequest(id string, ev event) {
 	r := a.request(id)
 	if r == nil {
 		if ev.kind == evHead || ev.kind == evChunk {
-			_ = a.send(frame{T: "hcancel", ID: id})
+			go func() { _ = a.send(frame{T: "hcancel", ID: id}) }()
 		}
 		return
 	}
@@ -628,6 +653,10 @@ func (a *serverAgent) upload(r *http.Request, id string, req *tunnelRequest, upl
 			return
 		}
 		if err != nil {
+			select {
+			case failed <- http.StatusBadGateway:
+			default:
+			}
 			return
 		}
 		select {
@@ -646,11 +675,14 @@ type wsMessage struct {
 }
 
 type tunnelSocket struct {
-	conn   *websocket.Conn
-	out    chan wsMessage
-	opened chan struct{}
-	once   sync.Once
-	gone   chan struct{}
+	conn       *websocket.Conn
+	out        chan wsMessage
+	opened     chan struct{}
+	once       sync.Once
+	openFailed bool
+	openCode   websocket.StatusCode
+	openReason string
+	gone       chan struct{}
 }
 
 func (a *serverAgent) socket(id string) *tunnelSocket {
@@ -707,6 +739,10 @@ func (a *serverAgent) serveSocket(w http.ResponseWriter, r *http.Request, rest s
 	select {
 	case <-t.opened:
 		wait.Stop()
+		if t.openFailed {
+			_ = c.Close(t.openCode, t.openReason)
+			return
+		}
 	case <-wait.C:
 		if a.removeSocket(id) != nil {
 			_ = a.send(frame{T: "wclose", ID: id, Code: 1000})
@@ -714,6 +750,9 @@ func (a *serverAgent) serveSocket(w http.ResponseWriter, r *http.Request, rest s
 		_ = c.Close(websocket.StatusTryAgainLater, "The computer did not answer in time")
 		return
 	case <-a.ctx.Done():
+		wait.Stop()
+		a.removeSocket(id)
+		_ = c.Close(websocket.StatusServiceRestart, "The computer disconnected from the relay")
 		return
 	}
 

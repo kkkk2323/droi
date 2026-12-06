@@ -3,7 +3,7 @@
 // has one, its Relay (ADR 0034); the Gateway's /meta names the computer and
 // gives the id that recognises it next time.
 import { GATEWAY_META_PATH, gatewayEndpoint, type GatewayMeta } from '@droi/daemon-layer/gateway'
-import { DIRECT_WAIT_MS, parsePairingInput } from '@droi/daemon-layer/pairing'
+import { DIRECT_WAIT_MS, RELAY_WAIT_MS, parsePairingInput } from '@droi/daemon-layer/pairing'
 
 export interface PairingResult {
   id: string
@@ -58,7 +58,7 @@ export async function resolvePairing(
     const reason = cause instanceof Error ? cause.message : String(cause)
     try {
       if (!relay) throw cause
-      meta = await fetchMeta(relay, fetchImpl)
+      meta = await fetchMeta(relay, fetchImpl, RELAY_WAIT_MS)
     } catch (relayCause) {
       if (relay) {
         const relayReason = relayCause instanceof Error ? relayCause.message : String(relayCause)

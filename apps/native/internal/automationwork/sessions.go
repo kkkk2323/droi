@@ -40,6 +40,9 @@ type SessionStarter struct {
 	finished func(runID string, status automations.RunStatus, errText string)
 	// runs are the open runs' ids, by Session.
 	runs map[string]string
+	// completing tracks runs whose TurnEnded arrived and are invoking finished,
+	// so Abandon does not race and mark them interrupted.
+	completing map[string]bool
 	// opening counts the Opens under way; early keeps the turn ends that
 	// came meanwhile for Sessions not yet known, as one may come before its
 	// Open returns.
@@ -53,7 +56,13 @@ func NewSessionStarter(sessions Sessions, log func(string)) *SessionStarter {
 	if log == nil {
 		log = func(string) {}
 	}
-	st := &SessionStarter{sessions: sessions, log: log, runs: map[string]string{}, early: map[string]hostsession.TurnEnded{}}
+	st := &SessionStarter{
+		sessions:   sessions,
+		log:        log,
+		runs:       map[string]string{},
+		completing: map[string]bool{},
+		early:      map[string]hostsession.TurnEnded{},
+	}
 	st.unsubscribe = sessions.Subscribe(st.see)
 	return st
 }
@@ -95,8 +104,12 @@ func (st *SessionStarter) Start(ctx context.Context, run RunSpec) (string, error
 	st.opening--
 	ended, endedEarly := st.early[opened.SessionID]
 	delete(st.early, opened.SessionID)
-	if err == nil && !endedEarly {
-		st.runs[opened.SessionID] = run.RunID
+	if err == nil {
+		if endedEarly {
+			st.completing[run.RunID] = true
+		} else {
+			st.runs[opened.SessionID] = run.RunID
+		}
 	}
 	if st.opening == 0 {
 		clear(st.early)
@@ -128,6 +141,9 @@ func (st *SessionStarter) Start(ctx context.Context, run RunSpec) (string, error
 func (st *SessionStarter) Abandon(run automations.Run) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if st.completing[run.RunID] {
+		return false
+	}
 	if st.runs[run.SessionID] != run.RunID || st.sessions.Following(run.SessionID) {
 		return false
 	}
@@ -146,6 +162,7 @@ func (st *SessionStarter) see(e hostsession.Event) {
 	runID, known := st.runs[t.SessionID]
 	if known {
 		delete(st.runs, t.SessionID)
+		st.completing[runID] = true
 	} else if st.opening > 0 {
 		st.early[t.SessionID] = t
 	}
@@ -163,6 +180,9 @@ func (st *SessionStarter) finish(runID string, t hostsession.TurnEnded) {
 	if finished != nil {
 		finished(runID, status, text)
 	}
+	st.mu.Lock()
+	delete(st.completing, runID)
+	st.mu.Unlock()
 	st.close(t.SessionID)
 }
 

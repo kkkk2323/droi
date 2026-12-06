@@ -329,22 +329,26 @@ func sessionOf(call *transcript.ToolCall, byToolUse map[string]sessions.Summary)
 
 // LinkFor reads a Task call against what the Client knows; links may be nil.
 func LinkFor(call *transcript.ToolCall, links *Links) Link {
+	req := TaskRequest(call)
 	if links == nil {
-		return Link{Request: TaskRequest(call), State: StateOf(call, nil), Report: Report(call)}
+		return Link{Request: req, State: StateOf(call, nil), Report: Report(call)}
 	}
 	sessionID := sessionOf(call, links.ByToolUse)
 	// The Daemon keeps one account per subagent, of its latest run: a call
-	// resumed later reads only its own result.
+	// resumed later reads only its own result. While a resuming call has no
+	// result yet and ByToolUse has not bound the session to this call's ID, a
+	// non-running Run belongs to the earlier invocation and is ignored.
 	latest := links.Latest[sessionID]
 	superseded := latest != "" && latest != call.Use.ID
 	var run *Run
 	if sessionID != "" && !superseded {
-		if r, ok := links.Runs[sessionID]; ok {
+		var r Run
+		var ok bool
+		if r, ok = links.Runs[sessionID]; !ok && links.RunOf != nil {
+			r, ok = links.RunOf(sessionID)
+		}
+		if ok && (req.Resume == "" || call.Result != nil || r.Status == Running || links.ByToolUse[call.Use.ID].SessionID != "") {
 			run = &r
-		} else if links.RunOf != nil {
-			if r, ok := links.RunOf(sessionID); ok {
-				run = &r
-			}
 		}
 	}
 	state := StateOf(call, run)
@@ -356,7 +360,7 @@ func LinkFor(call *transcript.ToolCall, links *Links) Link {
 			state = TaskState(Cancelled)
 		}
 	}
-	return Link{Request: TaskRequest(call), State: state, Run: run, Report: Report(call), SessionID: sessionID}
+	return Link{Request: req, State: state, Run: run, Report: Report(call), SessionID: sessionID}
 }
 
 // LatestCalls is the last Task call of the entries to each subagent they

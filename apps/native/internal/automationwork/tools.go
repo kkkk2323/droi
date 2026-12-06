@@ -174,45 +174,54 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 		b, _ := json.MarshalIndent(out, "", "  ")
 		return mcpserver.Text(string(b), false), nil
 	case ToolCreate, ToolUpdate:
-		var a, old automations.Automation
+		prepare := func(a automations.Automation, isUpdate bool, old automations.Automation) (automations.Automation, error) {
+			for key, field := range map[string]*string{
+				"name": &a.Name, "prompt": &a.Prompt, "schedule": &a.Schedule, "workingDirectory": &a.WorkingDirectory,
+				"model": &a.Model, "reasoningEffort": &a.ReasoningEffort, "autonomy": &a.Autonomy,
+			} {
+				if v, ok := args[key].(string); ok {
+					*field = v
+				}
+			}
+			if isUpdate && old.Autonomy == "" {
+				// As saved: a path or a model spaced or spelled otherwise is
+				// the same one.
+				was, now := automations.Clean(old), automations.Clean(a)
+				if now.Prompt != was.Prompt || now.WorkingDirectory != was.WorkingDirectory || now.Model != was.Model {
+					return automations.Automation{}, errors.New(askFree)
+				}
+			}
+			if _, ok := args["schedule"]; ok || !isUpdate {
+				// The tools read a schedule in this computer's zone.
+				a.Timezone = ""
+				if _, err := automations.ParseCron(a.Schedule); err != nil {
+					return automations.Automation{}, fmt.Errorf("The schedule %q is not understood (%v). Write five cron fields in this computer's time zone, %s, such as 0 9 * * 1-5.", a.Schedule, err, zone)
+				}
+			}
+			if v, ok := args["autonomy"].(string); ok && v != "low" && v != "medium" && v != "high" {
+				return automations.Automation{}, errors.New("autonomy is low, medium or high.")
+			}
+			return a, nil
+		}
+		var saved automations.Automation
+		var err error
 		if tool == ToolUpdate {
-			it, err := s.Get(text(args, "id"))
+			id := text(args, "id")
+			saved, err = s.Update(id, func(old automations.Automation) (automations.Automation, error) {
+				return prepare(old, true, old)
+			})
 			if err != nil {
-				return mcpserver.Result{}, toolError(text(args, "id"), err)
+				return mcpserver.Result{}, toolError(id, err)
 			}
-			a, old = it.Automation, it.Automation
 		} else {
-			a.Autonomy = defaultAutonomy
-		}
-		for key, field := range map[string]*string{
-			"name": &a.Name, "prompt": &a.Prompt, "schedule": &a.Schedule, "workingDirectory": &a.WorkingDirectory,
-			"model": &a.Model, "reasoningEffort": &a.ReasoningEffort, "autonomy": &a.Autonomy,
-		} {
-			if v, ok := args[key].(string); ok {
-				*field = v
+			a, err := prepare(automations.Automation{Autonomy: defaultAutonomy}, false, automations.Automation{})
+			if err != nil {
+				return mcpserver.Result{}, err
 			}
-		}
-		if tool == ToolUpdate && old.Autonomy == "" {
-			// As saved: a path or a model spaced or spelled otherwise is
-			// the same one.
-			was, now := automations.Clean(old), automations.Clean(a)
-			if now.Prompt != was.Prompt || now.WorkingDirectory != was.WorkingDirectory || now.Model != was.Model {
-				return mcpserver.Result{}, errors.New(askFree)
+			saved, err = s.Save(a)
+			if err != nil {
+				return mcpserver.Result{}, toolError(a.ID, err)
 			}
-		}
-		if _, ok := args["schedule"]; ok || tool == ToolCreate {
-			// The tools read a schedule in this computer's zone.
-			a.Timezone = ""
-			if _, err := automations.ParseCron(a.Schedule); err != nil {
-				return mcpserver.Result{}, fmt.Errorf("The schedule %q is not understood (%v). Write five cron fields in this computer's time zone, %s, such as 0 9 * * 1-5.", a.Schedule, err, zone)
-			}
-		}
-		if v, ok := args["autonomy"].(string); ok && v != "low" && v != "medium" && v != "high" {
-			return mcpserver.Result{}, errors.New("autonomy is low, medium or high.")
-		}
-		saved, err := s.Save(a)
-		if err != nil {
-			return mcpserver.Result{}, toolError(a.ID, err)
 		}
 		it, err := s.Get(saved.ID)
 		if err != nil {

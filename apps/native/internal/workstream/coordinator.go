@@ -73,6 +73,9 @@ type Coordinator struct {
 	claimed map[string]bool
 	// starting are the agents spawn_agent is making Sessions for.
 	starting []*starting
+	// archiving tracks Workstreams currently running Archive so concurrent
+	// spawn_agent / send_message / SetAgentSettings refuse to mutate them.
+	archiving map[string]bool
 	// failedTurns counts consecutive failed turns per agent until a turn
 	// completes or the agent successfully reports.
 	failedTurns map[*Agent]int
@@ -96,7 +99,7 @@ func New(cfg Config) *Coordinator {
 	c := &Coordinator{
 		cfg: cfg, links: newLineage(cfg.SessionsDir), all: loadAll(cfg.Dir, cfg.Log), activity: map[string]time.Time{},
 		queue: map[*Agent]chan struct{}{}, news: map[string]chan struct{}{}, claimed: map[string]bool{},
-		failedTurns: map[*Agent]int{}, subs: map[int]func(){}, dirty: make(chan struct{}, 1),
+		archiving: map[string]bool{}, failedTurns: map[*Agent]int{}, subs: map[int]func(){}, dirty: make(chan struct{}, 1),
 	}
 	c.life, c.end = context.WithCancel(context.Background())
 	c.unsubscribe = cfg.Sessions.Subscribe(c.hear)
@@ -244,7 +247,7 @@ func (c *Coordinator) orchestratorOf(sessionID string) *Workstream {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, w := range c.all {
-		if w.ArchivedAt == "" && sessionID != "" && w.OrchestratorID == sessionID {
+		if w.ArchivedAt == "" && !c.archiving[w.ID] && sessionID != "" && w.OrchestratorID == sessionID {
 			return w
 		}
 	}
@@ -257,7 +260,7 @@ func (c *Coordinator) archivedTitle(sessionID string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, w := range c.all {
-		if w.ArchivedAt != "" && sessionID != "" && w.OrchestratorID == sessionID {
+		if (w.ArchivedAt != "" || c.archiving[w.ID]) && sessionID != "" && w.OrchestratorID == sessionID {
 			return w.Title
 		}
 	}
@@ -637,6 +640,10 @@ func (c *Coordinator) SetAgentSettings(ctx context.Context, s gateway.Workstream
 	}
 	var agents []*Agent
 	c.mu.Lock()
+	if w.ArchivedAt != "" || c.archiving[w.ID] {
+		c.mu.Unlock()
+		return refuse("This workstream is archived.")
+	}
 	for _, a := range w.Agents {
 		if a.ArchivedAt == "" {
 			a.PendingModel, a.PendingReasoningEffort = model, effort
@@ -762,6 +769,10 @@ const settleWait = 3 * time.Second
 func (c *Coordinator) moveAgent(ctx context.Context, w *Workstream, a *Agent) error {
 	id := c.newest(ctx, w, a)
 	c.mu.Lock()
+	if w.ArchivedAt != "" || c.archiving[w.ID] || a.ArchivedAt != "" {
+		c.mu.Unlock()
+		return nil
+	}
 	if a.PendingModel == "" && a.PendingReasoningEffort == "" {
 		c.mu.Unlock()
 		return nil
@@ -897,6 +908,10 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 	}
 	orch := c.newest(ctx, w, nil)
 	c.mu.Lock()
+	if w.ArchivedAt != "" || c.archiving[w.ID] {
+		c.mu.Unlock()
+		return nil, refuse("The workstream %q is archived.", w.Title)
+	}
 	wsTitle, workspace := w.Title, w.Workspace
 	c.mu.Unlock()
 	var autonomy protocol.AutonomyLevel
@@ -929,7 +944,11 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 	})
 	if err != nil {
 		if opened.SessionID != "" {
-			_ = c.cfg.Sessions.Close(context.WithoutCancel(ctx), opened.SessionID)
+			bg := context.WithoutCancel(ctx)
+			if opened.WorktreePath != "" {
+				_, _, _ = c.removeWorktree(bg, opened.SessionID, opened.WorktreePath, base)
+			}
+			_ = c.cfg.Sessions.Archive(bg, opened.SessionID)
 		}
 		return nil, err
 	}
@@ -942,20 +961,31 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 	if a.WorktreePath != "" {
 		a.BaseBranch = base
 	}
-	// Once recorded, a is shared: a handoff may change it.
 	id, took, tookEffort := a.SessionID, a.Model, a.ReasoningEffort
-	c.mu.Lock()
-	w.Agents = append(w.Agents, a)
-	c.activity[id] = c.cfg.Now()
-	c.save(w)
-	c.mu.Unlock()
-	started()
 	if took != model || tookEffort != effort {
 		tags := withTag(c.tagsOf(id), agentTag(w.ID, orch, took, tookEffort))
 		if err := c.cfg.Sessions.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: id, Tags: tags}); err != nil {
 			c.cfg.Log("tagging agent " + id + ": " + err.Error())
 		}
 	}
+	// Check again under c.mu so an Archive that began while Open ran never leaves
+	// an orphan unarchived agent.
+	c.mu.Lock()
+	if w.ArchivedAt != "" || c.archiving[w.ID] {
+		c.mu.Unlock()
+		bg := context.WithoutCancel(ctx)
+		if a.WorktreePath != "" {
+			_, _, _ = c.removeWorktree(bg, id, a.WorktreePath, base)
+		}
+		_ = c.cfg.Sessions.Archive(bg, id)
+		return nil, refuse("The workstream %q is archived.", w.Title)
+	}
+	// Once recorded, a is shared: a handoff may change it.
+	w.Agents = append(w.Agents, a)
+	c.activity[id] = c.cfg.Now()
+	c.save(w)
+	c.mu.Unlock()
+	started()
 	// Recorded first, so that a report in its first turn finds it.
 	if err := c.cfg.Sessions.Send(ctx, id, fromOrchestrator(task)); err != nil {
 		c.update(w, func() { a.Awaiting = false })
@@ -967,11 +997,24 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 // message sends an agent more work, moving it to the settings it is to take
 // first. Run in the agent's line of work.
 func (c *Coordinator) message(ctx context.Context, w *Workstream, a *Agent, text string) error {
+	c.mu.Lock()
+	archived := w.ArchivedAt != "" || c.archiving[w.ID] || a.ArchivedAt != ""
+	c.mu.Unlock()
+	if archived {
+		return fmt.Errorf("Agent %q is archived.", a.Title)
+	}
 	id := c.newest(ctx, w, a)
 	if err := c.moveAgent(ctx, w, a); err != nil {
 		c.cfg.Log("moving agent " + id + " to the workstream's settings: " + err.Error())
 	}
-	c.update(w, func() { a.Awaiting, a.ReportedSinceMessage = true, false })
+	c.mu.Lock()
+	if w.ArchivedAt != "" || c.archiving[w.ID] || a.ArchivedAt != "" {
+		c.mu.Unlock()
+		return fmt.Errorf("Agent %q is archived.", a.Title)
+	}
+	a.Awaiting, a.ReportedSinceMessage = true, false
+	c.save(w)
+	c.mu.Unlock()
 	if err := c.send(ctx, id, agentHidden(), fromOrchestrator(text)); err != nil {
 		c.update(w, func() { a.Awaiting = false })
 		return err
@@ -979,20 +1022,26 @@ func (c *Coordinator) message(ctx context.Context, w *Workstream, a *Agent, text
 	return nil
 }
 
-// report forwards an agent's report to its orchestrator.
+// report forwards an agent's report to its orchestrator. Run in the agent's
+// line of work so ReportedSinceMessage stays ordered with message and turnEnded,
+// and only recorded after c.send succeeds so turnEnded never drops endNotice.
 func (c *Coordinator) report(ctx context.Context, w *Workstream, a *Agent, kind, text string) error {
 	c.mu.Lock()
-	a.LastReport = &Report{Kind: kind, Text: text, At: c.now()}
-	a.ReportedSinceMessage = true
-	c.activity[a.SessionID] = c.cfg.Now()
-	c.save(w)
+	if w.ArchivedAt != "" || c.archiving[w.ID] || a.ArchivedAt != "" {
+		c.mu.Unlock()
+		return fmt.Errorf("Agent %q is archived.", a.Title)
+	}
 	title, id := a.Title, a.SessionID
 	c.mu.Unlock()
 	if err := c.send(ctx, c.newest(ctx, w, nil), orchestratorHidden(), reportMessage(title, id, kind, text)); err != nil {
 		return err
 	}
 	c.mu.Lock()
+	a.LastReport = &Report{Kind: kind, Text: text, At: c.now()}
+	a.ReportedSinceMessage = true
+	c.activity[id] = c.cfg.Now()
 	delete(c.failedTurns, a)
+	c.save(w)
 	c.mu.Unlock()
 	return nil
 }
@@ -1001,6 +1050,12 @@ func (c *Coordinator) report(ctx context.Context, w *Workstream, a *Agent, kind,
 // changes, refusing if the user already renamed it in a client. Run in the
 // agent's line of work.
 func (c *Coordinator) renameAgent(ctx context.Context, w *Workstream, a *Agent, newTitle string) (string, error) {
+	c.mu.Lock()
+	archived := w.ArchivedAt != "" || c.archiving[w.ID] || a.ArchivedAt != ""
+	c.mu.Unlock()
+	if archived {
+		return "", fmt.Errorf("Agent %q is archived.", a.Title)
+	}
 	id := c.newest(ctx, w, a)
 	c.mu.Lock()
 	oldTitle, userRenamed := a.Title, a.UserRenamed
@@ -1149,6 +1204,11 @@ func (c *Coordinator) Archive(ctx context.Context, id string) ([]string, error) 
 		return nil, err
 	}
 	c.mu.Lock()
+	if c.archiving[w.ID] {
+		c.mu.Unlock()
+		return nil, refuse("The workstream %q is already being archived.", w.Title)
+	}
+	c.archiving[w.ID] = true
 	var agents []*Agent
 	for _, a := range w.Agents {
 		if a.ArchivedAt == "" {
@@ -1156,6 +1216,11 @@ func (c *Coordinator) Archive(ctx context.Context, id string) ([]string, error) 
 		}
 	}
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.archiving, w.ID)
+		c.mu.Unlock()
+	}()
 	// Every working agent is stopped at once, so that archiving many of them
 	// fits in the time a Gateway request has. One that does not stop is
 	// still waited on, should the archive stop before it.

@@ -44,8 +44,11 @@ type Controller struct {
 
 	// passing is held for a whole pass: one at a time.
 	passing sync.Mutex
+	// lifeMu serializes Start and Stop transitions.
+	lifeMu sync.Mutex
 
 	mu      sync.Mutex
+	gen     uint64
 	working bool
 	stop    chan struct{}
 	// stopped is closed when the running loop ends.
@@ -100,6 +103,9 @@ func (c *Controller) work(run Run) (Work, error) {
 
 // pass runs one pass, after any pass already running.
 func (c *Controller) pass(minIdle time.Duration, force bool) error {
+	c.mu.Lock()
+	passGen := c.gen
+	c.mu.Unlock()
 	run := c.o.Runner()
 	if run == nil {
 		return ErrNoDaemon
@@ -107,6 +113,10 @@ func (c *Controller) pass(minIdle time.Duration, force bool) error {
 	c.passing.Lock()
 	defer c.passing.Unlock()
 	c.mu.Lock()
+	if c.gen != passGen || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return context.Canceled
+	}
 	c.working = true
 	ctx := c.ctx
 	c.mu.Unlock()
@@ -139,11 +149,15 @@ func (c *Controller) UpdateNow() error {
 // Start runs passes until Stop: one now, then every PassEvery, and one soon
 // after a new Memory Note or a Poke.
 func (c *Controller) Start() {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
 	c.mu.Lock()
 	if c.stop != nil {
 		c.mu.Unlock()
 		return
 	}
+	c.gen++
+	c.ctx, c.cancel = context.WithCancel(context.Background())
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	c.stop, c.stopped = stop, stopped
 	c.mu.Unlock()
@@ -205,14 +219,16 @@ func (c *Controller) newNotes() bool {
 // Stop cancels the running Memory Sessions and returns once the passes have
 // stopped; Start runs them again.
 func (c *Controller) Stop() {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
 	c.mu.Lock()
+	c.gen++
 	stopped := c.stopped
 	if c.stop != nil {
 		close(c.stop)
 		c.stop, c.stopped = nil, nil
 	}
 	c.cancel()
-	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.mu.Unlock()
 	if stopped != nil {
 		<-stopped

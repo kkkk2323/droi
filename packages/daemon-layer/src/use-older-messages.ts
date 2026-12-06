@@ -4,7 +4,7 @@
 // the messages before it, newest first; the SDK merges them into the Session
 // by id, so the transcript grows at the front.
 import { LOCAL_MACHINE_ID, type DaemonSessionController } from '@factory/droid-sdk'
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useDaemonConnection } from './connection-context'
 
 export const OLDER_MESSAGES_PAGE = 100
@@ -26,26 +26,51 @@ export interface OlderMessages {
 }
 
 export function useOlderMessages(sessionId: string): OlderMessages {
-  const { controller, sessionState } = useDaemonConnection()
-  const [isLoading, setLoading] = useState(false)
+  const connection = useDaemonConnection()
+  const { controller, sessionState } = connection
+  const [loadingSession, setLoadingSession] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const loadingForRef = useRef<string | null>(null)
+  const generationRef = useRef(0)
+
+  useEffect(() => {
+    const unsubscribe = connection.subscribe(() => {
+      if (connection.getState().status !== 'connected') {
+        generationRef.current += 1
+        loadingForRef.current = null
+        setLoadingSession(null)
+      }
+    })
+    return () => {
+      generationRef.current += 1
+      loadingForRef.current = null
+      unsubscribe()
+    }
+  }, [connection])
+
   const loadPages = useCallback(
     async (enough: (page: readonly PageMessage[]) => boolean): Promise<boolean> => {
       const manager = sessionState.getSessionManager(sessionId)
       let cursor = manager?.getMessages()[0]?.id
-      if (!manager?.getHasOlderMessages() || !cursor || isLoading) return false
-      setLoading(true)
+      if (!manager?.getHasOlderMessages() || !cursor || loadingForRef.current === sessionId) {
+        return false
+      }
+      const myGen = ++generationRef.current
+      loadingForRef.current = sessionId
+      setLoadingSession(sessionId)
       setError(null)
       try {
         const pages: PageMessage[][] = []
         let hasMore = true
         let found = false
         while (cursor) {
+          if (myGen !== generationRef.current) return false
           const page = await controller.getSessionMessages({
             sessionId,
             cursor,
             limit: OLDER_MESSAGES_PAGE,
           })
+          if (myGen !== generationRef.current) return false
           pages.push(page.messages)
           hasMore = page.hasMore
           found = enough(page.messages)
@@ -60,13 +85,17 @@ export function useOlderMessages(sessionId: string): OlderMessages {
         if (models) manager.getStore().setAvailableModels(models)
         return found
       } catch (cause) {
+        if (myGen !== generationRef.current) return false
         setError(cause instanceof Error ? cause.message : String(cause))
         return false
       } finally {
-        setLoading(false)
+        if (myGen === generationRef.current) {
+          loadingForRef.current = null
+          setLoadingSession(null)
+        }
       }
     },
-    [controller, sessionState, sessionId, isLoading],
+    [controller, sessionState, sessionId],
   )
   const load = useCallback(async () => {
     await loadPages(() => true)
@@ -75,5 +104,5 @@ export function useOlderMessages(sessionId: string): OlderMessages {
     (messageId: string) => loadPages((page) => page.some((message) => message.id === messageId)),
     [loadPages],
   )
-  return { isLoading, error, load, loadUntil }
+  return { isLoading: loadingSession === sessionId, error, load, loadUntil }
 }

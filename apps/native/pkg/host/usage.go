@@ -162,11 +162,15 @@ func (h *Host) factoryGet(ctx context.Context, id, path string) ([]byte, error) 
 		// The droid CLI and the Daemon refresh their own logins; doing it here
 		// as well would race their rotation. An added account no one runs is
 		// Droi's alone.
+		h.accountMu.Lock()
 		if id == "" || id == h.ActiveAccount() {
+			h.accountMu.Unlock()
 			return nil, hostError(l10n.L("The login is being renewed."))
 		}
 		var err error
-		if token, err = h.renewLogin(ctx, home, login); err != nil {
+		token, err = h.renewLogin(ctx, home, login)
+		h.accountMu.Unlock()
+		if err != nil {
 			return nil, err
 		}
 	}

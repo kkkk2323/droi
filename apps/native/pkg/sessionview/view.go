@@ -216,13 +216,16 @@ type View struct {
 	jobs jobsState
 
 	compacting bool
+	railBusy   bool
 	// hasLoaded: the Session was loaded once. The Daemon cleans up an idle
 	// one, and the Controller loads it again before the next call, so the
 	// composer stays usable.
 	hasLoaded bool
-	// err is the composer's error line.
+	// err is the composer's error line; sendGen fences stale async failures.
 	err       string
+	sendGen   uint64
 	promptErr string
+	answering map[string]bool
 	asks      map[string]*askState
 	specs     map[string]*specAnswer
 	plain     plainComposer
@@ -537,7 +540,17 @@ func (v *View) Busy() bool {
 	v.mu.Unlock()
 	ctl := v.env.Controller
 	asking := len(v.asks) > 0 && ctl != nil && len(ctl.PendingAskUsers(v.id)) > 0
-	return loading || v.compacting || asking
+	return loading || v.compacting || v.railBusy || asking
+}
+
+// SetRailBusy marks an in-flight TurnRail jump/load so eviction/trimming holds off.
+func (v *View) SetRailBusy(on bool) { v.railBusy = on }
+
+// ClearLoadErr clears a transient load error so Frame can retry Open on reconnect.
+func (v *View) ClearLoadErr() {
+	v.mu.Lock()
+	v.loadErr = ""
+	v.mu.Unlock()
 }
 
 // SetCompacting tells the view that its app compacts the Session, which the
