@@ -1,69 +1,85 @@
 package kit
 
-import "github.com/egoist/mygo/ui"
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 
-// MenuPopup is Base UI's Menu.Popup as the web Client styles it: a panel
-// of popover color 6px below anchor, aligned to its end when end is set,
-// min-w-44, rounded-lg, a border, p-1 and shadow-lg. fn builds the items.
-func (k *Kit) MenuPopup(c *ui.Context, anchor ui.Element, open *bool, end bool, label string, fn func()) ui.Element {
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
+)
+
+// MenuPopup is Base UI's Menu.Popup: a popover panel 6px below anchor,
+// aligned to its end when end is set. fn builds the items.
+func (k *Kit) MenuPopup(anchor ui.Element, open *ui.Signal[bool], end bool, label string, fn func()) {
 	t := k.T
-	return ui.PopoverBase(c, anchor, open, func(p ui.Element) {
-		if end {
-			p.AttachTo(anchor, ui.AnchorBottomRight, ui.AnchorTopRight)
+	place := ui.Placement{Side: ui.SideBottom, Offset: k.Px(6)}
+	if end {
+		place.Align = s.End
+	}
+	ui.PopoverBase(anchor, open, func(p ui.Element) {
+		p.Role(ui.RoleMenu).Label(label).BaseStyle(
+			s.MinWidth(k.Px(176)), s.Padding(k.Px(4)), theme.Surface(t.Popover, t.Border, k.Px(8)),
+			s.TextColor(t.PopoverForeground), s.FontSize(k.Px(14)),
+			s.Shadow(s.BoxShadow{Y: k.Px(10), Blur: k.Px(15), Spread: -k.Px(3), Color: t.Shadow}),
+		)
+		ui.Column().Children(fn)
+	}, place)
+}
+
+// MenuItem is an item of a MenuPopup; clicking closes the menu and runs onClick.
+func (k *Kit) MenuItem(open *ui.Signal[bool], icon, label string, onClick func()) ui.Element {
+	t := k.T
+	hi := s.Of(s.Background(t.Accent), s.TextColor(t.AccentForeground))
+	b := ui.ButtonBase().Role(ui.RoleMenuItem).Label(label).BaseStyle(
+		btnRowStart, s.Gap(k.Px(8)), s.Padding(k.Px(6), k.Px(8), k.Px(6), k.Px(10)),
+		s.Radius(k.Px(6)), s.TextColor(t.PopoverForeground), s.Hover(hi), s.Focused(hi),
+	).OnClick(func() {
+		if open != nil {
+			open.Set(false)
 		}
-		p.Role(ui.RoleMenu).Label(label).Margin(k.Px(6), 0, 0, 0).MinWidth(k.Px(176)).Padding(k.Px(4)).Radius(k.Px(8)).
-			Border(1, t.Border).Background(t.Popover).TextColor(t.PopoverForeground).FontSize(k.Px(14)).
-			Shadow(0, k.Px(10), k.Px(15), -k.Px(3), t.Shadow)
-		ui.Column(c).Children(fn)
+		if onClick != nil {
+			onClick()
+		}
 	})
-}
-
-// popoverMenuButton makes e a menu button whose menu MyGo draws in the
-// window (ui.PopoverMenuButton), in MenuPopup's look: the window's theme
-// gives MyGo's highlights the primary color, which would fill the item
-// under the pointer black.
-func (k *Kit) popoverMenuButton(c *ui.Context, e ui.Element, build func(m *ui.Menu)) {
-	base := c.Theme()
-	t := *base
-	t.Background, t.Text, t.TextMuted = k.T.Popover, k.T.PopoverForeground, k.T.MutedForeground
-	t.Accent, t.AccentText = k.T.Accent, k.T.AccentForeground
-	t.Radius = k.Px(6)
-	c.SetTheme(&t)
-	defer c.SetTheme(base)
-	e.PopoverMenuButton(build)
-}
-
-// optionMenu fills a select's menu with options, value's checked, and
-// reports the other one chosen in picked.
-func optionMenu(options []Option, value string, label func(string) string, picked *string, ok *bool) func(m *ui.Menu) {
-	return func(m *ui.Menu) {
-		for _, o := range options {
-			if m.Item(label(o.Label)).Radio(o.Value == value).Disabled(o.Disabled).Chosen() && o.Value != value {
-				*picked, *ok = o.Value, true
-			}
-		}
-	}
-}
-
-// MenuItem is an item of a MenuPopup: an icon in the muted color and a
-// label, highlighted under the pointer. A click closes the menu.
-func (k *Kit) MenuItem(c *ui.Context, open *bool, icon, label string) ui.Element {
-	t := k.T
-	b := ui.ButtonBase(c).Role(ui.RoleMenuItem).Label(label).Gap(k.Px(8)).Padding(k.Px(6), k.Px(8), k.Px(6), k.Px(10)).
-		Radius(k.Px(6)).Justify(ui.Start).Cursor(ui.CursorPointer)
-	color := t.PopoverForeground
-	if b.Hovered() || b.Focused() {
-		b.Background(t.Accent)
-		color = t.AccentForeground
-	}
-	b.Children(func() {
+	return b.Children(func() {
 		if icon != "" {
-			k.Icon(c, icon, 16, t.MutedForeground)
+			k.Icon(icon, 16, t.MutedForeground)
 		}
-		k.Text(c, label, 14, 20).TextColor(color).SingleLine().Grow(1)
+		k.Text(label, 14, 20).Style(s.SingleLine(true), s.Grow(1))
 	})
-	if b.Clicked() {
-		*open = false
+}
+
+// Dialog shows a Droi-styled modal dialog while open is true.
+func (k *Kit) Dialog(open *ui.Signal[bool], label string, fn func(panel ui.Element)) {
+	t := k.T
+	ui.Dialog(open, func(panel ui.Element) {
+		panel.Label(label).BaseStyle(
+			s.Padding(k.Px(20)), theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.TextColor(t.PopoverForeground),
+			s.Shadow(s.BoxShadow{Y: k.Px(10), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
+		)
+		fn(panel)
+	})
+}
+
+// menuThemed wraps a popover menu trigger in a transparent ui.Themed scope so
+// drawn menus use Popover surface and subtle Accent highlights.
+func (k *Kit) menuThemed(fn func()) ui.Element {
+	return ui.Themed(func() *ui.Theme {
+		k.Track()
+		return k.MenuTheme(ui.Current().Theme())
+	}).BaseStyle(s.Background(s.Transparent), s.NoShrink(true)).Children(fn)
+}
+
+func optionMenu(options func() []Option, value func() string, label func(string) string, onSelect func(string)) func(m *ui.Menu) {
+	return func(m *ui.Menu) {
+		cur := value()
+		for _, o := range options() {
+			opt := o
+			m.Item(label(opt.Label)).Radio(opt.Value == cur).Disabled(opt.Disabled).OnClick(func() {
+				if opt.Value != cur && onSelect != nil {
+					onSelect(opt.Value)
+				}
+			})
+		}
 	}
-	return b
 }

@@ -1,6 +1,9 @@
 package kit
 
-import "github.com/egoist/mygo/ui"
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
 
 // Option is a choice of a select or segmented control.
 type Option struct {
@@ -9,104 +12,136 @@ type Option struct {
 }
 
 // QuietTrigger is the composer's text-button trigger: h-7, rounded-md,
-// px-2, 13px in the foreground at 75%, the muted background while hovered
-// or open.
-func (k *Kit) QuietTrigger(c *ui.Context, label string, open bool) ui.Element {
+// px-2, 13px in the foreground at 75%, muted background while hovered or open.
+func (k *Kit) QuietTrigger(label string, open ui.Reader[bool]) ui.Element {
 	t := k.T
-	b := ui.ButtonBase(c).Label(label).Expanded(open).Height(k.Px(28)).Gap(k.Px(6)).PaddingX(k.Px(8)).Radius(k.Px(8)).Shrink(0).
-		FontSize(k.Px(13)).Cursor(ui.CursorPointer)
-	if b.Hovered() || open {
-		b.Background(t.Muted)
+	b := ui.ButtonBase().Label(label).BaseStyle(
+		btnRowCenter, s.Height(k.Px(28)), s.Gap(k.Px(6)), s.PaddingX(k.Px(8)),
+		s.Radius(k.Px(8)), s.FontSize(k.Px(13)), s.Background(s.Transparent),
+		s.Hover(s.Background(t.Muted)),
+	)
+	if open != nil {
+		b.Expanded(open.Get).Style(s.When(open.Get, s.Background(t.Muted)))
 	}
 	return b
 }
 
 // QuietSelect is the web Client's Select with quiet: an icon, the chosen
-// label and a chevron, opening a menu of the options with the chosen one
-// marked. It returns the value picked in this frame.
-func (k *Kit) QuietSelect(c *ui.Context, label, icon, value string, options []Option) (string, bool) {
-	return k.quietSelect(c, label, icon, value, options, false)
+// label and a chevron, opening a menu of options with the chosen one marked.
+func (k *Kit) QuietSelect(label, icon string, value *ui.Signal[string], options []Option, onSelect ...func(string)) ui.Element {
+	return k.QuietSelectWith(label, icon, value.Get, func() []Option { return options }, bindSignal(value, onSelect))
 }
 
-// QuietIconSelect is a QuietSelect that shows only its icon, for a bar too
-// narrow for words; the chosen label is its tooltip.
-func (k *Kit) QuietIconSelect(c *ui.Context, label, icon, value string, options []Option) (string, bool) {
-	return k.quietSelect(c, label, icon, value, options, true)
+// QuietSelectWith is QuietSelect backed by reactive value and options getters.
+func (k *Kit) QuietSelectWith(label, icon string, value func() string, options func() []Option, onSelect func(string)) ui.Element {
+	return k.quietSelect(label, icon, value, options, onSelect, false)
 }
 
-func (k *Kit) quietSelect(c *ui.Context, label, icon, value string, options []Option, iconOnly bool) (string, bool) {
+// QuietIconSelect is a QuietSelect showing only its icon with the label as tooltip.
+func (k *Kit) QuietIconSelect(label, icon string, value *ui.Signal[string], options []Option, onSelect ...func(string)) ui.Element {
+	return k.QuietIconSelectWith(label, icon, value.Get, func() []Option { return options }, bindSignal(value, onSelect))
+}
+
+// QuietIconSelectWith is QuietIconSelect backed by reactive getters.
+func (k *Kit) QuietIconSelectWith(label, icon string, value func() string, options func() []Option, onSelect func(string)) ui.Element {
+	return k.quietSelect(label, icon, value, options, onSelect, true)
+}
+
+func (k *Kit) quietSelect(label, icon string, value func() string, options func() []Option, onSelect func(string), iconOnly bool) ui.Element {
 	t := k.T
-	known := false
-	for _, o := range options {
-		if o.Value == value {
-			known = true
+	items := func() []Option {
+		opts, val := options(), value()
+		if val == "" {
+			return opts
 		}
-	}
-	items := options
-	if !known && value != "" {
-		items = append([]Option{{Value: value, Label: value}}, options...)
-	}
-	current := label
-	for _, o := range items {
-		if o.Value == value {
-			current = o.Label
+		for _, o := range opts {
+			if o.Value == val {
+				return opts
+			}
 		}
+		return append([]Option{{Value: val, Label: val}}, opts...)
 	}
-	tr := k.QuietTrigger(c, label, false).Gap(k.Px(4)).MaxWidth(k.Px(208)).Disabled(len(items) == 0)
-	if iconOnly {
-		tr.Label(label + ": " + current).Tooltip(current)
-	}
-	fg := t.Foreground.Alpha(0.75)
-	if tr.Hovered() {
-		fg = t.Foreground
-	}
-	tr.Children(func() {
-		if icon != "" {
-			k.Icon(c, icon, 14, fg)
+	current := func() string {
+		val := value()
+		for _, o := range items() {
+			if o.Value == val {
+				return o.Label
+			}
 		}
+		return label
+	}
+	return k.menuThemed(func() {
+		tr := k.QuietTrigger(label, nil).
+			Disabled(func() bool { return len(items()) == 0 }).
+			Style(
+				s.Gap(k.Px(4)), s.MaxWidth(k.Px(208)),
+				s.TextColor(t.Foreground.Alpha(0.75)),
+				s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+			)
 		if iconOnly {
-			return
+			tr.Label(func() string { return label + ": " + current() }).Tooltip(current)
 		}
-		k.Text(c, current, 13, 19.5).TextColor(fg).SingleLine().Shrink(1)
-		k.Icon(c, "chevron-down", 12, fg).Opacity(0.6)
+		tr.Children(func() {
+			if icon != "" {
+				k.Icon(icon, 14, s.Color{})
+			}
+			if iconOnly {
+				return
+			}
+			TextOf(k, current, 13, 19.5).Style(s.SingleLine(true), s.Shrink(1))
+			k.Icon("chevron-down", 12, s.Color{}).Style(s.Opacity(0.6))
+		})
+		tr.PopoverMenuButton(optionMenu(items, value, func(str string) string { return str }, onSelect))
 	})
-	var picked string
-	ok := false
-	k.popoverMenuButton(c, tr, optionMenu(items, value, func(s string) string { return s }, &picked, &ok))
-	return picked, ok
 }
 
-// Raised gives e the face of the choice in force among its neighbours, as
-// a segmented control's thumb.
-func (k *Kit) Raised(e ui.Element) ui.Element {
+// RaisedStyle returns the style of the choice in force among its neighbours.
+func (k *Kit) RaisedStyle() s.Attr {
 	t := k.T
-	return e.Background(t.SegmentThumb).Shadow(0, 1, 2, 0, t.SegmentShadow).Shadow(0, 0, 0, 0.5, t.Border.Alpha(0.7))
+	return s.Of(
+		s.Background(t.SegmentThumb),
+		s.Shadow(
+			s.BoxShadow{Y: 1, Blur: 2, Color: t.SegmentShadow},
+			s.BoxShadow{Spread: 0.5, Color: t.Border.Alpha(0.7)},
+		),
+	)
 }
 
-// Segmented is every choice named at once, one click each, in a groove
-// with the chosen one raised. It returns the value picked.
-func (k *Kit) Segmented(c *ui.Context, label, value string, options []Option) (string, bool) {
+// Raised gives e the face of the choice in force among its neighbours.
+func (k *Kit) Raised(e ui.Element) ui.Element { return e.Style(k.RaisedStyle()) }
+
+// Segmented is every choice named at once, one click each, in a groove with
+// the chosen one raised.
+func (k *Kit) Segmented(label string, value *ui.Signal[string], options []Option, onSelect ...func(string)) ui.Element {
+	return k.SegmentedWith(label, value.Get, func() []Option { return options }, bindSignal(value, onSelect))
+}
+
+// SegmentedWith is Segmented backed by reactive value and options getters.
+func (k *Kit) SegmentedWith(label string, value func() string, options func() []Option, onSelect func(string)) ui.Element {
 	t := k.T
-	var picked string
-	ok := false
-	ui.Row(c).Role(ui.RoleRadioGroup).Label(label).Grow(1).MinWidth(0).Gap(k.Px(2)).Padding(k.Px(2)).Radius(k.Px(8)).Background(t.SegmentTrack).Children(func() {
-		for _, o := range options {
-			checked := o.Value == value
-			b := ui.ButtonBase(c.Key(o.Value)).Role(ui.RoleRadio).Checked(checked).Label(o.Label).Height(k.Px(24)).Grow(1).Basis(0).MinWidth(0).
-				PaddingX(k.Px(6)).Radius(k.Px(6)).Cursor(ui.CursorPointer)
-			color := t.MutedForeground
-			weight := 400
-			if checked {
-				k.Raised(b)
-				color, weight = t.Foreground, 500
-			} else if b.Hovered() {
-				color = t.Foreground
-			}
-			b.Children(func() { k.Text(c, o.Label, 12, 16).FontWeight(weight).TextColor(color).SingleLine() })
-			if b.Clicked() && !checked {
-				picked, ok = o.Value, true
-			}
-		}
+	segBase := s.Of(
+		btnRowCenter, s.Height(k.Px(24)), s.Grow(1), s.Basis(0), s.MinWidth(0),
+		s.PaddingX(k.Px(6)), s.Radius(k.Px(6)), s.Background(s.Transparent),
+		s.TextColor(t.MutedForeground), s.FontWeight(s.Regular),
+		s.Hover(s.TextColor(t.Foreground)),
+		s.Checked(k.RaisedStyle(), s.TextColor(t.Foreground), s.FontWeight(s.Medium)),
+	)
+	return ui.Row().Role(ui.RoleRadioGroup).Label(label).BaseStyle(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Grow(1), s.MinWidth(0),
+		s.Gap(k.Px(2)), s.Padding(k.Px(2)), s.Radius(k.Px(8)), s.Background(t.SegmentTrack),
+	).Children(func() {
+		ui.For(options, func(o Option) string { return o.Value }, func(o Option) {
+			opt := o
+			ui.ButtonBase().Key(opt.Value).Role(ui.RoleRadio).Label(opt.Label).
+				Disabled(opt.Disabled).
+				Checked(func() bool { return value() == opt.Value }).
+				BaseStyle(segBase).
+				OnClick(func() {
+					if ui.Untrack(value) != opt.Value && onSelect != nil {
+						onSelect(opt.Value)
+					}
+				}).
+				Children(func() { k.Text(opt.Label, 12, 16).Style(s.SingleLine(true)) })
+		})
 	})
-	return picked, ok
 }
