@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	github.com/andybalholm/brotli v1.2.6
 	github.com/coder/websocket v1.8.15
-	github.com/egoist/mygo v0.10.0
+	github.com/egoist/mygo v0.11.2-0.20261206085254-39b05bed0949
 	github.com/google/uuid v1.6.0
 	github.com/kkkk2323/droid-sdk-go v0.10.0
 	github.com/klauspost/compress v1.20.3
@@ -35,7 +35,3 @@ require (
 )
 
 tool github.com/egoist/mygo/cmd/mygo
-
-// MyGo 0.10.0 with the Phone App's scrolling and frame pacing fixes
-// (egoist/mygo#2002, #2003, #2004); drop once a MyGo release has them.
-replace github.com/egoist/mygo => github.com/kkkk2323/mygo v0.10.1-0.20261118031718-a618729c15dc
