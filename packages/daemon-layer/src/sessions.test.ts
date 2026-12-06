@@ -21,8 +21,6 @@ import {
   NO_PINS,
   PINNED_SESSIONS_GROUP_KEY,
   groupByWorkspace,
-  moveWorkspace,
-  noteFirstSeen,
   splitStale,
   STALE_WORKSPACE_MS,
   withoutAutomationRuns,
@@ -178,30 +176,6 @@ describe('sorting the groups', () => {
         .sessions.map((s) => s.sessionId)
     expect(beta({})).toEqual(['b2', 'b1'])
     expect(beta({ sessions: 'created', firstSeen: { b1: 5_000, b2: 1_000 } })).toEqual(['b1', 'b2'])
-  })
-
-  test('a move places one Workspace before or after another, from the order shown', () => {
-    const shown = ['/w/a', '/w/b', '/w/c']
-    expect(moveWorkspace(shown, '/w/c', '/w/a', 'before')).toEqual(['/w/c', '/w/a', '/w/b'])
-    expect(moveWorkspace(shown, '/w/a', '/w/b', 'after')).toEqual(['/w/b', '/w/a', '/w/c'])
-    expect(moveWorkspace(shown, '/w/a', '/w/a', 'after')).toEqual(shown)
-  })
-})
-
-describe('noteFirstSeen', () => {
-  test('adds only new Sessions, at the earlier of now and their last change', () => {
-    const known = { old: 1 }
-    expect(noteFirstSeen(known, [summary({ sessionId: 'old' })], 10_000)).toBe(known)
-    expect(
-      noteFirstSeen(
-        known,
-        [
-          summary({ sessionId: 'fresh', updatedAt: 50 }),
-          summary({ sessionId: 'later', updatedAt: 99 }),
-        ],
-        60_000,
-      ),
-    ).toEqual({ old: 1, fresh: 50_000, later: 60_000 })
   })
 })
 

@@ -19,12 +19,6 @@ export function isImageMediaType(type: string): type is ImageMediaType {
 
 /** Longest edge the model can use; Anthropic downsamples anything larger anyway. */
 export const MAX_IMAGE_EDGE = 1568
-/**
- * Above this the image is re-encoded. The Daemon estimates context as
- * characters / 4 and counts base64 image data at full length, so a 2 MB
- * screenshot reads as ~700k tokens and trips compaction; kept small it does not.
- */
-export const MAX_IMAGE_BYTES = 300_000
 
 /** Scale (w, h) down to fit `max` on the longest edge, never up. */
 export function fitWithin(width: number, height: number, max: number): [number, number] {

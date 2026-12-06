@@ -266,9 +266,6 @@ func (s WindowSummary) EvenRemaining() float64 {
 	return clampPercent((s.TotalRemaining - s.PacedRemaining + s.PacedCapacity - s.PacedElapsed) / s.Capacity * 100)
 }
 
-// KeyEquivalent is the remaining capacity as whole Pro keys.
-func (s WindowSummary) KeyEquivalent() float64 { return s.TotalRemaining / 100 }
-
 // SummarizeWindow aggregates one window of one pool. Keys the pool cannot
 // route to (probe errors, no usage data) are left out.
 func SummarizeWindow(pool []keys.KeyState, p Pool, w Window, now time.Time) WindowSummary {
@@ -315,10 +312,6 @@ type MonthlyOutlook struct {
 	Usable          float64
 	UsableAfterRest float64
 	End             time.Time
-}
-
-func MonthlyOutlookOf(p *keys.PoolLimits, now time.Time, rest time.Duration) (MonthlyOutlook, bool) {
-	return MonthlyOutlookForPlan(p, "", now, rest)
 }
 
 // MonthlyOutlookForPlan computes MonthlyOutlook using plan's 5-hour cap and

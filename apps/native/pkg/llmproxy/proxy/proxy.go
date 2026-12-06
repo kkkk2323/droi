@@ -114,10 +114,8 @@ type Proxy struct {
 	switchKey       KeySwitcher
 	router          SessionRouter
 	server          *http.Server
-	listener        net.Listener
 	baseURL         string
 	premUpstream    string
-	transport       http.RoundTripper
 	cacheWarmerRef  *CacheWarmer
 	scriptModels    func() []string
 	// factoryScript are the models Factory's feature flags list for Script,
@@ -155,19 +153,7 @@ func (p *Proxy) SetSessionRouter(r SessionRouter) {
 	p.router = r
 }
 
-// SetTransport replaces the transport to the upstreams (for tests).
-func (p *Proxy) SetTransport(t http.RoundTripper) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.transport = t
-}
-
 func (p *Proxy) outboundTransport() http.RoundTripper {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.transport != nil {
-		return p.transport
-	}
 	return netproxy.Transport()
 }
 
@@ -228,7 +214,6 @@ func (p *Proxy) Start(host string, port int) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to listen: %w", err)
 	}
-	p.listener = ln
 	p.baseURL = "http://" + ln.Addr().String()
 	go func() { _ = p.server.Serve(ln) }()
 	return p.baseURL, nil

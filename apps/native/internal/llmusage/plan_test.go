@@ -26,7 +26,7 @@ func TestABiggerPlanCountsAsSeveralKeys(t *testing.T) {
 	}
 	pool := []keys.KeyState{planKey(1, "team_annual", month(50)), planKey(2, "max", month(90))}
 	s := SummarizeWindow(pool, Standard, Monthly, now)
-	if s.TotalRemaining != 50+100 || s.Capacity != 1100 || s.KeyEquivalent() != 1.5 {
+	if s.TotalRemaining != 50+100 || s.Capacity != 1100 {
 		t.Fatalf("summary %+v", s)
 	}
 	if avg := s.AverageRemaining(); avg < 13.6 || avg > 13.7 {

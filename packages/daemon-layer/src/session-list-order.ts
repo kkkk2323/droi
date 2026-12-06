@@ -59,7 +59,7 @@ export function viewOf(shared: SessionListOrder | null): SessionView {
 /** The window's order: its Workspaces as it shows them, the rest after. */
 export function sortOrderOf(
   shared: SessionListOrder | null,
-  firstSeen: Readonly<Record<string, number>>,
+  firstSeen: Readonly<Record<string, number>> = {},
 ): SortOrder {
   if (!shared) return { ...DEFAULT_SORT, firstSeen }
   return {

@@ -175,7 +175,6 @@ type warmCredit struct {
 	model        string
 	lastRealAt   time.Time
 	ttl          time.Duration
-	refreshes    int
 }
 
 // warmCapture is one finished real LLM request as handleRequest saw it.
@@ -278,7 +277,7 @@ func (w *CacheWarmer) RealRequestStarted(h http.Header) {
 		return
 	}
 	if e.refreshes > 0 {
-		w.credits[id] = warmCredit{promptTokens: e.promptTokens, prefix1h: e.prefix1h, model: e.model, lastRealAt: e.lastRealAt, ttl: e.ttl, refreshes: e.refreshes}
+		w.credits[id] = warmCredit{promptTokens: e.promptTokens, prefix1h: e.prefix1h, model: e.model, lastRealAt: e.lastRealAt, ttl: e.ttl}
 	}
 	w.dropLocked(id, e)
 }
@@ -729,40 +728,6 @@ func (w *CacheWarmer) finish(e *warmEntry, res warmResult) {
 	w.scheduleLocked(e, res.start.Add(warmDelay(e.ttl)))
 	w.mu.Unlock()
 	w.event("cache_warm_sent", e, res.status, fmt.Sprintf("cacheRead=%d cacheWrite=%d refreshes=%d", res.usage.CacheRead, res.usage.CacheWrite, e.refreshes))
-}
-
-// ProbeResult is the answer of POST /debug/cache-warm/probe.
-type ProbeResult struct {
-	Status       int              `json:"status"`
-	PromptTokens int64            `json:"promptTokens"`
-	MaxTokens    int              `json:"maxTokens"`
-	Usage        *diag.TokenUsage `json:"usage,omitempty"`
-	Error        string           `json:"error,omitempty"`
-}
-
-var errNoWarmEntry = errors.New("no captured request for this session")
-
-// Probe refreshes one captured session now, whatever the mode, to measure
-// what a refresh costs with the given max_tokens. A successful probe counts
-// as a refresh and restarts the session's timer.
-func (w *CacheWarmer) Probe(ctx context.Context, sessionID string, maxTokens int) (ProbeResult, error) {
-	w.mu.Lock()
-	e := w.entries[sessionID]
-	w.mu.Unlock()
-	if e == nil {
-		return ProbeResult{}, errNoWarmEntry
-	}
-	res := w.send(ctx, e, maxTokens)
-	out := ProbeResult{Status: res.status, PromptTokens: e.promptTokens, MaxTokens: maxTokens}
-	if res.found {
-		u := res.usage
-		out.Usage = &u
-	}
-	if res.err != nil {
-		out.Error = res.err.Error()
-	}
-	w.finish(e, res)
-	return out, nil
 }
 
 // Status reports the warmer for /debug/state.

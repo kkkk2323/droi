@@ -8,7 +8,6 @@ import type { PinKind, SessionListOrder } from '@droi/daemon-layer/gateway'
 import {
   pinnedSessions,
   pinnedWorkspaces,
-  sessionsFirstSeen,
   usePreference,
 } from '@droi/daemon-layer/local-preference'
 import { sortOrderOf, viewOf, withPin } from '@droi/daemon-layer/session-list-order'
@@ -33,7 +32,6 @@ export function useListOrder(): ListOrder {
   const queryClient = useQueryClient()
   const [localWorkspaces, setLocalWorkspaces] = usePreference(pinnedWorkspaces)
   const [localSessions, setLocalSessions] = usePreference(pinnedSessions)
-  const [firstSeen] = usePreference(sessionsFirstSeen)
   const { times } = useSessionTimes()
   const query = useQuery({
     queryKey: LIST_ORDER_KEY,
@@ -53,7 +51,7 @@ export function useListOrder(): ListOrder {
       workspaces: new Set(shared ? shared.pinnedWorkspaces : localWorkspaces),
       sessions: new Set(shared ? shared.pinnedSessions : localSessions),
     },
-    order: { ...sortOrderOf(shared, firstSeen), times },
+    order: { ...sortOrderOf(shared), times },
     view: viewOf(shared),
     setPinned: (kind, key, pinned) => {
       if (!shared) {

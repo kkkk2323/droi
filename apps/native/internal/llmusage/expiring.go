@@ -82,7 +82,6 @@ type ExpiringGroupView struct {
 // ExpiringChipView is one key in a group, most left first.
 type ExpiringChipView struct {
 	Index  int
-	Key    string
 	Active bool
 	Bar    Bar
 	// Percent is what is left of the monthly quota.
@@ -317,7 +316,6 @@ func expiringChip(it expiringItem, now time.Time) ExpiringChipView {
 	credits, tokens := standardCredits(Standard, Monthly, it.left())
 	chip := ExpiringChipView{
 		Index:   it.key.Index,
-		Key:     it.key.Key,
 		Active:  it.key.Active,
 		Bar:     Bar{Value: o.Left, Tone: ToneSecondary},
 		Percent: FormatPercent(o.Left),

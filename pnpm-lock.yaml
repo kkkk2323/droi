@@ -201,27 +201,15 @@ importers:
       '@droi/fake-daemon':
         specifier: github:kkkk2323/droid-sdk-go#a0b904b00a6011dc9a48a2d57f904173764b2f5e&path:/fake-daemon
         version: https://codeload.github.com/kkkk2323/droid-sdk-go/tar.gz/a0b904b00a6011dc9a48a2d57f904173764b2f5e#path:/fake-daemon
-      '@factory/droid-sdk':
-        specifier: 0.10.0
-        version: 0.10.0(patch_hash=557f3636144e20f89217ab3115bb221470f58d26839198997695f64836ed53bd)
       '@playwright/test':
         specifier: ^1.63.0
         version: 1.63.0
       '@types/node':
         specifier: ^26.6.2
         version: 26.6.2
-      '@types/ws':
-        specifier: ^8.18.1
-        version: 8.18.1
       typescript:
         specifier: ~7.0.2
         version: 7.0.2
-      ws:
-        specifier: ^8.21.3
-        version: 8.21.3
-      zod:
-        specifier: ^4.6.5
-        version: 4.6.5
 
 packages:
 

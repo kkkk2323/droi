@@ -12,7 +12,6 @@ import (
 // false while the LLM proxy, which warms, is not running.
 type CacheWarmingView struct {
 	Available bool
-	Mode      string
 	Options   []WarmModeOption
 	// Summary is the state in one line.
 	Summary      string
@@ -26,7 +25,6 @@ type CacheWarmingView struct {
 type WarmModeOption struct {
 	Value    string
 	Label    string
-	Help     string
 	Selected bool
 }
 
@@ -66,10 +64,10 @@ func BuildCacheWarming(cw *proxy.CacheWarmingStatus, now time.Time) CacheWarming
 	if cw == nil {
 		return CacheWarmingView{Summary: l10n.L("Unavailable")}
 	}
-	v := CacheWarmingView{Available: true, Mode: cw.Mode, Sessions: []WarmSessionRow{}}
+	v := CacheWarmingView{Available: true, Sessions: []WarmSessionRow{}}
 	for _, m := range WarmModes {
-		label, help, _ := warmMode(m)
-		v.Options = append(v.Options, WarmModeOption{Value: m, Label: label, Help: help, Selected: m == cw.Mode})
+		label, _, _ := warmMode(m)
+		v.Options = append(v.Options, WarmModeOption{Value: m, Label: label, Selected: m == cw.Mode})
 	}
 	if _, help, ok := warmMode(cw.Mode); ok {
 		v.Help = help

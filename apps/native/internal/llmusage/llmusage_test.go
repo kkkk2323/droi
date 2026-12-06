@@ -89,8 +89,8 @@ func TestAWindowSummaryCountsUnmeasuredKeysAsFull(t *testing.T) {
 	if s.TotalRemaining != 125 {
 		t.Errorf("total remaining = %v, want 125", s.TotalRemaining)
 	}
-	if s.KeyEquivalent() != 1.25 || s.AverageRemaining() != 62.5 {
-		t.Errorf("key equivalent = %v, average = %v", s.KeyEquivalent(), s.AverageRemaining())
+	if s.AverageRemaining() != 62.5 {
+		t.Errorf("average = %v, want 62.5", s.AverageRemaining())
 	}
 	if s.SoonestReset == nil {
 		t.Error("no soonest reset")

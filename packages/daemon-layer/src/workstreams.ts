@@ -29,10 +29,6 @@ export function workstreamOf(tags: readonly SessionTag[] | undefined): Workstrea
   }
 }
 
-export function isWorkstreamAgent(session: Pick<SessionSummary, 'tags'>): boolean {
-  return workstreamOf(session.tags)?.role === 'agent'
-}
-
 /**
  * The Workstreams whose orchestrator the list shows: an archived one counts
  * only while the list shows archived Sessions.

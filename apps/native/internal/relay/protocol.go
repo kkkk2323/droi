@@ -25,9 +25,8 @@ const (
 	// Agent's acknowledgements; bodySlice the most it puts in one frame.
 	bodyWindow = 4 << 20
 	bodySlice  = 256 << 10
-	// agentMaxFrame bounds a frame from the Agent: alma-relay's 32 MiB, and
-	// more on Droi's Server, where a Daemon message may be larger.
-	agentMaxFrame  = 32 << 20
+	// serverMaxFrame bounds a frame from the Agent on Droi's Server, where a
+	// Daemon message may be larger than alma-relay's 32 MiB.
 	serverMaxFrame = 128 << 20
 	// clientMaxMessage bounds a phone's WebSocket message.
 	clientMaxMessage = 24 << 20
