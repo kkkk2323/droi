@@ -108,30 +108,50 @@ func QueuedTitle(records []QueuedRecord) string {
 	return l10n.L("Dismissed queued questions")
 }
 
+// queuedMessageKind classifies a message's role in queued AskUser resolution.
+type queuedMessageKind uint8
+
+const (
+	queuedMsgNone queuedMessageKind = iota
+	queuedMsgRecord
+	queuedMsgReceipt
+)
+
+// parseQueuedMessage inspects a single message for queued AskUser record or
+// receipt state. It returns kind == queuedMsgNone for normal messages.
+func parseQueuedMessage(m *protocol.FactoryDroidMessage) (kind queuedMessageKind, call string, recs []QueuedRecord, state QueuedState) {
+	if c, ok := strings.CutPrefix(m.ID, askUserAnswerPrefix); ok {
+		kind, call = queuedMsgRecord, c
+	} else if c, ok := strings.CutPrefix(m.ID, askUserReceiptPrefix); ok {
+		kind, call = queuedMsgReceipt, c
+	} else {
+		return queuedMsgNone, "", nil, NotQueued
+	}
+	recs = ParseQueuedRecords(plainText(*m))
+	state = QueuedAnswered
+	if len(recs) > 0 && recs[0].Dismissed {
+		state = QueuedDismissed
+	}
+	return kind, call, recs, state
+}
+
 // queuedRecords are the record messages' records by message id, and how each
 // queued call they or a receipt name was resolved, by tool use id. A receipt
 // resolves its call before the record follows.
 func queuedRecords(messages []protocol.FactoryDroidMessage) (map[string][]QueuedRecord, map[string]QueuedState) {
 	var records map[string][]QueuedRecord
 	var states map[string]QueuedState
-	for _, m := range messages {
-		call, isRecord := strings.CutPrefix(m.ID, askUserAnswerPrefix)
-		if !isRecord {
-			var isReceipt bool
-			if call, isReceipt = strings.CutPrefix(m.ID, askUserReceiptPrefix); !isReceipt {
-				continue
-			}
+	for i := range messages {
+		m := &messages[i]
+		kind, call, recs, state := parseQueuedMessage(m)
+		if kind == queuedMsgNone {
+			continue
 		}
-		recs := ParseQueuedRecords(plainText(m))
 		if states == nil {
 			records, states = map[string][]QueuedRecord{}, map[string]QueuedState{}
 		}
-		state := QueuedAnswered
-		if len(recs) > 0 && recs[0].Dismissed {
-			state = QueuedDismissed
-		}
 		states[call] = state
-		if isRecord && len(recs) > 0 {
+		if kind == queuedMsgRecord && len(recs) > 0 {
 			records[m.ID] = recs
 		}
 	}
@@ -162,6 +182,19 @@ func plainText(m protocol.FactoryDroidMessage) string {
 const queuedResultLine = "Queued. The user's answers will arrive later as a user message naming this AskUser call; keep working."
 
 var alreadyPendingLine = regexp.MustCompile(`^Not queued again: these questions are already pending as AskUser call (\S+)\. The user's answers will arrive later as a user message; keep working\.$`)
+
+// pendingTargetOf returns the original AskUser toolCallId referenced by a
+// repeat-question tool result, or "" if the result is not an already-pending reply.
+func pendingTargetOf(r *protocol.ToolResult) string {
+	if r == nil || r.IsError != nil && *r.IsError {
+		return ""
+	}
+	first, _, _ := strings.Cut(ResultText(r), "\n")
+	if m := alreadyPendingLine.FindStringSubmatch(first); m != nil {
+		return m[1]
+	}
+	return ""
+}
 
 // queuedStateOf is where call stands when it queued questions; NotQueued
 // for any other call, and while a queued one has no result yet. A record or

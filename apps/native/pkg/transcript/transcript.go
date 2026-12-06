@@ -7,7 +7,6 @@ package transcript
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -246,51 +245,12 @@ func LatestTool(messages []protocol.FactoryDroidMessage) (*ToolCall, int) {
 	return newCall(last, use, nil), n
 }
 
-// Builder makes a Session's transcript again each time its messages change,
-// decoding each content block once: while a turn streams only its last
-// messages change, and a page of older messages leaves the others as they
-// were. Decoding every block of a long Session again on each change was
-// most of what a working Session's window allocated.
-type Builder struct {
-	messages map[string]*seenMessage
-	gen      uint64
-	// src is the block each call of the build under way came from.
-	src map[*ToolCall]*decodedBlock
-	// last is what the last Build returned: an entry that comes out the
-	// same is that entry again.
-	last []*Entry
-	// A Build lays its entries out here, by index, before it knows which
-	// are new; the room is kept for the next. Making every entry of a long
-	// Session anew on each change, to keep the old ones after, was most of
-	// what its window allocated while its agent worked.
-	drafts   []draft
-	draftBl  []Block
-	draftCs  []*ToolCall
-	spans    []span
-	results  map[string]*protocol.ToolResult
-	watching map[string]*ToolCall
-	// resultAt is the index of the message each result came in.
-	resultAt map[string]int
-	// starters are the calls that leave work running, by tool use: Scripts
-	// and fire-and-forget commands, which Notices name.
-	starters map[string]*ToolCall
-	// runTools are the tools each Script calls, by run, read once.
-	runTools map[string]string
-}
-
-// draft is an entry under way: its blocks are draftBl[from:to].
-type draft struct {
-	Entry
-	from, to int
-}
-
-// span is where a Tools block's calls are in draftCs.
-type span struct{ from, to int }
-
 // seenMessage is a message's blocks as the last Build decoded them.
 type seenMessage struct {
-	gen    uint64
-	blocks []*decodedBlock
+	gen      uint64
+	refCount int
+	ownerIdx int
+	blocks   []*decodedBlock
 }
 
 // decodedBlock is what Build reads from one content block, kept while the
@@ -312,6 +272,9 @@ type decodedBlock struct {
 	result        *protocol.ToolResult
 	// call is the call the last Build made of this tool use.
 	call *ToolCall
+	// runTools caches scriptTools(use) for Script starters.
+	runTools     string
+	runToolsDone bool
 }
 
 func decodeBlock(b protocol.ContentBlock, id string) *decodedBlock {
@@ -344,386 +307,6 @@ func decodeBlock(b protocol.ContentBlock, id string) *decodedBlock {
 	return d
 }
 
-// blocks are message m's blocks decoded, those unchanged since the last
-// Build as it left them.
-func (bl *Builder) blocks(m protocol.FactoryDroidMessage) []*decodedBlock {
-	seen := bl.messages[m.ID]
-	// A message without an id, or with one twice in a list, is decoded anew.
-	if m.ID == "" || seen != nil && seen.gen == bl.gen {
-		out := make([]*decodedBlock, len(m.Content))
-		for i, b := range m.Content {
-			out[i] = decodeBlock(b, fmt.Sprintf("%s:%d", m.ID, i))
-		}
-		return out
-	}
-	if seen == nil {
-		seen = &seenMessage{}
-		bl.messages[m.ID] = seen
-	}
-	seen.gen = bl.gen
-	if len(seen.blocks) > len(m.Content) {
-		seen.blocks = seen.blocks[:len(m.Content)]
-	}
-	for len(seen.blocks) < len(m.Content) {
-		seen.blocks = append(seen.blocks, nil)
-	}
-	for i, b := range m.Content {
-		if d := seen.blocks[i]; d == nil || d.typ != b.Type || !bytes.Equal(d.raw, b.Raw) {
-			seen.blocks[i] = decodeBlock(b, fmt.Sprintf("%s:%d", m.ID, i))
-		}
-	}
-	return seen.blocks
-}
-
-// Build makes the transcript of the messages a Session shows, as the
-// package's Build does.
-func (bl *Builder) Build(messages []protocol.FactoryDroidMessage) []*Entry {
-	return bl.BuildWithNotices(messages, nil)
-}
-
-// BuildWithNotices is Build with the Session's Notices (NoticeReader), each
-// shown where it came, as what woke the Session.
-func (bl *Builder) BuildWithNotices(messages []protocol.FactoryDroidMessage, notices []Notice) []*Entry {
-	if bl.messages == nil {
-		bl.messages = map[string]*seenMessage{}
-		bl.src = map[*ToolCall]*decodedBlock{}
-		bl.results = map[string]*protocol.ToolResult{}
-		bl.watching = map[string]*ToolCall{}
-		bl.resultAt = map[string]int{}
-		bl.starters = map[string]*ToolCall{}
-		bl.runTools = map[string]string{}
-	}
-	bl.gen++
-	defer func() {
-		for id, s := range bl.messages {
-			if s.gen != bl.gen {
-				delete(bl.messages, id)
-			}
-		}
-	}()
-	defer clear(bl.src)
-	defer clear(bl.watching)
-	defer clear(bl.starters)
-
-	results := bl.results
-	clear(results)
-	clear(bl.resultAt)
-	for i, m := range messages {
-		if m.Role != protocol.MessageRoleTool {
-			continue
-		}
-		for _, d := range bl.blocks(m) {
-			if d.typ == protocol.ContentBlockTypeToolResult && d.ok {
-				results[d.result.ToolUseID] = d.result
-				bl.resultAt[d.result.ToolUseID] = i
-			}
-		}
-	}
-
-	records, resolved := queuedRecords(messages)
-
-	// A call a Script made goes under the latest call watching its run, so the
-	// calls a WaitForScript saw show where that wait sits in the turn.
-	watching := bl.watching
-	ds, bs, cs, sp := bl.drafts[:0], bl.draftBl[:0], bl.draftCs[:0], bl.spans[:0]
-
-	// spoke: the user, Droid's words or a Notice came last. A background
-	// Script's calls from then on are no turn's: they show as a wake where
-	// they came, not under the call that started the Script long before.
-	spoke := false
-	wake := func(id string, at float64) *Block {
-		if n := len(ds); n > 0 && ds[n-1].User && ds[n-1].to-ds[n-1].from == 1 && bs[ds[n-1].from].Kind == Wake {
-			ds[n-1].CreatedAt = at
-			return &bs[ds[n-1].from]
-		}
-		bs, sp = append(bs, Block{Kind: Wake, ID: "wake:" + id}), append(sp, span{})
-		ds = append(ds, draft{Entry: Entry{ID: "wake:" + id, User: true, CreatedAt: at}, from: len(bs) - 1, to: len(bs)})
-		return &bs[len(bs)-1]
-	}
-	var byAfter map[string][]int
-	var shown []bool
-	if len(notices) > 0 {
-		byAfter, shown = make(map[string][]int, len(notices)), make([]bool, len(notices))
-		for i, n := range notices {
-			byAfter[n.after] = append(byAfter[n.after], i)
-		}
-	}
-	show := func(i int) {
-		if shown[i] {
-			return
-		}
-		shown[i] = true
-		n := notices[i]
-		if n.Summary == "" || n.Kind != CommandEnded {
-			if s := bl.starterSummary(n); s != "" {
-				n.Summary = s
-			}
-		}
-		w := wake(n.ID, n.CreatedAt)
-		w.Notices = append(w.Notices, n)
-		spoke = true
-	}
-	showAfter := func(id string) {
-		for _, i := range byAfter[id] {
-			show(i)
-		}
-	}
-	if byAfter != nil {
-		showAfter("")
-	}
-	prev := ""
-	for i, m := range messages {
-		if byAfter != nil && prev != "" {
-			showAfter(prev)
-		}
-		prev = m.ID
-		if isReceipt(m) {
-			continue
-		}
-		if recs := records[m.ID]; recs != nil {
-			if n := len(ds); n > 0 && ds[n-1].User && ds[n-1].to-ds[n-1].from == 1 && bs[ds[n-1].from].Kind == QueuedAnswers {
-				prev := &ds[n-1]
-				bs[prev.from].Records = append(bs[prev.from].Records, recs...)
-				prev.CreatedAt = m.CreatedAt
-				continue
-			}
-			bs, sp = append(bs, Block{Kind: QueuedAnswers, ID: m.ID + ":0", Records: recs}), append(sp, span{})
-			ds = append(ds, draft{Entry: Entry{ID: m.ID, User: true, CreatedAt: m.CreatedAt}, from: len(bs) - 1, to: len(bs)})
-			continue
-		}
-		role := m.Role
-		// A user-only message is the Daemon telling the user something (a
-		// usage limit, a model swap): a system message live, a user message
-		// once loaded. It reads as the Droid's, as in Factory's own app.
-		if m.Visibility == protocol.MessageVisibilityUserOnly && (role == protocol.MessageRoleSystem || role == protocol.MessageRoleUser) {
-			role = protocol.MessageRoleAssistant
-		}
-		if role != protocol.MessageRoleUser && role != protocol.MessageRoleAssistant {
-			continue
-		}
-		if m.IsUserVisible != nil && !*m.IsUserVisible {
-			continue
-		}
-		start := len(bs)
-		var bg, bgOwners []*ToolCall
-		for _, d := range bl.blocks(m) {
-			if !d.ok {
-				continue
-			}
-			switch d.typ {
-			case protocol.ContentBlockTypeText:
-				text := d.text
-				if role == protocol.MessageRoleAssistant {
-					if d.leaked != "" {
-						bs, sp = append(bs, Block{Kind: Thinking, ID: d.id + ":thinking", Text: d.leaked, Streaming: d.streaming && d.reply == ""}), append(sp, span{})
-					}
-					text = d.reply
-				}
-				if text != "" {
-					bs, sp = append(bs, Block{Kind: Text, ID: d.id, Text: text, Streaming: d.streaming}), append(sp, span{})
-				}
-			case protocol.ContentBlockTypeImage:
-				bs, sp = append(bs, Block{Kind: Picture, ID: d.id, Image: d.image}), append(sp, span{})
-			case protocol.ContentBlockTypeThinking:
-				bs, sp = append(bs, Block{Kind: Thinking, ID: d.id, Text: d.text, DurationMs: d.durationMs, Streaming: d.streaming}), append(sp, span{})
-			case protocol.ContentBlockTypeToolUse:
-				use := d.use
-				call, run := bl.call(d, results[use.ID], resolved)
-				bl.src[call] = d
-				if use.Name == ScriptTool && use.ScriptExecution == nil || call.Input["fireAndForget"] == true {
-					bl.starters[use.ID] = call
-				}
-				if use.ScriptExecution != nil {
-					if owner := watching[use.ScriptExecution.OuterToolUseID]; owner != nil {
-						// The call watching the run answered before this one came.
-						if at, ok := bl.resultAt[owner.Use.ID]; spoke && ok && at < i {
-							bg, bgOwners = append(bg, call), append(bgOwners, owner)
-							continue
-						}
-						owner.Nested = append(owner.Nested, call)
-						continue
-					}
-				}
-				if run != "" {
-					watching[run] = call
-				}
-				if use.Name == TaskTool {
-					bs, sp = append(bs, Block{Kind: Subagent, ID: d.id, Call: call}), append(sp, span{})
-					continue
-				}
-				if use.Name == SpecTool {
-					bs, sp = append(bs, Block{Kind: Spec, ID: d.id, Call: call}), append(sp, span{})
-					continue
-				}
-				// The last Tools block's calls are the last in cs: only
-				// Tools blocks add to it.
-				cs = append(cs, call)
-				if n := len(bs); n > start && bs[n-1].Kind == Tools {
-					sp[n-1].to = len(cs)
-				} else {
-					bs, sp = append(bs, Block{Kind: Tools, ID: d.id}), append(sp, span{len(cs) - 1, len(cs)})
-				}
-			}
-		}
-		if len(bg) > 0 {
-			if len(bs) == start {
-				w := wake(bg[0].Use.ID, m.CreatedAt)
-				w.Calls = append(w.Calls, bg...)
-				continue
-			}
-			for k, c := range bg {
-				bgOwners[k].Nested = append(bgOwners[k].Nested, c)
-			}
-		}
-		// A user message with nothing to show is a record, not a turn: the
-		// Daemon persists each hook run as one, and a message that was only a
-		// system reminder loses its text on the way.
-		if len(bs) == start {
-			continue
-		}
-		isError := m.IsError != nil && *m.IsError
-		user := role == protocol.MessageRoleUser
-		spoke = user || bs[len(bs)-1].Kind == Text
-		// One turn arrives as several assistant messages; shown as one entry
-		// so nothing splits it. Tool runs join up too. The entry before is
-		// the last, so its blocks end where this message's start.
-		if n := len(ds); !user && n > 0 && !ds[n-1].User {
-			prev := &ds[n-1]
-			if bs[start].Kind == Tools && bs[start-1].Kind == Tools {
-				sp[start-1].to = sp[start].to
-				bs, sp = slices.Delete(bs, start, start+1), slices.Delete(sp, start, start+1)
-			}
-			prev.to = len(bs)
-			prev.CreatedAt = m.CreatedAt
-			prev.IsError = prev.IsError || isError
-			continue
-		}
-		ds = append(ds, draft{Entry: Entry{ID: m.ID, User: user, CreatedAt: m.CreatedAt, IsError: isError}, from: start, to: len(bs)})
-	}
-	if byAfter != nil {
-		showAfter(prev)
-		// The message before it is not among those shown: it stays last.
-		for i := range notices {
-			show(i)
-		}
-	}
-	bl.drafts, bl.draftBl, bl.draftCs, bl.spans = ds, bs, cs, sp
-
-	var entries []*Entry
-	if len(ds) > 0 {
-		entries = make([]*Entry, len(ds))
-	}
-	var byID map[string]*Entry
-	previous := func(i int, id string) *Entry {
-		// Mostly the entries stand where they stood.
-		if i < len(bl.last) && bl.last[i].ID == id {
-			return bl.last[i]
-		}
-		if byID == nil {
-			byID = make(map[string]*Entry, len(bl.last))
-			for _, e := range bl.last {
-				byID[e.ID] = e
-			}
-		}
-		return byID[id]
-	}
-	for i := range ds {
-		d := &ds[i]
-		blocks := bs[d.from:d.to:d.to]
-		for j := range blocks {
-			b := &blocks[j]
-			if b.Kind == Tools {
-				s := sp[d.from+j]
-				b.Calls = cs[s.from:s.to:s.to]
-			}
-			if b.Kind == Tools || b.Kind == Wake {
-				for k, c := range b.Calls {
-					b.Calls[k] = bl.canonical(c)
-				}
-			}
-			if b.Call != nil {
-				b.Call = bl.canonical(b.Call)
-			}
-		}
-		e := d.Entry
-		e.Blocks = blocks
-		if old := previous(i, e.ID); old != nil && sameEntry(old, &e) {
-			entries[i] = old
-			continue
-		}
-		e.Blocks = slices.Clone(blocks)
-		for j := range e.Blocks {
-			if c := e.Blocks[j].Calls; c != nil {
-				e.Blocks[j].Calls = slices.Clone(c)
-			}
-		}
-		entries[i] = new(Entry)
-		*entries[i] = e
-	}
-	bl.last = entries
-	return entries
-}
-
-// starterSummary is what the call that started n's work does: the tools a
-// Script calls, or a command's summary; "" when it is not loaded.
-func (bl *Builder) starterSummary(n Notice) string {
-	if n.Kind != CommandEnded {
-		if s, ok := bl.runTools[n.Run]; ok {
-			return s
-		}
-	}
-	c := bl.starters[n.Run]
-	if c == nil {
-		return ""
-	}
-	if n.Kind == CommandEnded {
-		if s, _ := c.Input["summary"].(string); strings.TrimSpace(s) != "" {
-			return firstLine(s, 120)
-		}
-		s, _ := c.Input["command"].(string)
-		return firstLine(s, 120)
-	}
-	s := scriptTools(c.Use)
-	bl.runTools[n.Run] = s
-	return s
-}
-
-// call is the call of tool use d with result, and the run it watches when
-// it is a Script or WaitForScript. The call the last Build made of d is
-// kept when nothing about it changed; a call watching a run is always new,
-// as the calls of its run are added to it.
-func (bl *Builder) call(d *decodedBlock, result *protocol.ToolResult, resolved map[string]QueuedState) (*ToolCall, string) {
-	c := ToolCall{Use: d.use, Input: d.input, RawInput: d.rawInput, Keys: d.keys, Result: result}
-	c.Queued = queuedStateOf(&c, resolved)
-	run := ScriptRunOf(d.use, c.Input)
-	if p := d.call; run == "" && p != nil && p.Result == c.Result && p.Queued == c.Queued && !p.Lifecycle && p.Nested == nil {
-		return p, ""
-	}
-	c.Lifecycle = run != ""
-	call := new(ToolCall)
-	*call = c
-	return call, run
-}
-
-// canonical is the call the last Build made of c's tool use when nothing
-// about it changed since, and c otherwise. The same call keeps its pointer
-// from build to build, which views key what they decoded of it by, and lets
-// ReuseUnchanged tell an unchanged entry without walking it.
-func (bl *Builder) canonical(c *ToolCall) *ToolCall {
-	for i, n := range c.Nested {
-		c.Nested[i] = bl.canonical(n)
-	}
-	d := bl.src[c]
-	if d == nil {
-		return c
-	}
-	if p := d.call; p != nil && p.Result == c.Result && p.Queued == c.Queued && p.Lifecycle == c.Lifecycle && slices.Equal(p.Nested, c.Nested) {
-		return p
-	}
-	d.call = c
-	return c
-}
-
 func isRecordEntry(e *Entry) bool {
 	return e.User && len(e.Blocks) == 1 && e.Blocks[0].Kind == QueuedAnswers
 }
@@ -734,6 +317,18 @@ func isRecordEntry(e *Entry) bool {
 func ReuseUnchanged(previous, next []*Entry) ([]*Entry, bool) {
 	if len(previous) == 0 {
 		return next, len(next) > 0
+	}
+	if len(previous) == len(next) {
+		same := true
+		for i := range previous {
+			if previous[i] != next[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return previous, false
+		}
 	}
 	var byID map[string]*Entry
 	find := func(i int, id string) *Entry {

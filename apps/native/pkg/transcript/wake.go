@@ -123,26 +123,112 @@ func commandOutput(out string) string {
 }
 
 // NoticeReader reads a Session's Notices again and again as its messages
-// change, reading each Notice once.
+// change, reading each Notice once and scanning only the changed suffix.
 type NoticeReader struct {
-	seen map[string]*seenNotice
-	gen  uint64
-	out  []Notice
+	seen      map[string]*seenNotice
+	out       []Notice
+	stamps    []msgStamp
+	extraRaws map[int][]protocol.ContentBlock
+	noticeAt  []int // message index in stamps for each entry in out
 }
 
 type seenNotice struct {
-	gen    uint64
-	blocks []rawRef
-	n      Notice
+	createdAt float64
+	blocks    []rawRef
+	n         Notice
+}
+
+func (nr *NoticeReader) stampMatchesSlow(idx int, st *msgStamp, m *protocol.FactoryDroidMessage) bool {
+	if m.ID != st.id || m.CreatedAt != st.createdAt || int32(len(m.Content)) != st.nBlocks || msgFlags(m) != (st.flags&flagMsgMask) {
+		return false
+	}
+	raws := nr.extraRaws[idx]
+	if len(raws) != len(m.Content) {
+		return false
+	}
+	for k := range m.Content {
+		b := &m.Content[k]
+		r := &raws[k]
+		if r.Type != b.Type || len(r.Raw) != len(b.Raw) {
+			return false
+		}
+		if r.Raw != nil && b.Raw != nil && refOf(*r) != refOf(*b) {
+			return false
+		}
+	}
+	return true
 }
 
 // Read is the Notices among messages, in their order. messages are the
 // Session's stored ones, unfiltered (Session.ReadMessages): a transcript's
 // own leave the Notices out. What it returns is good until the next Read.
 func (nr *NoticeReader) Read(messages []protocol.FactoryDroidMessage) []Notice {
-	nr.gen++
-	nr.out = nr.out[:0]
-	for i, m := range messages {
+	if len(messages) == 0 {
+		clear(nr.seen)
+		nr.out = nr.out[:0]
+		clear(nr.stamps)
+		nr.stamps = nr.stamps[:0]
+		clear(nr.extraRaws)
+		nr.noticeAt = nr.noticeAt[:0]
+		return nil
+	}
+
+	// Find unchanged prefix (matching ID, visibility/role flags, and block refs)
+	// so shownBefore anchors for all prefix notices stay provably exact.
+	n := min(len(messages), len(nr.stamps))
+	p := 0
+	for p < n {
+		m := &messages[p]
+		st := &nr.stamps[p]
+		if !stampMatchesFast(st, m) && !nr.stampMatchesSlow(p, st, m) {
+			break
+		}
+		p++
+	}
+
+	// Fast no-op path: prefix covers all messages and nothing was truncated.
+	if p == len(messages) && p == len(nr.stamps) {
+		if len(nr.out) == 0 {
+			return nil
+		}
+		return nr.out
+	}
+
+	// Roll back any cached suffix from p onward.
+	var dropped []string
+	if p < len(nr.stamps) {
+		keep := 0
+		for keep < len(nr.noticeAt) && nr.noticeAt[keep] < p {
+			keep++
+		}
+		for k := keep; k < len(nr.out); k++ {
+			dropped = append(dropped, nr.out[k].ID)
+		}
+		nr.out = nr.out[:keep]
+		nr.noticeAt = nr.noticeAt[:keep]
+		if nr.extraRaws != nil {
+			for i := p; i < len(nr.stamps); i++ {
+				delete(nr.extraRaws, i)
+			}
+		}
+		clear(nr.stamps[p:])
+		nr.stamps = nr.stamps[:p]
+	}
+
+	// Scan only the dirty/appended suffix messages[p:].
+	if cap(nr.stamps) < len(messages) {
+		nr.stamps = slices.Grow(nr.stamps, len(messages)-len(nr.stamps)+64)
+	}
+	for i := p; i < len(messages); i++ {
+		m := &messages[i]
+		st := makeMsgStamp(m)
+		nr.stamps = append(nr.stamps, st)
+		if st.nBlocks > 2 || (st.nBlocks >= 1 && st.typ0 == 0) || (st.nBlocks >= 2 && st.typ1 == 0) {
+			if nr.extraRaws == nil {
+				nr.extraRaws = map[int][]protocol.ContentBlock{}
+			}
+			nr.extraRaws[i] = slices.Clone(m.Content)
+		}
 		kind, run, ok := noticeOf(m.ID)
 		if !ok {
 			continue
@@ -151,21 +237,35 @@ func (nr *NoticeReader) Read(messages []protocol.FactoryDroidMessage) []Notice {
 			nr.seen = map[string]*seenNotice{}
 		}
 		s := nr.seen[m.ID]
-		if s == nil || !sameBlocks(s.blocks, m.Content) {
-			s = &seenNotice{blocks: make([]rawRef, len(m.Content)), n: readNotice(m, kind, run)}
+		if s == nil || s.createdAt != m.CreatedAt || !sameBlocks(s.blocks, m.Content) {
+			s = &seenNotice{createdAt: m.CreatedAt, blocks: make([]rawRef, len(m.Content)), n: readNotice(*m, kind, run)}
 			for j, b := range m.Content {
 				s.blocks[j] = refOf(b)
 			}
-			s.n.after = shownBefore(messages, i)
 			nr.seen[m.ID] = s
 		}
-		s.gen = nr.gen
-		nr.out = append(nr.out, s.n)
+		n := s.n
+		n.after = shownBefore(messages, i)
+		s.n.after = n.after
+		nr.out = append(nr.out, n)
+		nr.noticeAt = append(nr.noticeAt, i)
 	}
-	for id, s := range nr.seen {
-		if s.gen != nr.gen {
+
+	// Evict any dropped notice IDs no longer present in nr.out.
+	for _, id := range dropped {
+		stillPresent := false
+		for _, n := range nr.out {
+			if n.ID == id {
+				stillPresent = true
+				break
+			}
+		}
+		if !stillPresent {
 			delete(nr.seen, id)
 		}
+	}
+	if len(nr.out) == 0 {
+		return nil
 	}
 	return nr.out
 }
