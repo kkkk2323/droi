@@ -33,12 +33,13 @@ const refW, refH = 1024, 640
 // harness is the window against a Fake Daemon: Update queues work for the
 // test goroutine, which runs it before every frame, as the main thread would.
 type harness struct {
-	t   *testing.T
-	d   *fakedaemon.Daemon
-	gw  *gateway.Gateway
-	ctl *controller.Controller
-	a   *App
-	tt  *ui.Tester
+	t     *testing.T
+	d     *fakedaemon.Daemon
+	gw    *gateway.Gateway
+	ctl   *controller.Controller
+	a     *App
+	shown *ui.Signal[*App]
+	tt    *ui.Tester
 
 	mu       sync.Mutex
 	queue    []func()
@@ -164,7 +165,14 @@ func startHarnessGateway(t *testing.T, sc fakedaemon.Scenario, themeName, additi
 		t.Fatal(err)
 	}
 	// The window draws whichever App is current, as main's does.
-	h.tt = ui.NewTester(func(c *ui.Context) { h.a.View(c) }, refW, refH)
+	h.shown = ui.NewSignal(h.a)
+	h.tt = ui.NewTesterWith(func() {
+		ui.DynamicOn(h.shown.Get, func(cur *App) {
+			if cur != nil {
+				cur.View()
+			}
+		})
+	}, refW, refH, ui.TesterOptions{Now: time.Now()})
 	h.tt.SetScale(2)
 	h.frame()
 	return h
@@ -209,6 +217,7 @@ func (h *harness) switchTo(to *computer.Paired) {
 	old, oldCtl := h.a, h.window
 	h.a, h.window = New(cfg), ctl
 	h.a.Start()
+	h.shown.Set(h.a)
 	go ctl.Connect(context.Background())
 	old.Close()
 	oldCtl.Close()
@@ -222,8 +231,29 @@ func (h *harness) frame() {
 	for _, fn := range q {
 		fn()
 	}
+	if h.a != nil {
+		h.a.syncClock()
+	}
 	keepTime(h.tt)
 	h.tt.Frame()
+}
+
+// assertClean fails if MyGo 1.0 dev-mode reactive checks recorded any
+// untracked reads, static effects, owned writes, or unguarded store writes.
+func (h *harness) assertClean() {
+	h.t.Helper()
+	if got := h.tt.Untracked(); len(got) > 0 {
+		h.t.Errorf("Untracked reads: %v", got)
+	}
+	if got := h.tt.StaticEffects(); len(got) > 0 {
+		h.t.Errorf("StaticEffects: %v", got)
+	}
+	if got := h.tt.OwnedWrites(); len(got) > 0 {
+		h.t.Errorf("OwnedWrites: %v", got)
+	}
+	if got := h.tt.StoreWrites(); len(got) > 0 {
+		h.t.Errorf("StoreWrites: %v", got)
+	}
 }
 
 // keepTime moves the Tester's clock to the system's: the Fake Daemon answers
@@ -274,7 +304,7 @@ func (h *harness) settle() {
 		h.frame()
 		time.Sleep(20 * time.Millisecond)
 	}
-	h.tt.Move(refW-1, refH-1)
+	h.tt.MoveTo(ui.Point{X: refW - 1, Y: refH - 1})
 	h.frame()
 }
 
