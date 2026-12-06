@@ -78,13 +78,14 @@ func TestSettingsMemoryShowsTheMemorySummaryAndUpdatesNow(t *testing.T) {
 	m.fail = errors.New("The Daemon is not running.")
 	h.click("Update Memory now")
 	h.until("the failure", func() bool { return h.hasText("The Daemon is not running.") })
-	h.tt.Scroll(refW/2, refH/2, 0, 2000)
+	h.tt.Scroll(ui.Point{X: refW / 2, Y: refH / 2}, 0, 2000)
 	h.settle()
 	h.click("Reset prompts to default")
 	h.frame()
 	if m.reset != 1 || !h.hasText("The prompts are back to Droi’s.") {
 		t.Error("Reset prompts did nothing")
 	}
+	h.assertClean()
 }
 
 func TestSettingsMemorySaysWhyThereIsNoSummaryAndWhenAnUpdateFailed(t *testing.T) {
@@ -98,6 +99,7 @@ func TestSettingsMemorySaysWhyThereIsNoSummaryAndWhenAnUpdateFailed(t *testing.T
 	if !h.hasText("The last update failed (" + localTime("2026-10-27T09:00:00Z") + "): The Memory Summary must start with the line v1. Droi tries again within the hour.") {
 		t.Errorf("no failure: %q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 func TestAMemorySessionOpensFromSettings(t *testing.T) {
@@ -108,7 +110,7 @@ func TestAMemorySessionOpensFromSettings(t *testing.T) {
 	h, _ := memoryHarness(t, m, true)
 	h.a.Go(Route{Name: "settings", Tab: "memory"})
 	h.settle()
-	h.tt.Scroll(refW/2, refH/2, 0, 2000)
+	h.tt.Scroll(ui.Point{X: refW / 2, Y: refH / 2}, 0, 2000)
 	h.settle()
 	for _, want := range []string{"Memory Sessions", "Memory: summarize Fix login", "gemini-3.8-flash · " + localTime("2026-10-27T08:59:00Z"), "Failed: The reply did not match the schema."} {
 		if !h.hasText(want) {
@@ -120,6 +122,7 @@ func TestAMemorySessionOpensFromSettings(t *testing.T) {
 		t.Fatalf("went to %+v", r)
 	}
 	h.until("the Memory Session", func() bool { return h.hasText("Summarize") })
+	h.assertClean()
 }
 
 func TestTheSessionListLeavesOutMemorySessions(t *testing.T) {
@@ -154,7 +157,7 @@ func clickSwitchBeside(h *harness, descs []string, done func() bool) {
 		h.t.Fatalf("no row described %q", descs)
 	}
 	for y := d.Y - 22; y < d.Y+d.H; y += 4 {
-		h.tt.ClickAt(d.X+d.W+16+18, y)
+		h.tt.ClickAt(ui.Point{X: d.X + d.W + 16 + 18, Y: y})
 		h.frame()
 		if done() {
 			return
@@ -182,6 +185,7 @@ func TestTheMemorySwitchAsksBeforeRestarting(t *testing.T) {
 	if !h0.Settings.Get().MemoryEnabled {
 		t.Fatal("Restart Daemon did not turn Memory on")
 	}
+	h.assertClean()
 }
 
 func TestTheMemorySummaryModelIsTheSessionSummaryModelUntilPicked(t *testing.T) {

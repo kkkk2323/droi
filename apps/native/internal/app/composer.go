@@ -14,8 +14,11 @@ import (
 	"sync"
 	"time"
 
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
+	"github.com/kkkk2323/droid-sdk-go/controller"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
 
@@ -27,88 +30,142 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/pasted"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessionview"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 // compactCommand is `/compact [instructions]`, which the composer runs
 // itself.
 var compactCommand = regexp.MustCompile(`^/compact(?:\s+([\s\S]*))?$`)
 
-// composerState is the InputBar's state for one Session: the text and
-// images typed, and the slash suggestions' highlight.
+// composerState is the InputBar's reactive state for one Session: the text and
+// attachments typed, the slash menu, model picker, and cached Daemon metadata.
 type composerState struct {
-	text   string
-	images []attachments.Image
-	pasted []pasted.Text
-	tagField
-	menu slashMenu
+	textSig      *ui.Signal[string]
+	fieldSig     *ui.Signal[string]
+	imagesSig    *ui.Signal[[]attachments.Image]
+	pastedSig    *ui.Signal[[]pasted.Text]
+	menu         slashMenu
+	modelOpenSig *ui.Signal[bool]
+	picker       pickerState
 
-	modelOpen bool
-	picker    pickerState
-	toolsOpen bool
-	toolsTab  string
+	budgetSig *ui.Signal[*protocol.GetContextBreakdownResult]
+	slashSig  *ui.Signal[[]slash.Item]
 
-	// Guarded by mu: filled by goroutines.
+	// Guarded by mu: coordinates background fetches.
 	mu      sync.Mutex
-	budget  *protocol.GetContextBreakdownResult
-	budgetM string // the model the budget is for
-	slash   []slash.Item
+	budgetM string // the model the budget was requested for
 	slashAt time.Time
-	skills  []protocol.SkillInfo
-	servers []protocol.MCPServerStatusInfo
-	toolsAt time.Time
+}
+
+func (cs *composerState) init(text string, images []attachments.Image, texts []pasted.Text) {
+	if cs.textSig == nil {
+		cs.textSig = ui.NewSignal(text)
+	}
+	if cs.fieldSig == nil {
+		cs.fieldSig = ui.NewSignal(text)
+	}
+	if cs.imagesSig == nil {
+		cs.imagesSig = ui.NewSignalFunc(images, nil)
+	}
+	if cs.pastedSig == nil {
+		cs.pastedSig = ui.NewSignalFunc(texts, nil)
+	}
+	if cs.modelOpenSig == nil {
+		cs.modelOpenSig = ui.NewSignal(false)
+	}
+	if cs.budgetSig == nil {
+		cs.budgetSig = ui.NewSignalFunc[*protocol.GetContextBreakdownResult](nil, nil)
+	}
+	if cs.slashSig == nil {
+		cs.slashSig = ui.NewSignalFunc[[]slash.Item](nil, nil)
+	}
+	cs.menu.init()
 }
 
 // composerArea is everything under the transcript: the shelf, the
 // composer or the Prompts standing in for it (queued question sets above
 // it), and the footer row.
-func (v *sessionView) composerArea(c *ui.Context, s *session.Session, workspace string, loaded bool) {
+func (v *sessionView) composerArea() {
 	a := v.a
 	k := a.kit
-	if s == nil {
-		return
-	}
-	if loaded {
-		v.takePending(s)
-	}
-	perms, asks := a.ctl.PendingPermissions(v.id), a.ctl.PendingAskUsers(v.id)
-	waits := sessionview.WaitsOnUser(perms, asks)
-	running := s.WorkingState() != protocol.DroidWorkingStateIdle || v.Compacting()
-	if running && !waits && c.Shortcut(0, ui.KeyEscape) {
-		v.Interrupt()
-	}
-	sessionview.Column(c, k).Shrink(0).Padding(0, k.Px(20), k.Px(8), k.Px(20)).Children(func() {
-		// Queued question sets alone leave the composer to the user, above
-		// the shelf tucked against its top edge.
-		if !waits && len(asks) > 0 {
-			ui.Box(c.Key("queued-asks")).Margin(0, 0, k.Px(8), 0).Children(func() { v.Prompts(c, nil, asks) })
+	v.composer.init("", nil, nil)
+
+	// Send any message handed over from the New session page once loaded.
+	ui.Watch(v.loaded, func(loaded, _ bool) {
+		if loaded {
+			if sess := v.Session(); sess != nil {
+				v.takePending(sess)
+			}
 		}
-		if v.ws != nil && !v.ws.agentShown {
-			a.workstreamBanners(c, v.ws)
-		}
-		v.shelf(c, s)
-		if waits {
-			v.Prompts(c, perms, asks)
-			// The prompt takes the focus; the composer gets it back after.
+	})
+
+	waits := func() bool {
+		return sessionview.WaitsOnUser(v.Permissions(), v.AskUsers())
+	}
+	running := func() bool {
+		_ = v.metaRevSig.Get()
+		sess := v.Session()
+		return (sess != nil && sess.WorkingState() != protocol.DroidWorkingStateIdle) || v.Compacting()
+	}
+
+	// Reset composer focus flag when prompts take focus so the composer takes
+	// focus back once the user answers them.
+	ui.Watch(waits, func(w, _ bool) {
+		if w {
 			v.focused = false
-		} else {
-			v.inputBar(c, s, running, loaded)
 		}
-		v.footer(c, s, workspace, loaded)
+	})
+
+	// Escape interrupts a running turn when no prompt is waiting on the user.
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if ui.Untrack(running) && !ui.Untrack(waits) {
+			v.Interrupt()
+		}
+	})
+
+	ui.Show(func() bool { return v.Session() != nil }, func() {
+		sessionview.Column(k).Style(
+			s.NoShrink(true),
+			s.Padding(0, k.Px(20), k.Px(8), k.Px(20)),
+		).Children(func() {
+			// Queued question sets alone leave the composer to the user, above
+			// the shelf tucked against its top edge.
+			ui.Show(func() bool { return !waits() && len(v.AskUsers()) > 0 }, func() {
+				ui.Box().Key("queued-asks").Style(s.MarginBottom(k.Px(8))).Children(func() {
+					v.Prompts(func() []controller.Permission { return nil }, v.AskUsers)
+				})
+			})
+			ui.Show(func() bool {
+				ws := v.wsSig.Get()
+				return ws != nil && !ws.agentShown
+			}, func() {
+				if ws := v.wsSig.Peek(); ws != nil {
+					a.workstreamBanners(ws)
+				}
+			})
+			v.shelf()
+			ui.Show(waits, func() {
+				v.Prompts(v.Permissions, v.AskUsers)
+			}, func() {
+				v.inputBar(running)
+			})
+			v.footer()
+		})
 	})
 }
 
 // takePending sends the message typed on the New session page once the
 // Session can take it.
-func (v *sessionView) takePending(s *session.Session) {
+func (v *sessionView) takePending(sess *session.Session) {
 	if p, ok := v.a.pending.Take(v.id); ok {
-		v.send(s, p.Text, p.Images, "")
+		v.send(sess, p.Text, p.Images, "")
 	}
 }
 
 // send sends a message, or queues it with placement while a turn runs;
 // `/compact` and `/loop` it runs itself. It reports whether it took the
 // message: a `/loop` it cannot run stays in the composer.
-func (v *sessionView) send(s *session.Session, text string, images []attachments.Image, placement protocol.QueuePlacement) bool {
+func (v *sessionView) send(sess *session.Session, text string, images []attachments.Image, placement protocol.QueuePlacement) bool {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" && len(images) == 0 {
 		return false
@@ -118,7 +175,7 @@ func (v *sessionView) send(s *session.Session, text string, images []attachments
 		return true
 	}
 	if m := loopCommand.FindStringSubmatch(trimmed); m != nil && len(images) == 0 {
-		return v.loop(s, m[1])
+		return v.loop(sess, m[1])
 	}
 	v.Send(text, images, placement)
 	return true
@@ -128,9 +185,9 @@ func (v *sessionView) send(s *session.Session, text string, images []attachments
 // to a child Session, which this Client tags as the continuation and shows.
 func (v *sessionView) compact(instructions string) {
 	a := v.a
-	v.a.cfg.Update(func() { v.SetCompacting(true) })
+	a.post(func() { v.SetCompacting(true) })
 	a.compactions.Start(v.id)
-	defer a.cfg.Update(func() { v.SetCompacting(false) })
+	defer a.post(func() { v.SetCompacting(false) })
 	cl, err := a.ctl.Client()
 	var res *protocol.CompactSessionResult
 	if err == nil {
@@ -144,15 +201,15 @@ func (v *sessionView) compact(instructions string) {
 	if res.NewSessionID != v.id {
 		_, _ = a.ctl.LoadSession(a.ctx, protocol.LoadSessionParams{SessionID: res.NewSessionID})
 		var inherited []sessions.Tag
-		if s := a.ctl.Store().Session(v.id); s != nil {
-			for _, t := range s.Settings().Tags {
-				inherited = append(inherited, sessions.Tag{Name: t.Name, Metadata: t.Metadata})
+		if st := a.ctl.Store().Session(v.id); st != nil {
+			for _, tg := range st.Settings().Tags {
+				inherited = append(inherited, sessions.Tag{Name: tg.Name, Metadata: tg.Metadata})
 			}
 		}
 		tags := sessions.ContinuationTags(v.id, inherited)
 		pt := make([]protocol.SessionTag, len(tags))
-		for i, t := range tags {
-			pt[i] = protocol.SessionTag{Name: t.Name, Metadata: t.Metadata}
+		for i, tg := range tags {
+			pt[i] = protocol.SessionTag{Name: tg.Name, Metadata: tg.Metadata}
 		}
 		if cl, err := a.ctl.Client(); err == nil {
 			_, _ = cl.UpdateSessionSettings(a.ctx, protocol.UpdateSessionSettingsParams{SessionID: res.NewSessionID, Tags: pt})
@@ -161,240 +218,344 @@ func (v *sessionView) compact(instructions string) {
 	}
 	a.compactions.Finish(v.id, res.NewSessionID, int(res.RemovedCount), time.Now().UnixMilli())
 	if res.NewSessionID != v.id {
-		a.cfg.Update(func() {
-			if a.route.Name == "session" && a.route.SessionID == v.id {
+		a.post(func() {
+			r := a.routeSig.Peek()
+			if r.Name == "session" && r.SessionID == v.id {
 				a.Go(Route{Name: "session", SessionID: res.NewSessionID})
 			}
 		})
 	}
 }
 
-// slashItems are the Session's commands and skills, read again a minute
-// after they were. Until the Daemon has loaded the Session
-// it answers "No active session", so they wait for loaded, and a failed
-// read is tried again 5 seconds later.
-func (v *sessionView) slashItems(loaded bool) []slash.Item {
+// slashStale resets the slash command/skill cache timer and refreshes from
+// the Daemon immediately when loaded.
+func (v *sessionView) slashStale() {
 	cs := &v.composer
 	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	if loaded && time.Since(cs.slashAt) > time.Minute && v.a.ctl != nil {
-		cs.slashAt = time.Now()
-		failed := func() {
-			cs.mu.Lock()
-			cs.slashAt = time.Now().Add(5*time.Second - time.Minute)
-			cs.mu.Unlock()
+	cs.slashAt = time.Time{}
+	cs.mu.Unlock()
+	if ui.Untrack(v.loaded) {
+		v.fetchSlashItems()
+	}
+}
+
+// fetchSlashItems loads the Session's commands and skills once loaded, and
+// again a minute later. A failed read retries 5 seconds later.
+func (v *sessionView) fetchSlashItems() {
+	cs := &v.composer
+	cs.mu.Lock()
+	if time.Since(cs.slashAt) <= time.Minute || v.a.ctl == nil {
+		cs.mu.Unlock()
+		return
+	}
+	cs.slashAt = time.Now()
+	cs.mu.Unlock()
+	failed := func() {
+		cs.mu.Lock()
+		cs.slashAt = time.Now().Add(5*time.Second - time.Minute)
+		cs.mu.Unlock()
+	}
+	go func() {
+		cl, err := v.a.ctl.Client()
+		if err != nil {
+			failed()
+			return
 		}
-		go func() {
-			cl, err := v.a.ctl.Client()
-			if err != nil {
-				failed()
-				return
-			}
-			cmds, err1 := cl.ListCommands(v.a.ctx, protocol.ListCommandsParams{SessionID: v.id})
-			sk, err2 := cl.ListSkills(v.a.ctx, protocol.ListSkillsParams{SessionID: v.id})
-			if err1 != nil || err2 != nil {
-				failed()
-				return
-			}
-			cs.mu.Lock()
-			skills := skillsShown(sk.Skills)
-			cs.slash = slash.FromDaemon(cmds.Commands, skills)
-			cs.skills = skills
-			cs.mu.Unlock()
-			v.a.redraw()
-		}()
-	}
-	return cs.slash
-}
-
-// tagField is a composer's text area beside a picked command's tag.
-// field is the text area's value, the text after the tag. MyGo writes an
-// edit into it after the build that made the text area, so it outlives the
-// build; prefix is the tag and from the text it was taken from, which tell
-// an edit from a new text.
-type tagField struct {
-	field, prefix, from string
-}
-
-// takeEdit takes the text area's edit into text, unless text changed
-// since the field was taken from it.
-func (f *tagField) takeEdit(text *string) bool {
-	if *text != f.from || f.prefix+f.field == *text {
-		return false
-	}
-	*text = f.prefix + f.field
-	f.from = *text
-	return true
-}
-
-// splitTag finds the command or skill picked at the start of text among
-// items and gives the text area the text after its tag.
-func (f *tagField) splitTag(text string, items []slash.Item) (picked slash.Item, rest string, ok bool) {
-	picked, rest, ok = slash.Picked(text, items)
-	prefix := ""
-	if ok {
-		prefix = text[:len(text)-len(rest)]
-	}
-	f.field, f.prefix, f.from = text[len(prefix):], prefix, text
-	return picked, rest, ok
+		cmds, err1 := cl.ListCommands(v.a.ctx, protocol.ListCommandsParams{SessionID: v.id})
+		sk, err2 := cl.ListSkills(v.a.ctx, protocol.ListSkillsParams{SessionID: v.id})
+		if err1 != nil || err2 != nil {
+			failed()
+			return
+		}
+		items := slash.FromDaemon(cmds.Commands, skillsShown(sk.Skills))
+		v.a.post(func() { cs.slashSig.Set(items) })
+	}()
 }
 
 // inputBar is the InputBar: attachments and text in a rounded card, the
 // settings and the send button in its footer row. Enter sends,
 // Shift+Enter breaks the line; while a turn runs Enter queues and Cmd+Enter
 // hands the message to the running turn.
-func (v *sessionView) inputBar(c *ui.Context, s *session.Session, running, loaded bool) {
+func (v *sessionView) inputBar(running func() bool) {
 	a := v.a
 	k, t := a.kit, a.kit.T
 	cs := &v.composer
-	if cs.takeEdit(&cs.text) {
-		cs.menu.highlight = 0
-		v.saveDraft()
+
+	// Fetch slash commands/skills when loaded (and refresh periodically).
+	slashTick := kit.Clock(15 * time.Second)
+	type slashTrigger struct {
+		loaded bool
+		tick   time.Time
 	}
-	items := cs.menu.items(cs.text, slash.Builtins, v.slashItems(loaded))
-	picked, rest, hasPick := cs.splitTag(cs.text, items)
-	ready := loaded || v.Ready()
-	canSend := ready && (strings.TrimSpace(cs.text) != "" || len(cs.images)+len(cs.pasted) > 0)
-	// submit reports whether it sent. It reads the text again: a key can
-	// come with text typed after this frame was built.
+	ui.Watch(func() slashTrigger {
+		return slashTrigger{loaded: v.loaded(), tick: slashTick.Get()}
+	}, func(tr, _ slashTrigger) {
+		if tr.loaded {
+			v.fetchSlashItems()
+		}
+	})
+
+	type pickedTag struct {
+		item   slash.Item
+		prefix string
+		rest   string
+		ok     bool
+	}
+	allItemsMemo := ui.NewMemoFunc(func() []slash.Item {
+		return slash.Merge(slash.Builtins, cs.slashSig.Get())
+	}, nil)
+	shownMemo := ui.NewMemoFunc(func() []slash.Item {
+		_, filtered, _ := cs.menu.shown(cs.textSig.Get(), slash.Builtins, cs.slashSig.Get())
+		return filtered
+	}, nil)
+	pickedMemo := ui.NewMemo(func() pickedTag {
+		text := cs.textSig.Get()
+		item, rest, ok := slash.Picked(text, allItemsMemo.Get())
+		prefix := ""
+		if ok {
+			prefix = text[:len(text)-len(rest)]
+		}
+		return pickedTag{item: item, prefix: prefix, rest: rest, ok: ok}
+	})
+
+	// Keep TextArea's fieldSig synchronized whenever full textSig or tag split changes.
+	ui.Watch(func() string {
+		pt := pickedMemo.Get()
+		if pt.ok {
+			return pt.rest
+		}
+		return cs.textSig.Get()
+	}, func(want, _ string) {
+		if cs.fieldSig.Peek() != want {
+			cs.fieldSig.Set(want)
+		}
+	})
+
+	ready := func() bool { return v.loaded() || v.Ready() }
+	canSend := func() bool {
+		return ready() && (strings.TrimSpace(cs.textSig.Get()) != "" || len(cs.imagesSig.Get())+len(cs.pastedSig.Get()) > 0)
+	}
 	submit := func(placement protocol.QueuePlacement) bool {
-		cs.takeEdit(&cs.text)
-		if !ready || strings.TrimSpace(cs.text) == "" && len(cs.images)+len(cs.pasted) == 0 {
+		sess := ui.Untrack(v.Session)
+		if sess == nil || !ui.Untrack(ready) {
 			return false
 		}
-		if running && placement == "" {
+		full := pickedMemo.Peek().prefix + cs.fieldSig.Peek()
+		cs.textSig.Set(full)
+		imgs := cs.imagesSig.Peek()
+		pts := cs.pastedSig.Peek()
+		if strings.TrimSpace(full) == "" && len(imgs)+len(pts) == 0 {
+			return false
+		}
+		isRunning := ui.Untrack(running)
+		if isRunning && placement == "" {
 			placement = protocol.QueuePlacementEndOfLoop
 		}
-		if !running {
+		if !isRunning {
 			placement = ""
 		}
-		if !v.send(s, pasted.Join(cs.text, cs.pasted), cs.images, placement) {
+		if !v.send(sess, pasted.Join(full, pts), imgs, placement) {
 			return false
 		}
-		cs.text, cs.images, cs.pasted = "", nil, nil
+		cs.textSig.Set("")
+		cs.fieldSig.Set("")
+		cs.imagesSig.Set(nil)
+		cs.pastedSig.Set(nil)
 		v.saveDraft()
 		return true
 	}
 	accept := func(item slash.Item) {
-		cs.text = "/" + item.Name + " "
+		cs.textSig.Set("/" + item.Name + " ")
 		v.saveDraft()
 	}
 
-	// The composer and the text area's ancestors in it are keyed: what comes
-	// and goes before them (the shelf, an error, attachments, a picked
-	// command's tag) would otherwise change the text area's identity, and
-	// the keyboard focus would go with it.
-	ui.Column(c.Key("composer")).Role(ui.RoleGroup).Label(L("Message composer")).Gap(k.Px(6)).Children(func() {
-		if err := v.Err(); err != "" {
-			k.Text(c, err, 12, 16).Role(ui.RoleStatus).TextColor(t.DestructiveForeground).PaddingX(k.Px(4))
+	dragOverSig := ui.NewSignal(false)
+	var card ui.Element
+	var areaEl ui.Element
+
+	// Imperatively focus the composer when focusComposer() / quote / inline / editQueued requests it.
+	ui.Effect(func() {
+		if v.focusReqSig.Get() > 0 && areaEl.Valid() {
+			areaEl.Focus()
 		}
-		card := ui.Column(c.Key("card")).Radius(k.Px(18)).Border(1, t.Input).Background(t.Card)
-		if _, over := ui.DataDragOver(card, dropOptions); over {
-			card.Border(1, t.Primary.Alpha(0.6)).Background(t.Primary.Alpha(0.05))
-		}
-		if d, ok := ui.DropData(card, dropOptions); ok {
-			v.drop(readDrop(d.Data))
-		}
+	})
+
+	ui.Column().Key("composer").Role(ui.RoleGroup).Label(L("Message composer")).Style(s.Gap(k.Px(6))).Children(func() {
+		ui.Show(func() bool { return v.Err() != "" }, func() {
+			kit.TextOf(k, v.Err, 12, 16).Role(ui.RoleStatus).Style(
+				s.TextColor(t.DestructiveForeground),
+				s.PaddingX(k.Px(4)),
+			)
+		})
+
+		card = ui.Column().Key("card").Ref(&card).
+			OnDataDragOver(func(_ transfer.Offer, over bool) { dragOverSig.Set(over) }).
+			OnDataDrop(dropOptions, func(d transfer.Drop) {
+				dragOverSig.Set(false)
+				v.drop(readDrop(d.Data))
+			}).
+			Style(
+				s.Radius(k.Px(18)),
+				theme.Border(t.Input),
+				s.Background(t.Card),
+				s.When(dragOverSig, s.BorderColor(t.Primary.Alpha(0.6)), s.Background(t.Primary.Alpha(0.05))),
+			)
+
 		card.Children(func() {
-			if len(cs.images)+len(cs.pasted) > 0 {
-				v.attachmentList(c)
-			}
-			ui.Row(c.Key("field")).AlignItems(ui.Start).Children(func() {
-				if hasPick {
-					a.slashTag(c, picked, func() { cs.text = rest })
+			ui.Show(func() bool { return len(cs.imagesSig.Get())+len(cs.pastedSig.Get()) > 0 }, func() {
+				v.attachmentList()
+			})
+
+			ui.Row().Key("field").Style(s.Align(s.Start)).Children(func() {
+				ui.Show(func() bool { return pickedMemo.Get().ok }, func() {
+					a.slashTag(func() slash.Item { return pickedMemo.Get().item }, func() {
+						cs.textSig.Set(pickedMemo.Peek().rest)
+						v.saveDraft()
+					})
+				})
+
+				placeholder := func() string {
+					pt := pickedMemo.Get()
+					isRunning := running()
+					switch {
+					case !isRunning && !pt.ok && v.workstreamPlaceholder() != "":
+						return v.workstreamPlaceholder()
+					case isRunning:
+						return L("Queue a message… (⌘↩ inserts it now)")
+					case pt.ok && pt.item.ArgumentHint != "":
+						return l10n.T(pt.item.ArgumentHint)
+					}
+					_ = v.metaRevSig.Get()
+					if sess := v.Session(); sess != nil && sess.Settings().InteractionMode == protocol.DroidInteractionModeSpec {
+						return L("Describe what to build; Droid plans it with you first")
+					}
+					return L("Ask anything")
 				}
-				placeholder := L("Ask anything")
-				switch {
-				case !running && !hasPick && v.workstreamPlaceholder() != "":
-					placeholder = v.workstreamPlaceholder()
-				case running:
-					placeholder = L("Queue a message… (⌘↩ inserts it now)")
-				case hasPick && picked.ArgumentHint != "":
-					placeholder = l10n.T(picked.ArgumentHint)
-				case s.Settings().InteractionMode == protocol.DroidInteractionModeSpec:
-					placeholder = L("Describe what to build; Droid plans it with you first")
-				}
-				left := k.Px(16)
-				if hasPick {
-					left = k.Px(8)
-				}
-				in := k.TextArea(c.Key("message"), &cs.field, L("Message"), placeholder, kit.AreaStyle{Pad: [4]float32{14, 16, 6, left / k.Px(1)}, Size: k.Dense(13, 14), Line: k.Dense(22, 24),
-					MinLines: 2, MaxLines: 8, Color: t.Foreground}).Disabled(!ready)
-				if !v.focused {
+
+				in := k.TextArea(cs.fieldSig, L("Message"), "", kit.AreaStyle{
+					Pad:      [4]float32{14, 16, 6, 16},
+					Size:     k.Dense(13, 14),
+					Line:     k.Dense(22, 24),
+					MinLines: 2,
+					MaxLines: 8,
+					Color:    t.Foreground,
+				}).
+					Placeholder(placeholder).
+					OnChange(func() {
+						pt := pickedMemo.Peek()
+						cs.textSig.Set(pt.prefix + cs.fieldSig.Peek())
+						cs.menu.resetHighlight()
+						v.saveDraft()
+					}).
+					OnPaste(func(str string) bool { return v.pasteImage() || v.pasteText(str) }).
+					OnTextKey(func(key ui.TextKey) bool {
+						pt := pickedMemo.Peek()
+						full := pt.prefix + key.Text()
+						if cs.menu.key(key, full, shownMemo.Peek(), accept) {
+							return true
+						}
+						if pt.ok && key.Key == ui.KeyBackspace && key.Text() == "" {
+							cs.textSig.Set(pt.rest)
+							v.saveDraft()
+							return true
+						}
+						if key.Key == ui.KeyEnter && key.Mods&ui.Shift == 0 {
+							cs.fieldSig.Set(key.Text())
+							placement := protocol.QueuePlacement("")
+							if key.Mods&ui.Cmd != 0 {
+								placement = protocol.QueuePlacementEndOfTurn
+							}
+							if submit(placement) {
+								key.SetText("")
+							}
+							return true
+						}
+						return false
+					})
+
+				in.Key("message").Ref(&areaEl).Disabled(func() bool { return !ready() }).Style(
+					s.PaddingLeft(func() float32 {
+						if pickedMemo.Get().ok {
+							return k.Px(8)
+						}
+						return k.Px(16)
+					}),
+				)
+				c := ui.Current()
+				ui.Watch(ready, func(isReady, _ bool) {
+					if !isReady || v.focused {
+						return
+					}
+					v.focused = true
+					if a.cfg.Phone {
+						return
+					}
 					// The composer appears a moment after its Session opens, when a
 					// click may have put the focus in the sidebar's search.
 					// A phone's keyboard would cover the transcript just opened.
-					if !c.Focused(a.sidebar.searchBox) && !a.cfg.Phone {
-						in.AutoFocus()
-					}
-					v.focused = true
-				}
-				in.OnPaste(func(s string) bool { return v.pasteImage() || v.pasteText(s) })
-				in.OnTextKey(func(key ui.TextKey) bool {
-					if cs.menu.key(key, cs.text, accept) {
-						return true
-					}
-					if hasPick && key.Key == ui.KeyBackspace && key.Text() == "" {
-						cs.text = rest
-						return true
-					}
-					if key.Key == ui.KeyEnter && key.Mods&ui.Shift == 0 {
-						cs.field = key.Text()
-						placement := protocol.QueuePlacement("")
-						if key.Mods&ui.Cmd != 0 {
-							placement = protocol.QueuePlacementEndOfTurn
+					c.Post(func() {
+						if a.sidebar.searchBox.Valid() && a.sidebar.searchBox.Focused() {
+							return
 						}
-						if submit(placement) {
-							key.SetText("")
+						if areaEl.Valid() {
+							areaEl.Focus()
 						}
-						return true
-					}
-					return false
+					})
 				})
 			})
-			cs.menu.view(c, a, card, accept)
-			v.narrowBar = a.composerCompact(c, v)
-			ui.Row(c).Gap(k.Px(4)).Padding(k.Px(4), k.Px(8), k.Px(8), k.Px(8)).Children(func() {
-				add := k.Button(c, kit.Ghost, 32, true, L("Add image")).Radius(k.Px(16)).Disabled(!ready)
-				add.Children(func() { k.Icon(c, "plus", 16, t.MutedForeground) })
-				if add.Clicked() {
-					go v.chooseImages()
-				}
-				ui.Row(c).Grow(1).MinWidth(0).Wrap().Gap(k.Px(2)).Children(func() {
-					v.settingsBar(c, s)
-					if v.ws != nil && !v.ws.agentShown {
-						a.orchestratorChip(c, v.narrowBar)
-					}
+
+			cs.menu.view(a, card, shownMemo.Get, accept)
+
+			narrowBar := ui.NewMemo(func() bool { return a.composerCompact(v) })
+
+			ui.Row().Style(
+				s.Gap(k.Px(4)),
+				s.Padding(k.Px(4), k.Px(8), k.Px(8), k.Px(8)),
+				s.Align(s.Center),
+			).Children(func() {
+				k.Button(kit.Ghost, 32, true, L("Add image")).
+					Disabled(func() bool { return !ready() }).
+					OnClick(func() { go v.chooseImages() }).
+					Style(s.Radius(k.Px(16))).
+					Children(func() { k.Icon("plus", 16, t.MutedForeground) })
+
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Wrap(true), s.Gap(k.Px(2)), s.Align(s.Center)).Children(func() {
+					v.settingsBar(narrowBar.Get)
+					ui.Show(func() bool {
+						ws := v.wsSig.Get()
+						return ws != nil && !ws.agentShown
+					}, func() {
+						a.orchestratorChip(narrowBar.Get)
+					})
 				})
-				v.toolsButton(c, loaded)
-				ui.Row(c).Gap(k.Px(4)).Padding(0, 0, 0, k.Px(4)).Shrink(0).Children(func() {
-					if running {
-						stop := k.Button(c, kit.Secondary, 32, true, L("Cancel")).Radius(k.Px(16))
-						stop.Children(func() {
-							ui.Box(c).Size(k.Px(10), k.Px(10)).Radius(k.Px(2)).Background(t.SecondaryForeground)
+
+				v.toolsButton(v.loaded)
+
+				ui.Row().Style(s.Gap(k.Px(4)), s.PaddingLeft(k.Px(4)), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+					ui.Show(running, func() {
+						k.Button(kit.Secondary, 32, true, L("Cancel")).
+							OnClick(func() { v.Interrupt() }).
+							Style(s.Radius(k.Px(16))).
+							Children(func() {
+								ui.Box().Style(s.Width(k.Px(10)), s.Height(k.Px(10)), s.Radius(k.Px(2)), s.Background(t.SecondaryForeground))
+							})
+						ui.Show(canSend, func() {
+							k.Button(kit.Primary, 32, true, L("Queue")).
+								Tooltip(L("Send after this turn (↩); ⌘↩ hands it to the running turn")).
+								OnClick(func() { submit("") }).
+								// A finger held on it hands the message to the running turn,
+								// as ⌘↩ does.
+								OnLongPress(func() { submit(protocol.QueuePlacementEndOfTurn) }).
+								Style(s.Radius(k.Px(16))).
+								Children(func() { k.Icon("arrow-up", 16, t.PrimaryForeground) })
 						})
-						if stop.Clicked() {
-							v.Interrupt()
-						}
-						if canSend {
-							q := k.Button(c, kit.Primary, 32, true, L("Queue")).Radius(k.Px(16)).Tooltip(L("Send after this turn (↩); ⌘↩ hands it to the running turn"))
-							q.Children(func() { k.Icon(c, "arrow-up", 16, t.PrimaryForeground) })
-							if q.Clicked() {
-								submit("")
-							}
-							// A finger held on it hands the message to the running turn,
-							// as ⌘↩ does.
-							if q.LongPressed() {
-								submit(protocol.QueuePlacementEndOfTurn)
-							}
-						}
-						return
-					}
-					send := k.Button(c, kit.Primary, 32, true, L("Send")).Radius(k.Px(16)).Disabled(!canSend)
-					send.Children(func() { k.Icon(c, "arrow-up", 16, t.PrimaryForeground) })
-					if send.Clicked() {
-						submit("")
-					}
+					}, func() {
+						k.Button(kit.Primary, 32, true, L("Send")).
+							Disabled(func() bool { return !canSend() }).
+							OnClick(func() { submit("") }).
+							Style(s.Radius(k.Px(16))).
+							Children(func() { k.Icon("arrow-up", 16, t.PrimaryForeground) })
+					})
 				})
 			})
 		})
@@ -404,26 +565,30 @@ func (v *sessionView) inputBar(c *ui.Context, s *session.Session, running, loade
 // workstreamPlaceholder is what the empty composer of a Session on a
 // Workstream's page says, who it talks to; "" off such a page.
 func (v *sessionView) workstreamPlaceholder() string {
+	ws := v.wsSig.Get()
 	switch {
-	case v.ws == nil:
+	case ws == nil:
 		return ""
-	case v.ws.agentShown:
+	case ws.agentShown:
 		return L("Message this agent…")
 	}
 	return L("Message the orchestrator…")
 }
 
 func (v *sessionView) saveDraft() {
-	v.a.drafts.Save(v.id, draftOf(v.composer.text, v.composer.images, v.composer.pasted))
+	cs := &v.composer
+	v.a.drafts.Save(v.id, draftOf(cs.textSig.Peek(), cs.imagesSig.Peek(), cs.pastedSig.Peek()))
+	v.a.notifyDrafts()
 }
 
 // pasteText takes a long text as a card instead of the text area, which
 // would take seconds over it; a short one the text area pastes itself.
-func (v *sessionView) pasteText(s string) bool {
-	if !pasted.Long(s) {
+func (v *sessionView) pasteText(str string) bool {
+	if !pasted.Long(str) {
 		return false
 	}
-	v.composer.pasted = append(v.composer.pasted, pasted.New(s))
+	cs := &v.composer
+	cs.pastedSig.Set(append(slices.Clone(cs.pastedSig.Peek()), pasted.New(str)))
 	v.saveDraft()
 	return true
 }
@@ -449,7 +614,9 @@ func (v *sessionView) pasteImage() bool {
 	case err != nil:
 		v.SetErr(err.Error())
 	case ok:
-		v.composer.images = append(v.composer.images, img)
+		cs := &v.composer
+		cs.imagesSig.Set(append(slices.Clone(cs.imagesSig.Peek()), img))
+		v.saveDraft()
 	}
 	return ok || err != nil
 }
@@ -458,9 +625,13 @@ func (v *sessionView) pasteImage() bool {
 // except for another computer, which cannot read this one's.
 func (v *sessionView) addFiles(paths []string) {
 	cs := &v.composer
-	if err := attachFiles(&cs.text, &cs.images, paths, v.a.following()); err != nil {
+	text := cs.textSig.Peek()
+	imgs := slices.Clone(cs.imagesSig.Peek())
+	if err := attachFiles(&text, &imgs, paths, v.a.following()); err != nil {
 		v.SetErr(err.Error())
 	}
+	cs.textSig.Set(text)
+	cs.imagesSig.Set(imgs)
 	v.saveDraft()
 }
 
@@ -519,8 +690,9 @@ func (a *App) clipboardFiles() []string {
 // quote adds text to the message as a Markdown quote and puts the
 // keyboard focus back in the composer.
 func (v *sessionView) quote(text string) {
-	v.composer.text = sessionview.QuoteText(v.composer.text, text)
-	v.focused = false
+	cs := &v.composer
+	cs.textSig.Set(sessionview.QuoteText(cs.textSig.Peek(), text))
+	v.focusComposer()
 	v.saveDraft()
 }
 
@@ -536,13 +708,14 @@ func (v *sessionView) drop(d dropped) {
 		case err != nil:
 			v.SetErr(err.Error())
 		case ok:
-			cs.images = append(cs.images, img)
+			cs.imagesSig.Set(append(slices.Clone(cs.imagesSig.Peek()), img))
+			v.saveDraft()
 		}
 	case pasted.Long(d.text):
-		cs.pasted = append(cs.pasted, pasted.New(d.text))
+		cs.pastedSig.Set(append(slices.Clone(cs.pastedSig.Peek()), pasted.New(d.text)))
 		v.saveDraft()
 	case d.text != "":
-		cs.text = appendWords(cs.text, d.text)
+		cs.textSig.Set(appendWords(cs.textSig.Peek(), d.text))
 		v.saveDraft()
 	}
 }
@@ -552,69 +725,98 @@ func (v *sessionView) chooseImages() {
 	if err != nil || len(paths) == 0 {
 		return
 	}
-	v.a.cfg.Update(func() { v.addFiles(paths) })
+	v.a.post(func() { v.addFiles(paths) })
 }
 
-func (v *sessionView) attachmentList(c *ui.Context) {
+func (v *sessionView) attachmentList() {
 	cs := &v.composer
-	v.a.attachmentList(c, &cs.images, &cs.pasted, v.attached, v.saveDraft, func(text string) {
-		cs.text = appendLines(cs.text, text)
-		v.focused = false
+	v.a.attachmentList(cs.imagesSig, cs.pastedSig, v.attached, v.saveDraft, func(text string) {
+		cs.textSig.Set(appendLines(cs.textSig.Peek(), text))
+		v.focusComposer()
 	})
 }
 
 // attachmentList shows the images and pasted texts about to be sent, each
-// with a button that removes it; removed is called after one is. A pasted
-// text can go back into the text area, through inline.
-func (a *App) attachmentList(c *ui.Context, images *[]attachments.Image, texts *[]pasted.Text, bitmaps map[string]*ui.Bitmap, removed func(), inline func(string)) {
+// with a button that removes it; changed is called after one is removed or
+// inlined. A pasted text can go back into the text area, through inline.
+func (a *App) attachmentList(
+	images *ui.Signal[[]attachments.Image],
+	texts *ui.Signal[[]pasted.Text],
+	bitmaps map[string]*ui.Bitmap,
+	changed func(),
+	inline func(string),
+) {
 	k, t := a.kit, a.kit.T
-	ui.Row(c).Role(ui.RoleList).Label(L("Attachments")).Wrap().Gap(k.Px(8)).Padding(k.Px(12), k.Px(12), 0, k.Px(12)).Children(func() {
-		for _, img := range *images {
-			ui.Box(c.Key(img.ID)).Size(k.Px(64), k.Px(64)).Children(func() {
-				if bm := sessionview.CachedBitmap(bitmaps, "att:"+img.ID, attachmentImage(img)); bm != nil {
-					ui.Image(c, bm).Label(img.Name).Fill().Radius(k.Px(8)).Border(1, t.Border).Fit(ui.Cover)
+	ui.Row().Role(ui.RoleList).Label(L("Attachments")).Style(
+		s.Wrap(true),
+		s.Gap(k.Px(8)),
+		s.Padding(k.Px(12), k.Px(12), 0, k.Px(12)),
+	).Children(func() {
+		ui.For(images, func(img attachments.Image) string { return img.ID }, func(img attachments.Image) {
+			id := img.ID
+			ui.Box().Key(id).Style(s.Width(k.Px(64)), s.Height(k.Px(64)), s.Position(s.Relative)).Children(func() {
+				if bm := sessionview.CachedBitmap(bitmaps, "att:"+id, attachmentImage(img)); bm != nil {
+					ui.Image(bm).Fit(ui.Cover).Label(img.Name).Style(
+						s.Width(s.Fill),
+						s.Height(s.Fill),
+						s.Radius(k.Px(8)),
+						theme.Border(t.Border),
+					)
 				}
-				x := ui.ButtonBase(c).Label(L("Remove %s", img.Name)).Size(k.Px(20), k.Px(20)).Radius(k.Px(10)).Border(1, t.Border).
-					Background(t.Background).Absolute().Top(-k.Px(6)).Right(-k.Px(6)).Shadow(0, 1, 2, 0, t.ShadowFaint).Cursor(ui.CursorPointer)
-				color := t.MutedForeground
-				if x.Hovered() {
-					color = t.Foreground
-				}
-				x.Children(func() { k.Icon(c, "x", 12, color) })
-				if x.Clicked() {
-					id := img.ID
-					out := (*images)[:0:0]
-					for _, i := range *images {
-						if i.ID != id {
-							out = append(out, i)
+				x := ui.ButtonBase().Label(L("Remove %s", img.Name)).
+					OnClick(func() {
+						images.Set(slices.DeleteFunc(slices.Clone(images.Peek()), func(i attachments.Image) bool { return i.ID == id }))
+						if changed != nil {
+							changed()
 						}
-					}
-					*images = out
-					if removed != nil {
-						removed()
-					}
-				}
+					}).
+					BaseStyle(
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Width(k.Px(20)),
+						s.Height(k.Px(20)),
+						s.Radius(k.Px(10)),
+						theme.Border(t.Border),
+						s.Background(t.Background),
+						s.Position(s.Absolute),
+						s.Top(-k.Px(6)),
+						s.Right(-k.Px(6)),
+						s.Shadow(s.BoxShadow{Y: 1, Blur: 2, Color: t.ShadowFaint}),
+						s.Cursor(s.CursorPointer),
+						s.TextColor(t.MutedForeground),
+						s.Hover(s.TextColor(t.Foreground)),
+					)
+				x.Children(func() { k.Icon("x", 12, s.Color{}) })
 			})
-		}
-		for _, p := range *texts {
-			action := ""
-			if pasted.Editable(p.Text) {
-				action = L("Show in text field")
+		})
+		ui.For(texts, func(p pasted.Text) string { return p.ID }, func(p pasted.Text) {
+			id, body := p.ID, p.Text
+			var action func() string
+			if pasted.Editable(body) {
+				action = func() string { return L("Show in text field") }
 			}
-			ui.Box(c.Key(p.ID)).MaxWidthPercent(100).Children(func() {
-				acted, gone := sessionview.PastedCard(c, k, p.Text, action, nil, L("Remove pasted text"))
-				if !acted && !gone {
-					return
+			removeCard := func() {
+				texts.Set(slices.DeleteFunc(slices.Clone(texts.Peek()), func(q pasted.Text) bool { return q.ID == id }))
+				if changed != nil {
+					changed()
 				}
-				*texts = slices.DeleteFunc(slices.Clone(*texts), func(q pasted.Text) bool { return q.ID == p.ID })
-				if acted {
-					inline(p.Text)
-				}
-				if removed != nil {
-					removed()
-				}
+			}
+			ui.Box().Key(id).Style(s.MaxWidth(s.Percent(100))).Children(func() {
+				sessionview.PastedCard(k, sessionview.PastedCardOptions{
+					Text:   body,
+					Action: action,
+					OnAction: func() {
+						removeCard()
+						if inline != nil {
+							inline(body)
+						}
+					},
+					Remove:   L("Remove pasted text"),
+					OnRemove: removeCard,
+				})
 			})
-		}
+		})
 	})
 }
 
@@ -628,100 +830,187 @@ func appendLines(text, more string) string {
 
 // slashTag is the command or skill the message will run, before its text;
 // its × calls remove.
-func (a *App) slashTag(c *ui.Context, item slash.Item, remove func()) {
+func (a *App) slashTag(item func() slash.Item, remove func()) {
 	k, t := a.kit, a.kit.T
-	icon, label, removeLabel := "square-slash", L("Command %s", item.Name), L("Remove command %s", item.Name)
-	if item.Kind == slash.Skill {
-		icon, label, removeLabel = "sparkles", L("Skill %s", item.Name), L("Remove skill %s", item.Name)
+	label := func() string {
+		it := item()
+		if it.Kind == slash.Skill {
+			return L("Skill %s", it.Name)
+		}
+		return L("Command %s", it.Name)
 	}
-	ui.Row(c).Role(ui.RoleGroup).Label(label).Tooltip(l10n.T(item.Description)).Height(k.Px(24)).Gap(k.Px(4)).
-		Margin(k.Px(14), 0, 0, k.Px(12)).Padding(0, k.Px(2), 0, k.Px(6)).Radius(k.Px(6)).Background(t.Info.Alpha(0.1)).Shrink(0).Children(func() {
-		k.Icon(c, icon, 14, t.InfoForeground)
-		k.Text(c, item.Name, 13, 19.5).FontWeight(500).TextColor(t.InfoForeground).SingleLine()
-		x := ui.ButtonBase(c).Label(removeLabel).Size(k.Px(20), k.Px(20)).Radius(k.Px(4)).Cursor(ui.CursorPointer)
-		op := float32(0.6)
-		if x.Hovered() {
-			op = 1
+	removeLabel := func() string {
+		it := item()
+		if it.Kind == slash.Skill {
+			return L("Remove skill %s", it.Name)
 		}
-		x.Children(func() { k.Icon(c, "x", 12, t.InfoForeground).Opacity(op) })
-		if x.Clicked() {
-			remove()
-		}
+		return L("Remove command %s", it.Name)
+	}
+	ui.Row().Role(ui.RoleGroup).Label(label).Tooltip(func() string { return l10n.T(item().Description) }).Style(
+		s.Height(k.Px(24)),
+		s.Gap(k.Px(4)),
+		s.Margin(k.Px(14), 0, 0, k.Px(12)),
+		s.Padding(0, k.Px(2), 0, k.Px(6)),
+		s.Radius(k.Px(6)),
+		s.Background(t.Info.Alpha(0.1)),
+		s.NoShrink(true),
+		s.Align(s.Center),
+	).Children(func() {
+		k.DynamicIcon(func() string {
+			if item().Kind == slash.Skill {
+				return "sparkles"
+			}
+			return "square-slash"
+		}, 14, t.InfoForeground)
+		kit.TextOf(k, func() string { return item().Name }, 13, 19.5).Style(
+			s.FontWeight(s.Medium),
+			s.TextColor(t.InfoForeground),
+			s.SingleLine(true),
+		)
+		x := ui.ButtonBase().Label(removeLabel).OnClick(remove).BaseStyle(
+			s.Direction(s.Horizontal),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Width(k.Px(20)),
+			s.Height(k.Px(20)),
+			s.Radius(k.Px(4)),
+			s.Cursor(s.CursorPointer),
+			s.Opacity(0.6),
+			s.Hover(s.Opacity(1)),
+		)
+		x.Children(func() { k.Icon("x", 12, t.InfoForeground) })
 	})
 }
 
 // suggestionList is the commands and skills "/" offers, over the composer's
 // card; the row under the pointer becomes the highlight.
-func (a *App) suggestionList(c *ui.Context, card ui.Element, items []slash.Item, active int, highlight *int, accept func(slash.Item)) {
+func (a *App) suggestionList(card ui.Element, shown func() []slash.Item, active func() int, onHover func(int), accept func(slash.Item)) {
 	k, t := a.kit, a.kit.T
-	ui.Overlay(c, func() {
-		list := ui.Column(c).Role(ui.RoleList).Label(L("Commands and skills")).AttachTo(card, ui.AnchorTopLeft, ui.AnchorBottomLeft).
-			Width(card.Bounds().W-k.Px(16)).Margin(0, 0, k.Px(8), k.Px(8)).MaxHeight(k.Px(288)).Padding(k.Px(4)).Radius(k.Px(12)).
-			Border(1, t.Border).Background(t.Popover).Shadow(0, k.Px(10), k.Px(15), -k.Px(3), t.Shadow)
-		list.Children(func() {
-			for i, item := range items {
-				row := ui.Row(c.Key(item.Name)).Role(ui.RoleListItem).Label("/"+item.Name).Gap(k.Px(10)).Padding(k.Px(6), k.Px(10)).
-					Radius(k.Px(8)).Cursor(ui.CursorPointer)
-				if _, _, over := row.PointerPosition(); over && i != active {
-					*highlight = i
+	cardSize := card.Size()
+	ui.AttachTo(card, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: k.Px(8)}, func(panel ui.Element) {
+		panel.Role(ui.RoleList).Label(L("Commands and skills")).Style(
+			s.Width(func() s.Length { return s.Px(max(0, cardSize.Get().Width-k.Px(16))) }),
+			s.MarginLeft(k.Px(8)),
+			s.MaxHeight(k.Px(288)),
+			s.Padding(k.Px(4)),
+			theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.Shadow(s.BoxShadow{Y: k.Px(10), Blur: k.Px(15), Spread: -k.Px(3), Color: t.Shadow}),
+			s.Overflow(s.Scroll),
+		)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			type indexedSlash struct {
+				index int
+				item  slash.Item
+			}
+			indexed := ui.NewMemoFunc(func() []indexedSlash {
+				list := shown()
+				out := make([]indexedSlash, len(list))
+				for i, it := range list {
+					out[i] = indexedSlash{index: i, item: it}
 				}
-				fg := t.PopoverForeground
-				if i == active {
-					kit.Selected(row, true).Background(t.Accent)
-					fg = t.AccentForeground
+				return out
+			}, nil)
+			ui.For(indexed.Get, func(x indexedSlash) string { return x.item.Name }, func(x indexedSlash) {
+				it := x.item
+				idxFn := func() int {
+					for i, cur := range shown() {
+						if cur.Name == it.Name {
+							return i
+						}
+					}
+					return x.index
 				}
+				isActive := func() bool { return idxFn() == active() }
 				icon, kind := "square-slash", L("Command")
-				if item.Kind == slash.Skill {
+				if it.Kind == slash.Skill {
 					icon, kind = "sparkles", L("Skill")
 				}
-				row.Children(func() {
-					k.Icon(c, icon, 14, t.MutedForeground)
-					k.Text(c, "/"+item.Name, 13, 19.5).FontWeight(500).TextColor(fg).Shrink(0)
-					if item.ArgumentHint != "" {
-						k.Text(c, l10n.T(item.ArgumentHint), 11, 16.5).Font(k.Mono).TextColor(t.MutedForeground).Shrink(0)
-					}
-					k.Text(c, l10n.T(item.Description), 13, 19.5).TextColor(t.MutedForeground).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-					k.Text(c, kind, 11, 16.5).TextColor(t.MutedForeground).Shrink(0)
-				})
-				if row.Clicked() {
-					accept(item)
-				}
-			}
+				ui.Row().Key(it.Name).Role(ui.RoleListItem).Label("/"+it.Name).
+					AccessSelected(isActive).
+					OnHover(func(in bool) {
+						if in && onHover != nil {
+							onHover(ui.Untrack(idxFn))
+						}
+					}).
+					OnClick(func() { accept(it) }).
+					Style(
+						s.Gap(k.Px(10)),
+						s.Padding(k.Px(6), k.Px(10)),
+						s.Radius(k.Px(8)),
+						s.Align(s.Center),
+						s.Cursor(s.CursorPointer),
+						s.TextColor(t.PopoverForeground),
+						s.When(isActive, s.Background(t.Accent), s.TextColor(t.AccentForeground)),
+					).
+					Children(func() {
+						k.Icon(icon, 14, t.MutedForeground)
+						k.Text("/"+it.Name, 13, 19.5).Style(s.FontWeight(s.Medium), s.NoShrink(true))
+						if it.ArgumentHint != "" {
+							k.Text(l10n.T(it.ArgumentHint), 11, 16.5).Style(s.Font(k.Mono), s.TextColor(t.MutedForeground), s.NoShrink(true))
+						}
+						k.Text(l10n.T(it.Description), 13, 19.5).Style(s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0))
+						k.Text(kind, 11, 16.5).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+					})
+			})
 		})
 	})
 }
 
 // footer is the row under the composer: the Workspace, a finished
 // `/compact`, the model's speed and the context meter.
-func (v *sessionView) footer(c *ui.Context, s *session.Session, workspace string, loaded bool) {
+func (v *sessionView) footer() {
 	a := v.a
 	k, t := a.kit, a.kit.T
-	ui.Row(c).Height(k.Px(28)).Gap(k.Px(12)).PaddingX(k.Px(8)).Children(func() {
-		if workspace != "" {
-			ui.Row(c).Gap(k.Px(6)).MinWidth(0).Tooltip(workspace).Children(func() {
-				k.Icon(c, "folder", 14, t.MutedForeground)
-				k.Text(c, workspaceName(workspace), 12, 16).TextColor(t.MutedForeground).SingleLine()
-			})
+
+	compTick := kit.Clock(time.Second)
+	compRev := ui.NewSignal[uint64](0)
+	kit.OnEvent(func(notify func()) func() {
+		return a.compactions.Subscribe(notify)
+	}, func() {
+		compRev.Update(func(n uint64) uint64 { return n + 1 })
+	})
+
+	compactedText := ui.NewMemo(func() string {
+		_ = compRev.Get()
+		done, ok := a.compactions.Snapshot().Finished[v.id]
+		if !ok {
+			return ""
 		}
-		if done, ok := a.compactions.Snapshot().Finished[v.id]; ok && done.NoticeShown(time.Now().UnixMilli()) {
-			c.After(time.Second)
-			ui.Row(c).Role(ui.RoleStatus).Gap(k.Px(4)).MinWidth(0).Children(func() {
-				k.Icon(c, "check", 12, t.Success)
-				compacted := L("Compacted, %d messages summarised", done.RemovedCount)
-				if done.RemovedCount == 1 {
-					compacted = L("Compacted, %d message summarised", done.RemovedCount)
-				}
-				k.Text(c, compacted, 12, 16).TextColor(t.Success).SingleLine()
-			})
+		// Only subscribe to the 1s clock while a finished notice exists.
+		_ = compTick.Get()
+		if !done.NoticeShown(time.Now().UnixMilli()) {
+			return ""
 		}
-		ui.Spacer(c)
+		if done.RemovedCount == 1 {
+			return L("Compacted, %d message summarised", done.RemovedCount)
+		}
+		return L("Compacted, %d messages summarised", done.RemovedCount)
+	})
+
+	ui.Row().Style(s.Height(k.Px(28)), s.Gap(k.Px(12)), s.PaddingX(k.Px(8)), s.Align(s.Center)).Children(func() {
+		ui.Show(func() bool { return v.workspace() != "" }, func() {
+			ui.Row().Tooltip(v.workspace).Style(s.Gap(k.Px(6)), s.MinWidth(0), s.Align(s.Center)).Children(func() {
+				k.Icon("folder", 14, t.MutedForeground)
+				kit.TextOf(k, func() string { return workspaceName(v.workspace()) }, 12, 16).Style(
+					s.TextColor(t.MutedForeground),
+					s.SingleLine(true),
+				)
+			})
+		})
+		ui.Show(func() bool { return compactedText.Get() != "" }, func() {
+			ui.Row().Role(ui.RoleStatus).Style(s.Gap(k.Px(4)), s.MinWidth(0), s.Align(s.Center)).Children(func() {
+				k.Icon("check", 12, t.Success)
+				kit.TextOf(k, compactedText, 12, 16).Style(s.TextColor(t.Success), s.SingleLine(true))
+			})
+		})
+		ui.Spacer()
 		// A Session the Daemon cleaned up keeps its figures until the next
 		// message loads it again.
-		if loaded || v.Ready() {
-			v.creditsMeter(c, s)
-			v.speedMeter(c, s)
-			v.contextMeter(c, s, loaded)
-		}
+		ui.Show(func() bool { return v.loaded() || v.Ready() }, func() {
+			v.creditsMeter()
+			v.speedMeter()
+			v.contextMeter()
+		})
 	})
 }
 
@@ -729,15 +1018,36 @@ func (v *sessionView) footer(c *ui.Context, s *session.Session, workspace string
 // the last model call sent, over the budget of the model's breakdown.
 // The breakdown is read only while loaded: a call about a Session the
 // Daemon cleaned up loads it again.
-func (v *sessionView) contextMeter(c *ui.Context, s *session.Session, loaded bool) {
+func (v *sessionView) contextMeter() {
 	a := v.a
 	k, t := a.kit, a.kit.T
 	cs := &v.composer
-	model := s.Settings().ModelID
-	cs.mu.Lock()
-	budget, forModel := cs.budget, cs.budgetM
-	if loaded && (forModel != model || budget == nil && forModel == "") {
-		cs.budgetM = model
+
+	type budgetTrigger struct {
+		loaded bool
+		model  string
+	}
+	ui.Watch(func() budgetTrigger {
+		_ = v.metaRevSig.Get()
+		sess := v.Session()
+		model := ""
+		if sess != nil {
+			model = sess.Settings().ModelID
+		}
+		return budgetTrigger{loaded: v.loaded(), model: model}
+	}, func(tr, _ budgetTrigger) {
+		if !tr.loaded {
+			return
+		}
+		cs.mu.Lock()
+		need := cs.budgetM != tr.model || (cs.budgetSig.Peek() == nil && cs.budgetM == "")
+		if need {
+			cs.budgetM = tr.model
+		}
+		cs.mu.Unlock()
+		if !need {
+			return
+		}
 		go func() {
 			cl, err := a.ctl.Client()
 			if err != nil {
@@ -747,41 +1057,75 @@ func (v *sessionView) contextMeter(c *ui.Context, s *session.Session, loaded boo
 			if err != nil {
 				return
 			}
-			cs.mu.Lock()
-			cs.budget = res
-			cs.mu.Unlock()
-			a.redraw()
+			a.post(func() { cs.budgetSig.Set(res) })
 		}()
+	})
+
+	type ctxStats struct {
+		ok      bool
+		used    float64
+		budget  float64
+		ratio   float64
+		percent int
 	}
-	cs.mu.Unlock()
-	if budget == nil {
-		return
-	}
-	used := budget.UsedTokens
-	if last := s.Usage().LastCall; last != nil {
-		used = last.InputTokens + last.CacheReadTokens
-	}
-	ratio := 0.0
-	if budget.ContextBudget > 0 {
-		ratio = math.Min(1, used/budget.ContextBudget)
-	}
-	percent := int(math.Round(ratio * 100))
-	color := t.Foreground.Alpha(0.6)
-	switch {
-	case ratio > 0.9:
-		color = t.Destructive
-	case ratio > 0.7:
-		color = t.Attention
-	}
-	label := formatTokens(used) + " / " + formatTokens(budget.ContextBudget) + " · " + strconv.Itoa(percent) + "%"
-	ui.Row(c).Role(ui.RoleMeter).Label(L("Context used")).Tooltip(L("%s / %s tokens", groupDigits(used), groupDigits(budget.ContextBudget))).
-		Gap(k.Px(6)).Shrink(0).Children(func() {
-		ring := ui.Box(c).Size(k.Px(14), k.Px(14))
-		ring.Draw(func(p *ui.Painter, r ui.Rect) {
-			scale := r.W / 14
-			dashkit.DrawRing(p, r.X+7*scale, r.Y+7*scale, 5.5*scale, 2*scale, ratio, t.Border, color)
+	statsMemo := ui.NewMemo(func() ctxStats {
+		_ = v.metaRevSig.Get()
+		b := cs.budgetSig.Get()
+		if b == nil {
+			return ctxStats{}
+		}
+		used := b.UsedTokens
+		if sess := v.Session(); sess != nil {
+			if last := sess.Usage().LastCall; last != nil {
+				used = last.InputTokens + last.CacheReadTokens
+			}
+		}
+		ratio := 0.0
+		if b.ContextBudget > 0 {
+			ratio = math.Min(1, used/b.ContextBudget)
+		}
+		return ctxStats{
+			ok:      true,
+			used:    used,
+			budget:  b.ContextBudget,
+			ratio:   ratio,
+			percent: int(math.Round(ratio * 100)),
+		}
+	})
+
+	ui.Show(func() bool { return statsMemo.Get().ok }, func() {
+		tip := func() string {
+			st := statsMemo.Get()
+			return L("%s / %s tokens", groupDigits(st.used), groupDigits(st.budget))
+		}
+		label := func() string {
+			st := statsMemo.Get()
+			return formatTokens(st.used) + " / " + formatTokens(st.budget) + " · " + strconv.Itoa(st.percent) + "%"
+		}
+		ui.Row().Role(ui.RoleMeter).Label(L("Context used")).Tooltip(tip).Style(
+			s.Gap(k.Px(6)),
+			s.NoShrink(true),
+			s.Align(s.Center),
+		).Children(func() {
+			var ring ui.Element
+			ring = ui.Box().Ref(&ring).Style(s.Width(k.Px(14)), s.Height(k.Px(14))).Draw(func(p *ui.Painter, r ui.Rect) {
+				st := statsMemo.Peek()
+				color := t.Foreground.Alpha(0.6)
+				switch {
+				case st.ratio > 0.9:
+					color = t.Destructive
+				case st.ratio > 0.7:
+					color = t.Attention
+				}
+				scale := r.W / 14
+				dashkit.DrawRing(p, r.X+7*scale, r.Y+7*scale, 5.5*scale, 2*scale, st.ratio, t.Border, color)
+			})
+			ui.Effect(func() {
+				_ = statsMemo.Get()
+				ring.Repaint()
+			})
+			kit.TextOf(k, label, 12, 16).Style(s.TextColor(t.MutedForeground), s.FontFeatures("tnum"))
 		})
-		k.Text(c, label, 12, 16).TextColor(t.MutedForeground).FontFeatures("tnum")
 	})
 }
 
@@ -790,88 +1134,122 @@ func (v *sessionView) contextMeter(c *ui.Context, s *session.Session, loaded boo
 // it measured of each call; without, what the Session's notifications show:
 // that call's first token and output, and the Session's means and time in
 // the model and in tools.
-func (v *sessionView) speedMeter(c *ui.Context, s *session.Session) {
+func (v *sessionView) speedMeter() {
 	k, t := v.a.kit, v.a.kit.T
-	st := s.Stats()
-	calls, live, measured := v.a.modelCalls(v.id)
-	if (st.Calls == 0 || st.Last == nil) && !measured {
-		return
+	liveTick := kit.Clock(liveRefresh)
+
+	type speedView struct {
+		visible  bool
+		measured bool
+		rate     float64
+		sections []speedSection
 	}
-	now := v.a.cfg.Now()
-	if live != nil {
-		c.After(liveRefresh)
-	}
-	rate := st.TokensPerSecond()
-	switch {
-	case liveRate(live, now) > 0:
-		rate = liveRate(live, now)
-	case calls.TokensPerSecond() > 0:
-		rate = calls.TokensPerSecond()
-	}
-	b := ui.ButtonBase(c).Label(L("Model speed")).Height(k.Px(24)).PaddingX(k.Px(6)).Radius(k.Px(6)).Shrink(0).
-		Cursor(ui.CursorPointer).Expanded(v.speedOpen)
-	color := t.MutedForeground
-	if b.Hovered() || v.speedOpen {
-		b.Background(t.Muted)
-		color = t.Foreground
-	}
-	b.Children(func() {
-		k.Text(c, formatRate(rate)+" tok/s", 12, 16).TextColor(color).FontFeatures("tnum").SingleLine()
-	})
-	if b.Clicked() {
-		v.speedOpen = !v.speedOpen
-	}
-	var sections []speedSection
-	if measured {
-		sections = speedSections(calls, live, st, now)
-	} else {
-		last := *st.Last
-		sections = []speedSection{
-			{L("Last model call"), []speedRow{
-				{L("First token after"), formatSeconds(last.TTFTMs)},
-				{L("Speed"), formatRate(last.TokensPerSecond()) + " tok/s"},
-				{L("Output tokens"), groupDigits(last.OutputTokens)},
-			}},
-			{L("This Session"), []speedRow{
-				{L("Model calls"), itoa(st.Calls)},
-				{L("First token after, on average"), formatSeconds(st.MeanTTFTMs())},
-				{L("Average speed"), formatRate(st.TokensPerSecond()) + " tok/s"},
-				{L("Time in the model"), formatSpan(st.ModelMs)},
-				{L("Time in tools"), formatSpan(st.ToolMs)},
-			}},
+	speedMemo := ui.NewMemoFunc(func() speedView {
+		_ = v.metaRevSig.Get()
+		sess := v.Session()
+		if sess == nil {
+			return speedView{}
 		}
-	}
-	ui.PopoverBase(c, b, &v.speedOpen, func(p ui.Element) {
-		p.AttachTo(b, ui.AnchorTopRight, ui.AnchorBottomRight).Margin(0, 0, k.Px(6), 0).
-			Role(ui.RoleDialog).Label(L("Model speed")).Width(k.Px(280)).Padding(k.Px(10), k.Px(12)).Radius(k.Px(8)).
-			Border(1, t.Border).Background(t.Popover).TextColor(t.PopoverForeground).
-			Shadow(0, k.Px(10), k.Px(15), -k.Px(3), t.Shadow)
-		ui.Column(c).FillWidth().Gap(k.Px(4)).Children(func() {
-			for i, sec := range sections {
-				if i > 0 {
-					ui.Box(c).Height(k.Px(6))
-				}
-				k.Text(c, sec.title, 12, 16).TextColor(t.MutedForeground).SingleLine()
-				for _, r := range sec.rows {
-					ui.Row(c).FillWidth().Gap(k.Px(8)).Children(func() {
-						k.Text(c, r.label, 13, 18).SingleLine().Grow(1).MinWidth(0)
-						k.Text(c, r.value, 13, 18).FontFeatures("tnum").SingleLine().Shrink(0)
-					})
-				}
+		st := sess.Stats()
+		calls, live, measured := v.a.modelCalls(v.id)
+		if (st.Calls == 0 || st.Last == nil) && !measured {
+			return speedView{}
+		}
+		now := v.a.cfg.Now()
+		if live != nil {
+			_ = liveTick.Get()
+			now = v.a.cfg.Now()
+		}
+		rate := st.TokensPerSecond()
+		switch {
+		case liveRate(live, now) > 0:
+			rate = liveRate(live, now)
+		case calls.TokensPerSecond() > 0:
+			rate = calls.TokensPerSecond()
+		}
+		var sections []speedSection
+		if measured {
+			sections = speedSections(calls, live, st, now)
+		} else {
+			last := *st.Last
+			sections = []speedSection{
+				{L("Last model call"), []speedRow{
+					{L("First token after"), formatSeconds(last.TTFTMs)},
+					{L("Speed"), formatRate(last.TokensPerSecond()) + " tok/s"},
+					{L("Output tokens"), groupDigits(last.OutputTokens)},
+				}},
+				{L("This Session"), []speedRow{
+					{L("Model calls"), itoa(st.Calls)},
+					{L("First token after, on average"), formatSeconds(st.MeanTTFTMs())},
+					{L("Average speed"), formatRate(st.TokensPerSecond()) + " tok/s"},
+					{L("Time in the model"), formatSpan(st.ModelMs)},
+					{L("Time in tools"), formatSpan(st.ToolMs)},
+				}},
 			}
-			if measured {
-				ui.Box(c).Height(k.Px(4))
-				k.Text(c, L("Measured by the Key Pool since it started."), 12, 16).TextColor(t.MutedForeground)
-				open := ui.ButtonBase(c).Role(ui.RoleLink).Label(L("Open Usage")).AlignSelf(ui.Start).Cursor(ui.CursorPointer)
-				open.Children(func() {
-					k.Text(c, L("Open Usage"), 12, 16).FontWeight(500).Underline()
-				})
-				if open.Clicked() {
-					v.speedOpen = false
-					v.a.OpenUsage()
-				}
-			}
+		}
+		return speedView{visible: true, measured: measured, rate: rate, sections: sections}
+	}, nil)
+
+	ui.Show(func() bool { return speedMemo.Get().visible }, func() {
+		b := ui.ButtonBase().Label(L("Model speed")).Expanded(v.speedOpenSig).
+			OnClick(func() { v.speedOpenSig.Set(!v.speedOpenSig.Peek()) }).
+			BaseStyle(
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Height(k.Px(24)),
+				s.PaddingX(k.Px(6)),
+				s.Radius(k.Px(6)),
+				s.NoShrink(true),
+				s.Cursor(s.CursorPointer),
+				s.TextColor(t.MutedForeground),
+				s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+			).
+			Style(s.When(v.speedOpenSig, s.Background(t.Muted), s.TextColor(t.Foreground)))
+		b.Children(func() {
+			kit.TextOf(k, func() string { return formatRate(speedMemo.Get().rate) + " tok/s" }, 12, 16).Style(
+				s.FontFeatures("tnum"),
+				s.SingleLine(true),
+			)
 		})
+		ui.PopoverBase(b, v.speedOpenSig, func(p ui.Element) {
+			p.Role(ui.RoleDialog).Label(L("Model speed")).Style(
+				s.Width(k.Px(280)),
+				s.Padding(k.Px(10), k.Px(12)),
+				theme.Surface(t.Popover, t.Border, k.Px(8)),
+				s.TextColor(t.PopoverForeground),
+				s.Shadow(s.BoxShadow{Y: k.Px(10), Blur: k.Px(15), Spread: -k.Px(3), Color: t.Shadow}),
+			)
+			ui.Dynamic(func() {
+				sv := speedMemo.Get()
+				ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(4))).Children(func() {
+					for i, sec := range sv.sections {
+						if i > 0 {
+							ui.Box().Style(s.Height(k.Px(6)))
+						}
+						k.Text(sec.title, 12, 16).Style(s.TextColor(t.MutedForeground), s.SingleLine(true))
+						for _, r := range sec.rows {
+							ui.Row().Style(s.Width(s.Fill), s.Gap(k.Px(8))).Children(func() {
+								k.Text(r.label, 13, 18).Style(s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+								k.Text(r.value, 13, 18).Style(s.FontFeatures("tnum"), s.SingleLine(true), s.NoShrink(true))
+							})
+						}
+					}
+					if sv.measured {
+						ui.Box().Style(s.Height(k.Px(4)))
+						k.Text(L("Measured by the Key Pool since it started."), 12, 16).Style(s.TextColor(t.MutedForeground))
+						open := ui.ButtonBase().Role(ui.RoleLink).Label(L("Open Usage")).
+							OnClick(func() {
+								v.speedOpenSig.Set(false)
+								v.a.OpenUsage()
+							}).
+							BaseStyle(s.AlignSelf(s.Start), s.Cursor(s.CursorPointer))
+						open.Children(func() {
+							k.Text(L("Open Usage"), 12, 16).Style(s.FontWeight(s.Medium), s.Underline(true))
+						})
+					}
+				})
+			})
+		}, ui.Placement{Side: ui.SideTop, Align: s.End, Offset: k.Px(6)})
 	})
 }
 
@@ -908,10 +1286,10 @@ func formatSpan(ms float64) string {
 
 // groupDigits is n with thousands separators, as toLocaleString in en-US.
 func groupDigits(f float64) string {
-	s := strconv.FormatInt(int64(math.Round(f)), 10)
+	str := strconv.FormatInt(int64(math.Round(f)), 10)
 	var b strings.Builder
-	for i, r := range s {
-		if i > 0 && (len(s)-i)%3 == 0 {
+	for i, r := range str {
+		if i > 0 && (len(str)-i)%3 == 0 {
 			b.WriteByte(',')
 		}
 		b.WriteRune(r)
@@ -922,99 +1300,163 @@ func groupDigits(f float64) string {
 // shelf is the ComposerShelf: the Session's loops, the task list under
 // way and the messages the Daemon holds, tucked against the composer's top
 // edge.
-func (v *sessionView) shelf(c *ui.Context, s *session.Session) {
+func (v *sessionView) shelf() {
 	a := v.a
 	k, t := a.kit, a.kit.T
-	todos := s.Todos()
-	done := 0
-	for _, td := range todos {
-		if td.Status == session.TodoCompleted {
-			done++
+
+	todosFn := func() []session.TodoItem {
+		_ = v.metaRevSig.Get()
+		if sess := v.Session(); sess != nil {
+			return sess.Todos()
 		}
+		return nil
 	}
-	showTodos := len(todos) > 0 && done < len(todos)
-	queued := s.QueuedMessages()
-	ls := a.sessionLoops(v.id)
-	if !showTodos && len(queued) == 0 && len(ls) == 0 {
-		return
+	showTodos := func() bool {
+		todos := todosFn()
+		if len(todos) == 0 {
+			return false
+		}
+		for _, td := range todos {
+			if td.Status != session.TodoCompleted {
+				return true
+			}
+		}
+		return false
 	}
-	ui.Box(c).PaddingX(k.Px(14)).Children(func() {
-		ui.Column(c).Radius(k.Px(12), k.Px(12), 0, 0).BorderWidth(1, 1, 0, 1).BorderColor(t.Border).Background(t.Background).Clip().Children(func() {
-			first := true
-			divide := func() {
-				if !first {
-					ui.Box(c).Height(1).Background(t.Border)
-				}
-				first = false
-			}
-			if len(ls) > 0 {
-				divide()
-				v.loopList(c, ls)
-			}
-			if showTodos {
-				divide()
-				v.todoPanel(c, todos, done)
-			}
-			if len(queued) > 0 {
-				divide()
-				v.queuedList(c, s, queued)
-			}
+	queuedFn := func() []session.QueuedMessage {
+		_ = v.metaRevSig.Get()
+		if sess := v.Session(); sess != nil {
+			return sess.QueuedMessages()
+		}
+		return nil
+	}
+	hasLoops := func() bool { return len(a.loopsForSession(v.id)) > 0 }
+	hasQueued := func() bool { return len(queuedFn()) > 0 }
+
+	ui.Show(func() bool { return hasLoops() || showTodos() || hasQueued() }, func() {
+		ui.Box().Style(s.PaddingX(k.Px(14))).Children(func() {
+			ui.Column().Style(
+				s.Radius(k.Px(12), k.Px(12), 0, 0),
+				s.BorderWidth(1, 1, 0, 1),
+				s.BorderColor(t.Border),
+				s.Background(t.Background),
+				s.Overflow(s.Clip),
+			).Children(func() {
+				ui.Show(hasLoops, func() {
+					v.loopList()
+				})
+				ui.Show(showTodos, func() {
+					ui.Show(hasLoops, func() {
+						ui.Box().Style(s.Height(1), s.Background(t.Border))
+					})
+					v.todoPanel(todosFn)
+				})
+				ui.Show(hasQueued, func() {
+					ui.Show(func() bool { return hasLoops() || showTodos() }, func() {
+						ui.Box().Style(s.Height(1), s.Background(t.Border))
+					})
+					v.queuedList(queuedFn)
+				})
+			})
 		})
 	})
 }
 
-func (v *sessionView) todoIcon(c *ui.Context, status session.TodoStatus) {
+func (v *sessionView) todoIcon(status session.TodoStatus) {
 	k, t := v.a.kit, v.a.kit.T
 	switch status {
 	case session.TodoCompleted:
-		k.Icon(c, "circle-check", 12, t.Success).Label(L("Done"))
+		k.Icon("circle-check", 12, t.Success).Label(L("Done"))
 	case session.TodoInProgress:
-		k.Spinner(c, 12, t.Info).Label(L("In progress"))
+		k.Spinner(12, t.Info).Label(L("In progress"))
 	default:
-		k.Icon(c, "circle", 12, t.MutedForeground.Alpha(0.5)).Label(L("Pending"))
+		k.Icon("circle", 12, t.MutedForeground.Alpha(0.5)).Label(L("Pending"))
 	}
 }
 
-func (v *sessionView) todoPanel(c *ui.Context, todos []session.TodoItem, done int) {
+func (v *sessionView) todoPanel(todosFn func() []session.TodoItem) {
 	k, t := v.a.kit, v.a.kit.T
 	open := v.Flag("todos", false)
-	var current *session.TodoItem
-	for _, st := range []session.TodoStatus{session.TodoInProgress, session.TodoPending} {
-		for i := range todos {
-			if current == nil && todos[i].Status == st {
-				current = &todos[i]
+	doneCount := func() int {
+		done := 0
+		for _, td := range todosFn() {
+			if td.Status == session.TodoCompleted {
+				done++
 			}
 		}
+		return done
 	}
-	ui.Column(c).PaddingY(k.Px(4)).Children(func() {
-		p := ui.CollapsibleBase(c, open)
-		tr := p.Trigger.Label(L("Tasks, %d of %d done", done, len(todos))).FillWidth().Height(k.Px(30)).
-			Gap(k.Px(8)).Padding(0, k.Px(6), 0, k.Px(12)).Cursor(ui.CursorPointer)
-		tr.Children(func() {
-			if *open {
-				k.Icon(c, "list-checks", 12, t.MutedForeground)
-				k.Text(c, L("Tasks"), 12.5, 18.75).TextColor(t.MutedForeground).Grow(1)
-			} else if current != nil {
-				v.todoIcon(c, current.Status)
-				k.Text(c, current.Content, 12.5, 18.75).TextColor(t.Foreground).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+	currentTodo := func() *session.TodoItem {
+		todos := todosFn()
+		for _, st := range []session.TodoStatus{session.TodoInProgress, session.TodoPending} {
+			for i := range todos {
+				if todos[i].Status == st {
+					td := todos[i]
+					return &td
+				}
 			}
-			k.Text(c, strconv.Itoa(done)+"/"+strconv.Itoa(len(todos)), 11, 16.5).TextColor(t.MutedForeground).FontFeatures("tnum").Shrink(0)
-			ui.Box(c).Size(k.Px(24), k.Px(24)).Center().Shrink(0).Children(func() {
-				k.Icon(c, "chevron-down", 12, t.MutedForeground).Rotate(180 * p.Progress())
+		}
+		return nil
+	}
+
+	ui.Column().Style(s.PaddingY(k.Px(4))).Children(func() {
+		p := ui.CollapsibleBase(open)
+		rot := ui.AnimateTo(func() float32 {
+			if open.Get() {
+				return 180
+			}
+			return 0
+		}, ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut})
+
+		p.Trigger.Label(func() string { return L("Tasks, %d of %d done", doneCount(), len(todosFn())) }).
+			Style(
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Width(s.Fill),
+				s.Height(k.Px(30)),
+				s.Gap(k.Px(8)),
+				s.Padding(0, k.Px(6), 0, k.Px(12)),
+				s.Cursor(s.CursorPointer),
+			).
+			Children(func() {
+				ui.Show(open, func() {
+					k.Icon("list-checks", 12, t.MutedForeground)
+					k.Text(L("Tasks"), 12.5, 18.75).Style(s.TextColor(t.MutedForeground), s.Grow(1))
+				}, func() {
+					ui.Dynamic(func() {
+						if cur := currentTodo(); cur != nil {
+							v.todoIcon(cur.Status)
+							k.Text(cur.Content, 12.5, 18.75).Style(s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0))
+						}
+					})
+				})
+				kit.TextOf(k, func() string { return strconv.Itoa(doneCount()) + "/" + strconv.Itoa(len(todosFn())) }, 11, 16.5).Style(
+					s.TextColor(t.MutedForeground),
+					s.FontFeatures("tnum"),
+					s.NoShrink(true),
+				)
+				ui.Box().Style(s.Width(k.Px(24)), s.Height(k.Px(24)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+					k.Icon("chevron-down", 12, t.MutedForeground).Style(s.Rotate(rot.Get))
+				})
 			})
-		})
-		p.Panel(func() {
-			ui.Column(c).Role(ui.RoleList).Label(L("Tasks")).Padding(0, 0, k.Px(4), 0).Children(func() {
-				for _, td := range todos {
+
+		p.Panel(func(_ ui.Element) {
+			ui.Column().Role(ui.RoleList).Label(L("Tasks")).Style(s.PaddingBottom(k.Px(4))).Children(func() {
+				ui.For(todosFn, func(td session.TodoItem) string { return td.ID }, func(td session.TodoItem) {
 					color := t.Foreground
 					if td.Status == session.TodoCompleted {
 						color = t.MutedForeground
 					}
-					ui.Row(c.Key(td.ID)).AlignItems(ui.Start).MinHeight(k.Px(26)).Gap(k.Px(8)).Padding(k.Px(3), k.Px(12)).Children(func() {
-						ui.Row(c).Height(k.Px(20)).Children(func() { v.todoIcon(c, td.Status) })
-						k.Text(c, td.Content, 12.5, 20).TextColor(color).Grow(1).MinWidth(0)
+					ui.Row().Key(td.ID).Style(
+						s.Align(s.Start),
+						s.MinHeight(k.Px(26)),
+						s.Gap(k.Px(8)),
+						s.Padding(k.Px(3), k.Px(12)),
+					).Children(func() {
+						ui.Row().Style(s.Height(k.Px(20)), s.Align(s.Center)).Children(func() { v.todoIcon(td.Status) })
+						k.Text(td.Content, 12.5, 20).Style(s.TextColor(color), s.Grow(1), s.MinWidth(0))
 					})
-				}
+				})
 			})
 		})
 	})
@@ -1083,22 +1525,26 @@ func isSteering(q session.QueuedMessage) bool {
 
 // queuedList is the messages waiting for the running turn: up to two as
 // a list, more folded behind the one that goes out first.
-func (v *sessionView) queuedList(c *ui.Context, s *session.Session, queued []session.QueuedMessage) {
+func (v *sessionView) queuedList(queuedFn func() []session.QueuedMessage) {
 	a := v.a
 	k, t := a.kit, a.kit.T
 	icon := func(q session.QueuedMessage) {
 		switch {
 		case isPaused(q):
-			k.Icon(c, "pause", 12, t.MutedForeground)
+			k.Icon("pause", 12, t.MutedForeground)
 		case isSteering(q):
-			k.Icon(c, "corner-down-left", 12, t.MutedForeground)
+			k.Icon("corner-down-left", 12, t.MutedForeground)
 		default:
-			k.Icon(c, "clock", 12, t.MutedForeground)
+			k.Icon("clock", 12, t.MutedForeground)
 		}
 	}
 	remove := func(q session.QueuedMessage) {
+		sess := ui.Untrack(v.Session)
+		if sess == nil {
+			return
+		}
 		if !q.Kind.DaemonBacked() {
-			s.ClearQueuedMessage(q.RequestID)
+			sess.ClearQueuedMessage(q.RequestID)
 			return
 		}
 		go func() {
@@ -1112,28 +1558,33 @@ func (v *sessionView) queuedList(c *ui.Context, s *session.Session, queued []ses
 				return
 			}
 			// The Daemon sends no notification for a delete; the Client drops it.
-			s.ClearQueuedMessage(q.RequestID)
+			sess.ClearQueuedMessage(q.RequestID)
 		}()
 	}
 	// edit takes the message out of the queue and puts it back in the
 	// composer. One the Daemon holds comes back only once the Daemon has
 	// deleted it: had it gone out already, it would be sent twice.
 	edit := func(q session.QueuedMessage) {
+		sess := ui.Untrack(v.Session)
+		if sess == nil {
+			return
+		}
 		text, images := queuedContent(q)
 		text, texts := pasted.Split(text)
 		restore := func() {
 			cs := &v.composer
-			if strings.TrimSpace(cs.text) != "" {
-				text += "\n" + cs.text
+			curText := cs.textSig.Peek()
+			if strings.TrimSpace(curText) != "" {
+				text += "\n" + curText
 			}
-			cs.text = text
-			cs.images = append(images, cs.images...)
-			cs.pasted = append(pastedTexts(texts), cs.pasted...)
-			v.focused = false
+			cs.textSig.Set(text)
+			cs.imagesSig.Set(append(images, cs.imagesSig.Peek()...))
+			cs.pastedSig.Set(append(pastedTexts(texts), cs.pastedSig.Peek()...))
+			v.focusComposer()
 			v.saveDraft()
 		}
 		if !q.Kind.DaemonBacked() {
-			s.ClearQueuedMessage(q.RequestID)
+			sess.ClearQueuedMessage(q.RequestID)
 			restore()
 			return
 		}
@@ -1147,62 +1598,96 @@ func (v *sessionView) queuedList(c *ui.Context, s *session.Session, queued []ses
 				v.Fail(err)
 				return
 			}
-			s.ClearQueuedMessage(q.RequestID)
-			a.cfg.Update(restore)
+			sess.ClearQueuedMessage(q.RequestID)
+			a.post(restore)
 		}()
 	}
 	list := func() {
-		ui.Column(c).Role(ui.RoleList).Label(L("Queued messages")).Children(func() {
-			for _, q := range queued {
-				ui.Row(c.Key(q.RequestID)).Height(k.Px(30)).Gap(k.Px(8)).Padding(0, k.Px(6), 0, k.Px(12)).Children(func() {
-					icon(q)
-					k.Text(c, queuedText(q), 12.5, 18.75).TextColor(t.Foreground).SingleLine().Selectable().Grow(1).Shrink(1).MinWidth(0)
-					state := L("Queued")
-					switch {
-					case isPaused(q):
-						state = L("Paused")
-					case isSteering(q):
-						state = L("Next")
-					}
-					k.Text(c, state, 11, 16.5).TextColor(t.MutedForeground).Shrink(0)
-					if k.IconButton(c, "pencil", L("Edit queued message"), 24).Clicked() {
-						edit(q)
-					}
-					if k.IconButton(c, "x", L("Remove queued message"), 24).Clicked() {
-						remove(q)
-					}
+		ui.Column().Role(ui.RoleList).Label(L("Queued messages")).Children(func() {
+			ui.For(queuedFn, func(q session.QueuedMessage) string { return q.RequestID }, func(q session.QueuedMessage) {
+				msg := q
+				state := L("Queued")
+				switch {
+				case isPaused(msg):
+					state = L("Paused")
+				case isSteering(msg):
+					state = L("Next")
+				}
+				ui.Row().Key(msg.RequestID).Style(
+					s.Height(k.Px(30)),
+					s.Gap(k.Px(8)),
+					s.Padding(0, k.Px(6), 0, k.Px(12)),
+					s.Align(s.Center),
+				).Children(func() {
+					icon(msg)
+					k.Text(queuedText(msg), 12.5, 18.75).Selectable().Style(
+						s.TextColor(t.Foreground),
+						s.SingleLine(true),
+						s.Grow(1),
+						s.Shrink(1),
+						s.MinWidth(0),
+					)
+					k.Text(state, 11, 16.5).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+					k.IconButton("pencil", L("Edit queued message"), 24).OnClick(func() { edit(msg) })
+					k.IconButton("x", L("Remove queued message"), 24).OnClick(func() { remove(msg) })
 				})
-			}
-		})
-	}
-	ui.Column(c).PaddingY(k.Px(4)).Children(func() {
-		if len(queued) <= 2 {
-			list()
-			return
-		}
-		next := queued[0]
-		for _, q := range queued {
-			if isSteering(q) {
-				next = q
-				break
-			}
-		}
-		open := v.Flag("queued", false)
-		p := ui.CollapsibleBase(c, open)
-		p.Trigger.Label(L("Queued messages, %d", len(queued))).FillWidth().Height(k.Px(30)).Gap(k.Px(8)).
-			Padding(0, k.Px(6), 0, k.Px(12)).Cursor(ui.CursorPointer).Children(func() {
-			if *open {
-				k.Icon(c, "clock", 12, t.MutedForeground)
-				k.Text(c, L("Queued messages"), 12.5, 18.75).TextColor(t.MutedForeground).Grow(1)
-			} else {
-				icon(next)
-				k.Text(c, queuedText(next), 12.5, 18.75).TextColor(t.Foreground).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-			}
-			k.Text(c, L("%d queued", len(queued)), 11, 16.5).TextColor(t.MutedForeground).FontFeatures("tnum").Shrink(0)
-			ui.Box(c).Size(k.Px(24), k.Px(24)).Center().Shrink(0).Children(func() {
-				k.Icon(c, "chevron-down", 12, t.MutedForeground).Rotate(180 * p.Progress())
 			})
 		})
-		p.Panel(list)
+	}
+	ui.Column().Style(s.PaddingY(k.Px(4))).Children(func() {
+		ui.Show(func() bool { return len(queuedFn()) <= 2 }, list, func() {
+			open := v.Flag("queued", false)
+			p := ui.CollapsibleBase(open)
+			rot := ui.AnimateTo(func() float32 {
+				if open.Get() {
+					return 180
+				}
+				return 0
+			}, ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut})
+
+			nextQueued := func() session.QueuedMessage {
+				list := queuedFn()
+				if len(list) == 0 {
+					return session.QueuedMessage{}
+				}
+				for _, q := range list {
+					if isSteering(q) {
+						return q
+					}
+				}
+				return list[0]
+			}
+			p.Trigger.Label(func() string { return L("Queued messages, %d", len(queuedFn())) }).
+				Style(
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.Width(s.Fill),
+					s.Height(k.Px(30)),
+					s.Gap(k.Px(8)),
+					s.Padding(0, k.Px(6), 0, k.Px(12)),
+					s.Cursor(s.CursorPointer),
+				).
+				Children(func() {
+					ui.Show(open, func() {
+						k.Icon("clock", 12, t.MutedForeground)
+						k.Text(L("Queued messages"), 12.5, 18.75).Style(s.TextColor(t.MutedForeground), s.Grow(1))
+					}, func() {
+						ui.Dynamic(func() {
+							q := nextQueued()
+							icon(q)
+							k.Text(queuedText(q), 12.5, 18.75).Style(s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0))
+						})
+					})
+					kit.TextOf(k, func() string { return L("%d queued", len(queuedFn())) }, 11, 16.5).Style(
+						s.TextColor(t.MutedForeground),
+						s.FontFeatures("tnum"),
+						s.NoShrink(true),
+					)
+					ui.Box().Style(s.Width(k.Px(24)), s.Height(k.Px(24)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+						k.Icon("chevron-down", 12, t.MutedForeground).Style(s.Rotate(rot.Get))
+					})
+				})
+			p.Panel(func(_ ui.Element) { list() })
+		})
 	})
 }

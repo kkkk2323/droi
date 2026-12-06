@@ -72,7 +72,8 @@ func (u Look) TableTheme(base *ui.Theme) *ui.Theme {
 
 // Tables wraps fn in a transparent ui.Themed scope using TableTheme.
 func (u Look) Tables(fn func()) ui.Element {
-	return ui.Themed(func() *ui.Theme { return u.TableTheme(ui.Current().Theme()) }).
+	c := ui.Current()
+	return ui.Themed(func() *ui.Theme { return u.TableTheme(c.Theme()) }).
 		BaseStyle(s.Background(s.Transparent)).Children(fn)
 }
 

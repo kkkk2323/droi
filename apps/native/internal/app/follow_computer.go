@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/loading"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/kkkk2323/droid-sdk-go/controller"
 
 	"github.com/kkkk2323/droi/apps/native/internal/computer"
 	"github.com/kkkk2323/droi/apps/native/pkg/brand"
@@ -58,8 +58,10 @@ func pairedName(p computer.Paired) string {
 // reaches a Droi Gateway that accepts its token is remembered, and the
 // window switches to that computer. Nothing is kept otherwise.
 func (a *App) followLink(link string) {
-	s := &a.settings
-	s.computerChecking, s.computerErr = true, ""
+	st := &a.settings
+	st.init()
+	st.computerChecking.Set(true)
+	st.computerErr.Set("")
 	thisID := ""
 	if a.cfg.Host != nil {
 		thisID = a.cfg.Host.Settings.Get().ComputerID
@@ -68,16 +70,16 @@ func (a *App) followLink(link string) {
 		ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
 		defer cancel()
 		p, err := computer.Verify(ctx, link, thisID)
-		a.cfg.Update(func() {
+		a.post(func() {
 			if a.closed() {
 				return
 			}
-			s.computerChecking = false
+			st.computerChecking.Set(false)
 			if err != nil {
-				s.computerErr = computerError(err)
+				st.computerErr.Set(computerError(err))
 				return
 			}
-			s.computerLink = ""
+			st.computerLink.Set("")
 			a.follow(p)
 		})
 	}()
@@ -105,53 +107,87 @@ func (a *App) forgetComputer(id string) {
 	}
 }
 
+func rememberedComputersKey(list []computer.Paired) string {
+	if len(list) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range list {
+		b.WriteString(p.ID)
+		b.WriteByte('\x1f')
+		b.WriteString(p.Name)
+		b.WriteByte('\x1f')
+		b.WriteString(p.Gateway)
+		b.WriteByte('\x1e')
+	}
+	return b.String()
+}
+
 // sidebarHeader is the sidebar's top row, the app's mark. Once another
 // computer is remembered the row also names the computer the window shows
 // and switches between them; with none there is nothing to switch to.
-func (a *App) sidebarHeader(c *ui.Context) {
+func (a *App) sidebarHeader() {
 	k, t := a.kit, a.kit.T
 	mark := func() {
-		droiMark(c, k, 16)
-		k.Text(c, brand.ShortName(), 14, 20).FontWeight(600).LetterSpacing(-k.Px(0.3))
+		droiMark(k, 16)
+		k.Text(brand.ShortName(), 14, 20).Style(s.FontWeight(s.Semibold), s.LetterSpacing(-k.Px(0.3)))
 	}
-	remembered := computer.Remembered(a.prefs)
-	if len(remembered) == 0 {
-		ui.Row(c).Height(k.Px(32)).Gap(k.Px(7)).PaddingX(k.Px(16)).Shrink(0).Children(mark)
-		return
-	}
-	name := L("This computer")
-	if a.following() {
-		name = a.computerName()
-	}
-	ui.Row(c).PaddingX(k.Px(8)).Shrink(0).Children(func() {
-		b := ui.ButtonBase(c).Label(L("Computer: %s", name)).Tooltip(L("Switch computer")).Height(k.Px(32)).Grow(1).MinWidth(0).
-			PaddingX(k.Px(8)).Gap(k.Px(7)).Radius(k.Px(8)).Justify(ui.Start).Cursor(ui.CursorPointer)
-		color := t.MutedForeground
-		if b.Hovered() {
-			b.Background(t.SidebarAccent.Alpha(0.7))
-			color = t.Foreground
+
+	ui.DynamicOn(func() string {
+		a.prefsRev()
+		return rememberedComputersKey(computer.Remembered(a.prefs))
+	}, func(_ string) {
+		remembered := computer.Remembered(a.prefs)
+		if len(remembered) == 0 {
+			ui.Row().Style(s.Height(k.Px(32)), s.Gap(k.Px(7)), s.PaddingX(k.Px(16)), s.NoShrink(true), s.Align(s.Center)).Children(mark)
+			return
 		}
-		b.Children(func() {
-			mark()
-			ui.Row(c).Gap(k.Px(4)).AlignItems(ui.Center).MinWidth(0).Shrink(1).Margin(0, 0, 0, k.Px(2)).Children(func() {
-				k.Text(c, name, 13, 18).TextColor(color).SingleLine().Shrink(1)
-				k.Icon(c, "chevron-down", 12, color)
+		name := L("This computer")
+		if a.following() {
+			name = a.computerName()
+		}
+		ui.Row().Style(s.PaddingX(k.Px(8)), s.NoShrink(true)).Children(func() {
+			b := ui.ButtonBase().Label(L("Computer: %s", name)).Tooltip(L("Switch computer")).Style(
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Justify(s.Start),
+				s.Height(k.Px(32)),
+				s.Grow(1),
+				s.MinWidth(0),
+				s.PaddingX(k.Px(8)),
+				s.Gap(k.Px(7)),
+				s.Radius(k.Px(8)),
+				s.Cursor(s.CursorPointer),
+				s.TextColor(t.MutedForeground),
+				s.Hover(s.Background(t.SidebarAccent.Alpha(0.7)), s.TextColor(t.Foreground)),
+			)
+			b.Children(func() {
+				mark()
+				ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center), s.MinWidth(0), s.Shrink(1), s.MarginLeft(k.Px(2))).Children(func() {
+					k.Text(name, 13, 18).Style(s.SingleLine(true), s.Shrink(1))
+					k.Icon("chevron-down", 12, s.Color{})
+				})
 			})
-		})
-		b.Menu(func(m *ui.Menu) {
-			if m.Item(L("This computer")).Checked(!a.following()).Chosen() && a.following() {
-				a.useThisComputer()
-			}
-			for _, p := range remembered {
-				current := p.ID == a.computerID()
-				if m.Item(pairedName(p)).Checked(current).Chosen() && !current {
-					a.follow(p)
+			b.Menu(func(m *ui.Menu) {
+				m.Item(L("This computer")).Checked(!a.following()).OnClick(func() {
+					if a.following() {
+						a.useThisComputer()
+					}
+				})
+				for _, p := range computer.Remembered(a.prefs) {
+					paired := p
+					current := paired.ID == a.computerID()
+					m.Item(pairedName(paired)).Checked(current).OnClick(func() {
+						if !current {
+							a.follow(paired)
+						}
+					})
 				}
-			}
-			m.Separator()
-			if m.Item(L("Manage computers…")).Chosen() {
-				a.Go(Route{Name: "settings", Tab: "computer"})
-			}
+				m.Separator()
+				m.Item(L("Manage computers…")).OnClick(func() {
+					a.Go(Route{Name: "settings", Tab: "computer"})
+				})
+			})
 		})
 	})
 }
@@ -192,129 +228,168 @@ func gatewayAddress(origin string) string {
 // failureText is err as the window shows it, without any token.
 func failureText(err error) string { return gateway.RedactToken(err.Error()) }
 
-func (a *App) computerTab(c *ui.Context) {
+func (a *App) computerTab() {
 	k, t := a.kit, a.kit.T
-	s := &a.settings
+	st := &a.settings
+	st.init()
+
 	// A row of the list: the current computer is marked, each other one
 	// switched to with one click.
 	row := func(name, desc string, current bool, use func(), switchLabel string, forget func()) func() {
 		return func() {
-			// Selected tells assistive technology which is current; the pill shows it.
-			ui.Column(c.Key(name)).Role(ui.RoleListItem).Label(name).Selected(current).Background(ui.Color{}).TextColor(t.Foreground).Children(func() {
-				a.settingRow(c, name, desc, func() {
+			// AccessSelected tells assistive technology which is current; the pill shows it.
+			ui.Column().Key(name).Role(ui.RoleListItem).Label(name).AccessSelected(current).Style(
+				s.Background(s.Color{}),
+				s.TextColor(t.Foreground),
+			).Children(func() {
+				k.SettingRow(name, desc, func() {
 					if current {
-						a.statusPill(c, true, L("Current"))
-					} else if b := a.smallButton(c, kit.Outline, switchLabel, "", false); b.Label(switchLabel).Clicked() {
-						use()
+						k.StatusPill(true, L("Current"))
+					} else {
+						k.SmallButton(kit.Outline, switchLabel, "").Label(switchLabel).OnClick(use)
 					}
-					if forget != nil && k.IconButton(c, "trash", L("Forget %s", name), 32).Clicked() {
-						forget()
+					if forget != nil {
+						k.IconButton("trash", L("Forget %s", name), 32).OnClick(forget)
 					}
 				}, nil)
 			})
 		}
 	}
-	var rows []func()
-	if !a.cfg.Phone {
-		rows = append(rows, row(L("This computer"), L("Paired phones and Automations keep running here whichever computer Droi shows."), !a.following(), a.useThisComputer, L("Use this computer"), nil))
-	}
-	for _, p := range computer.Remembered(a.prefs) {
-		name := pairedName(p)
-		rows = append(rows, row(name, gatewayAddress(p.Gateway), p.ID == a.computerID(), func() { a.follow(p) }, L("Switch to %s", name), func() { a.forgetComputer(p.ID) }))
-	}
-	a.settingGroup(c, L("Computers"), "", rows...)
-	a.settingGroup(c, "", "",
-		func() {
-			link := strings.TrimSpace(s.computerLink)
-			follow := func() {
-				if link != "" && !s.computerChecking {
-					a.followLink(link)
-				}
+
+	ui.DynamicOn(func() string {
+		a.prefsRev()
+		return rememberedComputersKey(computer.Remembered(a.prefs))
+	}, func(_ string) {
+		var rows []func()
+		if !a.cfg.Phone {
+			rows = append(rows, row(L("This computer"), L("Paired phones and Automations keep running here whichever computer Droi shows."), !a.following(), a.useThisComputer, L("Use this computer"), nil))
+		}
+		for _, p := range computer.Remembered(a.prefs) {
+			paired := p
+			name := pairedName(paired)
+			rows = append(rows, row(name, gatewayAddress(paired.Gateway), paired.ID == a.computerID(), func() { a.follow(paired) }, L("Switch to %s", name), func() { a.forgetComputer(paired.ID) }))
+		}
+		k.SettingGroup(L("Computers"), "", rows...)
+	})
+
+	k.SettingGroup("", "", func() {
+		follow := func() {
+			link := strings.TrimSpace(st.computerLink.Peek())
+			if link != "" && !st.computerChecking.Peek() {
+				a.followLink(link)
 			}
-			a.settingRow(c, L("Another computer"), L("Paste the pairing link of the other computer, the one a phone scans. Droi checks it, remembers it and switches to it."), nil, func() {
-				ui.Row(c).Gap(k.Px(8)).Children(func() {
-					in := a.field(c, &s.computerLink, L("Pairing link"), "http://ubuntu:"+strconv.Itoa(brand.Current().Port)+"/#pair=…", true, false)
-					if in.Submitted() {
-						follow()
-					}
-					if a.smallButton(c, kit.Outline, L("Follow"), "", link == "" || s.computerChecking).Label(L("Follow computer")).Clicked() {
-						follow()
-					}
-				})
-				if a.cfg.ScanQR != nil && a.smallButton(c, kit.Outline, L("Scan QR code"), "scan-qr-code", s.computerChecking).Margin(k.Px(8), 0, 0, 0).Clicked() {
-					go func() {
-						code, err := a.cfg.ScanQR()
-						a.cfg.Update(func() {
-							switch {
-							case err != nil:
-								s.computerErr = L("Could not scan: %s", err.Error())
-							case code != "":
-								a.followLink(code)
-							}
-						})
-					}()
-				}
-				msg, color := "", t.MutedForeground
-				switch {
-				case s.computerChecking:
-					msg = L("Checking the link…")
-				case s.computerErr != "":
-					msg, color = s.computerErr, t.DestructiveForeground
-				}
-				if msg != "" {
-					k.Text(c, msg, 12, 16).Role(ui.RoleStatus).TextColor(color).Margin(k.Px(8), 0, 0, 0)
-				}
+		}
+		k.SettingRow(L("Another computer"), L("Paste the pairing link of the other computer, the one a phone scans. Droi checks it, remembers it and switches to it."), nil, func() {
+			ui.Row().Style(s.Gap(k.Px(8))).Children(func() {
+				k.Field(st.computerLink, L("Pairing link"), "http://ubuntu:"+strconv.Itoa(brand.Current().Port)+"/#pair=…", true, false).
+					OnSubmit(follow)
+				k.SmallButton(kit.Outline, L("Follow"), "").
+					Label(L("Follow computer")).
+					Disabled(func() bool {
+						return strings.TrimSpace(st.computerLink.Get()) == "" || st.computerChecking.Get()
+					}).
+					OnClick(follow)
 			})
-		},
-	)
+			if a.cfg.ScanQR != nil {
+				k.SmallButton(kit.Outline, L("Scan QR code"), "scan-qr-code").
+					Disabled(st.computerChecking).
+					Style(s.MarginTop(k.Px(8))).
+					OnClick(func() {
+						go func() {
+							code, err := a.cfg.ScanQR()
+							a.post(func() {
+								switch {
+								case err != nil:
+									st.computerErr.Set(L("Could not scan: %s", err.Error()))
+								case code != "":
+									a.followLink(code)
+								}
+							})
+						}()
+					})
+			}
+			msg := func() string {
+				switch {
+				case st.computerChecking.Get():
+					return L("Checking the link…")
+				case st.computerErr.Get() != "":
+					return st.computerErr.Get()
+				}
+				return ""
+			}
+			msgColor := func() s.Color {
+				if st.computerChecking.Get() {
+					return t.MutedForeground
+				}
+				return t.DestructiveForeground
+			}
+			ui.Show(func() bool { return msg() != "" }, func() {
+				kit.TextOf(k, msg, 12, 16).Role(ui.RoleStatus).Style(
+					s.TextColor(msgColor),
+					s.MarginTop(k.Px(8)),
+				)
+			})
+		})
+	})
 }
 
 // followingStartView fills the window until the followed computer answers:
 // a quiet line while it is tried, and once it fails the error with the way
 // back to this computer.
-func (a *App) followingStartView(c *ui.Context, status controller.Status) {
+func (a *App) followingStartView() {
 	k, t := a.kit, a.kit.T
 	name := a.computerName()
-	ui.Column(c).Fill().Children(func() {
-		ui.Row(c).Height(k.Px(44)).Shrink(0).PaddingX(k.Px(8)).AlignItems(ui.Center).DragWindow().Children(func() {
-			if a.narrow && !a.cfg.Phone {
-				a.openSessionsButton(c)
-			}
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Row().DragWindow().Style(
+			s.Height(k.Px(44)),
+			s.NoShrink(true),
+			s.PaddingX(k.Px(8)),
+			s.Align(s.Center),
+		).Children(func() {
+			ui.Show(func() bool { return a.isNarrow() && !a.cfg.Phone }, func() {
+				a.openSessionsButton()
+			})
 		})
-		if status.Failure == nil {
-			ui.Row(c).Grow(1).Center().Children(func() {
-				ui.Row(c).Role(ui.RoleStatus).Label(L("Connecting")).Gap(k.Px(10)).AlignItems(ui.Center).Children(func() {
-					loading.Ripple(c, loading.Options{Size: k.Px(16), Color: t.MutedForeground})
-					k.Text(c, L("Connecting to %s", name), 14, 20).TextColor(t.MutedForeground)
+		ui.Show(func() bool { return a.statusSig.Get().Failure == nil }, func() {
+			ui.Row().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				ui.Row().Role(ui.RoleStatus).Label(L("Connecting")).Style(s.Gap(k.Px(10)), s.Align(s.Center)).Children(func() {
+					loading.Ripple(loading.Options{Size: k.Px(16), Color: t.MutedForeground})
+					k.Text(L("Connecting to %s", name), 14, 20).Style(s.TextColor(t.MutedForeground))
 				})
 			})
-			return
-		}
-		title := L("Could not reach %s", name)
-		ui.Column(c).Grow(1).Center().PaddingX(k.Px(24)).Children(func() {
-			ui.Column(c).Role(ui.RoleStatus).Label(title).FillWidth().MaxWidth(k.Px(420)).AlignItems(ui.Center).Gap(k.Px(8)).Children(func() {
-				k.Icon(c, "circle-alert", 20, t.Attention)
-				k.Text(c, title, 14, 20).FontWeight(500).TextAlign(ui.Center)
-				k.Text(c, failureText(status.Failure), 13, 18).TextColor(t.MutedForeground).TextAlign(ui.Center)
-				k.Text(c, L("Droi keeps trying. If the Pairing Token of %s was reset, paste its new link.", name), 13, 18).TextColor(t.MutedForeground).TextAlign(ui.Center)
-				ui.Row(c).Wrap().Justify(ui.Center).Gap(k.Px(8)).Margin(k.Px(8), 0, 0, 0).Children(func() {
-					if a.cfg.Phone {
-						// A phone has no computer of its own: its pairing page takes the new link.
-						if a.smallButton(c, kit.Primary, L("Paste a new link"), "", false).Clicked() {
-							a.useThisComputer()
+		}, func() {
+			title := L("Could not reach %s", name)
+			ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.PaddingX(k.Px(24))).Children(func() {
+				ui.Column().Role(ui.RoleStatus).Label(title).Style(
+					s.Width(s.Fill),
+					s.MaxWidth(k.Px(420)),
+					s.Align(s.Center),
+					s.Gap(k.Px(8)),
+				).Children(func() {
+					k.Icon("circle-alert", 20, t.Attention)
+					k.Text(title, 14, 20).Style(s.FontWeight(s.Medium), s.TextAlign(s.Center))
+					kit.TextOf(k, func() string {
+						if err := a.statusSig.Get().Failure; err != nil {
+							return failureText(err)
 						}
-					} else {
-						if a.smallButton(c, kit.Primary, L("Use this computer"), "laptop", false).Clicked() {
-							a.useThisComputer()
+						return ""
+					}, 13, 18).Style(s.TextColor(t.MutedForeground), s.TextAlign(s.Center))
+					k.Text(L("Droi keeps trying. If the Pairing Token of %s was reset, paste its new link.", name), 13, 18).Style(s.TextColor(t.MutedForeground), s.TextAlign(s.Center))
+					ui.Row().Style(s.Wrap(true), s.Justify(s.Center), s.Gap(k.Px(8)), s.MarginTop(k.Px(8))).Children(func() {
+						if a.cfg.Phone {
+							// A phone has no computer of its own: its pairing page takes the new link.
+							k.SmallButton(kit.Primary, L("Paste a new link"), "").OnClick(a.useThisComputer)
+						} else {
+							k.SmallButton(kit.Primary, L("Use this computer"), "laptop").OnClick(a.useThisComputer)
+							k.SmallButton(kit.Outline, L("Paste a new link"), "").OnClick(func() {
+								a.Go(Route{Name: "settings", Tab: "computer"})
+							})
 						}
-						if a.smallButton(c, kit.Outline, L("Paste a new link"), "", false).Clicked() {
-							a.Go(Route{Name: "settings", Tab: "computer"})
-						}
-					}
-					forget := L("Forget %s", name)
-					if a.smallButton(c, kit.Ghost, L("Forget"), "trash", false).Label(forget).Clicked() {
-						a.forgetComputer(a.computerID())
-					}
+						forget := L("Forget %s", name)
+						k.SmallButton(kit.Ghost, L("Forget"), "trash").Label(forget).OnClick(func() {
+							a.forgetComputer(a.computerID())
+						})
+					})
 				})
 			})
 		})

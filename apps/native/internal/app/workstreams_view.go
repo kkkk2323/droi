@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
@@ -18,6 +19,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/models"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessionview"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 // The Host tells of no change to its Workstream records, such as an agent's
@@ -40,51 +42,83 @@ const (
 	waitsQuestion = "question"
 )
 
+type wsNotice struct {
+	text  string
+	isErr bool
+	at    time.Time
+}
+
+type formErr struct {
+	msg, on, forVal string
+}
+
 // workstreamsState is the Workstreams page's, and what the sidebar and the
-// Session header take from it, kept between frames.
+// Session header take from it, kept between renders. Zero value is ready to use.
 type workstreamsState struct {
+	// Reactive signals (lazily initialized by ensure()).
+	listSig          *ui.Signal[[]gateway.Workstream]
+	listErrSig       *ui.Signal[string]
+	olderSig         *ui.Signal[bool]
+	activityVerSig   *ui.Signal[uint64]
+	actingSig        *ui.Signal[string]
+	noticeSig        *ui.Signal[wsNotice]
+	newOpenSig       *ui.Signal[bool]
+	archiveForSig    *ui.Signal[string]
+	archiveOpenSig   *ui.Signal[bool]
+	settingsForSig   *ui.Signal[string]
+	settingsOpenSig  *ui.Signal[bool]
+	querySig         *ui.Signal[string]
+	fileQuerySig     *ui.Signal[string]
+	paneDrawerSig    *ui.Signal[bool]
+	paneDragSig      *ui.Signal[float32]
+	tabMenuOpenSig   *ui.Signal[bool]
+	renamingSig      *ui.Signal[string]
+	renameSig        *ui.Signal[string]
+	checksVerSig     *ui.Signal[uint64]
+	scriptVerSig     *ui.Signal[uint64]
+	wsUIVerSig       *ui.Signal[uint64]
+	scrollToTabSig   *ui.Signal[string]
+	scrollToAgentSig *ui.Signal[string]
+	expandedDirsSet  *ui.Set[string]
+	goalSig          *ui.Signal[goalSnapshot]
+	filesSig         *ui.Signal[filesSnapshot]
+	prsSig           *ui.Signal[prSnapshot]
+
 	// list is nil until the first answer; older is a Host without
 	// Workstreams, an older Droi.
-	list    []gateway.Workstream
-	listErr string
-	older   bool
-	listAt  time.Time
-	loading bool
-	// listAgain is a forced read asked for while one was under way.
+	list      []gateway.Workstream
+	listErr   string
+	older     bool
+	listAt    time.Time
+	loading   bool
 	listAgain bool
 
 	// pending are the prompts the Daemon counts for its opened Sessions.
 	// The Daemon sends Prompts only to the Sessions this window loaded, and
 	// counts a queued question only while the agent rests, so this is how
 	// the window knows that an agent it has not loaded waits on a question.
-	// pendingBusy is the read under way; pendingAgain a read asked for
-	// during it, made once it answers.
-	pending                   map[string]pendingPrompts
-	pendingAt                 time.Time
-	pendingBusy, pendingAgain bool
-	// retries are the reads still to make, one at retryAt, after an agent
-	// rested: the Daemon may count its question a moment after it rested.
-	retries int
-	retryAt time.Time
-	// probed are the Sessions heard working that neither the list nor the
-	// records had, for which the records were read once.
-	probed map[string]bool
+	pending            map[string]pendingPrompts
+	pendingAt          time.Time
+	pendingBusy        bool
+	pendingAgain       bool
+	retries            int
+	retryAt            time.Time
+	retryCancel        func()
+	pendingTimerCancel func()
+	probed             map[string]bool
 	// openedSessions reads the Daemon's opened Sessions; nil asks the
 	// Daemon. Tests stand in for it: the Fake Daemon counts no prompts.
 	openedSessions func(context.Context) (*protocol.ListOpenedSessionsResult, error)
 
 	// members are the listed Workstream Sessions, and children the listed
-	// continuations by the Session they continue, found again when the list
-	// changes (membersRev); membersKey names the members and which are
-	// archived.
+	// continuations by the Session they continue; membersKey names the members
+	// and which are archived.
 	members    []sessions.Summary
 	children   map[string][]sessions.Summary
-	membersRev uint64
-	membersSet bool
 	membersKey string
 	// seen is what each member was doing when last noted.
 	seen map[string]activity.Activity
-	// busy is this frame's activity of the Sessions.
+	// busy is the current activity of the Sessions.
 	busy map[string]activity.Activity
 	// waiting counts the agents, not archived, that wait on the user;
 	// lifted is what an orchestrator's agents make it in the sidebar, and
@@ -94,62 +128,176 @@ type workstreamsState struct {
 	lifted                   map[string]activity.Activity
 	orchWaiting, orchWorking map[string]int
 
-	// newOpen shows the New Workstream dialog, with the fields form holds.
-	newOpen bool
-	form    workstreamForm
-	// acting is the action under way; notice is what the last one said,
-	// an error when noticeErr. pendingAgentSave holds the newest agent
-	// model/effort choice while a save request is already in flight.
-	acting, notice   string
-	noticeErr        bool
+	form             workstreamForm
+	acting           string
 	pendingAgentSave *gateway.WorkstreamSettings
-	// script is the Host's list of the models that may use Script.
-	script   scriptModels
-	noticeAt time.Time
-	// archiveFor is the Workstream whose archiving the dialog asks about.
-	archiveFor string
-	// settingsFor is the Workstream whose settings the dialog shows, "" for
-	// none, and settings what its fields hold.
-	settingsFor string
-	settings    settingsForm
-	// query filters the agents the side panel lists, fileQuery its files.
-	query, fileQuery string
-	// paneDrawer shows the side panel over the page of a narrow window;
-	// files, expandedDirs, goal and prs hold the side panel's cached reads.
-	paneDrawer   bool
-	files        filesCache
-	expandedDirs map[string]bool
-	goal         goalCache
-	goalMD       sessionview.Markdown
-	prs          prCache
-	resolvePRs   func(context.Context, protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error)
-	// renaming, rename and symbolFor drive inline Workstream renaming and
-	// symbol picking in the sidebar.
-	renaming, rename string
-	symbolFor        string
-	// agentHandles tracks Agent row handles for keyboard navigation;
-	// scrollToAgent and scrollToTab scroll a newly selected row or tab into view.
-	agentHandles  map[string]ui.Handle
-	scrollToAgent string
-	scrollToTab   string
-	tabListW      float32
-	orchTabW      float32
-	// tabMenuOpen is the orchestrator tab's menu; paneDrag the side panel's
-	// width, in px of the default text size, while its edge is dragged.
-	tabMenuOpen bool
-	paneDrag    float32
-	// uiRaw is the saved state of the Workstreams' windows as last decoded
-	// into ui.
+	script           scriptModels
+	noticeCancel     func()
+	settings         settingsForm
+
+	// paneDrawer mirrors paneDrawerSig for tests; files, goal and prs hold
+	// cached reads updated via background goroutines + a.post.
+	paneDrawer bool
+	files      filesCache
+	goal       goalCache
+	goalMD     sessionview.Markdown
+	prs        prCache
+	resolvePRs func(context.Context, protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error)
+
+	// agentEls tracks Agent row elements for keyboard navigation.
+	agentEls map[string]ui.Element
+
+	// uiRaw is the saved state of the Workstreams' windows as last decoded into ui.
 	uiRaw string
 	ui    map[string]workstreamUI
-	// checks are the Daemon's answers about the folders typed as the form's
-	// workspace; typed and typedAt are the folder typed last and when, to
-	// ask once typing pauses.
-	checks  map[string]workspaceCheck
-	typed   string
-	typedAt time.Time
-	// The form's fields, for the focus to go to the one in error.
-	nameBox, workspaceBox ui.Handle
+
+	// checks are the Daemon's answers about folders checked as a workspace.
+	checks map[string]workspaceCheck
+	// The form's fields, for focus to go to the one in error.
+	nameEl, workspaceEl ui.Element
+}
+
+func (ws *workstreamsState) ensure() {
+	if ws.listSig == nil {
+		ws.listSig = ui.NewSignalFunc(ws.list, nil)
+	}
+	if ws.listErrSig == nil {
+		ws.listErrSig = ui.NewSignal(ws.listErr)
+	}
+	if ws.olderSig == nil {
+		ws.olderSig = ui.NewSignal(ws.older)
+	}
+	if ws.activityVerSig == nil {
+		ws.activityVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.actingSig == nil {
+		ws.actingSig = ui.NewSignal(ws.acting)
+	}
+	if ws.noticeSig == nil {
+		ws.noticeSig = ui.NewSignal(wsNotice{})
+	}
+	if ws.newOpenSig == nil {
+		ws.newOpenSig = ui.NewSignal(false)
+	}
+	if ws.archiveForSig == nil {
+		ws.archiveForSig = ui.NewSignal("")
+	}
+	if ws.archiveOpenSig == nil {
+		ws.archiveOpenSig = ui.NewSignal(false)
+	}
+	if ws.settingsForSig == nil {
+		ws.settingsForSig = ui.NewSignal("")
+	}
+	if ws.settingsOpenSig == nil {
+		ws.settingsOpenSig = ui.NewSignal(false)
+	}
+	if ws.querySig == nil {
+		ws.querySig = ui.NewSignal("")
+	}
+	if ws.fileQuerySig == nil {
+		ws.fileQuerySig = ui.NewSignal("")
+	}
+	if ws.paneDrawerSig == nil {
+		ws.paneDrawerSig = ui.NewSignal(ws.paneDrawer)
+	}
+	if ws.paneDragSig == nil {
+		ws.paneDragSig = ui.NewSignal[float32](0)
+	}
+	if ws.tabMenuOpenSig == nil {
+		ws.tabMenuOpenSig = ui.NewSignal(false)
+	}
+	if ws.renamingSig == nil {
+		ws.renamingSig = ui.NewSignal("")
+	}
+	if ws.renameSig == nil {
+		ws.renameSig = ui.NewSignal("")
+	}
+	if ws.checksVerSig == nil {
+		ws.checksVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.scriptVerSig == nil {
+		ws.scriptVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.wsUIVerSig == nil {
+		ws.wsUIVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.scrollToTabSig == nil {
+		ws.scrollToTabSig = ui.NewSignal("")
+	}
+	if ws.scrollToAgentSig == nil {
+		ws.scrollToAgentSig = ui.NewSignal("")
+	}
+	if ws.expandedDirsSet == nil {
+		ws.expandedDirsSet = ui.NewSet[string]()
+	}
+	if ws.goalSig == nil {
+		ws.goalSig = ui.NewSignalFunc(goalSnapshot{}, sameGoalSnapshot)
+	}
+	if ws.filesSig == nil {
+		ws.filesSig = ui.NewSignalFunc(filesSnapshot{}, sameFilesSnapshot)
+	}
+	if ws.prsSig == nil {
+		ws.prsSig = ui.NewSignalFunc(prSnapshot{}, samePRSnapshot)
+	}
+}
+
+func sameGoalSnapshot(a, b goalSnapshot) bool {
+	return a.dir == b.dir && a.have == b.have &&
+		a.doc.file == b.doc.file && a.doc.fullPath == b.doc.fullPath &&
+		a.doc.size == b.doc.size && a.doc.modTime.Equal(b.doc.modTime) &&
+		a.doc.text == b.doc.text
+}
+
+func sameFilesSnapshot(a, b filesSnapshot) bool {
+	if a.dir != b.dir || a.query != b.query || a.have != b.have || len(a.list) != len(b.list) {
+		return false
+	}
+	for i := range a.list {
+		if a.list[i].rel != b.list[i].rel || !a.list[i].modTime.Equal(b.list[i].modTime) {
+			return false
+		}
+	}
+	return true
+}
+
+func samePRSnapshot(a, b prSnapshot) bool {
+	return a.wsID == b.wsID && a.have == b.have && a.reading == b.reading && slices.Equal(a.list, b.list)
+}
+
+func (ws *workstreamsState) trackActivity() {
+	ws.ensure()
+	ws.activityVerSig.Get()
+}
+
+func (ws *workstreamsState) bumpActivity() {
+	if ws.activityVerSig != nil {
+		ws.activityVerSig.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
+func (ws *workstreamsState) bumpChecksVer() {
+	if ws.checksVerSig != nil {
+		ws.checksVerSig.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
+func (ws *workstreamsState) bumpScriptVer() {
+	if ws.scriptVerSig != nil {
+		ws.scriptVerSig.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
+func (ws *workstreamsState) bumpWSUI() {
+	if ws.wsUIVerSig != nil {
+		ws.wsUIVerSig.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
+func (ws *workstreamsState) setList(list []gateway.Workstream) {
+	ws.list = list
+	if ws.listSig != nil {
+		ws.listSig.Set(list)
+	}
 }
 
 type pendingPrompts struct{ permissions, questions int }
@@ -166,50 +314,122 @@ type workspaceCheck struct {
 
 // workstreamForm is what the New Workstream dialog's fields hold.
 type workstreamForm struct {
-	name, workspace string
-	symbol          string
-	symbolOpen      bool
-	// err is what is wrong with the field errOn, while it holds errFor.
-	err, errOn, errFor string
+	nameSig       *ui.Signal[string]
+	workspaceSig  *ui.Signal[string]
+	symbolSig     *ui.Signal[string]
+	symbolOpenSig *ui.Signal[bool]
+	errSig        *ui.Signal[formErr]
+}
+
+func (f *workstreamForm) ensure() {
+	if f.nameSig == nil {
+		f.nameSig = ui.NewSignal("")
+	}
+	if f.workspaceSig == nil {
+		f.workspaceSig = ui.NewSignal("")
+	}
+	if f.symbolSig == nil {
+		f.symbolSig = ui.NewSignal(sessions.DefaultWorkstreamSymbol)
+	}
+	if f.symbolOpenSig == nil {
+		f.symbolOpenSig = ui.NewSignal(false)
+	}
+	if f.errSig == nil {
+		f.errSig = ui.NewSignal(formErr{})
+	}
+}
+
+// after schedules fn on the mounted window's clock after d, returning a cancel func.
+func (a *App) after(d time.Duration, fn func()) func() {
+	a.postMu.Lock()
+	c := a.mainCtx
+	a.postMu.Unlock()
+	if c == nil {
+		return nil
+	}
+	return c.After(d, func() {
+		if !a.closed() {
+			fn()
+		}
+	})
+}
+
+func (a *App) setWsNotice(msg string, isErr bool) {
+	ws := &a.workstreams
+	ws.ensure()
+	if ws.noticeCancel != nil {
+		ws.noticeCancel()
+		ws.noticeCancel = nil
+	}
+	now := a.cfg.Now()
+	ws.noticeSig.Set(wsNotice{text: msg, isErr: isErr, at: now})
+	if msg != "" && !isErr {
+		ws.noticeCancel = a.after(noticeFor, func() {
+			if cur := ws.noticeSig.Peek(); cur.at.Equal(now) && !cur.isErr {
+				ws.noticeSig.Set(wsNotice{})
+			}
+		})
+	}
+}
+
+func (a *App) clearWsNotice() {
+	ws := &a.workstreams
+	if ws.noticeCancel != nil {
+		ws.noticeCancel()
+		ws.noticeCancel = nil
+	}
+	if ws.noticeSig != nil {
+		ws.noticeSig.Set(wsNotice{})
+	}
 }
 
 // loadWorkstreams reads the Workstreams from the Gateway of the computer the
 // window shows, and the prompts its Daemon counts.
 func (a *App) loadWorkstreams(force bool) {
-	s := &a.workstreams
+	ws := &a.workstreams
 	gw := a.cfg.Gateway
 	if gw == nil {
 		return
 	}
 	a.loadPending(force)
-	if s.loading {
-		s.listAgain = s.listAgain || force
+	if ws.loading {
+		ws.listAgain = ws.listAgain || force
 		return
 	}
-	if !force && !s.listAt.IsZero() && a.cfg.Now().Sub(s.listAt) < workstreamsRefresh {
+	if !force && !ws.listAt.IsZero() && a.cfg.Now().Sub(ws.listAt) < workstreamsRefresh {
 		return
 	}
-	s.loading = true
+	ws.loading = true
 	go func() {
 		list, err := gw.Workstreams(a.ctx)
-		a.cfg.Update(func() {
-			s.loading, s.listAt = false, a.cfg.Now()
+		a.post(func() {
+			ws.ensure()
+			ws.loading, ws.listAt = false, a.cfg.Now()
 			switch {
 			case errors.Is(err, gateway.ErrNotFound):
-				s.older, s.list, s.listErr = true, nil, ""
+				ws.older, ws.listErr = true, ""
+				ws.olderSig.Set(true)
+				ws.listErrSig.Set("")
+				ws.setList(nil)
 			case err != nil:
-				s.listErr = L("Workstreams did not load: %s", err)
+				msg := L("Workstreams did not load: %s", err)
+				ws.listErr = msg
+				ws.listErrSig.Set(msg)
 				// Soon again: the Gateway may only be starting.
-				s.listAt = s.listAt.Add(5*time.Second - workstreamsRefresh)
+				ws.listAt = ws.listAt.Add(5*time.Second - workstreamsRefresh)
 			default:
 				if list == nil {
 					list = []gateway.Workstream{}
 				}
-				s.older, s.listErr, s.list = false, "", list
+				ws.older, ws.listErr = false, ""
+				ws.olderSig.Set(false)
+				ws.listErrSig.Set("")
+				ws.setList(list)
 				a.pruneWsStates()
 			}
-			if s.listAgain {
-				s.listAgain = false
+			a.recomputeWaiting()
+			if ws.listAgain {
+				ws.listAgain = false
 				a.loadWorkstreams(true)
 			}
 		})
@@ -219,18 +439,18 @@ func (a *App) loadWorkstreams(force bool) {
 // loadPending reads the prompts each opened Session of the Daemon waits on,
 // one read at a time.
 func (a *App) loadPending(force bool) {
-	s := &a.workstreams
+	ws := &a.workstreams
 	if a.ctl == nil {
 		return
 	}
-	if s.pendingBusy {
-		s.pendingAgain = s.pendingAgain || force
+	if ws.pendingBusy {
+		ws.pendingAgain = ws.pendingAgain || force
 		return
 	}
-	if !force && !s.pendingAt.IsZero() && a.cfg.Now().Sub(s.pendingAt) < workstreamsRefresh {
+	if !force && !ws.pendingAt.IsZero() && a.cfg.Now().Sub(ws.pendingAt) < workstreamsRefresh {
 		return
 	}
-	read := s.openedSessions
+	read := ws.openedSessions
 	if read == nil {
 		read = func(ctx context.Context) (*protocol.ListOpenedSessionsResult, error) {
 			cl, err := a.ctl.Client()
@@ -240,7 +460,7 @@ func (a *App) loadPending(force bool) {
 			return cl.ListOpenedSessions(ctx, protocol.ListOpenedSessionsParams{})
 		}
 	}
-	s.pendingBusy = true
+	ws.pendingBusy = true
 	go func() {
 		res, err := read(a.ctx)
 		var pending map[string]pendingPrompts
@@ -264,31 +484,19 @@ func (a *App) loadPending(force bool) {
 				}
 			}
 		}
-		a.cfg.Update(func() {
-			s.pendingBusy, s.pendingAt = false, a.cfg.Now()
+		a.post(func() {
+			ws.pendingBusy, ws.pendingAt = false, a.cfg.Now()
 			if err == nil {
-				s.pending = pending
-				a.noteWorking(working)
+				ws.pending = pending
+				a.mergeReportedBusy(working)
+				a.recomputeWaiting()
 			}
-			if s.pendingAgain {
-				s.pendingAgain = false
+			if ws.pendingAgain {
+				ws.pendingAgain = false
 				a.loadPending(true)
 			}
 		})
 	}()
-}
-
-// noteWorking takes the working states the Daemon lists for the Sessions
-// this window heard nothing of: a Session already at work when the window
-// started tells of no change.
-func (a *App) noteWorking(working map[string]string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for id, state := range working {
-		if _, heard := a.busy[id]; !heard {
-			a.busy[id] = state
-		}
-	}
 }
 
 // loaded reports whether this window has Session id loaded, and so hears
@@ -297,50 +505,51 @@ func (a *App) loaded(id string) bool {
 	if a.ctl == nil {
 		return false
 	}
-	s := a.ctl.Store().Session(id)
-	return s != nil && s.LoadState() == session.Loaded
+	sess := a.ctl.Store().Session(id)
+	return sess != nil && sess.LoadState() == session.Loaded
 }
 
 // noteWorkstreams follows the listed Workstream Sessions: it reads the
 // Workstreams again when one of them starts, stops, waits or is archived, or
 // a new one is listed, and counts the agents waiting on the user.
-func (a *App) noteWorkstreams(c *ui.Context, listed []sessions.Summary, busy map[string]activity.Activity) {
-	s := &a.workstreams
-	s.busy = busy
+func (a *App) noteWorkstreams(listed []sessions.Summary, busy map[string]activity.Activity) {
+	ws := &a.workstreams
+	ws.ensure()
+	ws.busy = busy
 	changed := false
-	if !s.membersSet || s.membersRev != a.shownRev {
-		var members []sessions.Summary
-		children := map[string][]sessions.Summary{}
-		var key strings.Builder
-		for _, x := range listed {
-			if x.ParentID != "" && x.ParentID != x.SessionID {
-				children[x.ParentID] = append(children[x.ParentID], x)
-			}
-			if id, _, _ := sessions.Workstream(x.Tags); id != "" {
-				members = append(members, x)
-				key.WriteString(x.SessionID)
-				if x.ArchivedAt != "" {
-					key.WriteString("/archived")
-				}
-				key.WriteByte(',')
-			}
+
+	var members []sessions.Summary
+	children := map[string][]sessions.Summary{}
+	var key strings.Builder
+	for _, x := range listed {
+		if x.ParentID != "" && x.ParentID != x.SessionID {
+			children[x.ParentID] = append(children[x.ParentID], x)
 		}
-		s.members, s.children, s.membersRev, s.membersSet = members, children, a.shownRev, true
-		if k := key.String(); k != s.membersKey {
-			s.membersKey, changed = k, true
+		if id, _, _ := sessions.Workstream(x.Tags); id != "" {
+			members = append(members, x)
+			key.WriteString(x.SessionID)
+			if x.ArchivedAt != "" {
+				key.WriteString("/archived")
+			}
+			key.WriteByte(',')
 		}
 	}
-	if s.seen == nil {
-		s.seen = map[string]activity.Activity{}
+	ws.members, ws.children = members, children
+	if k := key.String(); k != ws.membersKey {
+		ws.membersKey, changed = k, true
+	}
+
+	if ws.seen == nil {
+		ws.seen = map[string]activity.Activity{}
 	}
 	rested := false
-	for _, x := range s.members {
+	for _, x := range ws.members {
 		now := busy[x.SessionID]
-		was, known := s.seen[x.SessionID]
+		was, known := ws.seen[x.SessionID]
 		if known && was == now {
 			continue
 		}
-		s.seen[x.SessionID], changed = now, true
+		ws.seen[x.SessionID], changed = now, true
 		if !known || !sessions.IsWorkstreamAgent(x.Tags) || a.loaded(x.SessionID) {
 			continue
 		}
@@ -351,43 +560,56 @@ func (a *App) noteWorkstreams(c *ui.Context, listed []sessions.Summary, busy map
 		case was != "" && now == "":
 			rested = true
 		case was == "" && now != "":
-			delete(s.pending, x.SessionID)
+			delete(ws.pending, x.SessionID)
 		}
 	}
 	if rested {
 		a.loadPending(true)
-		s.retries, s.retryAt = 2, a.cfg.Now().Add(restedRetry)
-	}
-	if s.retries > 0 {
-		if left := s.retryAt.Sub(a.cfg.Now()); left > 0 {
-			c.After(left)
-		} else {
-			s.retries--
-			s.retryAt = a.cfg.Now().Add(2 * restedRetry)
-			a.loadPending(true)
-		}
+		ws.retries = 2
+		ws.retryAt = a.cfg.Now().Add(restedRetry)
+		a.scheduleRestedRetry(restedRetry)
 	}
 	for id, state := range busy {
-		if state == "" || s.probed[id] || a.knownToWorkstreams(id, listed) {
+		if state == "" || ws.probed[id] || a.knownToWorkstreams(id, listed) {
 			continue
 		}
-		if s.probed == nil || len(s.probed) > 256 {
-			s.probed = map[string]bool{}
+		if ws.probed == nil || len(ws.probed) > 256 {
+			ws.probed = map[string]bool{}
 		}
-		s.probed[id] = true
+		ws.probed[id] = true
 		changed = true
 	}
 	if changed {
 		a.loadWorkstreams(true)
 	}
-	if a.countWaiting() {
-		// The count comes from the Daemon's list, which tells of no change.
-		if left := workstreamsRefresh - a.cfg.Now().Sub(s.pendingAt); left > 0 {
-			c.After(left)
-		} else {
-			a.loadPending(false)
-		}
+	a.recomputeWaiting()
+}
+
+func (a *App) scheduleRestedRetry(delay time.Duration) {
+	ws := &a.workstreams
+	if ws.retryCancel != nil {
+		ws.retryCancel()
+		ws.retryCancel = nil
 	}
+	if ws.retries <= 0 {
+		return
+	}
+	ws.retryCancel = a.after(delay, func() {
+		ws.retryCancel = nil
+		if ws.retries <= 0 {
+			return
+		}
+		if rem := ws.retryAt.Sub(a.cfg.Now()); rem > 0 {
+			a.scheduleRestedRetry(rem)
+			return
+		}
+		ws.retries--
+		a.loadPending(true)
+		if ws.retries > 0 {
+			ws.retryAt = a.cfg.Now().Add(2 * restedRetry)
+			a.scheduleRestedRetry(2 * restedRetry)
+		}
+	})
 }
 
 // knownToWorkstreams reports whether Session id is one the list or the
@@ -407,19 +629,40 @@ func (a *App) knownToWorkstreams(id string, listed []sessions.Summary) bool {
 	return findSummary(listed, id) != nil
 }
 
+func (a *App) recomputeWaiting() {
+	ws := &a.workstreams
+	fromList := a.countWaiting()
+	ws.bumpActivity()
+	if ws.pendingTimerCancel != nil {
+		ws.pendingTimerCancel()
+		ws.pendingTimerCancel = nil
+	}
+	if fromList {
+		// The count comes from the Daemon's list, which tells of no change.
+		if left := workstreamsRefresh - a.cfg.Now().Sub(ws.pendingAt); left > 0 {
+			ws.pendingTimerCancel = a.after(left, func() {
+				ws.pendingTimerCancel = nil
+				a.loadPending(false)
+			})
+		} else {
+			a.loadPending(false)
+		}
+	}
+}
+
 // countWaiting counts the agents waiting on the user and lifts their
 // orchestrators. It reports whether a count comes from the Daemon's list of
 // opened Sessions.
 func (a *App) countWaiting() (fromList bool) {
-	s := &a.workstreams
-	if s.lifted == nil {
-		s.lifted, s.orchWaiting, s.orchWorking = map[string]activity.Activity{}, map[string]int{}, map[string]int{}
+	ws := &a.workstreams
+	if ws.lifted == nil {
+		ws.lifted, ws.orchWaiting, ws.orchWorking = map[string]activity.Activity{}, map[string]int{}, map[string]int{}
 	}
-	clear(s.lifted)
-	clear(s.orchWaiting)
-	clear(s.orchWorking)
-	s.waiting = 0
-	for _, w := range s.list {
+	clear(ws.lifted)
+	clear(ws.orchWaiting)
+	clear(ws.orchWorking)
+	ws.waiting = 0
+	for _, w := range ws.list {
 		if w.ArchivedAt != "" {
 			continue
 		}
@@ -435,19 +678,19 @@ func (a *App) countWaiting() (fromList bool) {
 			case how != "":
 				n++
 				fromList = fromList || listed
-			case s.busy[id] != "":
+			case ws.busy[id] != "":
 				lift = activity.Working
 				working++
 			}
 		}
-		s.waiting += n
+		ws.waiting += n
 		if n > 0 {
 			lift = activity.NeedsInput
 		}
 		if lift != "" && w.OrchestratorID != "" {
 			orch := a.resolve(w.OrchestratorID)
-			s.lifted[orch] = lift
-			s.orchWaiting[orch], s.orchWorking[orch] = n, working
+			ws.lifted[orch] = lift
+			ws.orchWaiting[orch], ws.orchWorking[orch] = n, working
 		}
 	}
 	return fromList
@@ -457,6 +700,7 @@ func (a *App) countWaiting() (fromList bool) {
 // count as needing input in busy, and one whose agent works as working, so
 // that the sidebar ranks and marks it as it would its agents.
 func (a *App) liftOrchestrators(busy map[string]activity.Activity) {
+	a.workstreams.trackActivity()
 	for id, lift := range a.workstreams.lifted {
 		if lift == activity.NeedsInput || busy[id] == "" {
 			busy[id] = lift
@@ -468,14 +712,15 @@ func (a *App) liftOrchestrators(busy map[string]activity.Activity) {
 // idle itself and its agents are not: how many wait on the user, else how
 // many work. ok is false when its own state is the one to show.
 func (a *App) liftedStatus(id string) (label string, waiting, ok bool) {
-	s := &a.workstreams
-	if _, lifted := s.lifted[id]; !lifted || s.busy[id] != "" {
+	ws := &a.workstreams
+	ws.trackActivity()
+	if _, lifted := ws.lifted[id]; !lifted || ws.busy[id] != "" {
 		return "", false, false
 	}
-	if n := s.orchWaiting[id]; n > 0 {
+	if n := ws.orchWaiting[id]; n > 0 {
 		return L("%d waiting on you", n), true, true
 	}
-	n := s.orchWorking[id]
+	n := ws.orchWorking[id]
 	if n == 1 {
 		return L("1 agent working"), false, true
 	}
@@ -508,8 +753,8 @@ func (a *App) resolve(id string) string {
 // Daemon's list of opened Sessions, read now and then, rather than from
 // what this window hears.
 func (a *App) waitsOn(id string) (how string, fromList bool) {
-	s := &a.workstreams
-	doing := s.busy[id]
+	ws := &a.workstreams
+	doing := ws.busy[id]
 	if a.loaded(id) {
 		if doing != activity.NeedsInput {
 			return "", false
@@ -519,7 +764,7 @@ func (a *App) waitsOn(id string) (how string, fromList bool) {
 		}
 		return waitsApproval, false
 	}
-	p := s.pending[id]
+	p := ws.pending[id]
 	switch {
 	case doing == activity.NeedsInput && p.questions > 0 && p.permissions == 0:
 		return waitsQuestion, true
@@ -543,29 +788,48 @@ func (a *App) findWorkstream(id string) *gateway.Workstream {
 	return nil
 }
 
+func (a *App) workstreamReactive(id string) *gateway.Workstream {
+	a.workstreams.ensure()
+	list := a.workstreams.listSig.Get()
+	if id == "" {
+		return nil
+	}
+	for i := range list {
+		if list[i].ID == id {
+			return &list[i]
+		}
+	}
+	return nil
+}
+
 // wsAct runs one action on the Workstreams off the frame, then reads them
 // again and says how it went: fn answers the notice of its success, failed
 // the notice of its error; then runs on success.
 func (a *App) wsAct(action string, fn func() (string, error), failed func(error) string, then func()) {
-	s := &a.workstreams
-	if s.acting != "" {
+	ws := &a.workstreams
+	ws.ensure()
+	if ws.acting != "" {
 		return
 	}
-	s.acting, s.notice = action, ""
+	ws.acting = action
+	ws.actingSig.Set(action)
+	a.clearWsNotice()
 	go func() {
 		done, err := fn()
-		a.cfg.Update(func() {
-			s.acting = ""
+		a.post(func() {
+			ws.acting = ""
+			ws.actingSig.Set("")
 			if err == nil && then != nil {
 				// then may go to another page, which drops the notice.
 				then()
 			}
-			s.noticeAt, s.noticeErr, s.notice = a.cfg.Now(), err != nil, done
+			msg := done
 			if err != nil {
-				s.notice = failed(err)
+				msg = failed(err)
 			}
-			if pending := s.pendingAgentSave; pending != nil {
-				s.pendingAgentSave = nil
+			a.setWsNotice(msg, err != nil)
+			if pending := ws.pendingAgentSave; pending != nil {
+				ws.pendingAgentSave = nil
 				a.saveAgentModel(pending.ID, pending.AgentModel, pending.AgentReasoningEffort)
 				return
 			}
@@ -576,26 +840,32 @@ func (a *App) wsAct(action string, fn func() (string, error), failed func(error)
 
 // workstreamNotice is what the last action said: an error until the next
 // action, a success for a few seconds.
-func (a *App) workstreamNotice(c *ui.Context) {
+func (a *App) workstreamNotice() {
 	k, t := a.kit, a.kit.T
-	s := &a.workstreams
-	if s.notice == "" {
-		return
-	}
-	icon, color := "circle-check", t.Success
-	if s.noticeErr {
-		icon, color = "circle-alert", t.DestructiveForeground
-	} else {
-		left := noticeFor - a.cfg.Now().Sub(s.noticeAt)
-		if left <= 0 {
+	ws := &a.workstreams
+	ws.ensure()
+
+	ui.DynamicOn(ws.noticeSig.Get, func(n wsNotice) {
+		if n.text == "" {
 			return
 		}
-		c.After(left)
-	}
-	ui.Row(c.Key("notice")).Role(ui.RoleStatus).Label(s.notice).Gap(k.Px(8)).AlignItems(ui.Start).
-		Transition(ui.ElementTransition{Duration: 150 * time.Millisecond, Enter: &ui.Motion{Y: -4}, Exit: &ui.Motion{}}).Children(func() {
-		k.Icon(c, icon, 14, color).Margin(k.Px(3), 0, 0, 0)
-		k.Text(c, s.notice, k.Dense(12, 13), k.Dense(18, 20)).TextColor(t.Foreground).Grow(1).MinWidth(0)
+		icon, color := "circle-check", t.Success
+		if n.isErr {
+			icon, color = "circle-alert", t.DestructiveForeground
+		}
+		ui.Row().Key("notice").Role(ui.RoleStatus).Label(n.text).Style(
+			s.Gap(k.Px(8)), s.Align(s.Start),
+			s.Enter(s.Opacity(0), s.Y(-4)),
+			s.Exit(s.Opacity(0)),
+			ui.Animate(&ui.Transition{
+				Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut},
+				Opacity:   true,
+				Pose:      true,
+			}),
+		).Children(func() {
+			k.Icon(icon, 14, color).Style(s.MarginTop(k.Px(3)))
+			k.Text(n.text, k.Dense(12, 13), k.Dense(18, 20)).Style(s.TextColor(t.Foreground), s.Grow(1), s.MinWidth(0))
+		})
 	})
 }
 
@@ -641,11 +911,14 @@ func (a *App) saveAgentModel(id, model, effort string) {
 	if gw == nil {
 		return
 	}
+	ws := &a.workstreams
+	ws.ensure()
 	if w := a.findWorkstream(id); w != nil {
 		w.AgentModel, w.AgentReasoningEffort = model, effort
+		ws.listSig.Set(ws.list)
 	}
-	if a.workstreams.acting != "" {
-		a.workstreams.pendingAgentSave = &gateway.WorkstreamSettings{ID: id, AgentModel: model, AgentReasoningEffort: effort}
+	if ws.acting != "" {
+		ws.pendingAgentSave = &gateway.WorkstreamSettings{ID: id, AgentModel: model, AgentReasoningEffort: effort}
 		return
 	}
 	a.wsAct("save", func() (string, error) {
@@ -654,43 +927,58 @@ func (a *App) saveAgentModel(id, model, effort string) {
 	}, func(err error) string { return L("Could not save the agent model: %s", err) }, nil)
 }
 
+func (a *App) openArchiveWorkstream(id string) {
+	ws := &a.workstreams
+	ws.ensure()
+	ws.archiveForSig.Set(id)
+	ws.archiveOpenSig.Set(id != "")
+}
+
 // archiveWorkstreamDialog asks before the Workstream archiveFor names is
 // archived.
-func (a *App) archiveWorkstreamDialog(c *ui.Context) {
-	s := &a.workstreams
-	if s.archiveFor == "" {
-		return
-	}
+func (a *App) archiveWorkstreamDialog() {
+	ws := &a.workstreams
+	ws.ensure()
 	k, t := a.kit, a.kit.T
-	width, _ := c.Size()
-	id := s.archiveFor
-	title := id
-	if w := a.findWorkstream(id); w != nil {
-		title = trimOr(w.Title, w.ID)
-	}
-	open := true
-	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
-		backdrop.Background(t.Scrim)
-		panel.Role(ui.RoleAlertDialog).Label(L("Archive “%s”?", title)).Width(min(k.Px(420), width-k.Px(32))).Padding(k.Px(20)).Radius(k.Px(12)).Border(1, t.Border).
-			Background(t.Popover).TextColor(t.PopoverForeground).Shadow(0, k.Px(20), k.Px(25), -k.Px(5), t.Shadow)
-		ui.Column(c).FillWidth().Gap(k.Px(6)).Children(func() {
-			k.Text(c, L("Archive “%s”?", title), k.Dense(14, 15), 22).Role(ui.RoleHeading).FontWeight(600)
-			k.Text(c, L("Its agents stop and are archived with the orchestrator. Worktrees without changes are deleted; ones with changes stay, and Droi lists them. The shared folder stays."), k.Dense(12, 13), k.Dense(18, 20)).
-				TextColor(t.MutedForeground)
-			ui.Row(c).Gap(k.Px(8)).Justify(ui.End).Margin(k.Px(14), 0, 0, 0).Children(func() {
-				if a.smallButton(c, kit.Outline, L("Cancel"), "", false).Clicked() {
-					open = false
-				}
-				if a.dangerButton(c, L("Archive Workstream"), s.acting != "").Clicked() {
-					open = false
+	c := ui.Current()
+
+	ui.Watch(ws.archiveOpenSig.Get, func(open, prev bool) {
+		if prev && !open {
+			ws.archiveForSig.Set("")
+		}
+	})
+
+	ui.DialogBase(ws.archiveOpenSig, func(backdrop, panel ui.Element) {
+		titleMemo := ui.NewMemo(func() string {
+			id := ws.archiveForSig.Get()
+			if w := a.workstreamReactive(id); w != nil {
+				return trimOr(w.Title, w.ID)
+			}
+			return id
+		})
+		heading := func() string { return L("Archive “%s”?", titleMemo.Get()) }
+
+		backdrop.Style(s.Background(t.Scrim))
+		panel.Role(ui.RoleAlertDialog).Label(heading).Style(
+			s.Width(func() s.Length { return s.Px(min(k.Px(420), c.Size().Get().Width-k.Px(32))) }),
+			s.Padding(k.Px(20)), theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.TextColor(t.PopoverForeground),
+			s.Shadow(s.BoxShadow{Y: k.Px(20), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
+		)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(6))).Children(func() {
+			kit.TextOf(k, heading, k.Dense(14, 15), 22).Role(ui.RoleHeading).Style(s.FontWeight(s.Semibold))
+			k.Text(L("Its agents stop and are archived with the orchestrator. Worktrees without changes are deleted; ones with changes stay, and Droi lists them. The shared folder stays."), k.Dense(12, 13), k.Dense(18, 20)).
+				Style(s.TextColor(t.MutedForeground))
+			ui.Row().Style(s.Gap(k.Px(8)), s.Justify(s.End), s.MarginTop(k.Px(14))).Children(func() {
+				a.kit.SmallButton(kit.Outline, L("Cancel"), "").OnClick(func() { ws.archiveOpenSig.Set(false) })
+				a.dangerButton(L("Archive Workstream"), func() bool { return ws.actingSig.Get() != "" }, func() {
+					id := ws.archiveForSig.Peek()
+					ws.archiveOpenSig.Set(false)
 					a.archiveWorkstream(id)
-				}
+				})
 			})
 		})
 	})
-	if !open {
-		s.archiveFor = ""
-	}
 }
 
 // archivedNotice says a Workstream was archived, with the worktrees kept.
@@ -725,28 +1013,6 @@ func archiveFailed(err error) string {
 	return L("Could not archive the workstream: %s", err)
 }
 
-// checkWorkspace is what the Daemon said of the folder dir, asked once
-// typing pauses; a zero check until it answers.
-func (a *App) checkWorkspace(c *ui.Context, dir string) workspaceCheck {
-	s := &a.workstreams
-	now := a.cfg.Now()
-	if dir != s.typed {
-		s.typed, s.typedAt = dir, now
-	}
-	if dir == "" {
-		return workspaceCheck{}
-	}
-	if ch, ok := s.checks[dir]; ok {
-		return ch
-	}
-	if left := workspaceCheckDelay - now.Sub(s.typedAt); left > 0 {
-		c.After(left)
-		return workspaceCheck{}
-	}
-	a.askWorkspace(dir)
-	return workspaceCheck{}
-}
-
 // workspaceRetry is how long the form waits to ask a Daemon that could not
 // be asked again.
 const workspaceRetry = 2 * time.Second
@@ -755,14 +1021,14 @@ const workspaceRetry = 2 * time.Second
 // is in a git repository. An answer a Daemon that could not be asked leaves
 // is kept as none, to ask again.
 func (a *App) askWorkspace(dir string) {
-	s := &a.workstreams
-	if s.checks == nil {
-		s.checks = map[string]workspaceCheck{}
+	ws := &a.workstreams
+	if ws.checks == nil {
+		ws.checks = map[string]workspaceCheck{}
 	}
 	if a.ctl == nil {
 		return
 	}
-	s.checks[dir] = workspaceCheck{}
+	ws.checks[dir] = workspaceCheck{}
 	go func() {
 		ch := workspaceCheck{done: true}
 		cl, err := a.ctl.Client()
@@ -786,15 +1052,25 @@ func (a *App) askWorkspace(dir string) {
 				ch.branch = res.CurrentBranch
 			}
 		}
-		a.cfg.Update(func() {
+		a.post(func() {
 			if !ch.unknown {
-				s.checks[dir] = ch
+				if ws.checks == nil {
+					ws.checks = map[string]workspaceCheck{}
+				}
+				ws.checks[dir] = ch
+				ws.bumpChecksVer()
 				return
 			}
-			delete(s.checks, dir)
-			if s.typed == dir {
-				s.typedAt = a.cfg.Now().Add(workspaceRetry - workspaceCheckDelay)
-			}
+			delete(ws.checks, dir)
+			ws.bumpChecksVer()
+			a.after(workspaceRetry, func() {
+				if ws.newOpenSig != nil && ws.newOpenSig.Peek() && ws.form.workspaceSig != nil &&
+					strings.TrimSpace(ws.form.workspaceSig.Peek()) == dir {
+					if _, ok := ws.checks[dir]; !ok {
+						a.askWorkspace(dir)
+					}
+				}
+			})
 		})
 	}()
 }

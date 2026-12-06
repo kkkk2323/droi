@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/internal/computer"
@@ -20,7 +21,7 @@ func newPhoneHarness(t *testing.T) *harness {
 		c.InsetTop = false
 		c.Computer = &computer.Paired{Gateway: "http://127.0.0.1:1", Token: "pairing-token", Name: "Mac", ID: "mac"}
 	})
-	h.tt.SetSize(402, 874)
+	h.tt.Resize(402, 874)
 	h.frame()
 	return h
 }
@@ -41,22 +42,24 @@ func TestAPhoneOpensOnTheSessionListAndPushesASession(t *testing.T) {
 	}
 	h.click("Sessions")
 	h.until("the Session list again", func() bool { return h.a.Route().Name == "home" && h.hasText("Add dark mode toggle") })
+	h.assertClean()
 }
 
 func TestAFingerFromThePhonesLeftEdgeGoesBack(t *testing.T) {
 	h := newPhoneHarness(t)
 	h.openSession("Fix the login race")
 	h.until("the reply", func() bool { return h.hasText("regression test") })
-	h.tt.FingerDown(4, 400)
+	h.tt.FingerDown(ui.Point{X: 4, Y: 400})
 	for x := float32(20); x <= 300; x += 20 {
-		h.tt.FingerMove(x, 400)
+		h.tt.FingerMove(ui.Point{X: x, Y: 400})
 		h.frame()
 	}
-	h.tt.FingerUp(300, 400)
+	h.tt.FingerUp(ui.Point{X: 300, Y: 400})
 	h.frame()
 	if r := h.a.Route(); r.Name != "home" {
 		t.Fatalf("after the swipe the phone shows %+v", r)
 	}
+	h.assertClean()
 }
 
 func TestAPhonesSettingsShowEachSectionAsAPage(t *testing.T) {
@@ -79,6 +82,7 @@ func TestAPhonesSettingsShowEachSectionAsAPage(t *testing.T) {
 	if h.hasText("This computer") {
 		t.Error("a phone offers to use itself as the computer")
 	}
+	h.assertClean()
 }
 
 // The composer's bar fits a phone's width in one row, in icons: in words it
@@ -107,6 +111,7 @@ func TestAPhonesComposerBarIsOneRow(t *testing.T) {
 			t.Errorf("%s is not in the Send button's row: at y %v, Send at %v", label, r.Y, send.Y)
 		}
 	}
+	h.assertClean()
 }
 
 // The bands past a phone's safe area take the colour of the page above them:
@@ -115,14 +120,14 @@ func TestAPhonesSafeAreaBandsTakeThePagesColour(t *testing.T) {
 	h := newPhoneHarness(t)
 	h.tt.SetInsets(47, 0, 34, 0)
 	h.until("the Session list", func() bool { return h.hasText("Fix the login race") })
-	band := func() ui.Color {
+	band := func() s.Color {
 		h.frame()
 		img := h.tt.Image()
 		b := img.Bounds()
 		c := img.RGBAAt(b.Dx()/2, b.Max.Y-2)
-		return ui.Color{R: c.R, G: c.G, B: c.B, A: c.A}
+		return s.RGB(c.R, c.G, c.B)
 	}
-	same := func(a, b ui.Color) bool { return a.R == b.R && a.G == b.G && a.B == b.B }
+	same := func(a, b s.Color) bool { return a.R == b.R && a.G == b.G && a.B == b.B }
 	if got, want := band(), h.a.kit.T.Sidebar; !same(got, want) {
 		t.Errorf("under the Session list the band is %v, not the list's %v", got, want)
 	}
@@ -131,6 +136,7 @@ func TestAPhonesSafeAreaBandsTakeThePagesColour(t *testing.T) {
 	if got, want := band(), h.a.kit.T.Background; !same(got, want) {
 		t.Errorf("under a Session the band is %v, not the page's %v", got, want)
 	}
+	h.assertClean()
 }
 
 // A phone's model picker is a sheet from the bottom: its search does not take
@@ -157,4 +163,5 @@ func TestAPhonesModelPickerIsASheet(t *testing.T) {
 	if !ok || efforts.Y+efforts.H > 874 || efforts.X+efforts.W > 402.5 {
 		t.Errorf("the reasoning effort is not on screen: %+v", efforts)
 	}
+	h.assertClean()
 }

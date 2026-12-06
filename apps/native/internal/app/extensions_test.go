@@ -3,8 +3,6 @@ package app
 import (
 	"testing"
 
-	"github.com/egoist/mygo/ui"
-
 	"github.com/kkkk2323/droi/apps/native/pkg/extension"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
@@ -15,9 +13,9 @@ import (
 func TestAnExtensionsPageOpensFromTheSidebar(t *testing.T) {
 	var drawn extension.Env
 	h := newHarnessWith(t, sessionsScenario(), "", func(cfg *Config) {
-		cfg.Pages = []extension.Page{{ID: "orders", Label: "Orders board", Icon: "list-filter", Draw: func(c *ui.Context, env extension.Env) {
+		cfg.Pages = []extension.Page{{ID: "orders", Label: "Orders board", Icon: "list-filter", View: func(env extension.Env) {
 			drawn = env
-			env.Kit.Text(c, "42 orders today", 14, 20)
+			env.Kit.Text("42 orders today", 14, 20)
 		}}}
 	})
 	h.until("the page's row", func() bool { _, ok := h.tt.Find("Orders board"); return ok })
@@ -39,8 +37,8 @@ func TestAnExtensionsPageOpensFromTheSidebar(t *testing.T) {
 func TestAnExtensionsSettingsTabShowsInItsGroup(t *testing.T) {
 	h := newHarnessWith(t, sessionsScenario(), "", func(cfg *Config) {
 		cfg.SettingsTabs = []extension.SettingsTab{
-			{ID: "corp-data", Label: "Data sources", Icon: "list-filter", Group: "Company", Draw: func(c *ui.Context, env extension.Env) {
-				env.Kit.Text(c, "corp-db is connected", 14, 20)
+			{ID: "corp-data", Label: "Data sources", Icon: "list-filter", Group: "Company", View: func(env extension.Env) {
+				env.Kit.Text("corp-db is connected", 14, 20)
 			}},
 			{ID: "general", Label: "Taken", Icon: "list-filter", Group: "Personal"},
 		}
@@ -71,14 +69,14 @@ func TestAnExtensionsSignInPageTakesDroisPlace(t *testing.T) {
 	var drawn extension.Env
 	h := newHarnessWith(t, oneSession(), "", func(cfg *Config) {
 		cfg.Host = h0
-		cfg.SignIn = func(c *ui.Context, env extension.Env) {
+		cfg.SignIn = func(env extension.Env) {
 			drawn = env
-			env.Kit.Text(c, "Sign in with Acme", 20, 28)
-			if env.Kit.SmallButton(c, kit.Primary, "Use Acme's key", "", false).Clicked() {
+			env.Kit.Text("Sign in with Acme", 20, 28)
+			env.Kit.SmallButton(kit.Primary, "Use Acme's key", "").OnClick(func() {
 				if err := env.Host.SetAPIKey("fk-acme"); err != nil {
 					t.Error(err)
 				}
-			}
+			})
 		}
 	})
 	h.until("the app's sign-in page", func() bool { return h.hasText("Sign in with Acme") })
@@ -107,8 +105,8 @@ func TestHiddenSettingsSectionsAreLeftOut(t *testing.T) {
 	h := newHarnessWith(t, oneSession(), "", func(cfg *Config) {
 		cfg.Host = h0
 		cfg.HiddenSettings = []string{"account", "advanced", "about"}
-		cfg.SettingsTabs = []extension.SettingsTab{{ID: "account", Label: "Acme account", Icon: "user-round", Group: "Personal", Draw: func(c *ui.Context, env extension.Env) {
-			env.Kit.Text(c, "Signed in as dev@acme.test", 14, 20)
+		cfg.SettingsTabs = []extension.SettingsTab{{ID: "account", Label: "Acme account", Icon: "user-round", Group: "Personal", View: func(env extension.Env) {
+			env.Kit.Text("Signed in as dev@acme.test", 14, 20)
 		}}}
 	})
 	h.until("the app", func() bool { return h.hasText("New session") })

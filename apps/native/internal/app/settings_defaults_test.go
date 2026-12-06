@@ -14,7 +14,7 @@ import (
 func (h *harness) openSessionDefaults() {
 	h.t.Helper()
 	// Tall enough for the whole page, so every row and its popover is in view.
-	h.tt.SetSize(refW, 2000)
+	h.tt.Resize(refW, 2000)
 	h.until("the Session list", func() bool { return h.hasText("Fix the login race") })
 	h.click("Settings")
 	h.click("Session defaults")
@@ -58,6 +58,7 @@ func TestSessionDefaultsSetsACompactionLimitForAModel(t *testing.T) {
 		t.Fatalf("update_session_defaults %v", p)
 	}
 	h.until("the row to go", func() bool { _, ok := h.tt.Find("GPT-5 compaction limit"); return !ok })
+	h.assertClean()
 }
 
 // A model can be added to the Script list, and removed again.
@@ -76,6 +77,7 @@ func TestSessionDefaultsAddsAScriptModel(t *testing.T) {
 	if got := prefs.ScriptModels.Get(h.a.prefs); len(got) != 0 {
 		t.Fatalf("Script models %v", got)
 	}
+	h.assertClean()
 }
 
 // The spec folder is the user's, the project's or one picked.
@@ -101,6 +103,7 @@ func TestSessionDefaultsSavesTheSpecFolder(t *testing.T) {
 	if p := h.defaultsPatchSent(2); p["specSaveDir"] != "/Users/dev/specs" {
 		t.Fatalf("update_session_defaults %v", p)
 	}
+	h.assertClean()
 }
 
 // Each Subagent tier can have its own model and reasoning level.
@@ -133,6 +136,7 @@ func TestSessionDefaultsSetsASubagentTierModel(t *testing.T) {
 	if got, _ := json.Marshal(p["subagentInheritTiers"]); string(got) != `["heavy"]` {
 		t.Fatalf("subagentInheritTiers %s", got)
 	}
+	h.assertClean()
 }
 
 // The spec mode and summary models are picked in the model picker, which
@@ -160,4 +164,5 @@ func TestSessionDefaultsPicksSpecAndSummaryModels(t *testing.T) {
 	if p := h.defaultsPatchSent(3); p["compactionModel"] != "current-model" {
 		t.Fatalf("update_session_defaults %v", p)
 	}
+	h.assertClean()
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 )
 
@@ -40,7 +41,7 @@ func TestWorkspacesBeyondTheFirstPageShow(t *testing.T) {
 	if h.hasText("old-proto") {
 		t.Fatal("a Workspace unused for two months shows before \"Show 1 older workspace\"")
 	}
-	h.tt.Scroll(100, refH/2, 0, 2000)
+	h.tt.Scroll(ui.Point{X: 100, Y: refH / 2}, 0, 2000)
 	h.settle()
 	h.click("Show 1 older workspace")
 	h.until("the old Workspace", func() bool { return h.hasText("old-proto") })
@@ -60,13 +61,13 @@ func TestWorkspacesBeyondTheFirstPageShow(t *testing.T) {
 		before, _, _ := strings.Cut(after, "|Other folder…")
 		return before
 	}
-	if got := rows(); strings.Contains(got, "week-tool") || !strings.Contains(got, "busy-4") || !strings.HasSuffix(got, "|Show 3 more|Show 3 more") {
+	if got := rows(); strings.Contains(got, "week-tool") || !strings.Contains(got, "busy-4") || !strings.HasSuffix(got, "|Show 3 more") {
 		t.Fatalf("the picker lists %q", got)
 	}
 	// The picker is no taller than the window leaves below its button, so
 	// the list scrolls to its last row.
 	if list, ok := h.tt.Find("Projects"); ok {
-		h.tt.Scroll(list.X+list.W/2, list.Y+list.H/2, 0, 2000)
+		h.tt.Scroll(ui.Point{X: list.X + list.W/2, Y: list.Y + list.H/2}, 0, 2000)
 		h.settle()
 	}
 	h.click("Show 3 more")

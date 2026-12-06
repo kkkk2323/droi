@@ -3,6 +3,7 @@ package app
 import (
 	"testing"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
@@ -62,14 +63,14 @@ func (h *harness) workspaceHeader(workspace string) (x, y float32) {
 func (h *harness) foldWorkspace(workspace string) {
 	h.t.Helper()
 	x, y := h.workspaceHeader(workspace)
-	h.tt.ClickAt(x, y)
+	h.tt.ClickAt(ui.Point{X: x, Y: y})
 	h.frame()
 }
 
 func (h *harness) openWorkspaceMenu(workspace string) {
 	h.t.Helper()
 	x, y := h.workspaceHeader(workspace)
-	h.tt.RightClickAt(x, y)
+	h.tt.RightClickAt(ui.Point{X: x, Y: y})
 	h.frame()
 }
 
@@ -154,6 +155,8 @@ func TestPreferencesSavedBeforeComputersWereKeptApartAreThisComputers(t *testing
 	if other.hasButton("Open in Zed") || other.hasButton("Open in Finder") {
 		t.Fatal("the other computer offers an app of this computer")
 	}
+	this.assertClean()
+	other.assertClean()
 }
 
 func TestSwitchingBackAndForthKeepsEachComputersPinsAndFolds(t *testing.T) {
@@ -200,6 +203,10 @@ func TestSwitchingBackAndForthKeepsEachComputersPinsAndFolds(t *testing.T) {
 	if got := again.pinItem("alpha"); got != "Pin workspace" {
 		t.Fatalf("this computer's pin reached the other: %q", got)
 	}
+	this.assertClean()
+	other.assertClean()
+	back.assertClean()
+	again.assertClean()
 }
 
 func TestEachComputerKeepsItsOwnManualOrderOfTheSameWorkspaces(t *testing.T) {
@@ -231,6 +238,9 @@ func TestEachComputerKeepsItsOwnManualOrderOfTheSameWorkspaces(t *testing.T) {
 	if back.above("alpha", "beta") == alphaFirst {
 		t.Fatal("this computer lost its order")
 	}
+	this.assertClean()
+	other.assertClean()
+	back.assertClean()
 }
 
 func TestThisComputersPreferredOpenInAppSurvivesFollowingAnother(t *testing.T) {
@@ -253,4 +263,7 @@ func TestThisComputersPreferredOpenInAppSurvivesFollowingAnother(t *testing.T) {
 	back := thisComputersWindow(t, store)
 	back.openSession("Mac first task")
 	back.until("Zed still preferred", func() bool { return back.hasButton("Open in Zed") })
+	this.assertClean()
+	other.assertClean()
+	back.assertClean()
 }

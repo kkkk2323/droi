@@ -23,8 +23,8 @@ func TestTheNewSessionPageStartsASessionWithTheToolModePicked(t *testing.T) {
 	h.click("Model and reasoning effort")
 	h.until("the Tools row", func() bool { _, ok := h.tt.Find("Tool calls"); return ok })
 	h.click("Script")
-	if h.a.newPage.toolMode != defaults.ScriptOnly {
-		t.Fatalf("the page's tool mode is %q", h.a.newPage.toolMode)
+	if h.a.newPage.toolModeSig.Peek() != defaults.ScriptOnly {
+		t.Fatalf("the page's tool mode is %q", h.a.newPage.toolModeSig.Peek())
 	}
 	if !h.hasText("Script") {
 		t.Fatal("the picker's trigger does not name the mode")

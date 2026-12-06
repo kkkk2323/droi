@@ -28,7 +28,7 @@ func (h *harness) typeInto(text string) {
 }
 
 func (h *harness) sessionText() string {
-	return h.a.views[h.a.Route().SessionID].composer.text
+	return h.a.views[h.a.Route().SessionID].composer.textSig.Peek()
 }
 
 func (h *harness) focusComposer() {
@@ -104,7 +104,7 @@ func TestTypingGoesOnAfterPastingAnImageOnTheNewSessionPage(t *testing.T) {
 	h.tt.Key(ui.Cmd, ui.KeyV)
 	h.frame()
 	h.typeInto("this")
-	if got := h.a.newPage.text; got != "see this" {
+	if got := h.a.newPage.textSig.Peek(); got != "see this" {
 		t.Fatalf("text after the paste: %q", got)
 	}
 }
@@ -141,7 +141,7 @@ func TestTheComposerLeavesTheFocusInTheSidebarsSearch(t *testing.T) {
 	h.a.Go(Route{Name: "session", SessionID: id})
 	h.until("the Session loaded", func() bool { return h.hasText("Context used") })
 	h.typeInto("zzzz")
-	if h.a.sidebar.query != "zzzz" || !h.tt.Focused("Search sessions and workspaces") {
-		t.Fatalf("the search has %q and the composer %q", h.a.sidebar.query, h.a.views[id].composer.field)
+	if h.a.sidebar.querySig.Peek() != "zzzz" || !h.tt.Focused("Search sessions and workspaces") {
+		t.Fatalf("the search has %q and the composer %q", h.a.sidebar.querySig.Peek(), h.a.views[id].composer.fieldSig.Peek())
 	}
 }

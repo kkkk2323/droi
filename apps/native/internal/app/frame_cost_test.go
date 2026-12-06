@@ -55,6 +55,7 @@ func TestAFrameOverALongHistoryStaysCheap(t *testing.T) {
 	h.a.Go(Route{Name: "session", SessionID: historyID(0)})
 	h.until("the transcript", func() bool { return h.hasText("hi") })
 	measure("session with subagents")
+	h.assertClean()
 }
 
 // historyID is the id of the i-th Session of longHistory.

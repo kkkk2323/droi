@@ -21,7 +21,7 @@ type Alert struct {
 // unread, the chosen sound plays, and a notification shows unless the
 // user is looking at that Session. A `/compact` this window ran counts as
 // a completion. It runs on the Store's goroutine; the window's state
-// changes through Update. It returns the end of the watch.
+// changes through post. It returns the end of the watch.
 func (a *App) watchAlerts() (unsubscribe func()) {
 	tracker := alerts.NewTracker()
 	store := a.ctl.Store()
@@ -42,13 +42,13 @@ func (a *App) watchAlerts() (unsubscribe func()) {
 			}
 			if ev := tracker.Update(e.SessionID, string(a.attentionState(s))); ev != "" {
 				id, title := e.SessionID, s.Title()
-				a.cfg.Update(func() { a.raise(id, title, ev) })
+				a.post(func() { a.raise(id, title, ev) })
 			}
 		}
 	})
 	a.compactions.OnDone(func(f compaction.Finished) {
 		id := f.SessionID
-		a.cfg.Update(func() { a.raise(id, "", alerts.Completion) })
+		a.post(func() { a.raise(id, "", alerts.Completion) })
 	})
 	return unsubscribe
 }
@@ -66,16 +66,14 @@ func (a *App) attentionState(s *session.Session) protocol.DroidWorkingState {
 
 // raise is one alert, on the main thread.
 func (a *App) raise(id, title string, ev alerts.Event) {
-	open := a.route.Name == "session" && a.route.SessionID == id
+	r := a.routeSig.Peek()
+	open := r.Name == "session" && r.SessionID == id
 	if open {
 		// Seen as it ends, here; the Gateway noted the end before this
 		// window heard of it.
 		a.viewed(id)
 	} else {
-		if a.unread == nil {
-			a.unread = map[string]bool{}
-		}
-		a.unread[id] = true
+		a.markUnread(id)
 	}
 	p := a.alertPrefs()
 	if a.cfg.Alerted != nil {

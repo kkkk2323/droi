@@ -1,7 +1,7 @@
 package app
 
 import (
-	"github.com/egoist/mygo/ui"
+	s "github.com/egoist/mygo/style"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/dashkit"
 )
@@ -11,17 +11,17 @@ import (
 // than the theme's. The Key Pool's sections are its methods.
 type usageLook struct{ dashkit.Look }
 
-func (a *App) usageLook(c *ui.Context) usageLook {
-	return usageLook{dashkit.New(a.kit, c)}
+func (a *App) usageLook() usageLook {
+	return usageLook{dashkit.New(a.kit)}
 }
 
 // tokensInfo is the info icon whose tooltip turns credits into each
 // model's tokens.
-func (u usageLook) tokensInfo(c *ui.Context, tokens string) {
-	u.Info(c, L("In tokens"), tokens, 11)
+func (u usageLook) tokensInfo(tokens string) {
+	u.Info(L("In tokens"), tokens, 11)
 }
 
-func providerColor(p *dashkit.Palette, class string) ui.Color {
+func providerColor(p *dashkit.Palette, class string) s.Color {
 	if c, ok := p.Providers[class]; ok {
 		return c
 	}

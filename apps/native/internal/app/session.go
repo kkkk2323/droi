@@ -1,12 +1,14 @@
 package app
 
 import (
+	"context"
 	"os"
 	"runtime"
 	"slices"
 	"sync"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
@@ -17,6 +19,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessionview"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 // sessionView is the state of one Session's page, kept while the window
@@ -31,52 +34,71 @@ type sessionView struct {
 	// attached are the composer's pictures, decoded.
 	attached map[string]*ui.Bitmap
 
-	renaming bool
-	rename   string
-	openIn   bool
-	// actionsOpen: the menu by the header's title.
-	actionsOpen bool
+	metaRevSig     *ui.Signal[uint64]
+	renamingSig    *ui.Signal[bool]
+	renameSig      *ui.Signal[string]
+	openInSig      *ui.Signal[bool]
+	actionsOpenSig *ui.Signal[bool]
 
 	composer composerState
 	tools    toolsState
 	git      gitState
-	// subOpen and trailOpen: the header's subagent menus.
-	subOpen, trailOpen bool
-	// speedOpen: the footer's model speed details.
-	speedOpen bool
-	// turnCredits is the last completed turn observed while this view was
-	// kept, not a sum or a difference of Session counters.
-	turnCredits observedTurnCredits
-	logged      loggedCredits
-	creditsOpen bool
-	// jobsOpen: the header's background tasks.
-	jobsOpen bool
 
-	// focused is whether the composer took the focus once already.
-	focused bool
+	subOpenSig     *ui.Signal[bool]
+	trailOpenSig   *ui.Signal[bool]
+	speedOpenSig   *ui.Signal[bool]
+	creditsOpenSig *ui.Signal[bool]
+	jobsOpenSig    *ui.Signal[bool]
+
+	// turnCreditsSig holds the last completed turn observed while this view was
+	// kept, not a sum or a difference of Session counters.
+	turnCreditsSig *ui.Signal[observedTurnCredits]
+	logged         loggedCredits
+	loggedSig      *ui.Signal[loggedCredits]
+
+	// focused is whether the composer took the focus once already (also set by
+	// workstream_panel.go to suppress autofocus during arrow-key panel navigation).
+	focused     bool
+	focusReqSig *ui.Signal[uint64]
 
 	// ws is the Workstream whose page shows this Session, nil on a page of
 	// its own; chrome then draws the tab bar in the header's place.
-	ws *wsContext
-	// narrowBar: the page is too narrow for the composer's bar in words, so
-	// its settings show icons.
-	narrowBar bool
-	chrome    func(c *ui.Context, s *session.Session, loaded bool, workspace string, nav subagentNav)
+	ws     *wsContext
+	wsSig  *ui.Signal[*wsContext]
+	chrome func()
 }
 
 func (a *App) view(id string) *sessionView {
 	v := a.views[id]
 	if v == nil {
 		sel := findSummary(a.listedNow(), id)
-		v = &sessionView{a: a, id: id, attached: map[string]*ui.Bitmap{}, rail: railState{preview: -1}}
+		v = &sessionView{
+			a:              a,
+			id:             id,
+			attached:       map[string]*ui.Bitmap{},
+			metaRevSig:     ui.NewSignal[uint64](0),
+			renamingSig:    ui.NewSignal(false),
+			renameSig:      ui.NewSignal(""),
+			openInSig:      ui.NewSignal(false),
+			actionsOpenSig: ui.NewSignal(false),
+			subOpenSig:     ui.NewSignal(false),
+			trailOpenSig:   ui.NewSignal(false),
+			speedOpenSig:   ui.NewSignal(false),
+			creditsOpenSig: ui.NewSignal(false),
+			jobsOpenSig:    ui.NewSignal(false),
+			turnCreditsSig: ui.NewSignalFunc(observedTurnCredits{}, nil),
+			loggedSig:      ui.NewSignalFunc(loggedCredits{}, nil),
+			focusReqSig:    ui.NewSignal[uint64](0),
+			wsSig:          ui.NewSignalFunc[*wsContext](nil, nil),
+		}
+		v.rail.init()
 		v.View = sessionview.New(id, sessionview.Env{
 			Controller:  a.ctl,
 			Ctx:         a.ctx,
 			Kit:         func() *kit.Kit { return a.kit },
-			Update:      a.cfg.Update,
+			Update:      a.post,
 			Now:         a.cfg.Now,
-			Revisions:   &a.revs,
-			OpenSession: func(id string) { a.Go(Route{Name: "session", SessionID: id}) },
+			OpenSession: func(target string) { a.Go(Route{Name: "session", SessionID: target}) },
 			Agent:       a.agentInfo,
 			OpenAgents: func() {
 				if v.ws != nil {
@@ -87,21 +109,99 @@ func (a *App) view(id string) *sessionView {
 			ScrollShortcut: shortcut(CmdScrollToLatest),
 			Overlay:        v.turnRail,
 			Local:          func() bool { return !a.following() },
-			Empty: func(c *ui.Context) bool {
-				if v.ws == nil || v.ws.agentShown {
+			Empty: func() bool {
+				ws := v.wsSig.Peek()
+				if ws == nil || ws.agentShown {
 					return false
 				}
-				a.welcomeBlock(c, v.ws)
+				a.welcomeBlock(ws)
 				return true
 			},
 			FoldActivity: sel != nil && sessions.IsWorkstreamOrchestrator(sel.Tags),
 		})
 		d := a.drafts.Load(id)
 		text, texts := pasted.Split(d.Text)
-		v.composer.text, v.composer.images, v.composer.pasted = text, d.Images, pastedTexts(texts)
+		v.composer.init(text, d.Images, pastedTexts(texts))
 		a.views[id] = v
+		// Notify activityMemo outside any active component owner so calling
+		// a.view() during mount never triggers OwnedWrites.
+		a.post(func() {
+			a.viewsRevSig.Update(func(n uint64) uint64 { return n + 1 })
+		})
 	}
 	return v
+}
+
+func (v *sessionView) bumpMeta() {
+	v.metaRevSig.Update(func(n uint64) uint64 { return n + 1 })
+}
+
+func (v *sessionView) setTurnCredits(turn observedTurnCredits) {
+	v.turnCreditsSig.Set(turn)
+}
+
+// setWorkstream configures whether this Session is rendered inside a Workstream
+// page with custom tab-bar chrome, or standalone (ctx == nil).
+func (v *sessionView) setWorkstream(ctx *wsContext, chrome func()) {
+	v.ws = ctx
+	v.chrome = chrome
+	if ctx != nil {
+		v.SetFoldActivity(!ctx.agentShown)
+	}
+	v.a.post(func() {
+		v.wsSig.Set(ctx)
+	})
+}
+
+// focusComposer requests imperative keyboard focus on this Session's composer.
+func (v *sessionView) focusComposer() {
+	v.focused = true
+	v.focusReqSig.Update(func(n uint64) uint64 { return n + 1 })
+}
+
+func (v *sessionView) summary() *sessions.Summary {
+	return findSummary(v.a.allListed(), v.id)
+}
+
+func (v *sessionView) title() string {
+	_ = v.metaRevSig.Get()
+	title := L("Untitled session")
+	if sel := v.summary(); sel != nil && sel.Title != "" {
+		title = sel.Title
+	}
+	if sess := v.Session(); sess != nil {
+		if st := sess.Title(); st != "" {
+			title = st
+		}
+	}
+	return title
+}
+
+// workspace returns the Session's current working directory reactively.
+func (v *sessionView) workspace() string {
+	_ = v.metaRevSig.Get()
+	ws := ""
+	if sel := v.summary(); sel != nil {
+		ws = sel.Cwd
+	}
+	if sess := v.Session(); sess != nil {
+		if cwd := sess.Cwd(); cwd != "" {
+			ws = cwd
+		}
+	}
+	return ws
+}
+
+func (v *sessionView) loaded() bool {
+	_ = v.metaRevSig.Get()
+	sess := v.Session()
+	return sess != nil && sess.LoadState() == session.Loaded
+}
+
+// subagentNav returns the Session's subagent trail, siblings, and called subagents reactively.
+func (v *sessionView) subagentNav() subagentNav {
+	listed := v.a.allListed()
+	return v.a.subagentNavOf(listed, findSummary(listed, v.id), v.id)
 }
 
 // keptViews is how many Sessions keep their view, the open one included:
@@ -120,16 +220,21 @@ func (a *App) remember(id string) {
 		keep[x] = true
 	}
 	var recent []string
+	changed := false
 	for _, x := range a.recent {
 		v := a.views[x]
 		if !keep[x] && v != nil && !v.Busy() {
 			delete(a.views, x)
 			a.forget(x, keep)
+			changed = true
 			continue
 		}
 		recent = append(recent, x)
 	}
 	a.recent = recent
+	if changed {
+		a.viewsRevSig.Update(func(n uint64) uint64 { return n + 1 })
+	}
 }
 
 // forget drops the messages of Session id, and of the subagents it called,
@@ -142,14 +247,14 @@ func (a *App) forget(id string, keep map[string]bool) {
 	}
 	store := a.ctl.Store()
 	idle := func(x string) bool {
-		s := store.Session(x)
-		return s != nil && s.WorkingState() == protocol.DroidWorkingStateIdle &&
+		st := store.Session(x)
+		return st != nil && st.WorkingState() == protocol.DroidWorkingStateIdle &&
 			len(a.ctl.PendingPermissions(x))+len(a.ctl.PendingAskUsers(x)) == 0
 	}
 	ids := []string{id}
 	for _, x := range store.SessionIDs() {
-		if s := store.Session(x); s != nil {
-			if caller, _ := s.CallingSession(); caller == id && !keep[x] {
+		if st := store.Session(x); st != nil {
+			if caller, _ := st.CallingSession(); caller == id && !keep[x] {
 				ids = append(ids, x)
 			}
 		}
@@ -161,86 +266,92 @@ func (a *App) forget(id string, keep map[string]bool) {
 	}
 }
 
-// build is the web Client's SessionView: the header, the transcript and
-// the composer.
-func (v *sessionView) build(c *ui.Context, a *App, sel *sessions.Summary, listed []sessions.Summary) {
-	s := v.Frame()
-	title := L("Untitled session")
-	workspace := ""
-	if sel != nil {
-		title, workspace = sel.Title, sel.Cwd
-	}
-	if s != nil {
-		if st := s.Title(); st != "" {
-			title = st
-		}
-		if cwd := s.Cwd(); cwd != "" {
-			workspace = cwd
-		}
-	}
-	loaded := s != nil && s.LoadState() == session.Loaded
+// build mounts the web Client's SessionView: the header (or Workstream chrome),
+// the transcript and the composer.
+func (v *sessionView) build() {
+	v.Mount()
+	a := v.a
+	ui.Current().Post(func() { a.setShownSession(v.id) })
 
-	ui.Column(c).Role(ui.RoleGroup).Label(title).Fill().Children(func() {
-		nav := a.subagentNavOf(listed, sel, v.id)
+	navMemo := ui.NewMemoFunc(v.subagentNav, nil)
+
+	ui.Column().Role(ui.RoleGroup).Label(v.title).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		if v.chrome != nil {
-			v.chrome(c, s, loaded, workspace, nav)
+			v.chrome()
 		} else {
-			v.header(c, s, sel, loaded, title, workspace, nav)
+			v.header(navMemo.Get)
 		}
-		v.Transcript(c, s, listed)
-		v.composerArea(c, s, workspace, loaded)
+		v.Transcript(a.allListed)
+		v.composerArea()
 	})
-	v.Zoom(c)
+	v.Zoom()
 }
 
 // header is the PageHeader: the title with its actions menu, and the
 // open-in controls. It drags the window.
-func (v *sessionView) header(c *ui.Context, s *session.Session, sel *sessions.Summary, loaded bool, title, workspace string, nav subagentNav) {
+func (v *sessionView) header(nav func() subagentNav) {
 	a := v.a
 	k, t := a.kit, a.kit.T
+
 	// The web Client's leading spacer, always there, so the header's gap
 	// stands before the title too: room for the traffic lights and the
 	// sidebar toggle while the sidebar is hidden.
-	leading := float32(0)
-	if !a.sidebarShown() {
-		leading = 100
+	leading := ui.AnimateTo(func() float32 {
+		if a.sidebarShown() {
+			return 0
+		}
 		if !a.cfg.InsetTop {
-			leading = 32
+			return 32
 		}
-	}
-	padX := k.Px(12)
-	if a.narrow {
-		padX = k.Px(8)
-	}
-	ui.Row(c).Height(k.Px(44)).Shrink(0).PaddingX(padX).Gap(k.Px(4)).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
-		if a.narrow {
-			a.openSessionsButton(c)
-		} else {
-			sp := ui.Box(c).Shrink(0)
-			sp.Width(sp.Animate("width", leading, 200*time.Millisecond))
-		}
-		ui.Row(c).Grow(1).MinWidth(0).Gap(k.Px(4)).Children(func() {
-			if v.renaming {
-				v.renameField(c, title)
-				return
+		return 100
+	}, ui.Animation{Duration: 200 * time.Millisecond, Ease: ui.EaseOut})
+
+	ui.Row().DragWindow().Style(
+		s.Height(k.Px(44)),
+		s.NoShrink(true),
+		s.PaddingX(func() float32 {
+			if a.narrowSig.Get() {
+				return k.Px(8)
 			}
-			if len(nav.trail) > 0 {
-				v.sessionTrail(c, nav, title)
-				return
-			}
-			group := ui.Row(c).MinWidth(0).Gap(k.Px(4))
-			hover := group.Hovered()
-			group.Children(func() {
-				k.IconStroke(c, "message-square", 1.5, 14, t.MutedForeground)
-				k.Text(c, title, k.Dense(12, 14), k.Dense(18, 20)).Role(ui.RoleHeading).FontWeight(500).TextColor(t.Foreground).SingleLine().Shrink(1)
-				v.sessionActions(c, sel, title, workspace, hover)
+			return k.Px(12)
+		}),
+		s.Gap(k.Px(4)),
+		s.Align(s.Center),
+		s.BorderWidth(0, 0, 1, 0),
+		s.BorderColor(t.Border),
+	).Children(func() {
+		ui.Show(a.narrowSig, func() {
+			a.openSessionsButton()
+		}, func() {
+			ui.Box().Style(s.NoShrink(true), s.Width(func() s.Length { return s.Px(leading.Get()) }))
+		})
+
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
+			ui.Show(v.renamingSig, func() {
+				v.renameField()
+			}, func() {
+				ui.Show(func() bool { return len(nav().trail) > 0 }, func() {
+					v.sessionTrail(nav, v.title)
+				}, func() {
+					ui.Row().Group().Style(s.MinWidth(0), s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
+						k.IconStroke("message-square", 1.5, 14, t.MutedForeground)
+						kit.TextOf(k, v.title, k.Dense(12, 14), k.Dense(18, 20)).Role(ui.RoleHeading).Style(
+							s.FontWeight(s.Medium),
+							s.TextColor(t.Foreground),
+							s.SingleLine(true),
+							s.Shrink(1),
+						)
+						v.sessionActions()
+					})
+				})
 			})
 		})
-		ui.Row(c).Gap(k.Px(2)).Shrink(0).Children(func() {
-			v.jobsMenu(c)
-			v.subagentMenu(c, nav)
-			v.gitButton(c, s, loaded)
-			v.openInButton(c, workspace)
+
+		ui.Row().Style(s.Gap(k.Px(2)), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+			v.jobsMenu()
+			v.subagentMenu(nav)
+			v.gitButton(v.Session, v.loaded)
+			v.openInButton(v.workspace)
 		})
 	})
 }
@@ -248,86 +359,114 @@ func (v *sessionView) header(c *ui.Context, s *session.Session, sel *sessions.Su
 // sessionActions is the menu by the header's title: rename, pin, copy and
 // archive the Session, as its row's context menu in the sidebar does.
 // Quiet until the title is hovered.
-func (v *sessionView) sessionActions(c *ui.Context, sel *sessions.Summary, title, workspace string, hover bool) {
+func (v *sessionView) sessionActions() {
 	a := v.a
 	k, t := a.kit, a.kit.T
-	b := ui.ButtonBase(c).Role(ui.RoleMenuButton).Label(L("Session actions")).Tooltip(L("Session actions")).Expanded(v.actionsOpen).
-		Size(k.Px(24), k.Px(24)).Radius(k.Px(8)).Cursor(ui.CursorPointer)
-	switch {
-	case !hover && !b.Focused() && !v.actionsOpen:
-		b.Opacity(0)
-	case b.Hovered() || v.actionsOpen:
-		b.Background(t.Muted)
+	c := ui.Current()
+	b := ui.ButtonBase().Role(ui.RoleMenuButton).Label(L("Session actions")).Tooltip(L("Session actions")).
+		Expanded(v.actionsOpenSig).
+		OnClick(func() { v.actionsOpenSig.Set(!v.actionsOpenSig.Peek()) }).
+		BaseStyle(
+			s.Direction(s.Horizontal),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Width(k.Px(24)),
+			s.Height(k.Px(24)),
+			s.Radius(k.Px(8)),
+			s.Cursor(s.CursorPointer),
+			s.Opacity(0),
+			s.GroupHover(s.Opacity(1)),
+			s.Focused(s.Opacity(1)),
+			s.Hover(s.Background(t.Muted)),
+		).
+		Style(s.When(v.actionsOpenSig, s.Opacity(1), s.Background(t.Muted)))
+	b.Children(func() { k.Icon("ellipsis", 14, t.MutedForeground) })
+
+	separator := func() {
+		ui.Box().Style(s.Height(1), s.Background(t.Border), s.Margin(k.Px(4), -k.Px(4)))
 	}
-	b.Children(func() { k.Icon(c, "ellipsis", 14, t.MutedForeground) })
-	if b.Clicked() {
-		v.actionsOpen = !v.actionsOpen
-	}
-	summary := sessions.Summary{SessionID: v.id, Title: title, Cwd: workspace}
-	if sel != nil {
-		summary = *sel
-		summary.Title, summary.Cwd = title, workspace
-	}
-	separator := func() { ui.Box(c).Height(1).Background(t.Border).Margin(k.Px(4), -k.Px(4)) }
-	k.MenuPopup(c, b, &v.actionsOpen, false, L("Session actions"), func() {
-		if k.MenuItem(c, &v.actionsOpen, "pencil", L("Rename")).Clicked() {
-			v.renaming, v.rename = true, title
-		}
-		pin, icon := L("Pin"), "pin"
-		if prefs.PinnedSessions.Has(a.prefs, v.id) {
-			pin, icon = L("Unpin"), "pin-off"
-		}
-		if k.MenuItem(c, &v.actionsOpen, icon, pin).Clicked() {
-			prefs.PinnedSessions.Toggle(a.prefs, v.id)
-		}
-		separator()
-		if k.MenuItem(c, &v.actionsOpen, "copy", L("Copy session ID")).Clicked() {
-			c.WriteClipboard(v.id)
-		}
-		if k.MenuItem(c, &v.actionsOpen, "file-text", L("Copy session details")).Clicked() {
-			a.copySessionDetails(summary)
-		}
-		if sel == nil {
-			return
-		}
-		separator()
-		archive, icon := L("Archive"), "archive"
-		if sel.ArchivedAt != "" {
-			archive, icon = L("Unarchive"), "archive-restore"
-		}
-		if k.MenuItem(c, &v.actionsOpen, icon, archive).Clicked() {
-			if sel.ArchivedAt == "" && sel.Worktree.Ephemeral() {
-				a.askArchive(summary)
-			} else {
-				go a.toggleArchive(summary)
+	k.MenuPopup(b, v.actionsOpenSig, false, L("Session actions"), func() {
+		ui.Dynamic(func() {
+			_ = a.prefsRevSig.Get()
+			sel := v.summary()
+			title := v.title()
+			workspace := v.workspace()
+			summary := sessions.Summary{SessionID: v.id, Title: title, Cwd: workspace}
+			if sel != nil {
+				summary = *sel
+				summary.Title, summary.Cwd = title, workspace
 			}
-		}
+			k.MenuItem(v.actionsOpenSig, "pencil", L("Rename"), func() {
+				v.renameSig.Set(title)
+				v.renamingSig.Set(true)
+			})
+			pin, icon := L("Pin"), "pin"
+			if prefs.PinnedSessions.Has(a.prefs, v.id) {
+				pin, icon = L("Unpin"), "pin-off"
+			}
+			k.MenuItem(v.actionsOpenSig, icon, pin, func() {
+				prefs.PinnedSessions.Toggle(a.prefs, v.id)
+				a.syncPrefs()
+			})
+			separator()
+			k.MenuItem(v.actionsOpenSig, "copy", L("Copy session ID"), func() {
+				c.WriteClipboard(v.id)
+			})
+			k.MenuItem(v.actionsOpenSig, "file-text", L("Copy session details"), func() {
+				a.copySessionDetails(summary)
+			})
+			if sel == nil {
+				return
+			}
+			separator()
+			archLbl, archIcon := L("Archive"), "archive"
+			if sel.ArchivedAt != "" {
+				archLbl, archIcon = L("Unarchive"), "archive-restore"
+			}
+			k.MenuItem(v.actionsOpenSig, archIcon, archLbl, func() {
+				if sel.ArchivedAt == "" && sel.Worktree.Ephemeral() {
+					a.askArchive(summary)
+				} else {
+					go a.toggleArchive(summary)
+				}
+			})
+		})
 	})
 }
 
-func (v *sessionView) renameField(c *ui.Context, title string) {
+func (v *sessionView) renameField() {
 	a := v.a
 	k, t := a.kit, a.kit.T
-	in := ui.TextInputBase(c, &v.rename).Label(L("Session title")).AutoFocus().Grow(1).MaxWidth(k.Px(448)).Height(k.Px(28)).
-		PaddingX(k.Px(8)).Radius(k.Px(8)).Border(1, t.Border).Background(t.Background).FontSize(k.Px(14)).FontWeight(500).TextColor(t.Foreground)
 	save := func() {
-		v.renaming = false
-		if next := trimOr(v.rename, ""); next != "" && next != title {
+		v.renamingSig.Set(false)
+		curTitle := ui.Untrack(v.title)
+		if next := trimOr(v.renameSig.Peek(), ""); next != "" && next != curTitle {
 			go a.renameSession(v.id, next)
 		}
 	}
-	if in.Submitted() {
-		save()
-	}
-	if in.Shortcut(0, ui.KeyEscape) {
-		v.renaming = false
-	}
-	if k.IconButton(c, "check", L("Save title"), 24).Clicked() {
-		save()
-	}
-	if k.IconButton(c, "x", L("Cancel rename"), 24).Clicked() {
-		v.renaming = false
-	}
+	ui.TextInputBase(v.renameSig).
+		OnSubmit(save).
+		Label(L("Session title")).
+		AutoFocus().
+		OnKey(func(ev ui.KeyEvent) bool {
+			if ev.Mods == 0 && ev.Key == ui.KeyEscape {
+				v.renamingSig.Set(false)
+				return true
+			}
+			return false
+		}).
+		Style(
+			s.Grow(1),
+			s.MaxWidth(k.Px(448)),
+			s.Height(k.Px(28)),
+			s.PaddingX(k.Px(8)),
+			theme.Surface(t.Background, t.Border, k.Px(8)),
+			s.FontSize(k.Px(14)),
+			s.FontWeight(s.Medium),
+			s.TextColor(t.Foreground),
+		)
+	k.IconButton("check", L("Save title"), 24).OnClick(save)
+	k.IconButton("x", L("Cancel rename"), 24).OnClick(func() { v.renamingSig.Set(false) })
 }
 
 // openInApps is the installed apps that open a folder, read once.
@@ -342,24 +481,27 @@ var openInApps = sync.OnceValue(func() []host.OpenInApp {
 // appIcons are the apps' icons, read as they are first shown.
 var appIcons sync.Map // app id -> *ui.Bitmap (nil when it has none)
 
-func (a *App) appIcon(app host.OpenInApp) *ui.Bitmap {
+func (a *App) loadAppIcon(app host.OpenInApp) *ui.Bitmap {
 	if b, ok := appIcons.Load(app.ID); ok {
 		bm, _ := b.(*ui.Bitmap)
 		return bm
 	}
-	appIcons.Store(app.ID, (*ui.Bitmap)(nil))
 	if a.cfg.FileIcon == nil {
+		appIcons.Store(app.ID, (*ui.Bitmap)(nil))
 		return nil
 	}
-	go func() {
-		if png, err := a.cfg.FileIcon(app.AppPath, 64); err == nil {
-			if bm, err := ui.DecodeBitmap(png); err == nil {
-				appIcons.Store(app.ID, bm)
-				a.redraw()
-			}
-		}
-	}()
-	return nil
+	png, err := a.cfg.FileIcon(app.AppPath, 64)
+	if err != nil {
+		appIcons.Store(app.ID, (*ui.Bitmap)(nil))
+		return nil
+	}
+	bm, err := ui.DecodeBitmap(png)
+	if err != nil {
+		appIcons.Store(app.ID, (*ui.Bitmap)(nil))
+		return nil
+	}
+	appIcons.Store(app.ID, bm)
+	return bm
 }
 
 // preferredApp is the remembered app while it is installed, else the file
@@ -380,70 +522,123 @@ func preferredApp(apps []host.OpenInApp, remembered string) (host.OpenInApp, boo
 
 // openInButton is Waku's split control: the icon opens the Workspace in
 // the preferred app, the chevron lists every installed one.
-func (v *sessionView) openInButton(c *ui.Context, workspace string) {
+func (v *sessionView) openInButton(workspace func() string) {
 	a := v.a
 	k, t := a.kit, a.kit.T
-	apps := a.cfg.OpenInApps
-	if apps == nil {
-		apps = openInApps
-	}
-	list := apps()
-	preferred, ok := preferredApp(list, prefs.OpenInApp.Get(a.prefs))
-	if workspace == "" || !ok || a.following() {
+	if a.following() {
 		return
 	}
+	appsFn := a.cfg.OpenInApps
+	if appsFn == nil {
+		appsFn = openInApps
+	}
+	list := appsFn()
+	if len(list) == 0 {
+		return
+	}
+
+	preferred := func() host.OpenInApp {
+		_ = a.prefsRevSig.Get()
+		p, _ := preferredApp(list, prefs.OpenInApp.Get(a.prefs))
+		return p
+	}
 	open := func(app host.OpenInApp) {
+		ws := ui.Untrack(workspace)
 		prefs.OpenInApp.Set(a.prefs, app.ID)
-		go func() { _ = host.OpenIn(list, workspace, app.ID) }()
+		a.syncPrefs()
+		go func() { _ = host.OpenIn(list, ws, app.ID) }()
 	}
-	appIcon := func(app host.OpenInApp) {
-		if bm := a.appIcon(app); bm != nil {
-			ui.Image(c, bm).Size(k.Px(16), k.Px(16)).Shrink(0)
-		} else {
-			k.Icon(c, "folder-open", 16, t.MutedForeground)
-		}
-	}
-	ui.Row(c).Height(k.Px(28)).Radius(k.Px(8)).Border(1, t.Border).Children(func() {
-		main := ui.ButtonBase(c).Label(L("Open in %s", preferred.Label)).Tooltip(L("Open in %s", preferred.Label)).FillHeight().PaddingX(k.Px(6)).
-			Radius(k.Px(8), 0, 0, k.Px(8)).Cursor(ui.CursorPointer)
-		if main.Hovered() {
-			main.Background(t.Accent)
-		}
-		main.Children(func() { appIcon(preferred) })
-		if main.Clicked() {
-			open(preferred)
-		}
-		ui.Box(c).Width(1).FillHeight().Background(t.Border)
-		more := ui.ButtonBase(c).Label(L("Open in another app")).Tooltip(L("Open in another app")).FillHeight().Width(k.Px(18)).
-			Radius(0, k.Px(8), k.Px(8), 0).Cursor(ui.CursorPointer).Expanded(v.openIn)
-		if more.Hovered() || v.openIn {
-			more.Background(t.Accent)
-		}
-		more.Children(func() { k.Icon(c, "chevron-down", 12, t.MutedForeground) })
-		if more.Clicked() {
-			v.openIn = !v.openIn
-		}
-		k.MenuPopup(c, more, &v.openIn, true, L("Open in"), func() {
+	appIconView := func(getApp func() host.OpenInApp) {
+		bmAsync := ui.NewAsync(func() string { return getApp().ID }, func(_ context.Context, id string) (*ui.Bitmap, error) {
 			for _, app := range list {
-				item := ui.ButtonBase(c.Key(app.ID)).Role(ui.RoleMenuItemRadio).Checked(app.ID == preferred.ID).Label(app.Label).
-					Gap(k.Px(8)).Padding(k.Px(6), k.Px(8)).Radius(k.Px(6)).Justify(ui.Start).Cursor(ui.CursorPointer)
-				if item.Hovered() {
-					item.Background(t.Accent)
-				}
-				item.Children(func() {
-					appIcon(app)
-					k.Text(c, app.Label, 14, 20).TextColor(t.PopoverForeground).SingleLine().Grow(1)
-					ui.Box(c).Size(k.Px(16), k.Px(16)).Center().Children(func() {
-						if app.ID == preferred.ID {
-							k.Icon(c, "check", 14, t.PopoverForeground)
-						}
-					})
-				})
-				if item.Clicked() {
-					v.openIn = false
-					open(app)
+				if app.ID == id {
+					return a.loadAppIcon(app), nil
 				}
 			}
+			return nil, nil
+		})
+		ui.Show(func() bool { return bmAsync.Get() != nil }, func() {
+			ui.Image(func() ui.ImageSource { return bmAsync.Get() }).Style(
+				s.Width(k.Px(16)),
+				s.Height(k.Px(16)),
+				s.NoShrink(true),
+			)
+		}, func() {
+			k.Icon("folder-open", 16, t.MutedForeground)
+		})
+	}
+
+	ui.Show(func() bool { return workspace() != "" }, func() {
+		ui.Row().Style(
+			s.Height(k.Px(28)),
+			s.Radius(k.Px(8)),
+			theme.Border(t.Border),
+			s.Align(s.Center),
+		).Children(func() {
+			mainLbl := func() string { return L("Open in %s", preferred().Label) }
+			mainBtn := ui.ButtonBase().Label(mainLbl).Tooltip(mainLbl).
+				OnClick(func() { open(ui.Untrack(preferred)) }).
+				BaseStyle(
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Height(s.Fill),
+					s.PaddingX(k.Px(6)),
+					s.Radius(k.Px(8), 0, 0, k.Px(8)),
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(t.Accent)),
+				)
+			mainBtn.Children(func() { appIconView(preferred) })
+
+			ui.Box().Style(s.Width(1), s.Height(s.Fill), s.Background(t.Border))
+
+			more := ui.ButtonBase().Label(L("Open in another app")).Tooltip(L("Open in another app")).
+				Expanded(v.openInSig).
+				OnClick(func() { v.openInSig.Set(!v.openInSig.Peek()) }).
+				BaseStyle(
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Height(s.Fill),
+					s.Width(k.Px(18)),
+					s.Radius(0, k.Px(8), k.Px(8), 0),
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(t.Accent)),
+				).
+				Style(s.When(v.openInSig, s.Background(t.Accent)))
+			more.Children(func() { k.Icon("chevron-down", 12, t.MutedForeground) })
+
+			k.MenuPopup(more, v.openInSig, true, L("Open in"), func() {
+				for _, itemApp := range list {
+					app := itemApp
+					isCur := func() bool { return preferred().ID == app.ID }
+					item := ui.ButtonBase().Key(app.ID).Role(ui.RoleMenuItemRadio).
+						Checked(isCur).Label(app.Label).
+						OnClick(func() {
+							v.openInSig.Set(false)
+							open(app)
+						}).
+						BaseStyle(
+							s.Direction(s.Horizontal),
+							s.Align(s.Center),
+							s.Justify(s.Start),
+							s.Gap(k.Px(8)),
+							s.Padding(k.Px(6), k.Px(8)),
+							s.Radius(k.Px(6)),
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(t.Accent)),
+						)
+					item.Children(func() {
+						appIconView(func() host.OpenInApp { return app })
+						k.Text(app.Label, 14, 20).Style(s.TextColor(t.PopoverForeground), s.SingleLine(true), s.Grow(1))
+						ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(16)), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+							ui.Show(isCur, func() {
+								k.Icon("check", 14, t.PopoverForeground)
+							})
+						})
+					})
+				}
+			})
 		})
 	})
 }

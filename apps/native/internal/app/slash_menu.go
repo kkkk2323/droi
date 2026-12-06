@@ -11,45 +11,58 @@ import (
 // typed, moved through with the arrows, picked with Tab or Enter and closed
 // with Escape. The Session's composer and the New session page's both
 // offer theirs through it, so that one cannot lose what the other has.
+// Zero value is ready to use.
 type slashMenu struct {
-	highlight int
-	// dismissed is the text Escape closed the suggestions for.
-	dismissed string
-	// shown are what text offers, after items; active the highlighted one.
-	shown  []slash.Item
-	active int
+	highlightSig *ui.Signal[int]
+	// dismissedSig is the text Escape closed the suggestions for.
+	dismissedSig *ui.Signal[string]
 }
 
-// items is what a composer offers, builtins first (slash.Builtins in a
-// Session, slash.Starters on the New session page) and then fromDaemon;
-// it also narrows them to what text offers, for key and view.
-func (m *slashMenu) items(text string, builtins, fromDaemon []slash.Item) []slash.Item {
-	items := slash.Merge(builtins, fromDaemon)
-	m.shown = nil
-	if q, ok := slash.Query(text, len(text)); ok && m.dismissed != text {
-		m.shown = slash.Filter(items, q, slash.DefaultLimit)
+func (m *slashMenu) init() {
+	if m.highlightSig == nil {
+		m.highlightSig = ui.NewSignal(0)
 	}
-	m.active = min(m.highlight, max(len(m.shown)-1, 0))
-	return items
+	if m.dismissedSig == nil {
+		m.dismissedSig = ui.NewSignal("")
+	}
+}
+
+func (m *slashMenu) resetHighlight() {
+	m.init()
+	m.highlightSig.Set(0)
+}
+
+// shown merges builtins and fromDaemon and filters them to what text offers
+// when "/" suggestions are open, returning (all, filtered, activeIndex).
+func (m *slashMenu) shown(text string, builtins, fromDaemon []slash.Item) (all, filtered []slash.Item, active int) {
+	m.init()
+	all = slash.Merge(builtins, fromDaemon)
+	if q, ok := slash.Query(text, len(text)); ok && m.dismissedSig.Get() != text {
+		filtered = slash.Filter(all, q, slash.DefaultLimit)
+	}
+	active = min(m.highlightSig.Get(), max(len(filtered)-1, 0))
+	return all, filtered, active
 }
 
 // key takes a key of the text area holding text while suggestions show,
 // and reports whether it did.
-func (m *slashMenu) key(key ui.TextKey, text string, pick func(slash.Item)) bool {
-	n := len(m.shown)
+func (m *slashMenu) key(key ui.TextKey, text string, shown []slash.Item, pick func(slash.Item)) bool {
+	m.init()
+	n := len(shown)
 	if n == 0 {
 		return false
 	}
+	active := min(m.highlightSig.Peek(), n-1)
 	switch {
 	case key.Key == ui.KeyDown:
-		m.highlight = (m.active + 1) % n
+		m.highlightSig.Set((active + 1) % n)
 	case key.Key == ui.KeyUp:
-		m.highlight = (m.active - 1 + n) % n
+		m.highlightSig.Set((active - 1 + n) % n)
 	case key.Key == ui.KeyTab || key.Key == ui.KeyEnter && key.Mods&ui.Shift == 0:
-		m.highlight = 0
-		pick(m.shown[m.active])
+		m.highlightSig.Set(0)
+		pick(shown[active])
 	case key.Key == ui.KeyEscape:
-		m.dismissed = text
+		m.dismissedSig.Set(text)
 	default:
 		return false
 	}
@@ -57,12 +70,16 @@ func (m *slashMenu) key(key ui.TextKey, text string, pick func(slash.Item)) bool
 }
 
 // view shows the suggestions over the composer's card.
-func (m *slashMenu) view(c *ui.Context, a *App, card ui.Element, pick func(slash.Item)) {
-	if len(m.shown) == 0 {
-		return
+func (m *slashMenu) view(a *App, card ui.Element, shown func() []slash.Item, pick func(slash.Item)) {
+	m.init()
+	active := func() int {
+		items := shown()
+		return min(m.highlightSig.Get(), max(len(items)-1, 0))
 	}
-	a.suggestionList(c, card, m.shown, m.active, &m.highlight, func(item slash.Item) {
-		m.highlight = 0
-		pick(item)
+	ui.Show(func() bool { return len(shown()) > 0 }, func() {
+		a.suggestionList(card, shown, active, func(i int) { m.highlightSig.Set(i) }, func(item slash.Item) {
+			m.highlightSig.Set(0)
+			pick(item)
+		})
 	})
 }

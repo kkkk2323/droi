@@ -42,14 +42,14 @@ func TestCompletionAlertsWhileAnotherSessionIsOpen(t *testing.T) {
 		t.Errorf("notification %+v", n)
 	}
 	mu.Unlock()
-	if !h.a.unread[deploy] {
+	if !h.a.unreadSig.Peek()[deploy] {
 		t.Fatal("Deploy is not unread")
 	}
 	if _, ok := h.tt.Find("Unread"); !ok {
 		t.Error("no unread mark in the sidebar")
 	}
 	h.openRow("Deploy", deploy)
-	if h.a.unread[deploy] {
+	if h.a.unreadSig.Peek()[deploy] {
 		t.Error("opening Deploy did not read it")
 	}
 }
@@ -76,8 +76,8 @@ func TestNoNotificationForTheSessionInView(t *testing.T) {
 	if len(notes) != 0 {
 		t.Errorf("notified %+v", notes)
 	}
-	if len(h.a.unread) != 0 {
-		t.Errorf("unread %v", h.a.unread)
+	if len(h.a.unreadSig.Peek()) != 0 {
+		t.Errorf("unread %v", h.a.unreadSig.Peek())
 	}
 }
 

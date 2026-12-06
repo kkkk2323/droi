@@ -36,17 +36,22 @@ type draftSession struct {
 // works in a new Scratch folder, so "/" offers the personal and built-in
 // skills there too.
 func (a *App) draftItems(workspace string, mode defaults.ToolMode) []slash.Item {
-	s := &a.newPage
-	if workspace == "" || a.ctl == nil || !a.ctl.Status().Connected {
+	np := &a.newPage
+	np.init()
+	_ = a.statusSig.Get()
+	_ = a.storeMetaRevSig.Get()
+	_ = np.draftRevSig.Get()
+	creating := np.creatingSig.Get()
+	if workspace == "" || a.ctl == nil || !a.ctl.Status().Connected || creating {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	np.mu.Lock()
+	defer np.mu.Unlock()
 	// A send under way has taken the draft, or is about to create a Session.
-	if s.creating {
+	if np.creating {
 		return nil
 	}
-	d := s.draft
+	d := np.draft
 	// A dropped connection leaves every Session not loaded; the Daemon may
 	// have restarted without the draft.
 	lost := false
@@ -60,7 +65,7 @@ func (a *App) draftItems(workspace string, mode defaults.ToolMode) []slash.Item 
 			a.closeDraft(d.id, d.dir)
 		}
 		d = &draftSession{path: workspace, mode: mode, slashAt: time.Now()}
-		s.draft = d
+		np.draft = d
 		go a.openDraft(d)
 		return nil
 	}
@@ -72,7 +77,7 @@ func (a *App) draftItems(workspace string, mode defaults.ToolMode) []slash.Item 
 }
 
 func (a *App) openDraft(d *draftSession) {
-	s := &a.newPage
+	np := &a.newPage
 	cl, err := a.ctl.Client()
 	if err != nil {
 		return
@@ -92,19 +97,22 @@ func (a *App) openDraft(d *draftSession) {
 	id := ""
 	cwd, err := a.validWorkspace(cl, dir)
 	if err == nil {
-		p := protocol.InitializeSessionParams{Cwd: cwd, ToolExecutionMode: protocol.ToolExecutionMode(d.mode),
-			Tags: []protocol.SessionTag{{Name: sessions.DraftTag}}}
+		p := protocol.InitializeSessionParams{
+			Cwd:               cwd,
+			ToolExecutionMode: protocol.ToolExecutionMode(d.mode),
+			Tags:              []protocol.SessionTag{{Name: sessions.DraftTag}},
+		}
 		var res *protocol.InitializeSessionResult
 		if res, err = a.ctl.InitializeSession(a.ctx, p); err == nil {
 			id = res.SessionID
 		}
 	}
-	s.mu.Lock()
-	current := err == nil && s.draft == d
+	np.mu.Lock()
+	current := err == nil && np.draft == d
 	if current {
 		d.id, d.dir = id, made
 	}
-	s.mu.Unlock()
+	np.mu.Unlock()
 	if !current {
 		a.closeDraft(id, made)
 		return
@@ -115,14 +123,27 @@ func (a *App) openDraft(d *draftSession) {
 // readDraftItems asks the Daemon for the draft's commands and skills; a
 // failed read is tried again 5 seconds later.
 func (a *App) readDraftItems(d *draftSession) {
-	s := &a.newPage
-	s.mu.Lock()
+	np := &a.newPage
+	np.mu.Lock()
 	id := d.id
-	s.mu.Unlock()
+	np.mu.Unlock()
+	bump := func() {
+		a.post(func() {
+			np.init()
+			np.draftRevSig.Update(func(n uint64) uint64 { return n + 1 })
+		})
+	}
 	failed := func() {
-		s.mu.Lock()
+		np.mu.Lock()
 		d.slashAt = time.Now().Add(5*time.Second - time.Minute)
-		s.mu.Unlock()
+		np.mu.Unlock()
+		go func() {
+			select {
+			case <-time.After(5 * time.Second):
+				bump()
+			case <-a.ctx.Done():
+			}
+		}()
 	}
 	cl, err := a.ctl.Client()
 	if err != nil {
@@ -135,10 +156,10 @@ func (a *App) readDraftItems(d *draftSession) {
 		failed()
 		return
 	}
-	s.mu.Lock()
+	np.mu.Lock()
 	d.slash = slash.FromDaemon(cmds.Commands, skillsShown(sk.Skills))
-	s.mu.Unlock()
-	a.redraw()
+	np.mu.Unlock()
+	bump()
 }
 
 // closeDraft closes a draft no one will take; the Daemon deletes a Session
@@ -160,15 +181,15 @@ func (a *App) closeDraft(id, dir string) {
 
 // dropDraft closes the page's draft: the page was left without sending.
 func (a *App) dropDraft() {
-	s := &a.newPage
-	s.mu.Lock()
-	d := s.draft
-	s.draft = nil
+	np := &a.newPage
+	np.mu.Lock()
+	d := np.draft
+	np.draft = nil
 	id, dir := "", ""
 	if d != nil {
 		id, dir = d.id, d.dir
 	}
-	s.mu.Unlock()
+	np.mu.Unlock()
 	a.closeDraft(id, dir)
 }
 
@@ -179,15 +200,15 @@ func (a *App) dropDraft() {
 // gets, or none opened yet); the draft is closed then and the caller creates
 // the Session itself.
 func (a *App) takeDraft(workspace string, p protocol.InitializeSessionParams) string {
-	s := &a.newPage
-	s.mu.Lock()
-	d := s.draft
-	s.draft = nil
+	np := &a.newPage
+	np.mu.Lock()
+	d := np.draft
+	np.draft = nil
 	id, dir := "", ""
 	if d != nil {
 		id, dir = d.id, d.dir
 	}
-	s.mu.Unlock()
+	np.mu.Unlock()
 	if d == nil {
 		return ""
 	}

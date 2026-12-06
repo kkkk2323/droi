@@ -5,13 +5,16 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/pkg/defaults"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 // The lifecycles a new worktree can have, as the Factory App words them.
@@ -50,35 +53,56 @@ type worktreeChoice struct {
 // noProfile is the setup profile choice "none".
 const noProfile = "none"
 
+func (a *App) ensureWorktreeSignals() {
+	np := &a.newPage
+	if np.worktreeOpenSig == nil {
+		np.worktreeOpenSig = ui.NewSignal(false)
+	}
+	if np.worktreeRevSig == nil {
+		np.worktreeRevSig = ui.NewSignal(uint64(0))
+	}
+	if np.reposRevSig == nil {
+		np.reposRevSig = ui.NewSignal(uint64(0))
+	}
+}
+
+func (a *App) bumpWorktreeChoice() {
+	a.ensureWorktreeSignals()
+	a.newPage.worktreeRevSig.Update(func(v uint64) uint64 { return v + 1 })
+}
+
 // repoOf is the repository at path, read from the Daemon once per visit
 // of the page; nil until it answers.
 func (a *App) repoOf(path string) *repoInfo {
-	s := &a.newPage
+	a.ensureWorktreeSignals()
+	np := &a.newPage
+	_ = np.reposRevSig.Get()
+	connected := a.statusSig.Get().Connected
 	if path == "" || path == scratchPick || a.ctl == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.repos == nil {
-		s.repos = map[string]*repoInfo{}
+	np.mu.Lock()
+	defer np.mu.Unlock()
+	if np.repos == nil {
+		np.repos = map[string]*repoInfo{}
 	}
-	if info, ok := s.repos[path]; ok {
+	if info, ok := np.repos[path]; ok {
 		if !info.loaded {
 			return nil
 		}
 		return info
 	}
-	if !a.ctl.Status().Connected {
+	if !connected {
 		return nil
 	}
 	info := &repoInfo{}
-	s.repos[path] = info
+	np.repos[path] = info
 	go func() {
 		cl, err := a.ctl.Client()
 		if err != nil {
-			s.mu.Lock()
-			delete(s.repos, path)
-			s.mu.Unlock()
+			np.mu.Lock()
+			delete(np.repos, path)
+			np.mu.Unlock()
 			return
 		}
 		next := repoInfo{loaded: true}
@@ -89,23 +113,29 @@ func (a *App) repoOf(path string) *repoInfo {
 				next.profiles, next.lastProfile = p.Profiles, p.LastUsedProfileID
 			}
 		}
-		s.mu.Lock()
+		np.mu.Lock()
 		*info = next
-		s.mu.Unlock()
-		a.redraw()
+		np.mu.Unlock()
+		a.post(func() {
+			a.ensureWorktreeSignals()
+			np.reposRevSig.Update(func(v uint64) uint64 { return v + 1 })
+		})
 	}()
 	return nil
 }
 
 // worktreeChoiceFor is what the page would start in the Workspace now.
 func (a *App) worktreeChoiceFor(repo *repoInfo) worktreeChoice {
-	s := &a.newPage
+	a.ensureWorktreeSignals()
+	np := &a.newPage
+	_ = np.worktreeRevSig.Get()
+	_ = a.prefsRev()
 	if repo == nil || !repo.git {
 		return worktreeChoice{}
 	}
-	ch := worktreeChoice{On: prefs.NewSessionWorktree.Get(a.prefs), Lifecycle: s.lifecycle, Base: s.base, ProfileID: s.profile}
-	if s.worktreeSet {
-		ch.On = s.worktree
+	ch := worktreeChoice{On: prefs.NewSessionWorktree.Get(a.prefs), Lifecycle: np.lifecycle, Base: np.base, ProfileID: np.profile}
+	if np.worktreeSet {
+		ch.On = np.worktree
 	}
 	if ch.Lifecycle == "" {
 		ch.Lifecycle = prefs.WorktreeLifecycle.Get(a.prefs)
@@ -156,147 +186,189 @@ func (ch worktreeChoice) apply(p *protocol.InitializeSessionParams, prompt strin
 // worktreeControl is the New session page's choice between working in the
 // folder and in a new worktree, with the worktree's lifecycle, base branch
 // and setup profile: the Factory App's worktree selector.
-func (a *App) worktreeControl(c *ui.Context, repo *repoInfo, ch worktreeChoice) {
+func (a *App) worktreeControl(repo func() *repoInfo, ch func() worktreeChoice) {
+	a.ensureWorktreeSignals()
 	k, t := a.kit, a.kit.T
-	s := &a.newPage
-	label, icon := L("Work locally"), "laptop"
-	if ch.On {
-		label, icon = L("New worktree"), "git-fork"
+	np := &a.newPage
+	labelFn := func() string {
+		if ch().On {
+			return L("New worktree")
+		}
+		return L("Work locally")
 	}
-	tr := k.QuietTrigger(c, L("Worktree"), s.worktreeOpen).Role(ui.RoleComboBox).Gap(k.Px(4)).Margin(0, 0, 0, -k.Px(8))
-	if ch.On {
-		tr.Tooltip(L("%s worktree from %s", lifecycleLabel(ch.Lifecycle), ch.Base))
+	iconFn := func() string {
+		if ch().On {
+			return "git-fork"
+		}
+		return "laptop"
 	}
-	fg := t.MutedForeground
-	if tr.Hovered() || s.worktreeOpen {
-		fg = t.Foreground
+	tipFn := func() string {
+		cur := ch()
+		if !cur.On {
+			return ""
+		}
+		return L("%s worktree from %s", lifecycleLabel(cur.Lifecycle), cur.Base)
 	}
+	tr := k.QuietTrigger(L("Worktree"), np.worktreeOpenSig).Role(ui.RoleComboBox).Tooltip(tipFn).
+		OnClick(func() { np.worktreeOpenSig.Set(!np.worktreeOpenSig.Peek()) }).
+		Style(
+			s.Gap(k.Px(4)), s.MarginLeft(-k.Px(8)),
+			s.TextColor(t.MutedForeground),
+			s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+			s.When(np.worktreeOpenSig.Get, s.Background(t.Muted), s.TextColor(t.Foreground)),
+		)
 	tr.Children(func() {
-		k.Icon(c, icon, 14, fg)
-		k.Text(c, label, 12, 16).TextColor(fg).SingleLine()
-		k.Icon(c, "chevron-down", 12, fg).Opacity(0.6)
+		k.DynamicIcon(iconFn, 14, s.Color{})
+		kit.TextOf(k, labelFn, 12, 16).Style(s.SingleLine(true))
+		k.Icon("chevron-down", 12, s.Color{}).Style(s.Opacity(0.6))
 	})
-	if tr.Clicked() {
-		s.worktreeOpen = !s.worktreeOpen
-	}
 	pick := func(fn func()) {
-		s.worktreeSet, s.worktree = true, true
+		np.worktreeSet, np.worktree = true, true
 		fn()
+		a.bumpWorktreeChoice()
 	}
-	ui.PopoverBase(c, tr, &s.worktreeOpen, func(p ui.Element) {
-		p.Label(L("Worktree")).Width(k.Px(304)).Margin(k.Px(6), 0, 0, 0).Radius(k.Px(12)).Border(1, t.Border).
-			Background(t.Popover).TextColor(t.PopoverForeground).Clip().Shadow(0, k.Px(10), k.Px(15), -k.Px(3), t.Shadow)
-		ui.Scroll(c).MaxHeight(k.Px(420)).Shrink(1).Children(func() {
-			ui.Column(c).Padding(k.Px(4)).Children(func() {
-				ui.Column(c).Role(ui.RoleGroup).Label(L("Where to work")).Children(func() {
-					if a.choiceRow(c, "local", "laptop", L("Work locally"), "", !ch.On) {
-						s.worktreeSet, s.worktree = true, false
-					}
-					if a.choiceRow(c, "worktree", "git-fork", L("New worktree"), "", ch.On) {
-						s.worktreeSet, s.worktree = true, true
-					}
+	ui.PopoverBase(tr, np.worktreeOpenSig, func(p ui.Element) {
+		p.Label(L("Worktree")).BaseStyle(
+			s.Width(k.Px(304)), s.MarginTop(k.Px(6)),
+			theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.TextColor(t.PopoverForeground), s.Overflow(s.Clip),
+			s.Shadow(s.BoxShadow{Y: k.Px(10), Blur: k.Px(15), Spread: -k.Px(3), Color: t.Shadow}),
+		)
+		ui.ScrollView().Style(s.MaxHeight(k.Px(420)), s.Shrink(1)).Children(func() {
+			ui.Column().Style(s.Padding(k.Px(4))).Children(func() {
+				ui.Column().Role(ui.RoleGroup).Label(L("Where to work")).Children(func() {
+					a.choiceRow("local", "laptop", L("Work locally"), "", func() bool { return !ch().On }, func() {
+						np.worktreeSet, np.worktree = true, false
+						a.bumpWorktreeChoice()
+					})
+					a.choiceRow("worktree", "git-fork", L("New worktree"), "", func() bool { return ch().On }, func() {
+						np.worktreeSet, np.worktree = true, true
+						a.bumpWorktreeChoice()
+					})
 				})
 				caption := func(text string) {
-					ui.Box(c).Height(1).Background(t.Border).Margin(k.Px(4), -k.Px(4))
-					k.Text(c, text, 11, 16.5).FontWeight(500).TextColor(t.MutedForeground).Padding(k.Px(4), k.Px(8))
+					ui.Box().Style(s.Height(1), s.Background(t.Border), s.Margin(k.Px(4), -k.Px(4)))
+					k.Text(text, 11, 16.5).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.Padding(k.Px(4), k.Px(8)))
 				}
 				caption(L("Lifecycle"))
-				ui.Column(c).Role(ui.RoleGroup).Label(L("Lifecycle")).Children(func() {
-					for _, l := range worktreeLifecycles {
-						if a.choiceRow(c, "lifecycle:"+l.value, "", l10n.T(l.label), l10n.T(l.description), ch.On && ch.Lifecycle == l.value) {
-							pick(func() {
-								s.lifecycle = l.value
-								prefs.WorktreeLifecycle.Set(a.prefs, l.value)
+				ui.Column().Role(ui.RoleGroup).Label(L("Lifecycle")).Children(func() {
+					for _, lc := range worktreeLifecycles {
+						l := lc
+						a.choiceRow("lifecycle:"+l.value, "", l10n.T(l.label), l10n.T(l.description),
+							func() bool { cur := ch(); return cur.On && cur.Lifecycle == l.value },
+							func() {
+								pick(func() {
+									np.lifecycle = l.value
+									prefs.WorktreeLifecycle.Set(a.prefs, l.value)
+									a.syncPrefs()
+								})
 							})
-						}
 					}
 				})
-				if len(repo.branches) > 0 {
+				ui.Dynamic(func() {
+					r := repo()
+					if r == nil || len(r.branches) == 0 {
+						return
+					}
 					caption(L("Base branch"))
-					ui.Scroll(c).MaxHeight(k.Px(150)).Children(func() {
-						ui.Column(c).Role(ui.RoleGroup).Label(L("Base branch")).Children(func() {
-							for _, b := range repo.branches {
+					ui.ScrollView().Style(s.MaxHeight(k.Px(150))).Children(func() {
+						ui.Column().Role(ui.RoleGroup).Label(L("Base branch")).Children(func() {
+							for _, br := range r.branches {
+								b := br
 								note := ""
-								if b == repo.current {
+								if b == r.current {
 									note = L("Current branch")
 								}
-								if a.choiceRow(c, "base:"+b, "git-branch", b, note, ch.On && ch.Base == b) {
-									pick(func() { s.base = b })
-								}
+								a.choiceRow("base:"+b, "git-branch", b, note,
+									func() bool { cur := ch(); return cur.On && cur.Base == b },
+									func() { pick(func() { np.base = b }) })
 							}
 						})
 					})
-				}
-				if len(repo.profiles) > 0 {
+				})
+				ui.Dynamic(func() {
+					r := repo()
+					if r == nil || len(r.profiles) == 0 {
+						return
+					}
 					caption(L("Setup profile"))
-					ui.Column(c).Role(ui.RoleGroup).Label(L("Setup profile")).Children(func() {
-						if a.choiceRow(c, "profile:none", "", L("Start without setup profile"), "", ch.On && ch.ProfileID == "") {
-							pick(func() { s.profile = noProfile })
-						}
-						for _, pr := range repo.profiles {
+					ui.Column().Role(ui.RoleGroup).Label(L("Setup profile")).Children(func() {
+						a.choiceRow("profile:none", "", L("Start without setup profile"), "",
+							func() bool { cur := ch(); return cur.On && cur.ProfileID == "" },
+							func() { pick(func() { np.profile = noProfile }) })
+						for _, prof := range r.profiles {
+							pr := prof
 							note := ""
 							if pr.Source == protocol.WorktreeSetupProfileSourceRepository {
 								note = L("Shared by repository")
 							}
-							if a.choiceRow(c, "profile:"+pr.ID, "", pr.Name, note, ch.On && ch.ProfileID == pr.ID) {
-								pick(func() { s.profile = pr.ID })
-							}
+							a.choiceRow("profile:"+pr.ID, "", pr.Name, note,
+								func() bool { cur := ch(); return cur.On && cur.ProfileID == pr.ID },
+								func() { pick(func() { np.profile = pr.ID }) })
 						}
 					})
-				}
-				ui.Box(c).Height(1).Background(t.Border).Margin(k.Px(4), -k.Px(4))
-				def := prefs.NewSessionWorktree.Get(a.prefs)
-				ui.Row(c).Gap(k.Px(8)).Padding(k.Px(6), k.Px(8)).Tooltip(L("Whether new sessions start with worktrees enabled.")).Children(func() {
-					k.Text(c, L("Start new sessions in a worktree"), 13, 19.5).Grow(1).MinWidth(0)
-					if a.toggle(c, L("Start new sessions in a worktree"), def, false) {
-						prefs.NewSessionWorktree.Set(a.prefs, !def)
-					}
 				})
-				k.Text(c, L("The branch is created in the new worktree when the session starts. Your current checkout stays on its branch."), 11.5, 17).
-					TextColor(t.MutedForeground).Padding(k.Px(2), k.Px(8), k.Px(6), k.Px(8))
+				ui.Box().Style(s.Height(1), s.Background(t.Border), s.Margin(k.Px(4), -k.Px(4)))
+				defOn := func() bool {
+					_ = a.prefsRev()
+					return prefs.NewSessionWorktree.Get(a.prefs)
+				}
+				ui.Row().Tooltip(L("Whether new sessions start with worktrees enabled.")).Style(
+					s.Gap(k.Px(8)), s.Padding(k.Px(6), k.Px(8)),
+				).Children(func() {
+					k.Text(L("Start new sessions in a worktree"), 13, 19.5).Style(s.Grow(1), s.MinWidth(0))
+					k.ToggleWith(L("Start new sessions in a worktree"), defOn, nil, func() {
+						prefs.NewSessionWorktree.Set(a.prefs, !prefs.NewSessionWorktree.Get(a.prefs))
+						a.syncPrefs()
+					})
+				})
+				k.Text(L("The branch is created in the new worktree when the session starts. Your current checkout stays on its branch."), 11.5, 17).Style(
+					s.TextColor(t.MutedForeground), s.Padding(k.Px(2), k.Px(8), k.Px(6), k.Px(8)),
+				)
 			})
 		})
 	})
 }
 
 // choiceRow is a radio row of a popover: an icon, a label with a note under
-// it, and a check when chosen. It reports a click.
-func (a *App) choiceRow(c *ui.Context, key, icon, label, note string, checked bool) bool {
+// it, and a check when chosen.
+func (a *App) choiceRow(key, icon, label, note string, checked func() bool, onClick func()) {
 	k, t := a.kit, a.kit.T
-	b := ui.ButtonBase(c.Key(key)).Role(ui.RoleMenuItemRadio).Checked(checked).Label(label).Gap(k.Px(8)).Padding(k.Px(6), k.Px(8)).
-		Radius(k.Px(6)).Justify(ui.Start).AlignItems(ui.Start).Cursor(ui.CursorPointer)
+	b := ui.ButtonBase().Key(key).Role(ui.RoleMenuItemRadio).Checked(checked).Label(label).OnClick(onClick).BaseStyle(
+		s.Direction(s.Horizontal), s.Gap(k.Px(8)), s.Padding(k.Px(6), k.Px(8)),
+		s.Radius(k.Px(6)), s.Justify(s.Start), s.Align(s.Start), s.Cursor(s.CursorPointer),
+		s.TextColor(t.PopoverForeground),
+		s.Hover(s.Background(t.Accent), s.TextColor(t.AccentForeground)),
+		s.Focused(s.Background(t.Accent), s.TextColor(t.AccentForeground)),
+	)
 	if note != "" {
 		b.Tooltip(note)
 	}
-	color := t.PopoverForeground
-	if b.Hovered() || b.Focused() {
-		b.Background(t.Accent)
-		color = t.AccentForeground
-	}
 	b.Children(func() {
 		if icon != "" {
-			k.Icon(c, icon, 14, t.MutedForeground).Margin(k.Px(3), 0, 0, 0)
+			k.Icon(icon, 14, t.MutedForeground).Style(s.MarginTop(k.Px(3)))
 		}
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			k.Text(c, label, 13, 20).TextColor(color).SingleLine()
+		ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+			k.Text(label, 13, 20).Style(s.SingleLine(true))
 			if note != "" {
-				k.Text(c, note, 11.5, 16).TextColor(t.MutedForeground)
+				k.Text(note, 11.5, 16).Style(s.TextColor(t.MutedForeground))
 			}
 		})
-		ui.Box(c).Size(k.Px(16), k.Px(20)).Shrink(0).Center().Children(func() {
-			if checked {
-				k.Icon(c, "check", 14, color)
-			}
+		ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(20)), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Show(checked, func() {
+				k.Icon("check", 14, s.Color{})
+			})
 		})
 	})
-	return b.Clicked()
 }
 
 // worktreeDialog asks before a worktree goes: archiving a Session in an
 // ephemeral one, or deleting one from Settings. It shows what the
 // worktree holds that would be lost, as the Factory App's does.
 type worktreeDialog struct {
-	open bool
+	openSig *ui.Signal[bool]
+	revSig  *ui.Signal[uint64]
+
 	// session is the Session to archive; nil when deleting the worktree.
 	session      *sessions.Summary
 	path, branch string
@@ -311,15 +383,41 @@ type worktreeDialog struct {
 	err                       string
 }
 
+func (d *worktreeDialog) init() {
+	if d.openSig == nil {
+		d.openSig = ui.NewSignal(false)
+	}
+	if d.revSig == nil {
+		d.revSig = ui.NewSignal(uint64(0))
+	}
+}
+
+func (d *worktreeDialog) bump() {
+	d.init()
+	d.revSig.Update(func(v uint64) uint64 { return v + 1 })
+}
+
+func (d *worktreeDialog) reset(sess *sessions.Summary, path, branch string, count int) {
+	d.init()
+	d.session = sess
+	d.path, d.branch, d.sessions = path, branch, count
+	d.checked, d.inspect, d.inspectErr = false, nil, ""
+	d.deleteLocal, d.deleteRemote = false, false
+	d.busy, d.err = false, ""
+	d.openSig.Set(true)
+	d.bump()
+}
+
 // askArchive opens the dialog for archiving a Session in an ephemeral worktree.
-func (a *App) askArchive(s sessions.Summary) {
-	a.worktreeAsk = worktreeDialog{open: true, session: &s, path: s.Worktree.Path, branch: s.Worktree.Branch}
-	a.inspectWorktree(s.Worktree.Path)
+func (a *App) askArchive(sum sessions.Summary) {
+	cp := sum
+	a.worktreeAsk.reset(&cp, sum.Worktree.Path, sum.Worktree.Branch, 0)
+	a.inspectWorktree(sum.Worktree.Path)
 }
 
 // askDeleteWorktree opens the dialog for deleting a managed worktree.
 func (a *App) askDeleteWorktree(w protocol.DaemonManagedWorktree) {
-	a.worktreeAsk = worktreeDialog{open: true, path: w.Path, branch: w.Branch, sessions: len(w.Sessions)}
+	a.worktreeAsk.reset(nil, w.Path, w.Branch, len(w.Sessions))
 	a.inspectWorktree(w.Path)
 }
 
@@ -330,7 +428,7 @@ func (a *App) inspectWorktree(path string) {
 		if err == nil {
 			res, err = cl.InspectWorktreeDeletion(a.ctx, protocol.InspectWorktreeDeletionParams{WorktreePath: path})
 		}
-		a.cfg.Update(func() {
+		a.post(func() {
 			d := &a.worktreeAsk
 			if d.path != path {
 				return
@@ -338,9 +436,10 @@ func (a *App) inspectWorktree(path string) {
 			d.checked = true
 			if err != nil {
 				d.inspectErr = err.Error()
-				return
+			} else {
+				d.inspect = res
 			}
-			d.inspect = res
+			d.bump()
 		})
 	}()
 }
@@ -351,109 +450,132 @@ func (d *worktreeDialog) unsaved() bool {
 	return in != nil && (in.ChangedFiles+in.UntrackedFiles > 0 || (in.LocalOnlyCommits != nil && *in.LocalOnlyCommits > 0))
 }
 
-func (a *App) worktreeDialogView(c *ui.Context) {
+func (a *App) worktreeDialogView() {
 	d := &a.worktreeAsk
-	if !d.open {
-		return
-	}
+	d.init()
 	k, t := a.kit, a.kit.T
-	w, _ := c.Size()
-	archive := d.session != nil
-	title, action := L("Delete worktree?"), L("Delete worktree")
-	message := L("Deleting this worktree will also archive all associated sessions.")
-	if d.sessions > 0 {
-		message = L("Deleting this worktree will also archive %s.", plural(d.sessions, L("associated session"), L("associated sessions")))
-	}
-	if archive {
-		title, action = L("Archive session?"), L("Archive")
-		message = L("Archiving this session will delete its worktree.")
-	}
-	ui.DialogBase(c, &d.open, func(backdrop, panel ui.Element) {
-		backdrop.Background(t.Scrim)
-		panel.Role(ui.RoleAlertDialog).Label(title).Width(min(k.Px(440), w-k.Px(32))).Radius(k.Px(12)).Border(1, t.Border).
-			Background(t.Popover).TextColor(t.PopoverForeground).Clip().Shadow(0, k.Px(20), k.Px(25), -k.Px(5), t.Shadow)
-		ui.Column(c).FillWidth().Gap(k.Px(12)).Padding(k.Px(16)).Children(func() {
-			k.Text(c, title, 15, 22).Role(ui.RoleHeading).FontWeight(600)
-			k.Text(c, message, 13, 20).TextColor(t.MutedForeground)
-			ui.Column(c).Gap(k.Px(2)).Padding(k.Px(8), k.Px(10)).Radius(k.Px(8)).Background(t.Muted).Children(func() {
-				fact := func(name, value string) {
-					ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Start).Children(func() {
-						k.Text(c, name, 12, 18).TextColor(t.MutedForeground).Width(k.Px(52)).Shrink(0)
-						k.Text(c, value, 12, 18).Font(k.Mono).Selectable().Grow(1).MinWidth(0)
+	sizeR := ui.Current().Size()
+
+	// Escape and clicks outside close the dialog, unless deletion is running.
+	ui.Watch(d.openSig.Get, func(open, prev bool) {
+		if !open && prev && d.busy {
+			d.openSig.Set(true)
+		}
+	})
+
+	ui.DialogBase(d.openSig, func(backdrop, panel ui.Element) {
+		backdrop.Style(s.Background(t.Scrim))
+		panel.Role(ui.RoleAlertDialog).Label(func() string {
+			_ = d.revSig.Get()
+			if d.session != nil {
+				return L("Archive session?")
+			}
+			return L("Delete worktree?")
+		}).BaseStyle(
+			theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.TextColor(t.PopoverForeground), s.Overflow(s.Clip),
+			s.Shadow(s.BoxShadow{Y: k.Px(20), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
+		).Style(
+			s.Width(func() s.Length { return s.Px(min(k.Px(440), sizeR.Get().Width-k.Px(32))) }),
+		)
+		ui.Dynamic(func() {
+			_ = d.revSig.Get()
+			archive := d.session != nil
+			title, action := L("Delete worktree?"), L("Delete worktree")
+			message := L("Deleting this worktree will also archive all associated sessions.")
+			if d.sessions > 0 {
+				message = L("Deleting this worktree will also archive %s.", plural(d.sessions, L("associated session"), L("associated sessions")))
+			}
+			if archive {
+				title, action = L("Archive session?"), L("Archive")
+				message = L("Archiving this session will delete its worktree.")
+			}
+			ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(12)), s.Padding(k.Px(16))).Children(func() {
+				k.Text(title, 15, 22).Role(ui.RoleHeading).Style(s.FontWeight(s.Semibold))
+				k.Text(message, 13, 20).Style(s.TextColor(t.MutedForeground))
+				ui.Column().Style(s.Gap(k.Px(2)), s.Padding(k.Px(8), k.Px(10)), s.Radius(k.Px(8)), s.Background(t.Muted)).Children(func() {
+					fact := func(name, value string) {
+						ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
+							k.Text(name, 12, 18).Style(s.TextColor(t.MutedForeground), s.Width(k.Px(52)), s.NoShrink(true))
+							k.Text(value, 12, 18).Selectable().Style(s.Font(k.Mono), s.Grow(1), s.MinWidth(0))
+						})
+					}
+					if d.branch != "" {
+						fact(L("Branch:"), d.branch)
+					}
+					fact(L("Path:"), d.path)
+				})
+				warn := func(msg string) { k.Text(msg, 13, 20).Role(ui.RoleStatus).Style(s.TextColor(t.AttentionForeground)) }
+				in := d.inspect
+				switch {
+				case !d.checked:
+					k.Text(L("Checking current git status..."), 13, 20).Role(ui.RoleStatus).Style(s.TextColor(t.MutedForeground))
+				case d.inspectErr != "":
+					warn(L("Could not check this worktree for unsaved work. Anything it holds will be deleted with it."))
+				case in != nil:
+					var parts []string
+					if in.ChangedFiles > 0 {
+						parts = append(parts, plural(int(in.ChangedFiles), L("changed file"), L("changed files")))
+					}
+					if in.UntrackedFiles > 0 {
+						parts = append(parts, plural(int(in.UntrackedFiles), L("untracked file"), L("untracked files")))
+					}
+					if in.LocalOnlyCommits != nil && *in.LocalOnlyCommits > 0 {
+						parts = append(parts, plural(int(*in.LocalOnlyCommits), L("commit on no remote"), L("commits on no remote")))
+					}
+					if len(parts) > 0 {
+						warn(L("Warning: this worktree has %s.", strings.Join(parts, ", ")))
+						if archive && in.ChangedFiles+in.UntrackedFiles > 0 {
+							k.Text(L("Droid keeps a worktree with uncommitted changes; delete it in Settings → Worktrees."), 12, 18).Style(s.TextColor(t.MutedForeground))
+						}
+					}
+					if pr := in.PullRequest; pr != nil {
+						label := L("PR %s", string(pr.State))
+						if pr.Title != "" {
+							label = L("PR %s: %s", string(pr.State), pr.Title)
+						}
+						k.Text(label, 13, 20).Style(s.TextColor(t.MutedForeground))
+					}
+					if in.RemoteRefsStale {
+						k.Text(L("Origin could not be reached, so branch details may be out of date."), 12, 18).Style(s.TextColor(t.MutedForeground))
+					}
+				}
+				if !archive && d.branch != "" {
+					ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+						a.checkRow(L("Delete local branch"), d.deleteLocal, func() {
+							d.deleteLocal = !d.deleteLocal
+							d.bump()
+						})
+						if in != nil && in.HasRemoteBranch {
+							a.checkRow(L("Delete origin branch"), d.deleteRemote, func() {
+								d.deleteRemote = !d.deleteRemote
+								d.bump()
+							})
+							if d.deleteRemote && in.PullRequest != nil && in.PullRequest.State == protocol.DaemonWorktreeBranchPullRequestStateOpen {
+								k.Text(L("Deleting the origin branch closes the open pull request."), 12, 18).Style(s.TextColor(t.AttentionForeground))
+							}
+						}
 					})
 				}
-				if d.branch != "" {
-					fact(L("Branch:"), d.branch)
+				if d.err != "" {
+					k.Text(d.err, 13, 20).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
 				}
-				fact(L("Path:"), d.path)
-			})
-			warn := func(s string) { k.Text(c, s, 13, 20).Role(ui.RoleStatus).TextColor(t.AttentionForeground) }
-			in := d.inspect
-			switch {
-			case !d.checked:
-				k.Text(c, L("Checking current git status..."), 13, 20).Role(ui.RoleStatus).TextColor(t.MutedForeground)
-			case d.inspectErr != "":
-				warn(L("Could not check this worktree for unsaved work. Anything it holds will be deleted with it."))
-			case in != nil:
-				var parts []string
-				if in.ChangedFiles > 0 {
-					parts = append(parts, plural(int(in.ChangedFiles), L("changed file"), L("changed files")))
-				}
-				if in.UntrackedFiles > 0 {
-					parts = append(parts, plural(int(in.UntrackedFiles), L("untracked file"), L("untracked files")))
-				}
-				if in.LocalOnlyCommits != nil && *in.LocalOnlyCommits > 0 {
-					parts = append(parts, plural(int(*in.LocalOnlyCommits), L("commit on no remote"), L("commits on no remote")))
-				}
-				if len(parts) > 0 {
-					warn(L("Warning: this worktree has %s.", strings.Join(parts, ", ")))
-					if archive && in.ChangedFiles+in.UntrackedFiles > 0 {
-						k.Text(c, L("Droid keeps a worktree with uncommitted changes; delete it in Settings → Worktrees."), 12, 18).TextColor(t.MutedForeground)
-					}
-				}
-				if pr := in.PullRequest; pr != nil {
-					label := L("PR %s", string(pr.State))
-					if pr.Title != "" {
-						label = L("PR %s: %s", string(pr.State), pr.Title)
-					}
-					k.Text(c, label, 13, 20).TextColor(t.MutedForeground)
-				}
-				if in.RemoteRefsStale {
-					k.Text(c, L("Origin could not be reached, so branch details may be out of date."), 12, 18).TextColor(t.MutedForeground)
-				}
-			}
-			if !archive && d.branch != "" {
-				ui.Column(c).Gap(k.Px(4)).Children(func() {
-					if a.checkRow(c, L("Delete local branch"), d.deleteLocal) {
-						d.deleteLocal = !d.deleteLocal
-					}
-					if in != nil && in.HasRemoteBranch {
-						if a.checkRow(c, L("Delete origin branch"), d.deleteRemote) {
-							d.deleteRemote = !d.deleteRemote
+				ui.Row().Style(s.Gap(k.Px(8)), s.Justify(s.End)).Children(func() {
+					k.SmallButton(kit.Outline, L("Cancel"), "").Disabled(d.busy).OnClick(func() {
+						d.openSig.Set(false)
+					})
+					disabled := d.busy || !d.checked
+					a.dangerButton(action, func() bool { return disabled }, func() {
+						d.busy, d.err = true, ""
+						d.bump()
+						if archive {
+							sum := *d.session
+							go a.archiveConfirmed(sum)
+						} else {
+							go a.deleteWorktree(d.path, d.deleteLocal, d.deleteRemote, d.unsaved())
 						}
-						if d.deleteRemote && in.PullRequest != nil && in.PullRequest.State == protocol.DaemonWorktreeBranchPullRequestStateOpen {
-							k.Text(c, L("Deleting the origin branch closes the open pull request."), 12, 18).TextColor(t.AttentionForeground)
-						}
-					}
+					})
 				})
-			}
-			if d.err != "" {
-				k.Text(c, d.err, 13, 20).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
-			}
-			ui.Row(c).Gap(k.Px(8)).Justify(ui.End).Children(func() {
-				if a.smallButton(c, kit.Outline, L("Cancel"), "", d.busy).Clicked() || c.Shortcut(0, ui.KeyEscape) {
-					d.open = false
-				}
-				go_ := a.dangerButton(c, action, d.busy || !d.checked)
-				if go_.Clicked() {
-					d.busy, d.err = true, ""
-					if archive {
-						s := *d.session
-						go a.archiveConfirmed(s)
-					} else {
-						go a.deleteWorktree(d.path, d.deleteLocal, d.deleteRemote, d.unsaved())
-					}
-				}
 			})
 		})
 	})
@@ -461,51 +583,62 @@ func (a *App) worktreeDialogView(c *ui.Context) {
 
 // dangerButton is the action that deletes: solid red with white text, so
 // it stands out from Cancel beside it.
-func (a *App) dangerButton(c *ui.Context, label string, disabled bool) ui.Element {
+func (a *App) dangerButton(label string, disabled func() bool, onClick func()) ui.Element {
 	k, t := a.kit, a.kit.T
-	b := ui.ButtonBase(c).Label(label).Height(k.Px(32)).PaddingX(k.Px(12)).Radius(k.Px(8)).Disabled(disabled).Cursor(ui.CursorPointer)
-	bg := t.Destructive
-	switch {
-	case disabled:
-		bg = bg.Alpha(0.5)
-	case b.Hovered():
-		bg = bg.Alpha(0.88)
+	b := ui.ButtonBase().Label(label).BaseStyle(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.Height(k.Px(32)), s.PaddingX(k.Px(12)), s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
+		s.Background(t.Destructive),
+		s.Hover(s.Background(t.Destructive.Alpha(0.88))),
+		s.Disabled(s.Background(t.Destructive.Alpha(0.5))),
+	)
+	if disabled != nil {
+		b.Disabled(disabled)
 	}
-	b.Background(bg).Children(func() {
-		k.Text(c, label, 13, 20).FontWeight(500).TextColor(t.OnFill)
+	if onClick != nil {
+		b.OnClick(onClick)
+	}
+	b.Children(func() {
+		k.Text(label, 13, 20).Style(s.FontWeight(s.Medium), s.TextColor(t.OnFill))
 	})
 	return b
 }
 
 // checkRow is a checkbox with its label.
-func (a *App) checkRow(c *ui.Context, label string, on bool) bool {
+func (a *App) checkRow(label string, on bool, onClick func()) {
 	k, t := a.kit, a.kit.T
-	b := ui.ButtonBase(c).Role(ui.RoleCheckBox).Checked(on).Label(label).Gap(k.Px(8)).Justify(ui.Start).Cursor(ui.CursorPointer)
+	b := ui.ButtonBase().Role(ui.RoleCheckBox).Checked(on).Label(label).OnClick(onClick).BaseStyle(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(k.Px(8)), s.Justify(s.Start), s.Cursor(s.CursorPointer),
+	)
 	b.Children(func() {
-		box := ui.Box(c).Size(k.Px(16), k.Px(16)).Radius(k.Px(4)).Border(1, t.Border).Center().Shrink(0)
-		if on {
-			box.Background(t.Primary).Border(1, t.Primary)
+		boxStyle := []s.Attr{
+			s.Width(k.Px(16)), s.Height(k.Px(16)), s.Radius(k.Px(4)), theme.Border(t.Border),
+			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 		}
-		box.Children(func() {
+		if on {
+			boxStyle = append(boxStyle, s.Background(t.Primary), theme.Border(t.Primary))
+		}
+		ui.Box().Style(boxStyle...).Children(func() {
 			if on {
-				k.Icon(c, "check", 12, t.PrimaryForeground)
+				k.Icon("check", 12, t.PrimaryForeground)
 			}
 		})
-		k.Text(c, label, 13, 20)
+		k.Text(label, 13, 20)
 	})
-	return b.Clicked()
 }
 
-func (a *App) archiveConfirmed(s sessions.Summary) {
-	err := a.archive(s)
-	a.cfg.Update(func() {
+func (a *App) archiveConfirmed(sum sessions.Summary) {
+	err := a.archive(sum)
+	a.post(func() {
 		d := &a.worktreeAsk
 		d.busy = false
 		if err != nil {
 			d.err = err.Error()
+			d.bump()
 			return
 		}
-		d.open = false
+		d.openSig.Set(false)
+		d.bump()
 	})
 }
 
@@ -531,19 +664,24 @@ func (a *App) deleteWorktree(path string, local, remote, force bool) {
 		notice = L("Worktree deleted with warnings: %s", strings.Join(res.Warnings, "; "))
 	}
 	go a.reloadList()
-	a.cfg.Update(func() {
+	a.post(func() {
 		d := &a.worktreeAsk
 		d.busy = false
-		a.settings.worktrees.readAt = time.Time{}
-		a.settings.worktrees.notice = notice
+		mw := &a.settings.worktrees
+		mw.init()
+		mw.readAt = time.Time{}
+		mw.noticeSig.Set(notice)
+		a.loadManagedWorktrees(true)
 		if msg != "" {
 			d.err = msg
+			d.bump()
 			return
 		}
-		d.open = false
-		if res != nil && a.route.Name == "session" {
+		d.openSig.Set(false)
+		d.bump()
+		if r := a.Route(); res != nil && r.Name == "session" {
 			for _, id := range res.ArchivedSessionIDs {
-				if id == a.route.SessionID {
+				if id == r.SessionID {
 					a.Go(Route{Name: "home"})
 				}
 			}
@@ -553,152 +691,202 @@ func (a *App) deleteWorktree(path string, local, remote, force bool) {
 
 // managedWorktrees is Settings → Worktrees' list, read when the tab shows.
 type managedWorktrees struct {
-	readAt  time.Time
-	loading bool
-	list    []protocol.DaemonManagedWorktree
-	err     string
-	notice  string
-
-	directoryOpen bool
+	readAt     time.Time
+	loadingSig *ui.Signal[bool]
+	listSig    *ui.Signal[[]protocol.DaemonManagedWorktree]
+	errSig     *ui.Signal[string]
+	noticeSig  *ui.Signal[string]
 }
 
-func (a *App) loadManagedWorktrees() {
+func (m *managedWorktrees) init() {
+	if m.loadingSig == nil {
+		m.loadingSig = ui.NewSignal(false)
+	}
+	if m.listSig == nil {
+		m.listSig = ui.NewSignalFunc[[]protocol.DaemonManagedWorktree](nil, nil)
+	}
+	if m.errSig == nil {
+		m.errSig = ui.NewSignal("")
+	}
+	if m.noticeSig == nil {
+		m.noticeSig = ui.NewSignal("")
+	}
+}
+
+func (a *App) loadManagedWorktrees(force bool) {
 	m := &a.settings.worktrees
-	if m.loading || (!m.readAt.IsZero() && time.Since(m.readAt) < 30*time.Second) || a.ctl == nil {
+	m.init()
+	if m.loadingSig.Peek() || (!force && !m.readAt.IsZero() && time.Since(m.readAt) < 30*time.Second) || a.ctl == nil {
 		return
 	}
-	m.loading, m.readAt = true, time.Now()
+	m.loadingSig.Set(true)
+	m.readAt = time.Now()
 	go func() {
 		var res *protocol.ListManagedWorktreesResult
 		cl, err := a.ctl.Client()
 		if err == nil {
 			res, err = cl.ListManagedWorktrees(a.ctx, protocol.ListManagedWorktreesParams{})
 		}
-		a.cfg.Update(func() {
-			m.loading = false
+		a.post(func() {
+			m.loadingSig.Set(false)
 			if err != nil {
-				m.err = l10n.N("Failed to load managed worktrees.")
+				m.errSig.Set(l10n.N("Failed to load managed worktrees."))
 				return
 			}
-			m.err, m.list = "", res.Worktrees
+			m.errSig.Set("")
+			m.listSig.Set(res.Worktrees)
 		})
 	}()
 }
 
 // worktreesTab is Settings → Worktrees: where the Daemon puts worktrees,
 // how many ephemeral ones it keeps, and the ones it manages.
-func (a *App) worktreesTab(c *ui.Context) {
+func (a *App) worktreesTab() {
 	k, t := a.kit, a.kit.T
-	k.Text(c, L("Worktrees let a session work on its own checkout and branch, beside your own. Droid makes and cleans them up; these settings are shared with the droid CLI and the Factory App on this computer."), 13, 19.5).
-		TextColor(t.MutedForeground).Margin(-k.Px(16), 0, 0, 0)
-	dv := a.sessionDefaults()
-	if dv == nil {
-		k.Text(c, L("Loading worktree settings…"), 14, 20).TextColor(t.MutedForeground)
-		return
-	}
-	save := func(p defaultsPatch) { a.saveDefaults(*dv, p) }
-	base := "~/.factory"
-	if dv.UserFactoryDir != "" {
-		base = dv.UserFactoryDir
-	}
-	defaultDir := strings.TrimSuffix(base, "/") + "/worktrees"
-	a.settingGroup(c, L("Worktree settings"), "",
-		func() {
-			const custom = "custom…"
+	m := &a.settings.worktrees
+	m.init()
+	ui.Current().Post(func() { a.loadManagedWorktrees(false) })
+
+	k.Text(L("Worktrees let a session work on its own checkout and branch, beside your own. Droid makes and cleans them up; these settings are shared with the droid CLI and the Factory App on this computer."), 13, 19.5).Style(
+		s.TextColor(t.MutedForeground), s.MarginTop(-k.Px(16)),
+	)
+
+	ui.Show(func() bool { return a.sessionDefaults() != nil }, func() {
+		const custom = "custom…"
+		dirValue := func() string {
+			if dv := a.sessionDefaults(); dv != nil {
+				return dv.WorktreeDirectory
+			}
+			return ""
+		}
+		dirOptions := func() []kit.Option {
+			dv := a.sessionDefaults()
+			base := "~/.factory"
+			if dv != nil && dv.UserFactoryDir != "" {
+				base = dv.UserFactoryDir
+			}
+			defaultDir := strings.TrimSuffix(base, "/") + "/worktrees"
 			opts := []kit.Option{{Value: "", Label: L("Default (%s)", defaultDir)}}
-			if dv.WorktreeDirectory != "" {
+			if dv != nil && dv.WorktreeDirectory != "" {
 				opts = append(opts, kit.Option{Value: dv.WorktreeDirectory, Label: L("Custom: %s", dv.WorktreeDirectory)})
 			}
 			if !a.following() {
 				opts = append(opts, kit.Option{Value: custom, Label: L("Custom…")})
 			}
-			a.settingRow(c, L("Worktree directory"), L("Choose a custom parent directory for local worktrees."), func() {
-				next, ok := a.fieldSelect(c, L("Worktree directory"), dv.WorktreeDirectory, opts, false)
-				switch {
-				case !ok:
-				case next == custom:
-					go func() {
-						if dir := a.pickFolder(L("Choose a worktree directory")); dir != "" {
-							a.cfg.Update(func() { save(defaultsPatch{WorktreeDirectory: &dir}) })
-						}
-					}()
-				default:
-					save(defaultsPatch{WorktreeDirectory: &next})
-				}
-			}, nil)
-		},
-		func() {
-			limit := dv.WorktreeAutoDeleteLimit
+			return opts
+		}
+		limitValue := func() string {
+			limit := 0
+			if dv := a.sessionDefaults(); dv != nil {
+				limit = dv.WorktreeAutoDeleteLimit
+			}
 			if limit == 0 {
 				limit = defaultWorktreeLimit
 			}
-			var opts []kit.Option
-			for _, n := range []int{5, 10, 15, 20, 30, 50, 100} {
-				if n == defaultWorktreeLimit {
-					opts = append(opts, kit.Option{Value: strconv.Itoa(n), Label: L("%d worktrees (default)", n)})
-					continue
-				}
-				opts = append(opts, kit.Option{Value: strconv.Itoa(n), Label: L("%d worktrees", n)})
-			}
-			a.settingRow(c, L("Ephemeral worktrees limit"), L("Droid deletes old ephemeral worktrees to stay within this limit. It keeps one that is in use, holds uncommitted changes or unpublished commits, or has an open pull request, and never deletes the local branch."), func() {
-				if next, ok := a.fieldSelect(c, L("Ephemeral worktrees limit"), strconv.Itoa(limit), opts, false); ok {
-					n, _ := strconv.Atoi(next)
-					save(defaultsPatch{WorktreeAutoDeleteLimit: &n})
-				}
-			}, nil)
-		},
-	)
-	a.loadManagedWorktrees()
-	m := &a.settings.worktrees
-	var ephemeral, persistent int
-	for _, w := range m.list {
-		if w.Lifecycle == protocol.WorktreeLifecyclePersistent {
-			persistent++
-		} else {
-			ephemeral++
+			return strconv.Itoa(limit)
 		}
-	}
-	footer := L("Factory-managed worktrees on this computer.")
-	if len(m.list) > 0 {
-		footer += L(" Ephemeral · %d, Persistent · %d.", ephemeral, persistent)
-	}
-	rows := []func(){}
-	switch {
-	case m.err != "":
-		rows = append(rows, func() { a.settingRow(c, l10n.T(m.err), "", nil, nil) })
-	case m.list == nil && m.loading:
-		rows = append(rows, func() { a.settingRow(c, L("Loading worktrees…"), "", nil, nil) })
-	case len(m.list) == 0:
-		rows = append(rows, func() { a.settingRow(c, L("No Factory-managed worktrees."), "", nil, nil) })
-	}
-	for _, w := range m.list {
-		rows = append(rows, func() {
-			title := w.Branch
-			if title == "" {
-				title = sessions.WorkspaceLabel(w.Path)
+		var limitOpts []kit.Option
+		for _, n := range []int{5, 10, 15, 20, 30, 50, 100} {
+			if n == defaultWorktreeLimit {
+				limitOpts = append(limitOpts, kit.Option{Value: strconv.Itoa(n), Label: L("%d worktrees (default)", n)})
+				continue
 			}
-			desc := sessions.WorkspaceLabel(w.RepoRoot) + " · " + lifecycleLabel(string(w.Lifecycle)) + " · " + plural(len(w.Sessions), L("session"), L("sessions"))
-			if w.IsClean != nil && !*w.IsClean {
-				desc += L(" · uncommitted changes")
-			}
-			a.settingRowWith(c, func() {
-				ui.Row(c).Gap(k.Px(6)).Children(func() {
-					k.Icon(c, "git-branch", 14, t.MutedForeground)
-					k.Text(c, title, 14, 20).Role(ui.RoleHeading).FontWeight(500).SingleLine().Shrink(1)
-				})
-			}, desc, func() {
-				if a.smallButton(c, kit.Ghost, L("Delete"), "trash", false).Label(L("Delete worktree %s", title)).Clicked() {
-					a.askDeleteWorktree(w)
-				}
-			}, func() {
-				k.Text(c, w.Path, 12, 18).Font(k.Mono).TextColor(t.MutedForeground).Selectable()
-			})
+			limitOpts = append(limitOpts, kit.Option{Value: strconv.Itoa(n), Label: L("%d worktrees", n)})
+		}
+
+		k.SettingGroup(L("Worktree settings"), "",
+			func() {
+				k.SettingRow(L("Worktree directory"), L("Choose a custom parent directory for local worktrees."), func() {
+					k.FieldSelectWith(L("Worktree directory"), dirValue, dirOptions, nil, func(next string) {
+						if next == custom {
+							go func() {
+								if dir := a.pickFolder(L("Choose a worktree directory")); dir != "" {
+									a.post(func() {
+										if dv := a.sessionDefaults(); dv != nil {
+											a.saveDefaults(*dv, defaults.Patch{WorktreeDirectory: &dir})
+										}
+									})
+								}
+							}()
+							return
+						}
+						if dv := a.sessionDefaults(); dv != nil {
+							a.saveDefaults(*dv, defaults.Patch{WorktreeDirectory: &next})
+						}
+					})
+				}, nil)
+			},
+			func() {
+				k.SettingRow(L("Ephemeral worktrees limit"), L("Droid deletes old ephemeral worktrees to stay within this limit. It keeps one that is in use, holds uncommitted changes or unpublished commits, or has an open pull request, and never deletes the local branch."), func() {
+					k.FieldSelectWith(L("Ephemeral worktrees limit"), limitValue, func() []kit.Option { return limitOpts }, nil, func(next string) {
+						if dv := a.sessionDefaults(); dv != nil {
+							n, _ := strconv.Atoi(next)
+							a.saveDefaults(*dv, defaults.Patch{WorktreeAutoDeleteLimit: &n})
+						}
+					})
+				}, nil)
+			},
+		)
+
+		ui.Show(func() bool { return m.noticeSig.Get() != "" }, func() {
+			kit.TextOf(k, m.noticeSig, 13, 20).Role(ui.RoleStatus).Style(s.TextColor(t.AttentionForeground))
 		})
-	}
-	if m.notice != "" {
-		k.Text(c, m.notice, 13, 20).Role(ui.RoleStatus).TextColor(t.AttentionForeground)
-	}
-	a.settingGroup(c, L("Managed worktrees"), footer, rows...)
+
+		ui.Dynamic(func() {
+			list := m.listSig.Get()
+			errMsg := m.errSig.Get()
+			loading := m.loadingSig.Get()
+			var ephemeral, persistent int
+			for _, w := range list {
+				if w.Lifecycle == protocol.WorktreeLifecyclePersistent {
+					persistent++
+				} else {
+					ephemeral++
+				}
+			}
+			footer := L("Factory-managed worktrees on this computer.")
+			if len(list) > 0 {
+				footer += L(" Ephemeral · %d, Persistent · %d.", ephemeral, persistent)
+			}
+			rows := []func(){}
+			switch {
+			case errMsg != "":
+				rows = append(rows, func() { k.SettingRow(l10n.T(errMsg), "", nil, nil) })
+			case list == nil && loading:
+				rows = append(rows, func() { k.SettingRow(L("Loading worktrees…"), "", nil, nil) })
+			case len(list) == 0:
+				rows = append(rows, func() { k.SettingRow(L("No Factory-managed worktrees."), "", nil, nil) })
+			}
+			for _, item := range list {
+				w := item
+				rows = append(rows, func() {
+					title := w.Branch
+					if title == "" {
+						title = sessions.WorkspaceLabel(w.Path)
+					}
+					desc := sessions.WorkspaceLabel(w.RepoRoot) + " · " + lifecycleLabel(string(w.Lifecycle)) + " · " + plural(len(w.Sessions), L("session"), L("sessions"))
+					if w.IsClean != nil && !*w.IsClean {
+						desc += L(" · uncommitted changes")
+					}
+					k.SettingRowWith(func() {
+						ui.Row().Style(s.Gap(k.Px(6))).Children(func() {
+							k.Icon("git-branch", 14, t.MutedForeground)
+							k.Text(title, 14, 20).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium), s.SingleLine(true), s.Shrink(1))
+						})
+					}, desc, func() {
+						k.SmallButton(kit.Ghost, L("Delete"), "trash").Label(L("Delete worktree %s", title)).OnClick(func() {
+							a.askDeleteWorktree(w)
+						})
+					}, func() {
+						k.Text(w.Path, 12, 18).Selectable().Style(s.Font(k.Mono), s.TextColor(t.MutedForeground))
+					})
+				})
+			}
+			k.SettingGroup(L("Managed worktrees"), footer, rows...)
+		})
+	}, func() {
+		k.Text(L("Loading worktree settings…"), 14, 20).Style(s.TextColor(t.MutedForeground))
+	})
 }
 
 // defaultWorktreeLimit is the Daemon's worktreeAutoDeleteLimit when unset.

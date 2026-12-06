@@ -45,7 +45,7 @@ func TestSlashOnTheNewSessionPageSuggestsTheWorkspacesSkills(t *testing.T) {
 	h.tt.Key(0, ui.KeyTab)
 	h.frame()
 	h.typeInto("go")
-	if got := h.a.newPage.text; got != "/wait-what go" {
+	if got := h.a.newPage.textSig.Peek(); got != "/wait-what go" {
 		t.Fatalf("text after the pick: %q", got)
 	}
 	h.a.newPage.mu.Lock()
@@ -70,7 +70,7 @@ func TestSlashOnTheNewSessionPageSuggestsTheWorkspacesSkills(t *testing.T) {
 		t.Fatalf("the take sent %s", req.Params)
 	}
 	h.until("the Session listed", func() bool {
-		for _, s := range h.a.listed {
+		for _, s := range h.a.listedNow() {
 			if s.SessionID == id {
 				return true
 			}

@@ -21,7 +21,7 @@ func TestReadmeScreenshots(t *testing.T) {
 	h.openSession("Fix the login race")
 	h.until("the reply", func() bool { return h.hasText("Tasks, 3 of 4 done") })
 	// Tall enough for the whole Session, from the question to the composer.
-	h.tt.SetSize(1280, 1000)
+	h.tt.Resize(1280, 1000)
 	h.settle()
 	writePNG(filepath.Join("..", "..", "..", "..", "docs", "screenshot.png"), h.tt.Image())
 }

@@ -1,16 +1,17 @@
 package app
 
 import (
-	"fmt"
 	"slices"
 	"unicode"
 	"unicode/utf8"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 // The Daemon lists only the Sessions of the organization its account
@@ -24,8 +25,6 @@ import (
 
 // elsewhereState is what the window knows of other accounts' Sessions.
 type elsewhereState struct {
-	key string
-	rev uint64
 	// accounts are the shown Sessions of other accounts, by id.
 	accounts map[string]host.AccountInfo
 	extra    []sessions.Summary
@@ -55,67 +54,89 @@ func (a *App) noteUnopened(id string, acc host.AccountInfo) {
 		e.unopened = map[string]unopenedSession{}
 	}
 	u := unopenedSession{acc: acc}
-	if s := findSummary(e.extra, id); s != nil {
-		c := *s
-		u.sum = &c
+	if sum := findSummary(e.extra, id); sum != nil {
+		cp := *sum
+		u.sum = &cp
 	}
 	e.unopened[id] = u
+	a.notifyElsewhere()
 }
 
 // keepList gives the Host the whole list, once every page is read, to keep
-// for the account's organization. Call with mu held.
-func (a *App) keepList() {
+// for the account's organization.
+func (a *App) keepList(list []sessions.Summary) {
 	h := a.cfg.Host
 	if h == nil || a.following() {
 		return
 	}
-	list := slices.Clone(a.listed)
 	go func() {
 		if acc := h.LoginState().Account; acc != nil && acc.OrgID != nil {
-			_ = h.RecordSessions(*acc.OrgID, list)
+			if err := h.RecordSessions(*acc.OrgID, list); err == nil {
+				a.post(a.notifyElsewhere)
+			}
 		}
 	}()
 }
 
-// withElsewhere adds the other signed-in accounts' Sessions to listed,
-// those the Daemon does not list itself.
-func (a *App) withElsewhere(listed []sessions.Summary, rev uint64) ([]sessions.Summary, uint64) {
+// mergeElsewhere adds the other signed-in accounts' Sessions to listed,
+// those the Daemon does not list itself. Called from a.allListedMemo.
+func (a *App) mergeElsewhere(listed []sessions.Summary) []sessions.Summary {
 	h := a.cfg.Host
 	e := &a.elsewhere
 	if h == nil || a.following() {
-		if len(e.accounts) > 0 {
-			e.accounts, e.extra, e.key = nil, nil, ""
-			e.rev++
-		}
-		return listed, rev + e.rev
+		e.accounts, e.extra = nil, nil
+		return listed
 	}
-	key := fmt.Sprint(h.ActiveAccount(), rev, h.SessionIndexRev())
-	if key != e.key {
-		e.key = key
-		live := make(map[string]bool, len(listed))
-		for _, s := range listed {
-			live[s.SessionID] = true
+	a.hostRev()
+	a.elsewhereRevSig.Get()
+	live := make(map[string]bool, len(listed))
+	for _, sum := range listed {
+		live[sum.SessionID] = true
+	}
+	e.accounts, e.extra = map[string]host.AccountInfo{}, nil
+	for _, sum := range h.SessionsElsewhere() {
+		if live[sum.SessionID] || e.accounts[sum.SessionID].Login != nil {
+			continue
 		}
-		e.accounts, e.extra = map[string]host.AccountInfo{}, nil
-		for _, s := range h.SessionsElsewhere() {
-			if live[s.SessionID] || e.accounts[s.SessionID].Login != nil {
-				continue
-			}
-			e.accounts[s.SessionID] = s.Account
-			e.extra = append(e.extra, s.Summary)
-		}
-		e.rev++
+		e.accounts[sum.SessionID] = sum.Account
+		e.extra = append(e.extra, sum.Summary)
 	}
 	if len(e.extra) == 0 {
-		return listed, rev + e.rev
+		return listed
 	}
-	return append(slices.Clip(listed), e.extra...), rev + e.rev
+	return append(slices.Clip(listed), e.extra...)
+}
+
+// syncElsewhereOpened opens any Session that was waiting for a switch or take
+// once the active Daemon lists it. Called from App.View's WatchFunc apply.
+func (a *App) syncElsewhereOpened(listed []sessions.Summary) {
+	e := &a.elsewhere
+	if len(e.unopened) == 0 {
+		return
+	}
+	changed := false
+	for id := range e.unopened {
+		if _, stillElsewhere := e.accounts[id]; stillElsewhere {
+			continue
+		}
+		if findSummary(listed, id) == nil {
+			continue
+		}
+		delete(e.unopened, id)
+		delete(e.taking, id)
+		a.view(id).Open()
+		a.remember(id)
+		changed = true
+	}
+	if changed {
+		a.notifyElsewhere()
+	}
 }
 
 // elsewhereOf is the account a Session routed to belongs to, while the
-// Daemon cannot open it, and the Session as last listed; one waiting for a
-// switch opens once it is listed.
+// Daemon cannot open it, and the Session as last listed. Pure read-only.
 func (a *App) elsewhereOf(id string, listed []sessions.Summary) (host.AccountInfo, *sessions.Summary, bool) {
+	a.elsewhereRevSig.Get()
 	e := &a.elsewhere
 	if acc, ok := e.accounts[id]; ok {
 		return acc, findSummary(listed, id), true
@@ -127,11 +148,28 @@ func (a *App) elsewhereOf(id string, listed []sessions.Summary) (host.AccountInf
 	if findSummary(listed, id) == nil {
 		return u.acc, u.sum, true
 	}
-	delete(e.unopened, id)
-	delete(e.taking, id)
-	a.view(id).Open()
-	a.remember(id)
 	return host.AccountInfo{}, nil, false
+}
+
+// openElsewhereSession starts moving Session id to the active account when it
+// belongs to another account, reporting whether it is still elsewhere.
+func (a *App) openElsewhereSession(id string) bool {
+	listed := ui.Untrack(a.allListed)
+	e := &a.elsewhere
+	if acc, ok := e.accounts[id]; ok {
+		a.takeSession(id, acc)
+		return true
+	}
+	if _, ok := e.unopened[id]; ok && findSummary(listed, id) == nil {
+		return true
+	}
+	return false
+}
+
+// elsewhereAccount returns the other account a listed Session belongs to.
+func (a *App) elsewhereAccount(id string) (host.AccountInfo, bool) {
+	acc, ok := a.elsewhere.accounts[id]
+	return acc, ok
 }
 
 // accountInitial is the first letter of an account's name, as its mark shows.
@@ -142,12 +180,18 @@ func accountInitial(name string) string {
 
 // elsewhereMark is a sidebar row's sign that its Session is another
 // account's: that account's initial in a small disc.
-func (a *App) elsewhereMark(c *ui.Context, acc host.AccountInfo) {
+func (a *App) elsewhereMark(acc host.AccountInfo) {
 	k, t := a.kit, a.kit.T
 	who := accountWho(acc)
-	ui.Box(c).Role(ui.RoleImage).Label(L("Belongs to %s", who)).Tooltip(L("Belongs to %s", who)).Size(k.Px(16), k.Px(16)).Shrink(0).
-		Radius(k.Px(8)).Border(1, t.Border).Background(t.Background).Center().Children(func() {
-		k.Text(c, accountInitial(who), 9, 12).FontWeight(600).TextColor(t.MutedForeground)
+	ui.Box().Role(ui.RoleImage).Label(L("Belongs to %s", who)).Tooltip(L("Belongs to %s", who)).Style(
+		s.Width(k.Px(16)),
+		s.Height(k.Px(16)),
+		s.NoShrink(true),
+		theme.Surface(t.Background, t.Border, k.Px(8)),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+	).Children(func() {
+		k.Text(accountInitial(who), 9, 12).Style(s.FontWeight(s.Semibold), s.TextColor(t.MutedForeground))
 	})
 }
 
@@ -164,6 +208,7 @@ func (a *App) takeSession(id string, acc host.AccountInfo) {
 		e.taking, e.takeErr = map[string]bool{}, map[string]string{}
 	}
 	e.taking[id] = true
+	a.notifyElsewhere()
 	h := a.cfg.Host
 	go func() {
 		err := h.TakeSession(id)
@@ -171,9 +216,10 @@ func (a *App) takeSession(id string, acc host.AccountInfo) {
 			a.reloadList()
 			return
 		}
-		a.cfg.Update(func() {
+		a.post(func() {
 			delete(e.taking, id)
 			e.takeErr[id] = err.Error()
+			a.notifyElsewhere()
 		})
 	}()
 }
@@ -191,82 +237,150 @@ func (a *App) activeWho() string {
 // askSwitchFor asks to switch to the account Session id belongs to: at
 // once when no Session works, else after "Switch anyway".
 func (a *App) askSwitchFor(id string) {
-	a.Go(Route{Name: "session", SessionID: id})
 	a.elsewhere.confirm = id
+	a.notifyElsewhere()
+	a.Go(Route{Name: "session", SessionID: id})
 }
 
 // elsewhereView is the page of another account's Session: what it is,
 // whose, and a way to switch to that account, after which it opens.
-func (a *App) elsewhereView(c *ui.Context, id string, sel *sessions.Summary, acc host.AccountInfo, working int) {
+func (a *App) elsewhereView(id string) {
 	k, t := a.kit, a.kit.T
 	e := &a.elsewhere
-	who := accountWho(acc)
-	title, workspace := L("Untitled session"), ""
-	if sel != nil {
-		title, workspace = sel.Title, sel.Cwd
-	}
-	switching := acc.ID == a.cfg.Host.ActiveAccount()
-	doSwitch := func() {
+
+	doSwitch := func(acc host.AccountInfo) {
 		e.confirm = ""
 		a.noteUnopened(id, acc)
 		a.switchAccount(acc.ID)
 	}
-	if e.confirm == id && working == 0 && !switching {
-		doSwitch()
-		switching = true
+
+	// Auto-switch immediately when confirm was requested and nothing is working.
+	type autoSwitchKey struct {
+		goNow bool
+		accID string
 	}
-	ui.Column(c).Role(ui.RoleGroup).Label(title).Fill().Children(func() {
-		ui.Box(c).Height(44).Shrink(0).DragWindow()
-		ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Padding(0, k.Px(32), k.Px(64), k.Px(32)).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(k.Px(440)).Gap(k.Px(16)).Children(func() {
-				ui.Column(c).Gap(k.Px(2)).Children(func() {
-					k.Text(c, title, 16, 24).Role(ui.RoleHeading).FontWeight(600)
-					if workspace != "" {
-						k.Text(c, workspace, 12, 16).TextColor(t.MutedForeground).SingleLine()
+	ui.Watch(func() autoSwitchKey {
+		a.hostRev()
+		a.elsewhereRevSig.Get()
+		listed := a.allListed()
+		working := len(a.currentActivity())
+		acc, _, ok := a.elsewhereOf(id, listed)
+		if !ok || a.cfg.Host == nil {
+			return autoSwitchKey{}
+		}
+		switching := acc.ID == a.cfg.Host.ActiveAccount()
+		if e.confirm == id && working == 0 && !switching {
+			return autoSwitchKey{goNow: true, accID: acc.ID}
+		}
+		return autoSwitchKey{}
+	}, func(k, _ autoSwitchKey) {
+		if !k.goNow {
+			return
+		}
+		listed := ui.Untrack(a.allListed)
+		type foundAcc struct {
+			acc host.AccountInfo
+			ok  bool
+		}
+		res := ui.Untrack(func() foundAcc {
+			acc, _, ok := a.elsewhereOf(id, listed)
+			return foundAcc{acc: acc, ok: ok}
+		})
+		if res.ok && res.acc.ID == k.accID {
+			doSwitch(res.acc)
+		}
+	})
+
+	titleText := func() string {
+		_, sel, _ := a.elsewhereOf(id, a.allListed())
+		if sel != nil && sel.Title != "" {
+			return sel.Title
+		}
+		return L("Untitled session")
+	}
+
+	ui.Column().Role(ui.RoleGroup).Label(titleText).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Box().DragWindow().Style(s.Height(44), s.NoShrink(true))
+		ui.Column().Style(
+			s.Grow(1),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Padding(0, k.Px(32), k.Px(64), k.Px(32)),
+		).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(k.Px(440)), s.Gap(k.Px(16))).Children(func() {
+				ui.Dynamic(func() {
+					a.hostRev()
+					a.elsewhereRevSig.Get()
+					listed := a.allListed()
+					working := len(a.currentActivity())
+					acc, sel, ok := a.elsewhereOf(id, listed)
+					if !ok || a.cfg.Host == nil {
+						return
+					}
+					who := accountWho(acc)
+					title, workspace := L("Untitled session"), ""
+					if sel != nil {
+						title, workspace = sel.Title, sel.Cwd
+					}
+					switching := acc.ID == a.cfg.Host.ActiveAccount()
+
+					ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
+						k.Text(title, 16, 24).Role(ui.RoleHeading).Style(s.FontWeight(s.Semibold))
+						if workspace != "" {
+							k.Text(workspace, 12, 16).Style(s.TextColor(t.MutedForeground), s.SingleLine(true))
+						}
+					})
+					ui.Row().Style(
+						s.Gap(k.Px(12)),
+						s.Align(s.Start),
+						s.Padding(k.Px(12), k.Px(16)),
+						s.Radius(k.Px(14)),
+						s.Background(t.Muted),
+					).Children(func() {
+						a.accountMark(accountInitial(who), "user-round")
+						ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(k.Px(2))).Children(func() {
+							k.Text(L("This session belongs to %s.", who), 13, 20).Style(s.FontWeight(s.Medium))
+							k.Text(L("droid opens a session only under the account it belongs to. Switch to that account to continue it here."), 12, 18).Style(s.TextColor(t.MutedForeground))
+						})
+					})
+					if e.taking[id] && !switching {
+						ui.Row().Role(ui.RoleStatus).Style(s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
+							k.Spinner(14, t.MutedForeground)
+							k.Text(L("Opening it under %s…", a.activeWho()), 13, 20).Style(s.TextColor(t.MutedForeground))
+						})
+						return
+					}
+					if err := e.takeErr[id]; err != "" && !switching {
+						k.Text(L("Could not move it to %s: %s", a.activeWho(), err), 13, 20).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+					}
+					switch {
+					case switching:
+						ui.Row().Role(ui.RoleStatus).Style(s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
+							k.Spinner(14, t.MutedForeground)
+							k.Text(L("Switching to %s…", who), 13, 20).Style(s.TextColor(t.MutedForeground))
+						})
+					case e.confirm == id:
+						msg := L("%d sessions are working. Switching restarts the Daemon and stops them.", working)
+						if working == 1 {
+							msg = L("A session is working. Switching restarts the Daemon and stops it.")
+						}
+						k.Text(msg, 13, 20).Role(ui.RoleStatus).Style(s.TextColor(t.MutedForeground))
+						ui.Row().Style(s.Gap(k.Px(8))).Children(func() {
+							k.SmallButton(kit.Ghost, L("Cancel"), "").OnClick(func() {
+								e.confirm = ""
+								a.notifyElsewhere()
+							})
+							k.SmallButton(kit.Primary, L("Switch anyway"), "").OnClick(func() {
+								doSwitch(acc)
+							})
+						})
+					default:
+						k.SmallButton(kit.Primary, L("Switch to %s", who), "").Style(s.AlignSelf(s.Start)).OnClick(func() {
+							e.confirm = id
+							a.notifyElsewhere()
+						})
 					}
 				})
-				ui.Row(c).Gap(k.Px(12)).AlignItems(ui.Start).Padding(k.Px(12), k.Px(16)).Radius(k.Px(14)).Background(t.Muted).Children(func() {
-					a.accountMark(c, accountInitial(who), "user-round")
-					ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(k.Px(2)).Children(func() {
-						k.Text(c, L("This session belongs to %s.", who), 13, 20).FontWeight(500)
-						k.Text(c, L("droid opens a session only under the account it belongs to. Switch to that account to continue it here."), 12, 18).TextColor(t.MutedForeground)
-					})
-				})
-				if e.taking[id] && !switching {
-					ui.Row(c).Role(ui.RoleStatus).Gap(k.Px(8)).AlignItems(ui.Center).Children(func() {
-						k.Spinner(c, 14, t.MutedForeground)
-						k.Text(c, L("Opening it under %s…", a.activeWho()), 13, 20).TextColor(t.MutedForeground)
-					})
-					return
-				}
-				if err := e.takeErr[id]; err != "" && !switching {
-					k.Text(c, L("Could not move it to %s: %s", a.activeWho(), err), 13, 20).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
-				}
-				switch {
-				case switching:
-					ui.Row(c).Role(ui.RoleStatus).Gap(k.Px(8)).AlignItems(ui.Center).Children(func() {
-						k.Spinner(c, 14, t.MutedForeground)
-						k.Text(c, L("Switching to %s…", who), 13, 20).TextColor(t.MutedForeground)
-					})
-				case e.confirm == id:
-					msg := L("%d sessions are working. Switching restarts the Daemon and stops them.", working)
-					if working == 1 {
-						msg = L("A session is working. Switching restarts the Daemon and stops it.")
-					}
-					k.Text(c, msg, 13, 20).Role(ui.RoleStatus).TextColor(t.MutedForeground)
-					ui.Row(c).Gap(k.Px(8)).Children(func() {
-						if a.smallButton(c, kit.Ghost, L("Cancel"), "", false).Clicked() {
-							e.confirm = ""
-						}
-						if a.smallButton(c, kit.Primary, L("Switch anyway"), "", false).Clicked() {
-							doSwitch()
-						}
-					})
-				default:
-					if a.smallButton(c, kit.Primary, L("Switch to %s", who), "", false).AlignSelf(ui.Start).Clicked() {
-						e.confirm = id
-					}
-				}
 			})
 		})
 	})

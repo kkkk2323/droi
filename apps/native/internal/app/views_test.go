@@ -20,7 +20,7 @@ func TestOnlyTheLastSessionsKeepTheirView(t *testing.T) {
 	h.openSession("Task 0")
 	h.until("the transcript", func() bool { return h.hasText("question 0") })
 	first := h.a.Route().SessionID
-	h.a.view(first).composer.text = "half a thought"
+	h.a.view(first).composer.textSig.Set("half a thought")
 	h.a.view(first).saveDraft()
 	for i := 1; i < 5; i++ {
 		h.click(fmt.Sprintf("Task %d", i))
@@ -37,7 +37,7 @@ func TestOnlyTheLastSessionsKeepTheirView(t *testing.T) {
 	}
 	h.click("Task 0")
 	h.until("the transcript again", func() bool { return h.hasText("question 0") })
-	if got := h.a.views[first].composer.text; got != "half a thought" {
+	if got := h.a.views[first].composer.textSig.Peek(); got != "half a thought" {
 		t.Fatalf("draft %q", got)
 	}
 }

@@ -59,7 +59,8 @@ func TestCmdNumbersTheSidebar(t *testing.T) {
 			t.Fatalf("no %s with ⌘ held: %q", shortcut(sessionCommand(n)), h.tt.Texts())
 		}
 	}
-	first, second := h.a.sidebar.numbered[0], h.a.sidebar.numbered[1]
+	numbered := h.a.numberedSessions()
+	first, second := numbered[0], numbered[1]
 	h.tt.HoldModifiers(0)
 	h.frame()
 	h.tt.Key(ui.Cmd, ui.Key2)

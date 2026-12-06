@@ -3,16 +3,21 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
 
 	"github.com/kkkk2323/droi/apps/native/internal/loops"
+	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 )
 
 // loopCommand is `/loop <interval> <prompt>`, `/loop <prompt> every
@@ -20,13 +25,47 @@ import (
 var loopCommand = regexp.MustCompile(`^/loop(?:\s+([\s\S]*))?$`)
 
 // loopsState is the Daemon's loops, as daemon.list_crons and
-// daemon.cron.state_changed tell them. Guarded by App.mu.
+// daemon.cron.state_changed tell them. byID and kept are guarded by App.mu;
+// sig is the main-thread reactive mirror updated via App.post.
 type loopsState struct {
 	byID map[string]loops.Loop
 	// kept are the Sessions loaded without the Daemon's inactivity timeout
 	// for their loops: a loop fires only while its Session has a worker,
 	// and the Daemon closes an idle one after 30 minutes.
 	kept map[string]bool
+
+	sigOnce sync.Once
+	sig     *ui.Signal[map[string]loops.Loop]
+}
+
+func (a *App) loopsSig() *ui.Signal[map[string]loops.Loop] {
+	a.loops.sigOnce.Do(func() {
+		a.mu.Lock()
+		snap := maps.Clone(a.loops.byID)
+		a.mu.Unlock()
+		a.loops.sig = ui.NewSignalFunc(snap, nil)
+	})
+	return a.loops.sig
+}
+
+func (a *App) publishLoops() {
+	a.post(func() {
+		a.mu.Lock()
+		snap := maps.Clone(a.loops.byID)
+		a.mu.Unlock()
+		a.loopsSig().Set(snap)
+	})
+}
+
+func sameLoop(a, b loops.Loop) bool {
+	return a.ID == b.ID &&
+		a.SessionID == b.SessionID &&
+		a.Prompt == b.Prompt &&
+		a.Expression == b.Expression &&
+		a.Status == b.Status &&
+		a.NextRunAt.Equal(b.NextRunAt) &&
+		a.LastError == b.LastError &&
+		a.CreatedAt == b.CreatedAt
 }
 
 // readLoops reads every loop once connected, and keeps the worker of each
@@ -74,7 +113,7 @@ func (a *App) readLoops() {
 	for _, id := range release {
 		go a.keepWorker(id, false)
 	}
-	a.redraw()
+	a.publishLoops()
 }
 
 // loopsChanged takes a daemon.cron.state_changed.
@@ -97,7 +136,9 @@ func (a *App) loopsChanged(raw json.RawMessage) {
 		}
 	}
 	a.mu.Unlock()
-	if p.Reason != protocol.CronStateChangedParamsReasonDeleted {
+	if p.Reason == protocol.CronStateChangedParamsReasonDeleted {
+		a.publishLoops()
+	} else {
 		for id := range a.takeRecords(p.Crons...) {
 			sessions[id] = true
 		}
@@ -110,7 +151,6 @@ func (a *App) loopsChanged(raw json.RawMessage) {
 func (a *App) takeRecords(records ...protocol.CronRecord) map[string]bool {
 	sessions := map[string]bool{}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.loops.byID == nil {
 		a.loops.byID = map[string]loops.Loop{}
 	}
@@ -130,7 +170,8 @@ func (a *App) takeRecords(records ...protocol.CronRecord) map[string]bool {
 			}
 		}
 	}
-	go a.redraw()
+	a.mu.Unlock()
+	a.publishLoops()
 	return sessions
 }
 
@@ -181,8 +222,22 @@ func (a *App) keepWorker(id string, keep bool) {
 	}
 }
 
-// sessionLoops are the loops of Session id, as they were made.
-func (a *App) sessionLoops(id string) []loops.Loop {
+// loopsForSession are the loops of Session id, as they were made. Reactive.
+func (a *App) loopsForSession(id string) []loops.Loop {
+	byID := a.loopsSig().Get()
+	var out []loops.Loop
+	for _, l := range byID {
+		if l.SessionID == id {
+			out = append(out, l)
+		}
+	}
+	loops.Sort(out)
+	return out
+}
+
+// loopsForSessionNow is the non-tracking snapshot of Session id's loops for
+// handlers and background work.
+func (a *App) loopsForSessionNow(id string) []loops.Loop {
 	a.mu.Lock()
 	var out []loops.Loop
 	for _, l := range a.loops.byID {
@@ -210,7 +265,7 @@ func loopErr(err error) string {
 
 // loop runs `/loop args`, true once it started: a loop of this Session, or
 // `stop`, which deletes them.
-func (v *sessionView) loop(s *session.Session, args string) bool {
+func (v *sessionView) loop(sess *session.Session, args string) bool {
 	a := v.a
 	cmd, err := loops.ParseCommand(args)
 	if err != nil {
@@ -218,7 +273,7 @@ func (v *sessionView) loop(s *session.Session, args string) bool {
 		return false
 	}
 	if cmd.Stop {
-		ls := a.sessionLoops(v.id)
+		ls := a.loopsForSessionNow(v.id)
 		if len(ls) == 0 {
 			v.SetErr(L("This session has no loops."))
 			return false
@@ -229,7 +284,7 @@ func (v *sessionView) loop(s *session.Session, args string) bool {
 		}
 		return true
 	}
-	cwd := s.Cwd()
+	cwd := sess.Cwd()
 	if cwd == "" {
 		a.mu.Lock()
 		if sum := findSummary(a.listed, v.id); sum != nil {
@@ -311,7 +366,7 @@ func (v *sessionView) deleteLoop(l loops.Loop) {
 	delete(a.loops.byID, l.ID)
 	a.mu.Unlock()
 	a.keepWorkers(map[string]bool{l.SessionID: true})
-	a.redraw()
+	a.publishLoops()
 }
 
 // loopCadence is how often a loop runs.
@@ -361,65 +416,118 @@ func firstLine(s string) string {
 
 // loopList is the Session's loops, in the shelf: up to two as a list, more
 // folded behind the first.
-func (v *sessionView) loopList(c *ui.Context, ls []loops.Loop) {
+func (v *sessionView) loopList() {
 	a := v.a
 	k, t := a.kit, a.kit.T
-	now := a.cfg.Now()
-	info := func(l loops.Loop) {
-		text := loopCadence(l.Expression)
-		if st := loopStatus(l, now); st != "" {
-			text += " · " + st
-		}
-		color := t.MutedForeground
-		if l.Status == protocol.CronStatusError {
-			color = t.DestructiveForeground
-		}
-		el := k.Text(c, text, 11, 16.5).TextColor(color).FontFeatures("tnum").SingleLine().Shrink(0)
-		if l.Status == protocol.CronStatusError && l.LastError != "" {
-			el.Tooltip(l.LastError)
-		}
+	ls := ui.NewMemoFunc(func() []loops.Loop {
+		return a.loopsForSession(v.id)
+	}, func(x, y []loops.Loop) bool {
+		return slices.EqualFunc(x, y, sameLoop)
+	})
+	info := func(cur *ui.Memo[loops.Loop]) {
+		kit.TextOf(k, func() string {
+			l := cur.Get()
+			text := loopCadence(l.Expression)
+			if st := loopStatus(l, a.now()); st != "" {
+				text += " · " + st
+			}
+			return text
+		}, 11, 16.5).Tooltip(func() string {
+			l := cur.Get()
+			if l.Status == protocol.CronStatusError {
+				return l.LastError
+			}
+			return ""
+		}).Style(
+			s.TextColor(func() s.Color {
+				if cur.Get().Status == protocol.CronStatusError {
+					return t.DestructiveForeground
+				}
+				return t.MutedForeground
+			}),
+			s.FontFeatures("tnum"), s.SingleLine(true), s.NoShrink(true),
+		)
 	}
 	list := func() {
-		ui.Column(c).Role(ui.RoleList).Label(L("Loops")).Children(func() {
-			for _, l := range ls {
-				ui.Row(c.Key(l.ID)).Height(k.Px(30)).Gap(k.Px(8)).Padding(0, k.Px(6), 0, k.Px(12)).Children(func() {
-					k.Icon(c, "repeat", 12, t.MutedForeground)
-					k.Text(c, firstLine(l.Prompt), 12.5, 18.75).TextColor(t.Foreground).Tooltip(l.Prompt).SingleLine().Selectable().Grow(1).Shrink(1).MinWidth(0)
-					info(l)
-					if l.Status == protocol.CronStatusPaused {
-						if k.IconButton(c, "play", L("Resume loop"), 24).Clicked() {
-							go v.pauseLoop(l, false)
-						}
-					} else if k.IconButton(c, "pause", L("Pause loop"), 24).Clicked() {
-						go v.pauseLoop(l, true)
+		ui.Column().Role(ui.RoleList).Label(L("Loops")).Children(func() {
+			ui.For(ls, func(l loops.Loop) string { return l.ID }, func(initial loops.Loop) {
+				id := initial.ID
+				cur := ui.NewMemoFunc(func() loops.Loop {
+					if latest, ok := a.loopsSig().Get()[id]; ok {
+						return latest
 					}
-					if k.IconButton(c, "x", L("Delete loop"), 24).Clicked() {
-						go v.deleteLoop(l)
-					}
+					return initial
+				}, sameLoop)
+				paused := ui.NewMemo(func() bool { return cur.Get().Status == protocol.CronStatusPaused })
+				ui.Row().Key(id).Style(
+					s.Height(k.Px(30)), s.Gap(k.Px(8)),
+					s.Padding(0, k.Px(6), 0, k.Px(12)), s.Align(s.Center),
+				).Children(func() {
+					k.Icon("repeat", 12, t.MutedForeground)
+					kit.TextOf(k, func() string { return firstLine(cur.Get().Prompt) }, 12.5, 18.75).
+						Tooltip(func() string { return cur.Get().Prompt }).
+						Selectable().
+						Style(s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0))
+					info(cur)
+					ui.Show(paused, func() {
+						k.IconButton("play", L("Resume loop"), 24).OnClick(func() {
+							go v.pauseLoop(cur.Peek(), false)
+						})
+					}, func() {
+						k.IconButton("pause", L("Pause loop"), 24).OnClick(func() {
+							go v.pauseLoop(cur.Peek(), true)
+						})
+					})
+					k.IconButton("x", L("Delete loop"), 24).OnClick(func() {
+						go v.deleteLoop(cur.Peek())
+					})
 				})
-			}
-		})
-	}
-	ui.Column(c).PaddingY(k.Px(4)).Children(func() {
-		if len(ls) <= 2 {
-			list()
-			return
-		}
-		open := v.Flag("loops", false)
-		p := ui.CollapsibleBase(c, open)
-		p.Trigger.Label(L("Loops, %d", len(ls))).FillWidth().Height(k.Px(30)).Gap(k.Px(8)).
-			Padding(0, k.Px(6), 0, k.Px(12)).Cursor(ui.CursorPointer).Children(func() {
-			k.Icon(c, "repeat", 12, t.MutedForeground)
-			if *open {
-				k.Text(c, L("Loops"), 12.5, 18.75).TextColor(t.MutedForeground).Grow(1)
-			} else {
-				k.Text(c, firstLine(ls[0].Prompt), 12.5, 18.75).TextColor(t.Foreground).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-			}
-			k.Text(c, L("%d loops", len(ls)), 11, 16.5).TextColor(t.MutedForeground).FontFeatures("tnum").Shrink(0)
-			ui.Box(c).Size(k.Px(24), k.Px(24)).Center().Shrink(0).Children(func() {
-				k.Icon(c, "chevron-down", 12, t.MutedForeground).Rotate(180 * p.Progress())
 			})
 		})
-		p.Panel(list)
+	}
+	many := ui.NewMemo(func() bool { return len(ls.Get()) > 2 })
+	ui.Column().Style(s.PaddingY(k.Px(4))).Children(func() {
+		ui.Show(many, func() {
+			open := v.Flag("loops", false)
+			p := ui.CollapsibleBase(open)
+			p.Trigger.Label(func() string { return L("Loops, %d", len(ls.Get())) }).Style(
+				s.Direction(s.Horizontal), s.Align(s.Center),
+				s.Width(s.Fill), s.Height(k.Px(30)), s.Gap(k.Px(8)),
+				s.Padding(0, k.Px(6), 0, k.Px(12)), s.Cursor(s.CursorPointer),
+			).Children(func() {
+				k.Icon("repeat", 12, t.MutedForeground)
+				ui.Show(open, func() {
+					k.Text(L("Loops"), 12.5, 18.75).Style(s.TextColor(t.MutedForeground), s.Grow(1))
+				}, func() {
+					kit.TextOf(k, func() string {
+						if cur := ls.Get(); len(cur) > 0 {
+							return firstLine(cur[0].Prompt)
+						}
+						return ""
+					}, 12.5, 18.75).Style(s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0))
+				})
+				kit.TextOf(k, func() string { return L("%d loops", len(ls.Get())) }, 11, 16.5).Style(
+					s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true),
+				)
+				ui.Box().Style(
+					s.Width(k.Px(24)), s.Height(k.Px(24)),
+					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				).Children(func() {
+					k.Icon("chevron-down", 12, t.MutedForeground).Style(
+						s.Rotate(func() float32 {
+							if open.Get() {
+								return 180
+							}
+							return 0
+						}),
+						ui.Animate(&ui.Transition{
+							Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut},
+							Pose:      true,
+						}),
+					)
+				})
+			})
+			p.Panel(func(_ ui.Element) { list() })
+		}, list)
 	})
 }

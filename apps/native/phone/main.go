@@ -34,11 +34,7 @@ func main() {
 	if version == "" {
 		version = devVersion
 	}
-	p := &phone{
-		prefs:    prefs.Open(filepath.Join(userData, "preferences.json")),
-		userData: userData,
-		version:  version,
-	}
+	p := newPhone(prefs.Open(filepath.Join(userData, "preferences.json")), userData, version)
 	writeSounds(filepath.Join(userData, "sounds"))
 	theme.RegisterFonts()
 	mygo.App.SetName("Droi")
@@ -51,8 +47,8 @@ func main() {
 	// rather than when the wait after the last failure ends.
 	mygo.Power.OnResume(func() {
 		p.update(func() {
-			if p.shown != nil {
-				p.shown.wake()
+			if cur := p.shown.Peek(); cur != nil {
+				cur.wake()
 			}
 		})
 	})
@@ -69,8 +65,21 @@ type phone struct {
 	version  string
 	win      *mygo.Window
 
-	shown *inside
-	pair  pairing
+	shown *ui.Signal[*inside]
+
+	// Optional hooks for tests; nil uses the real implementations.
+	verifyFn func(ctx context.Context, link string) (computer.Paired, error)
+	scanFn   func() (string, error)
+	openFn   func(to computer.Paired) *inside
+}
+
+func newPhone(store *prefs.Store, userData, version string) *phone {
+	return &phone{
+		prefs:    store,
+		userData: userData,
+		version:  version,
+		shown:    ui.NewSignal[*inside](nil),
+	}
 }
 
 // inside is the window's insides for one Paired Computer.
@@ -98,15 +107,19 @@ func (p *phone) update(fn func()) {
 // show builds the window's insides for to, the pairing page when nil, in
 // place of what it showed. Main thread only.
 func (p *phone) show(to *computer.Paired) {
-	old := p.shown
-	p.shown = nil
+	old := p.shown.Peek()
+	var next *inside
 	if to != nil {
-		p.shown = p.open(*to)
+		if p.openFn != nil {
+			next = p.openFn(*to)
+		} else {
+			next = p.open(*to)
+		}
 	}
+	p.shown.Set(next)
 	if old != nil {
 		old.close()
 	}
-	p.update(func() {})
 }
 
 func (p *phone) open(to computer.Paired) *inside {
@@ -146,17 +159,25 @@ func (p *phone) open(to computer.Paired) *inside {
 }
 
 func (in *inside) close() {
-	in.stop()
-	in.app.Close()
-	in.ctl.Close()
+	if in.stop != nil {
+		in.stop()
+	}
+	if in.app != nil {
+		in.app.Close()
+	}
+	if in.ctl != nil {
+		in.ctl.Close()
+	}
 }
 
-func (p *phone) view(c *ui.Context) {
-	if p.shown != nil {
-		p.shown.app.View(c)
-		return
-	}
-	p.pairingView(c, app.PrefsKit(p.prefs, systemLocale()))
+func (p *phone) view() {
+	ui.DynamicOn(p.shown.Get, func(cur *inside) {
+		if cur != nil && cur.app != nil {
+			cur.app.View()
+			return
+		}
+		p.pairingView(app.PrefsKit(p.prefs, systemLocale()))
+	})
 }
 
 // systemLocale is the language the user reads best, such as "zh-Hans-CN".

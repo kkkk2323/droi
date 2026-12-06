@@ -19,7 +19,8 @@ func TestTheSortOrderFollowsTheStoredFirstSeen(t *testing.T) {
 	if got := a.sortOrder(nil, nil).FirstSeen["old"]; got != 2 {
 		t.Fatalf("after a change elsewhere %v, want 2", got)
 	}
-	o := a.sortOrder([]sessions.Summary{{SessionID: "new", UpdatedAt: 5}}, nil)
+	a.noteFirstSeen([]sessions.Summary{{SessionID: "new", UpdatedAt: 5}})
+	o := a.sortOrder(nil, nil)
 	if o.FirstSeen["new"] != 5000 || o.FirstSeen["old"] != 2 {
 		t.Fatalf("with a new Session %v", o.FirstSeen)
 	}

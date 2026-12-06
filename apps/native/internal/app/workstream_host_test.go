@@ -185,4 +185,5 @@ func TestTheComposerBarKeepsItsWordsOnAWidePage(t *testing.T) {
 	h.until("the list", func() bool { return h.hasText("Fix the login race") })
 	h.click("Fix the login race")
 	h.until("the bar", func() bool { return h.hasText("Spec") && h.hasText("Skills") })
+	h.assertClean()
 }

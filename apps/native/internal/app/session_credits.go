@@ -4,11 +4,14 @@ import (
 	"math"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
 
 	"github.com/kkkk2323/droi/apps/native/internal/llmusage"
+	"github.com/kkkk2323/droi/apps/native/pkg/kit"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 type observedTurnCredits struct {
@@ -79,9 +82,9 @@ func (l loggedCredits) any() bool {
 func (a *App) subagentsOf(id string) map[string]bool {
 	a.mu.Lock()
 	byCaller := map[string][]string{}
-	for _, s := range a.listed {
-		if s.CallingSessionID != "" {
-			byCaller[s.CallingSessionID] = append(byCaller[s.CallingSessionID], s.SessionID)
+	for _, x := range a.listed {
+		if x.CallingSessionID != "" {
+			byCaller[x.CallingSessionID] = append(byCaller[x.CallingSessionID], x.SessionID)
 		}
 	}
 	a.mu.Unlock()
@@ -154,9 +157,10 @@ func (v *sessionView) readLog(u session.Usage, turn observedTurnCredits) {
 			next.turn, next.turnAt = diff(turn.own, turn.ownTokens, self, from, to), turn.at
 			next.children = diff(turn.children, turn.childTokens, kids, from, to)
 		}
-		a.cfg.Update(func() {
+		a.post(func() {
 			next.of, next.changed, next.at = v.logged.of, v.logged.changed, a.cfg.Now()
 			v.logged = next
+			v.loggedSig.Set(next)
 		})
 	}()
 }
@@ -170,18 +174,24 @@ func moved(value, diff *float64) *float64 {
 	return &n
 }
 
-// creditsMeter shows a Session's credits: the request log's, priced from
-// what each response reported, when the log holds all of its calls, else the
-// Daemon's counters. Its totals are lifetime Session figures, never
-// substituted for a request or a filtered period in Usage.
-func (v *sessionView) creditsMeter(c *ui.Context, s *session.Session) {
-	u := s.Usage()
-	daemonOwn, daemonInc := creditValue(u.Session), creditValue(u.Inclusive)
-	turn := v.turnCredits
-	if daemonOwn != nil || daemonInc != nil || turn.own != nil {
-		v.readLog(u, turn)
+type creditsSnapshot struct {
+	own, inclusive     *float64
+	turn               observedTurnCredits
+	total, daemonTotal *float64
+	logged             loggedCredits
+	visible            bool
+}
+
+func (v *sessionView) creditsSnapshot() creditsSnapshot {
+	_ = v.metaRevSig.Get()
+	sess := v.Session()
+	if sess == nil {
+		return creditsSnapshot{}
 	}
-	logged := v.logged
+	u := sess.Usage()
+	daemonOwn, daemonInc := creditValue(u.Session), creditValue(u.Inclusive)
+	turn := v.turnCreditsSig.Get()
+	logged := v.loggedSig.Get()
 	own, inclusive := moved(daemonOwn, logged.own), moved(daemonInc, logged.inclusive)
 	if logged.turnAt.Equal(turn.at) {
 		turn.own, turn.children = moved(turn.own, logged.turn), moved(turn.children, logged.children)
@@ -190,60 +200,112 @@ func (v *sessionView) creditsMeter(c *ui.Context, s *session.Session) {
 	if total == nil {
 		total, daemonTotal = own, daemonOwn
 	}
-	if total == nil && turn.own == nil && turn.children == nil {
-		return
+	visible := total != nil || turn.own != nil || turn.children != nil
+	return creditsSnapshot{
+		own: own, inclusive: inclusive, turn: turn,
+		total: total, daemonTotal: daemonTotal, logged: logged, visible: visible,
 	}
+}
+
+// creditsMeter shows a Session's credits: the request log's, priced from
+// what each response reported, when the log holds all of its calls, else the
+// Daemon's counters. Its totals are lifetime Session figures, never
+// substituted for a request or a filtered period in Usage.
+func (v *sessionView) creditsMeter() {
 	k, t := v.a.kit, v.a.kit.T
-	label := L("Credits")
-	if total != nil {
-		label = L("%s Credits", llmusage.FormatCredits(*total))
+
+	// Refresh request-log credits whenever Daemon usage or last turn changes,
+	// and briefly afterward while the proxy flushes recent calls.
+	tick := kit.Clock(observeRefresh)
+	type logTrigger struct {
+		meta uint64
+		turn time.Time
+		tick time.Time
 	}
-	b := ui.ButtonBase(c).Label(L("Session credits")).Height(k.Px(24)).PaddingX(k.Px(6)).Radius(k.Px(6)).Shrink(0).
-		Cursor(ui.CursorPointer).Expanded(v.creditsOpen)
-	color := t.MutedForeground
-	if b.Hovered() || v.creditsOpen {
-		b.Background(t.Muted)
-		color = t.Foreground
-	}
-	b.Children(func() {
-		k.Text(c, label, 12, 16).TextColor(color).FontFeatures("tnum").SingleLine()
+	ui.Watch(func() logTrigger {
+		return logTrigger{
+			meta: v.metaRevSig.Get(),
+			turn: v.turnCreditsSig.Get().at,
+			tick: tick.Get(),
+		}
+	}, func(_, _ logTrigger) {
+		sess := v.Session()
+		if sess == nil {
+			return
+		}
+		u := sess.Usage()
+		turn := v.turnCreditsSig.Peek()
+		if creditValue(u.Session) != nil || creditValue(u.Inclusive) != nil || turn.own != nil {
+			v.readLog(u, turn)
+		}
 	})
-	if b.Clicked() {
-		v.creditsOpen = !v.creditsOpen
-	}
-	ui.PopoverBase(c, b, &v.creditsOpen, func(p ui.Element) {
-		p.AttachTo(b, ui.AnchorTopRight, ui.AnchorBottomRight).Margin(0, 0, k.Px(6), 0).
-			Role(ui.RoleDialog).Label(L("Session credits")).Width(k.Px(300)).Padding(k.Px(10), k.Px(12)).Radius(k.Px(8)).
-			Border(1, t.Border).Background(t.Popover).TextColor(t.PopoverForeground).
-			Shadow(0, k.Px(10), k.Px(15), -k.Px(3), ui.RGBA(0, 0, 0, 0.1))
-		ui.Column(c).FillWidth().Gap(k.Px(6)).Children(func() {
-			row := func(label string, value *float64) {
-				if value == nil {
-					return
-				}
-				ui.Row(c).FillWidth().Gap(k.Px(8)).Children(func() {
-					k.Text(c, label, 13, 18).SingleLine().Grow(1).MinWidth(0)
-					k.Text(c, groupDigits(*value), 13, 18).FontFeatures("tnum").SingleLine().Shrink(0)
-				})
+
+	snap := ui.NewMemoFunc(v.creditsSnapshot, nil)
+
+	ui.Show(func() bool { return snap.Get().visible }, func() {
+		label := func() string {
+			if total := snap.Get().total; total != nil {
+				return L("%s Credits", llmusage.FormatCredits(*total))
 			}
-			row(L("This Session"), own)
-			row(L("Including subagents"), inclusive)
-			row(L("Last observed turn"), turn.own)
-			row(L("Subagents in that turn"), turn.children)
-			if turn.own != nil || turn.children != nil {
-				k.Text(c, L("Turn observed %s", turn.at.Local().Format("2006-01-02 15:04:05")), 12, 16).TextColor(t.MutedForeground)
-			}
-			muted := func(s string) { k.Text(c, s, 12, 16).TextColor(t.MutedForeground) }
-			if logged.any() {
-				muted(L("Priced from the request log: the tokens each response reported, at droid's prices, as Factory bills them."))
-				if total != nil && daemonTotal != nil && math.Abs(*total-*daemonTotal) > 0.01*max(*total, 1) {
-					muted(L("droid reports %s, which misses how Factory bills some calls.", groupDigits(*daemonTotal)))
-				}
-			} else {
-				muted(L("Reported by the Daemon."))
-				muted(L("Already counted at each model's multiplier and promotion, as the quota counts them."))
-			}
-			muted(L("Session totals cover its full history. Usage shows separate request estimates."))
+			return L("Credits")
+		}
+		b := ui.ButtonBase().Label(L("Session credits")).Expanded(v.creditsOpenSig).
+			OnClick(func() { v.creditsOpenSig.Set(!v.creditsOpenSig.Peek()) }).
+			BaseStyle(
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Height(k.Px(24)),
+				s.PaddingX(k.Px(6)),
+				s.Radius(k.Px(6)),
+				s.NoShrink(true),
+				s.Cursor(s.CursorPointer),
+				s.TextColor(t.MutedForeground),
+				s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+			).
+			Style(s.When(v.creditsOpenSig, s.Background(t.Muted), s.TextColor(t.Foreground)))
+		b.Children(func() {
+			kit.TextOf(k, label, 12, 16).Style(s.FontFeatures("tnum"), s.SingleLine(true))
 		})
+		ui.PopoverBase(b, v.creditsOpenSig, func(p ui.Element) {
+			p.Role(ui.RoleDialog).Label(L("Session credits")).Style(
+				s.Width(k.Px(300)),
+				s.Padding(k.Px(10), k.Px(12)),
+				theme.Surface(t.Popover, t.Border, k.Px(8)),
+				s.TextColor(t.PopoverForeground),
+				s.Shadow(s.BoxShadow{Y: k.Px(10), Blur: k.Px(15), Spread: -k.Px(3), Color: s.RGBA(0, 0, 0, 0.1)}),
+			)
+			ui.Dynamic(func() {
+				cs := snap.Get()
+				ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(6))).Children(func() {
+					row := func(lbl string, value *float64) {
+						if value == nil {
+							return
+						}
+						ui.Row().Style(s.Width(s.Fill), s.Gap(k.Px(8))).Children(func() {
+							k.Text(lbl, 13, 18).Style(s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+							k.Text(groupDigits(*value), 13, 18).Style(s.FontFeatures("tnum"), s.SingleLine(true), s.NoShrink(true))
+						})
+					}
+					row(L("This Session"), cs.own)
+					row(L("Including subagents"), cs.inclusive)
+					row(L("Last observed turn"), cs.turn.own)
+					row(L("Subagents in that turn"), cs.turn.children)
+					if cs.turn.own != nil || cs.turn.children != nil {
+						k.Text(L("Turn observed %s", cs.turn.at.Local().Format("2006-01-02 15:04:05")), 12, 16).Style(s.TextColor(t.MutedForeground))
+					}
+					muted := func(msg string) { k.Text(msg, 12, 16).Style(s.TextColor(t.MutedForeground)) }
+					if cs.logged.any() {
+						muted(L("Priced from the request log: the tokens each response reported, at droid's prices, as Factory bills them."))
+						if cs.total != nil && cs.daemonTotal != nil && math.Abs(*cs.total-*cs.daemonTotal) > 0.01*max(*cs.total, 1) {
+							muted(L("droid reports %s, which misses how Factory bills some calls.", groupDigits(*cs.daemonTotal)))
+						}
+					} else {
+						muted(L("Reported by the Daemon."))
+						muted(L("Already counted at each model's multiplier and promotion, as the quota counts them."))
+					}
+					muted(L("Session totals cover its full history. Usage shows separate request estimates."))
+				})
+			})
+		}, ui.Placement{Side: ui.SideTop, Align: s.End, Offset: k.Px(6)})
 	})
 }

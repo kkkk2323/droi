@@ -50,7 +50,7 @@ func (h *harness) tabMenu(title, item string) {
 	if !ok {
 		h.t.Fatalf("no tab %q in %q", title, h.tt.Texts())
 	}
-	h.tt.RightClickAt(r.X-r.W/2, r.Y+r.H/2)
+	h.tt.RightClickAt(ui.Point{X: r.X - r.W/2, Y: r.Y + r.H/2})
 	h.frame()
 	if err := h.tt.ChooseMenuItem(item); err != nil {
 		h.t.Fatal(err)
@@ -141,7 +141,7 @@ func TestAWorkstreamRowSaysWhatItsAgentsDo(t *testing.T) {
 // With no Workstream the group offers to start one, and so does its title.
 func TestAnEmptyWorkstreamsGroupOffersTheFirst(t *testing.T) {
 	h := workstreamsHarness(t, &fakeWorkstreams{}, func(cfg *Config) {})
-	h.a.workstreams.list = []gateway.Workstream{}
+	h.a.workstreams.setList([]gateway.Workstream{})
 	sc := fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Fix the login race", Cwd: "/Users/dev/acme-web", Messages: []fakedaemon.Message{{Role: "user", Text: "Go on"}}}}}
 	h = workstreamsHarnessOf(t, sc, &fakeWorkstreams{}, nil)
 	h.until("the Session list", func() bool { return h.hasText("Fix the login race") })
@@ -358,14 +358,13 @@ func TestTheOrchestratorPageNotesWhatWaitsAndWorks(t *testing.T) {
 	h.a.showTab("ws-1", "")
 	h.notifyState("agent-1", "idle")
 	h.notifyState("agent-2", "thinking")
-	// The panel lists them: no count over the composer, only the sidebar's
-	// (a name and a text).
+	// The panel lists them: no count over the composer, only the sidebar's.
 	h.until("agent working, the other at rest", func() bool { return h.finds("Client switch, Working") && !h.finds("View Agent") })
-	if h.textCount("1 agent working") != 2 {
+	if h.textCount("1 agent working") != 1 {
 		t.Fatalf("the count shows with the panel open: %q", h.tt.Texts())
 	}
 	h.click("Hide panel")
-	h.until("the count", func() bool { return h.textCount("1 agent working") == 4 })
+	h.until("the count", func() bool { return h.textCount("1 agent working") == 2 })
 	h.shot("workstream-working")
 	// The sidebar's row has the same words: the button is the one that ends
 	// the composer's top edge, at the right.
@@ -373,7 +372,7 @@ func TestTheOrchestratorPageNotesWhatWaitsAndWorks(t *testing.T) {
 	if !ok {
 		t.Fatalf("no composer: %q", h.tt.Texts())
 	}
-	h.tt.ClickAt(box.X+box.W-70, box.Y-20)
+	h.tt.ClickAt(ui.Point{X: box.X + box.W - 70, Y: box.Y - 20})
 	h.frame()
 	h.until("the panel", func() bool { return h.finds("Workstream panel") })
 }
@@ -394,7 +393,7 @@ func TestAnEmptyOrchestratorShowsTheWelcome(t *testing.T) {
 	h.click("Hide panel")
 	h.until("the panel gone", func() bool { return h.finds("Show panel") })
 	h.click("Files")
-	h.until("the panel on Files", func() bool { return h.finds("Workstream panel") && h.hasText("Search files") })
+	h.until("the panel on Files", func() bool { return h.finds("Workstream panel") && h.finds("Search files") })
 }
 
 // The dialog starts a Workstream from a name and a folder: Enter does, and no
@@ -424,7 +423,7 @@ func TestStartingAWorkstreamFromTheDialog(t *testing.T) {
 	if len(created) != 1 || created[0].Title != "Payment migration" || created[0].Goal != "" || created[0].Workspace == "" {
 		t.Fatalf("created %+v", created)
 	}
-	if h.a.workstreams.newOpen {
+	if h.a.workstreams.newOpenSig.Peek() {
 		t.Fatal("the dialog stays")
 	}
 }
@@ -437,13 +436,13 @@ func TestTheDialogKeepsTheNameShortAndNeedsOne(t *testing.T) {
 	h.a.openNewWorkstream()
 	h.frame()
 	h.a.startWorkstream()
-	if h.a.workstreams.form.err == "" {
+	if h.a.workstreams.form.errSig.Peek().msg == "" {
 		t.Fatal("an empty name started")
 	}
-	h.a.workstreams.form.name = strings.Repeat("é", 150)
+	h.a.workstreams.form.nameSig.Set(strings.Repeat("é", 150))
 	h.frame()
 	h.frame()
-	if n := len([]rune(h.a.workstreams.form.name)); n != workstreamNameMax {
+	if n := len([]rune(h.a.workstreams.form.nameSig.Peek())); n != workstreamNameMax {
 		t.Fatalf("name of %d characters", n)
 	}
 	if created, _, _ := fake.calls(); len(created) != 0 {
@@ -462,7 +461,7 @@ func TestArchivingAWorkstreamFromItsMenu(t *testing.T) {
 	h.until("the dialog", func() bool { return h.finds("Archive Workstream") && h.hasText("Its agents stop and are archived") })
 	h.click("Archive Workstream")
 	h.until("archived", func() bool { _, _, archived := fake.calls(); return len(archived) == 1 && archived[0] == "ws-1" })
-	if h.a.workstreams.archiveFor != "" {
+	if h.a.workstreams.archiveForSig.Peek() != "" {
 		t.Fatal("the dialog stays")
 	}
 }
@@ -640,6 +639,7 @@ func TestGoalTabShowsPlanMarkdownAndEmptyState(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.move(2 * time.Second)
+	h.tt.Advance(2 * time.Second)
 	h.until("plan rendered", func() bool {
 		return h.hasText("plan.md") && h.hasText("Migration Plan") && h.hasText("Step one")
 	})
@@ -663,6 +663,7 @@ func TestGoalTabShowsPlanMarkdownAndEmptyState(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.move(2 * time.Second)
+	h.tt.Advance(2 * time.Second)
 	h.until("promise rendered", func() bool {
 		return h.hasText("promise.md") && h.hasText("All tests stay green.")
 	})
@@ -1067,8 +1068,9 @@ func TestPRsIgnoreChatHistoryCodeBlocksAndExternalRepos(t *testing.T) {
 			}
 		}
 	}
-	h.a.listRev++
+	h.a.listVer++
 	h.a.mu.Unlock()
+	h.a.scheduleSync()
 	// Open agent-1 so its session messages (including Assistant history & ToolResult) are loaded.
 	h.until("agent row ready", func() bool { return h.hasText("gRPC endpoints") })
 	h.click("gRPC endpoints")
@@ -1256,8 +1258,9 @@ func TestPRFallbackTightenedOnRPCError(t *testing.T) {
 			}
 		}
 	}
-	h.a.listRev++
+	h.a.listVer++
 	h.a.mu.Unlock()
+	h.a.scheduleSync()
 	h.frame()
 
 	h.until("artifact fallback shown on RPC error", func() bool {

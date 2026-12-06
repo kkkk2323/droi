@@ -251,7 +251,7 @@ type App struct {
 	drawerOpenSig           *ui.Signal[bool]
 	sidebarDragWidthSig     *ui.Signal[float32]
 	shownSessionSig         *ui.Signal[string]
-	langSig                 *ui.Signal[l10n.Lang]
+	langSig                 *ui.Signal[l10n.Language]
 	hostRevSig              *ui.Signal[uint64]
 	prefsRevSig             *ui.Signal[uint64]
 	storeMetaRevSig         *ui.Signal[uint64]
@@ -318,7 +318,7 @@ func sameStatus(a, b controller.Status) bool {
 	if a.Failure == nil {
 		return true
 	}
-	return a.Failure.Reason == b.Failure.Reason && a.Failure.Message == b.Failure.Message
+	return a.Failure.Reason == b.Failure.Reason && a.Failure.Retryable == b.Failure.Retryable && a.Failure.Error() == b.Failure.Error()
 }
 
 // New makes the window's state; Start connects it.
@@ -727,8 +727,15 @@ func (a *App) clearUnread(id string) {
 }
 
 // setShownSession records which Session's transcript is currently shown;
-// switching away releases the previous sessionView's heavy caches. Main thread only.
+// switching away releases the previous sessionView's heavy caches while its
+// list element is still mounted so Release() can inspect AtEnd(). Main thread only.
 func (a *App) setShownSession(id string) {
+	prev := a.shownSessionSig.Peek()
+	if prev != "" && prev != id {
+		if v := a.views[prev]; v != nil {
+			v.Release()
+		}
+	}
 	a.shownSessionSig.Set(id)
 }
 
@@ -1229,12 +1236,15 @@ func (a *App) Go(r Route) {
 	}
 	r = a.inWorkstream(r)
 	a.closeWorkstreamDrawer()
+	if r.Name == "session" {
+		a.setShownSession(r.SessionID)
+	} else if r.Name != "workstream" {
+		a.setShownSession("")
+	}
 	a.routeSig.Set(r)
 	// Picking anything in the drawer is the end of the drawer's job.
 	a.drawerOpenSig.Set(false)
-	if r.Name != "session" {
-		a.shownSessionSig.Set("")
-	} else {
+	if r.Name == "session" {
 		a.clearUnread(r.SessionID)
 		a.viewed(r.SessionID)
 		prefs.LastSessionID.Set(a.prefs, r.SessionID)
@@ -1339,15 +1349,6 @@ func (a *App) View() {
 		}
 	})
 
-	// Release the previously shown Session's caches after leaving it.
-	ui.Watch(a.shownSessionSig.Get, func(cur, prev string) {
-		if prev != "" && prev != cur {
-			if v := a.views[prev]; v != nil {
-				v.Release()
-			}
-		}
-	})
-
 	// Keep elsewhere, live automation runs and Workstreams synchronized with the
 	// merged session list and activity map.
 	type listActivity struct {
@@ -1375,7 +1376,7 @@ func (a *App) View() {
 	// or Language changes; all normal interaction stays fine-grained and retained.
 	type visualKey struct {
 		app  kit.Appearance
-		lang l10n.Lang
+		lang l10n.Language
 	}
 	ui.DynamicOn(func() visualKey {
 		return visualKey{app: a.kit.Appearance(), lang: a.langSig.Get()}

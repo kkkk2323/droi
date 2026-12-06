@@ -107,6 +107,7 @@ func TestAQuestionCountedAfterTheAgentRestedIsShown(t *testing.T) {
 		t.Fatalf("read again at once: %d reads, want %d", opened.count(), reads)
 	}
 	clock.move(1100 * time.Millisecond)
+	h.tt.Advance(1100 * time.Millisecond)
 	h.until("a second read", func() bool { return opened.count() > reads })
 	h.until("the question", func() bool { return h.shows("1 waiting on you") })
 }

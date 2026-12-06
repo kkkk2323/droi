@@ -64,9 +64,10 @@ func (k *Kit) Dialog(open *ui.Signal[bool], label string, fn func(panel ui.Eleme
 // menuThemed wraps a popover menu trigger in a transparent ui.Themed scope so
 // drawn menus use Popover surface and subtle Accent highlights.
 func (k *Kit) menuThemed(fn func()) ui.Element {
+	c := ui.Current()
 	return ui.Themed(func() *ui.Theme {
 		k.Track()
-		return k.MenuTheme(ui.Current().Theme())
+		return k.MenuTheme(c.Theme())
 	}).BaseStyle(s.Background(s.Transparent), s.NoShrink(true)).Children(fn)
 }
 

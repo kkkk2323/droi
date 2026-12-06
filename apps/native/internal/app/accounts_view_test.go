@@ -123,6 +123,7 @@ func TestTheAccountTabSwitchesAndRemovesAccounts(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(data, "accounts", "b1")); !os.IsNotExist(err) {
 		t.Fatal("the account's folder stayed")
 	}
+	h.assertClean()
 }
 
 func TestSubscriptionText(t *testing.T) {
@@ -191,4 +192,5 @@ func TestSwitchingAccountsAsksWhileASessionWorks(t *testing.T) {
 	h.click("Switch to b@y.dev")
 	h.click("Switch anyway")
 	h.until("the switch", func() bool { return h0.ActiveAccount() == "b1" })
+	h.assertClean()
 }

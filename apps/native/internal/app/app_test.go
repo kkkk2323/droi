@@ -166,13 +166,22 @@ func startHarnessGateway(t *testing.T, sc fakedaemon.Scenario, themeName, additi
 	}
 	// The window draws whichever App is current, as main's does.
 	h.shown = ui.NewSignal(h.a)
+	startNow := time.Now()
 	h.tt = ui.NewTesterWith(func() {
 		ui.DynamicOn(h.shown.Get, func(cur *App) {
 			if cur != nil {
 				cur.View()
 			}
 		})
-	}, refW, refH, ui.TesterOptions{Now: time.Now()})
+	}, refW, refH, ui.TesterOptions{Now: startNow})
+	testerClockMu.Lock()
+	testerClocks[h.tt] = startNow
+	testerClockMu.Unlock()
+	t.Cleanup(func() {
+		testerClockMu.Lock()
+		delete(testerClocks, h.tt)
+		testerClockMu.Unlock()
+	})
 	h.tt.SetScale(2)
 	h.frame()
 	return h
@@ -256,10 +265,28 @@ func (h *harness) assertClean() {
 	}
 }
 
+var (
+	testerClockMu sync.Mutex
+	testerClocks  = map[*ui.Tester]time.Time{}
+)
+
 // keepTime moves the Tester's clock to the system's: the Fake Daemon answers
 // in real time, so the view's animations and timers have to follow it.
 func keepTime(tt *ui.Tester) {
-	if d := time.Since(tt.Now()); d > 0 {
+	now := time.Now()
+	testerClockMu.Lock()
+	prev, ok := testerClocks[tt]
+	if !ok {
+		testerClocks[tt] = now
+		testerClockMu.Unlock()
+		return
+	}
+	d := now.Sub(prev)
+	if d > 0 {
+		testerClocks[tt] = now
+	}
+	testerClockMu.Unlock()
+	if d > 0 {
 		tt.Advance(d)
 	}
 }
@@ -510,10 +537,10 @@ func TestTheSidebarEdgeResizesTheSidebar(t *testing.T) {
 	}
 
 	x, y := edgeAt()
-	h.tt.Press(x, y)
+	h.tt.Press(ui.Point{X: x, Y: y}, 0)
 	h.frame()
 	for _, dx := range []float32{20, 40, 60} {
-		h.tt.Move(x+dx, y)
+		h.tt.MoveTo(ui.Point{X: x + dx, Y: y})
 		h.frame()
 	}
 	if w, ok := saved(); ok {
@@ -522,7 +549,7 @@ func TestTheSidebarEdgeResizesTheSidebar(t *testing.T) {
 	if got := px(); got < 283 || got > 285 {
 		t.Fatalf("the sidebar is %v px wide during the drag, want about 284", got)
 	}
-	h.tt.Release(x+60, y)
+	h.tt.Release(ui.Point{X: x + 60, Y: y})
 	h.frame()
 	if w, ok := saved(); !ok || w != math.Round(float64(px())) {
 		t.Fatalf("saved %v (%v) after the drag, the sidebar %v px", w, ok, px())
@@ -532,18 +559,18 @@ func TestTheSidebarEdgeResizesTheSidebar(t *testing.T) {
 	}
 
 	x, y = edgeAt()
-	h.tt.Press(x, y)
+	h.tt.Press(ui.Point{X: x, Y: y}, 0)
 	h.frame()
-	h.tt.Move(x-600, y)
+	h.tt.MoveTo(ui.Point{X: x - 600, Y: y})
 	h.frame()
-	h.tt.Release(x-600, y)
+	h.tt.Release(ui.Point{X: x - 600, Y: y})
 	h.frame()
 	if w, _ := saved(); w != sidebarMinWidth {
 		t.Fatalf("dragged far left, the sidebar is %v px, want %v", w, sidebarMinWidth)
 	}
 
 	x, y = edgeAt()
-	h.tt.ClickAt(x, y)
+	h.tt.ClickAt(ui.Point{X: x, Y: y})
 	h.frame()
 	h.tt.Key(0, ui.KeyRight)
 	h.frame()
@@ -552,8 +579,7 @@ func TestTheSidebarEdgeResizesTheSidebar(t *testing.T) {
 	}
 
 	x, y = edgeAt()
-	h.tt.ClickAt(x, y)
-	h.tt.ClickAt(x, y)
+	h.tt.ClickCount(ui.Point{X: x, Y: y}, 2)
 	h.frame()
 	if w, ok := saved(); ok {
 		t.Fatalf("a double click left %v saved", w)
@@ -606,7 +632,7 @@ func TestTheWorkspacePickerSearchesAndCanPickNoProject(t *testing.T) {
 	}
 	h.tt.Key(0, ui.KeyEnter)
 	h.frame()
-	if got := h.a.newPage.pick; got != "/Users/dev/billing-service" {
+	if got := h.a.newPage.pickSig.Peek(); got != "/Users/dev/billing-service" {
 		t.Fatalf("Enter picked %q", got)
 	}
 
@@ -624,7 +650,7 @@ func TestTheWorkspacePickerSearchesAndCanPickNoProject(t *testing.T) {
 	h.tt.Type("acme")
 	h.tt.Key(0, ui.KeyEnter)
 	h.until("the question with acme-web", func() bool { return h.hasText("What do you want to build in") })
-	if got := h.a.newPage.pick; got != "/Users/dev/acme-web" {
+	if got := h.a.newPage.pickSig.Peek(); got != "/Users/dev/acme-web" {
 		t.Fatalf("the click picked %q", got)
 	}
 }
@@ -676,9 +702,9 @@ func TestAReplyParagraphCopiesItsSelection(t *testing.T) {
 	if !ok {
 		t.Fatalf("no paragraph %q", para)
 	}
-	h.tt.Press(r.X+1, r.Y+r.H/2)
-	h.tt.Move(r.X+r.W-1, r.Y+r.H/2)
-	h.tt.Release(r.X+r.W-1, r.Y+r.H/2)
+	h.tt.Press(ui.Point{X: r.X + 1, Y: r.Y + r.H/2}, 0)
+	h.tt.MoveTo(ui.Point{X: r.X + r.W - 1, Y: r.Y + r.H/2})
+	h.tt.Release(ui.Point{X: r.X + r.W - 1, Y: r.Y + r.H/2})
 	h.frame()
 	h.tt.Command("copy")
 	h.frame()
@@ -718,7 +744,7 @@ func TestAReplysMenu(t *testing.T) {
 	}
 	h.frame()
 	v := h.a.views[h.a.Route().SessionID]
-	if got := v.composer.text; !strings.HasPrefix(got, "> `login()` calls") || !strings.Contains(got, "\n> - `src/auth/login.ts`") || !strings.HasSuffix(got, "path\n\n") {
+	if got := v.composer.textSig.Peek(); !strings.HasPrefix(got, "> `login()` calls") || !strings.Contains(got, "\n> - `src/auth/login.ts`") || !strings.HasSuffix(got, "path\n\n") {
 		t.Fatalf("composer %q", got)
 	}
 }
@@ -802,7 +828,7 @@ func TestAnotherSessionDoesNotRebuildTheTranscript(t *testing.T) {
 	v := h.a.views[h.a.Route().SessionID]
 	built := v.Built()
 	var other string
-	for _, s := range h.a.listed {
+	for _, s := range h.a.listedNow() {
 		if s.Title == "Add dark mode toggle" {
 			other = s.SessionID
 		}
@@ -835,9 +861,9 @@ func TestADragSelectsAcrossAReply(t *testing.T) {
 	if !ok {
 		t.Fatalf("no list item %q", last)
 	}
-	h.tt.Press(from.X+1, from.Y+4)
-	h.tt.Move(to.X+to.W-1, to.Y+to.H-4)
-	h.tt.Release(to.X+to.W-1, to.Y+to.H-4)
+	h.tt.Press(ui.Point{X: from.X + 1, Y: from.Y + 4}, 0)
+	h.tt.MoveTo(ui.Point{X: to.X + to.W - 1, Y: to.Y + to.H - 4})
+	h.tt.Release(ui.Point{X: to.X + to.W - 1, Y: to.Y + to.H - 4})
 	h.frame()
 	h.tt.Command("copy")
 	h.frame()
@@ -921,7 +947,7 @@ func (h *harness) send(text string) {
 		h.tt.Type(text)
 		h.frame()
 		for _, v := range h.a.views {
-			if v.composer.text == text {
+			if v.composer.textSig.Peek() == text {
 				return true
 			}
 		}
@@ -951,9 +977,9 @@ func TestAskUserCard(t *testing.T) {
 	if !ok {
 		t.Fatal("no question")
 	}
-	h.tt.Press(r.X+1, r.Y+r.H/2)
-	h.tt.Move(r.X+r.W-1, r.Y+r.H/2)
-	h.tt.Release(r.X+r.W-1, r.Y+r.H/2)
+	h.tt.Press(ui.Point{X: r.X + 1, Y: r.Y + r.H/2}, 0)
+	h.tt.MoveTo(ui.Point{X: r.X + r.W - 1, Y: r.Y + r.H/2})
+	h.tt.Release(ui.Point{X: r.X + r.W - 1, Y: r.Y + r.H/2})
 	h.frame()
 	h.tt.Command("copy")
 	h.frame()

@@ -55,6 +55,7 @@ func TestABackgroundCommandShowsWhileItRuns(t *testing.T) {
 	if !h.hasText("Finished") {
 		t.Fatalf("the row does not say it finished: %q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 // The Daemon lists the command among the Session's background processes,
@@ -71,6 +72,7 @@ func TestABackgroundProcessStopsFromTheList(t *testing.T) {
 	h.until("the task stopped", func() bool {
 		return !h.hasText("1 background task") && h.a.ctl.Store().Session(id).BackgroundProcesses() == nil
 	})
+	h.assertClean()
 }
 
 // A Script a turn left running counts as a background task while the
@@ -93,6 +95,7 @@ func TestABackgroundScriptShowsAndWakesTheSession(t *testing.T) {
 	})
 	h.click("Background Script sent a notification: Execute")
 	h.until("what it told and the call it made", func() bool { return h.hasText("04:05Z 2.0 pages/s") && h.hasText("ocr-status") })
+	h.assertClean()
 }
 
 // A Script the transcript says still runs counts only while the Daemon
@@ -145,4 +148,5 @@ func TestABackgroundScriptCountsWhileTheDaemonCountsIt(t *testing.T) {
 		"content": []any{map[string]any{"type": "text", "text": "Script toolu_bg reached its terminal state with result {\"toolCallId\":\"toolu_bg\",\"status\":\"completed\",\"result\":null}. This is a new asynchronous lifecycle event."}}})
 	notify(map[string]any{"type": "droid_working_state_changed", "newState": "idle", "backgroundWork": 0})
 	h.until("the end", func() bool { return !h.hasText("1 background task") && h.hasText("Background Script finished") })
+	h.assertClean()
 }

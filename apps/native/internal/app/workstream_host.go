@@ -52,9 +52,9 @@ func (a *App) editWorkstream(id string, title, symbol *string) {
 			}
 			return
 		}
-		a.cfg.Update(func() {
+		a.post(func() {
 			if err != nil {
-				a.workstreams.noticeAt, a.workstreams.noticeErr, a.workstreams.notice = a.cfg.Now(), true, L("Could not save the workstream: %s", err)
+				a.setWsNotice(L("Could not save the workstream: %s", err), true)
 				return
 			}
 			a.reloadList()
@@ -65,7 +65,8 @@ func (a *App) editWorkstream(id string, title, symbol *string) {
 
 // agentInfo is what a transcript's rows say of the agent whose Session is id:
 // its name and what it does or waits for. ok is false for a Session no
-// Workstream lists as an agent.
+// Workstream lists as an agent. Called inside sessionview's untracked row body,
+// so it reads non-tracking snapshots only.
 func (a *App) agentInfo(id string) (sessionview.AgentInfo, bool) {
 	for _, w := range a.workstreams.list {
 		for _, ag := range w.Agents {
@@ -142,9 +143,10 @@ func (a *App) loadScriptModels(force bool) {
 	s.asking = true
 	go func() {
 		list, err := gw.ScriptModels(a.ctx)
-		a.cfg.Update(func() {
+		a.post(func() {
 			s.asking, s.at = false, a.cfg.Now()
 			s.list, s.have = list, err == nil
+			a.workstreams.bumpScriptVer()
 		})
 	}()
 }

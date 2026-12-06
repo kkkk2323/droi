@@ -34,5 +34,4 @@ func (a *App) applyPresets() {
 		prefs.DefaultToolMode.Set(a.prefs, string(p.ToolMode))
 	}
 	prefs.PresetsVersion.Set(a.prefs, float64(p.Version))
-	a.redraw()
 }

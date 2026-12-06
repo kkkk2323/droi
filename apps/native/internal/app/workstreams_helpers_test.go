@@ -119,10 +119,6 @@ func workstreamTag(ws, role, orchestrator string) map[string]any {
 	return map[string]any{"name": sessions.WorkstreamTag, "metadata": meta}
 }
 
-func continues(parent string) map[string]any {
-	return map[string]any{"name": sessions.ContinuesTag, "metadata": map[string]string{"parent": parent}}
-}
-
 // workstreamsScenario has a Session of no Workstream, and Workstream ws-1's
 // orchestrator and two agents.
 func workstreamsScenario() fakedaemon.Scenario {
@@ -170,6 +166,7 @@ func (h *harness) shot(name string) {
 // for seconds.
 func closeTransport(t *testing.T, h *harness) {
 	t.Cleanup(func() {
+		h.assertClean()
 		h.a.Close()
 		http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 	})

@@ -261,7 +261,7 @@ func (v *View) picture(id string, img transcript.Image, maxH float32, label stri
 	// Width and aspect ratio, not a fixed size, so a wide image narrows
 	// to its column as the web Client's max-w-full object-contain does.
 	ui.Image(bm).Label(label).Role(ui.RoleButton).Focusable().Tooltip(l10n.L("Click to enlarge")).Style(
-		s.Width(float32(w)*scale), s.MaxWidth(s.Percent(100)), s.AspectRatio(float32(w)/float32(h)),
+		s.Width(float32(w)*scale), s.Height(s.Auto), s.MaxWidth(s.Percent(100)), s.AspectRatio(float32(w)/float32(h)),
 		s.Shrink(1), s.MinWidth(0), theme.Border(k.T.Border), s.Radius(k.Px(12)), s.Cursor(s.CursorPointer),
 	).OnClick(func() {
 		v.zoomImgSig.Set(zoomState{bm: bm, label: label})

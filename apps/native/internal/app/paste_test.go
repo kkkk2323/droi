@@ -31,10 +31,10 @@ func TestPastingAnImageAttachesIt(t *testing.T) {
 		h.frame()
 		h.tt.Command("paste")
 		h.frame()
-		return h.a.views[h.a.Route().SessionID].composer.text == "plain words"
+		return h.a.views[h.a.Route().SessionID].composer.textSig.Peek() == "plain words"
 	})
-	if v := h.a.views[h.a.Route().SessionID]; len(v.composer.images) != 0 {
-		t.Fatalf("a text paste attached %d images", len(v.composer.images))
+	if v := h.a.views[h.a.Route().SessionID]; len(v.composer.imagesSig.Peek()) != 0 {
+		t.Fatalf("a text paste attached %d images", len(v.composer.imagesSig.Peek()))
 	}
 
 	var b bytes.Buffer
@@ -43,11 +43,11 @@ func TestPastingAnImageAttachesIt(t *testing.T) {
 	h.tt.Key(ui.Cmd, ui.KeyV)
 	h.frame()
 	v := h.a.views[h.a.Route().SessionID]
-	if len(v.composer.images) != 1 || v.composer.images[0].MediaType != "image/png" {
-		t.Fatalf("image paste: %+v", v.composer.images)
+	if imgs := v.composer.imagesSig.Peek(); len(imgs) != 1 || imgs[0].MediaType != "image/png" {
+		t.Fatalf("image paste: %+v", imgs)
 	}
-	if v.composer.text != "plain words" {
-		t.Fatalf("an image paste changed the text: %q", v.composer.text)
+	if text := v.composer.textSig.Peek(); text != "plain words" {
+		t.Fatalf("an image paste changed the text: %q", text)
 	}
 }
 
@@ -65,7 +65,7 @@ func TestPasteOfTheEditMenuAttachesAnImage(t *testing.T) {
 	h.click("Message")
 	h.tt.Command("paste")
 	h.frame()
-	if len(h.a.newPage.images) != 0 {
+	if len(h.a.newPage.imagesSig.Peek()) != 0 {
 		t.Fatal("no image on the clipboard, yet the paste took one")
 	}
 	var b bytes.Buffer
@@ -73,8 +73,8 @@ func TestPasteOfTheEditMenuAttachesAnImage(t *testing.T) {
 	clip = b.Bytes()
 	h.tt.Command("paste")
 	h.frame()
-	if len(h.a.newPage.images) != 1 {
-		t.Fatalf("the New session page's composer has %d images", len(h.a.newPage.images))
+	if len(h.a.newPage.imagesSig.Peek()) != 1 {
+		t.Fatalf("the New session page's composer has %d images", len(h.a.newPage.imagesSig.Peek()))
 	}
 	if _, ok := h.tt.Find("Pasted image.png"); !ok {
 		t.Fatal("the pasted image is not shown")
@@ -90,17 +90,17 @@ func TestPasteOfTheEditMenuAttachesAnImage(t *testing.T) {
 		h.tt.Command("paste")
 		h.frame()
 		v := h.a.views[h.a.Route().SessionID]
-		return v != nil && len(v.composer.images) > 0
+		return v != nil && len(v.composer.imagesSig.Peek()) > 0
 	})
 	v := h.a.views[h.a.Route().SessionID]
-	if len(v.composer.images) != 1 {
-		t.Fatalf("the Session's composer has %d images", len(v.composer.images))
+	if len(v.composer.imagesSig.Peek()) != 1 {
+		t.Fatalf("the Session's composer has %d images", len(v.composer.imagesSig.Peek()))
 	}
 	_ = h.tt.Click("Search sessions and workspaces")
 	h.frame()
 	h.tt.Command("paste")
 	h.frame()
-	if len(v.composer.images) != 1 || len(h.a.newPage.images) != 1 {
+	if len(v.composer.imagesSig.Peek()) != 1 || len(h.a.newPage.imagesSig.Peek()) != 1 {
 		t.Fatal("the image went to a composer without the focus")
 	}
 }
@@ -117,14 +117,14 @@ func TestAnImagePastedOnTheNewSessionPageShows(t *testing.T) {
 	h.click("Message")
 	h.tt.Key(ui.Cmd, ui.KeyV)
 	h.frame()
-	if len(h.a.newPage.images) != 1 {
-		t.Fatalf("the paste attached %d images", len(h.a.newPage.images))
+	if len(h.a.newPage.imagesSig.Peek()) != 1 {
+		t.Fatalf("the paste attached %d images", len(h.a.newPage.imagesSig.Peek()))
 	}
 	if _, ok := h.tt.Find("Pasted image.png"); !ok {
 		t.Fatal("the pasted image is not shown")
 	}
 	h.click("Remove Pasted image.png")
-	if len(h.a.newPage.images) != 0 {
+	if len(h.a.newPage.imagesSig.Peek()) != 0 {
 		t.Fatal("removing the image kept it")
 	}
 }
@@ -151,11 +151,11 @@ func TestPastingCopiedFilesAddsTheirPaths(t *testing.T) {
 	h.click("Message")
 	h.tt.Key(ui.Cmd, ui.KeyV)
 	h.frame()
-	if want := strconv.Quote(video) + " "; h.a.newPage.text != want {
-		t.Fatalf("the New session page's text is %q, want %q", h.a.newPage.text, want)
+	if want := strconv.Quote(video) + " "; h.a.newPage.textSig.Peek() != want {
+		t.Fatalf("the New session page's text is %q, want %q", h.a.newPage.textSig.Peek(), want)
 	}
-	if len(h.a.newPage.images) != 1 || h.a.newPage.images[0].Name != "shot.png" {
-		t.Fatalf("the New session page's images: %+v", h.a.newPage.images)
+	if imgs := h.a.newPage.imagesSig.Peek(); len(imgs) != 1 || imgs[0].Name != "shot.png" {
+		t.Fatalf("the New session page's images: %+v", imgs)
 	}
 
 	h.openSession("Fix the login race")
@@ -168,13 +168,13 @@ func TestPastingCopiedFilesAddsTheirPaths(t *testing.T) {
 		h.tt.Command("paste")
 		h.frame()
 		v := h.a.views[h.a.Route().SessionID]
-		return v != nil && v.composer.text != ""
+		return v != nil && v.composer.textSig.Peek() != ""
 	})
 	v := h.a.views[h.a.Route().SessionID]
-	if want := strconv.Quote(video) + " "; v.composer.text != want {
-		t.Fatalf("the Session's text is %q, want %q", v.composer.text, want)
+	if want := strconv.Quote(video) + " "; v.composer.textSig.Peek() != want {
+		t.Fatalf("the Session's text is %q, want %q", v.composer.textSig.Peek(), want)
 	}
-	if len(v.composer.images) != 1 || v.composer.images[0].Name != "shot.png" {
-		t.Fatalf("the Session's images: %+v", v.composer.images)
+	if imgs := v.composer.imagesSig.Peek(); len(imgs) != 1 || imgs[0].Name != "shot.png" {
+		t.Fatalf("the Session's images: %+v", imgs)
 	}
 }

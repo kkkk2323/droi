@@ -125,7 +125,7 @@ func TestCustomFoldersOfTheDaemonsSettingsAreNotPickedFromThisComputersDisk(t *t
 	pick := func(c *Config) { c.PickFolder = func(string) string { picked = true; return "/Users/dev/x" } }
 	o := startOtherComputer(t, worktreeScenario(nil), "")
 	h := followHarness(t, localSessions(), o.paired(), nil, pick)
-	h.tt.SetSize(refW, 2000)
+	h.tt.Resize(refW, 2000)
 	h.until("the other computer's Session", func() bool { return h.hasText("Add dark mode toggle") })
 	h.click("Settings")
 	h.click("Worktrees")
@@ -148,6 +148,7 @@ func TestCustomFoldersOfTheDaemonsSettingsAreNotPickedFromThisComputersDisk(t *t
 	if picked {
 		t.Fatal("this computer's folder dialog was used")
 	}
+	h.assertClean()
 }
 
 func pictureFile(t *testing.T) string {
@@ -220,11 +221,11 @@ func TestAFileIsRefusedOnTheStartPageOfAnotherComputerButAPictureIsKept(t *testi
 	h.click("Message")
 	h.tt.Key(ui.Cmd, ui.KeyV)
 	h.frame()
-	if len(h.a.newPage.images) != 1 {
-		t.Fatalf("%d pictures attached", len(h.a.newPage.images))
+	if len(h.a.newPage.imagesSig.Peek()) != 1 {
+		t.Fatalf("%d pictures attached", len(h.a.newPage.imagesSig.Peek()))
 	}
-	if !h.hasText(onlyPictures) || strings.Contains(h.a.newPage.text, notes) {
-		t.Fatalf("file not refused: text %q, %q", h.a.newPage.text, h.tt.Texts())
+	if !h.hasText(onlyPictures) || strings.Contains(h.a.newPage.textSig.Peek(), notes) {
+		t.Fatalf("file not refused: text %q, %q", h.a.newPage.textSig.Peek(), h.tt.Texts())
 	}
 }
 
@@ -261,4 +262,5 @@ func TestAPictureDroidWroteAsAPathOnAnotherComputerShows(t *testing.T) {
 		return ok && img.H > 0 && img.W/img.H > 1.9 && img.W/img.H < 2.1
 	})
 	h.until("the missing one's description", func() bool { return h.hasText("Old shot") })
+	h.assertClean()
 }

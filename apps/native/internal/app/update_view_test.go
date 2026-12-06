@@ -55,6 +55,7 @@ func TestTheAboutRowWalksTheUpdate(t *testing.T) {
 	if relaunched != 1 {
 		t.Fatalf("Restart relaunched %d times", relaunched)
 	}
+	h.assertClean()
 }
 
 func TestTheCornerCardOffersTheUpdate(t *testing.T) {
@@ -75,6 +76,7 @@ func TestTheCornerCardOffersTheUpdate(t *testing.T) {
 	if h.hasText("Droi 9.9.9 is ready") {
 		t.Fatal("Dismiss kept the card")
 	}
+	h.assertClean()
 }
 
 func TestAnInstalledUpdateRestartsOnlyWhenIdle(t *testing.T) {
@@ -93,6 +95,7 @@ func TestAnInstalledUpdateRestartsOnlyWhenIdle(t *testing.T) {
 	if !h.a.RelaunchIfIdle() || relaunched != 1 {
 		t.Fatal("did not relaunch an idle app in the background")
 	}
+	h.assertClean()
 }
 
 // Updates are not automatic until About's switch turns them on: a
@@ -124,6 +127,7 @@ func TestUpdatesWaitForTheUserUntilTheSwitchIsOn(t *testing.T) {
 	if !h.a.RelaunchIfIdle() || relaunched != 1 {
 		t.Fatal("did not relaunch once updates are automatic")
 	}
+	h.assertClean()
 }
 
 // An app's Presets can turn automatic updates on, here and after an
@@ -155,6 +159,7 @@ func TestPresetsTurnAutomaticUpdatesOnUntilTheUserTurnsThemOff(t *testing.T) {
 	if next.Automatic() {
 		t.Fatal("the presets overrode the user's choice")
 	}
+	h.assertClean()
 }
 
 // The About row shows what the release changes, and Skip this version
@@ -185,4 +190,5 @@ func TestReleaseNotesAndSkipThisVersion(t *testing.T) {
 	if s := next.BackgroundCheck(context.Background()); s.Status == updates.Ready {
 		t.Fatal("the next launch installed the skipped version")
 	}
+	h.assertClean()
 }

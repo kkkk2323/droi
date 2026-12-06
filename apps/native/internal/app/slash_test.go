@@ -34,10 +34,10 @@ func (h *harness) suggests(text func() string, query string, want ...string) {
 	}
 }
 
-func (h *harness) newPageText() string { return h.a.newPage.text }
+func (h *harness) newPageText() string { return h.a.newPage.textSig.Peek() }
 
 func (h *harness) clearNewPage() {
-	h.a.newPage.text = ""
+	h.a.newPage.textSig.Set("")
 	h.frame()
 }
 
@@ -90,7 +90,7 @@ func TestSlashOffersTheBuiltinsWhereverTheyRun(t *testing.T) {
 	h.openSession("Fix the login race")
 	h.focusComposer()
 	clearSession := func() {
-		h.a.views[h.a.Route().SessionID].composer.text = ""
+		h.a.views[h.a.Route().SessionID].composer.textSig.Set("")
 		h.frame()
 	}
 	each(h.sessionText, clearSession, "in a Session", func(slash.Item) bool { return true })

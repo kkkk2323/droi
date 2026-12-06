@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/kkkk2323/droid-sdk-go/controller"
 
 	"github.com/kkkk2323/droi/apps/native/internal/alerts"
 	"github.com/kkkk2323/droi/apps/native/pkg/brand"
@@ -18,6 +18,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/settingsview"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 // settingsTab is a section of Settings, listed under its group's name.
@@ -47,24 +48,69 @@ type settingsState struct {
 	*settingsview.Settings
 	back Route
 
-	apiKey, baseURL, droidPath, prompt, scratch string
+	apiKey    *ui.Signal[string]
+	baseURL   *ui.Signal[string]
+	droidPath *ui.Signal[string]
+	prompt    *ui.Signal[string]
+	scratch   *ui.Signal[string]
 	// magpieURL is what is typed in Settings → Advanced; Magpie's own default
 	// shows while it is empty.
-	magpieURL string
+	magpieURL *ui.Signal[string]
 	// computerLink is the pairing link being typed; the check of one runs
 	// off the UI thread, and a refusal stays until the next try.
-	computerLink, computerErr string
-	computerChecking          bool
-	loaded                    bool
-	err                       string
-	worktrees                 managedWorktrees
+	computerLink     *ui.Signal[string]
+	computerErr      *ui.Signal[string]
+	computerChecking *ui.Signal[bool]
+	err              *ui.Signal[string]
+	worktrees        managedWorktrees
 }
 
-// settingsPage is the SettingsPage: the sections down the left, the one
-// shown on the right.
-func (a *App) settingsPage(c *ui.Context, status controller.Status) {
-	k, t := a.kit, a.kit.T
-	s := &a.settings
+func (st *settingsState) init() {
+	if st.apiKey == nil {
+		st.apiKey = ui.NewSignal("")
+	}
+	if st.computerLink == nil {
+		st.computerLink = ui.NewSignal("")
+	}
+	if st.computerErr == nil {
+		st.computerErr = ui.NewSignal("")
+	}
+	if st.computerChecking == nil {
+		st.computerChecking = ui.NewSignal(false)
+	}
+	if st.err == nil {
+		st.err = ui.NewSignal("")
+	}
+}
+
+// initHostFields creates the host-backed form signals once from Host settings
+// without performing any .Set() writes inside a component body.
+func (st *settingsState) initHostFields(h *host.Host) {
+	if st.baseURL != nil {
+		return
+	}
+	var baseURL, droidPath, prompt, scratch, magpieURL string
+	if h != nil {
+		hs := h.Settings.Get()
+		baseURL, droidPath = derefOr(hs.FactoryAPIBaseURL), derefOr(hs.DroidPath)
+		prompt, scratch = derefOr(hs.AppendSystemPrompt), derefOr(hs.ScratchFolder)
+		magpieURL = derefOr(hs.MagpieBaseURL)
+	}
+	st.baseURL = ui.NewSignal(baseURL)
+	st.droidPath = ui.NewSignal(droidPath)
+	st.prompt = ui.NewSignal(prompt)
+	st.scratch = ui.NewSignal(scratch)
+	st.magpieURL = ui.NewSignal(magpieURL)
+}
+
+func (a *App) setSettingsBack(r Route) { a.settings.back = r }
+
+func (a *App) setSettingsErr(msg string) {
+	a.settings.init()
+	a.settings.err.Set(msg)
+}
+
+func (a *App) visibleSettingsTabs() []settingsTab {
 	var tabs []settingsTab
 	for _, tab := range withExtensionTabs(a.droiSettingsTabs(), a.cfg.SettingsTabs) {
 		if tab.id == "usage" && !a.settingHidden("usage") && !a.usageTabShown() {
@@ -74,164 +120,249 @@ func (a *App) settingsPage(c *ui.Context, status controller.Status) {
 			tabs = append(tabs, tab)
 		}
 	}
-	current := tabs[0]
+	return tabs
+}
+
+func settingsTabsKey(tabs []settingsTab) string {
+	var b strings.Builder
 	for _, tab := range tabs {
-		if tab.id == a.route.Tab {
-			current = tab
-		}
+		b.WriteString(tab.id)
+		b.WriteByte('\x1f')
 	}
-	if !s.loaded && a.cfg.Host != nil {
-		st := a.cfg.Host.Settings.Get()
-		s.baseURL, s.droidPath = derefOr(st.FactoryAPIBaseURL), derefOr(st.DroidPath)
-		s.prompt, s.scratch = derefOr(st.AppendSystemPrompt), derefOr(st.ScratchFolder)
-		s.magpieURL = derefOr(st.MagpieBaseURL)
-		s.loaded = true
-	}
+	return b.String()
+}
+
+// settingsPage is the SettingsPage: the sections down the left, the one
+// shown on the right.
+func (a *App) settingsPage() {
+	k, t := a.kit, a.kit.T
+	st := &a.settings
+	st.init()
+	st.initHostFields(a.cfg.Host)
+
 	// Escape in the Usage tab's sheet closes the sheet, not Settings.
-	if !a.usage.addOpen && c.Shortcut(0, ui.KeyEscape) {
-		a.Go(s.back)
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if !a.usageAddOpen() {
+			a.Go(st.back)
+		}
+	})
+
+	currentTab := func() settingsTab {
+		tabs := a.visibleSettingsTabs()
+		cur := tabs[0]
+		want := a.routeSig.Get().Tab
+		for _, tab := range tabs {
+			if tab.id == want {
+				cur = tab
+			}
+		}
+		return cur
 	}
-	usage := current.id == "usage" && !a.settingHidden("usage") && (!a.narrow || a.route.Tab != "")
-	if usage && !a.usage.shown {
-		a.enterUsage()
-	}
-	a.usage.shown = usage
-	nav := func(icon, label string, selected bool) ui.Element {
+
+	nav := func(icon, label string, selected func() bool, narrow bool, onClick func()) ui.Element {
 		h := float32(28)
-		if a.narrow {
+		if narrow {
 			h = 40
 		}
-		b := ui.ButtonBase(c).Label(label).Height(k.Px(h)).Gap(k.Px(8)).PaddingX(k.Px(8)).Radius(k.Px(5)).Justify(ui.Start).Cursor(ui.CursorPointer)
-		color := t.SidebarForeground
-		switch {
-		case selected && !a.narrow:
-			kit.Selected(b, true).Background(t.SidebarAccent)
-			color = t.SidebarAccentFg
-		case b.Hovered():
-			b.Background(t.SidebarAccent.Alpha(0.6))
+		isBack := icon == "arrow-left"
+		isSel := func() bool { return !narrow && selected() }
+		baseColor := t.SidebarForeground
+		hoverBg := t.SidebarAccent.Alpha(0.6)
+		var stateStyles []s.Attr
+		if isBack {
+			baseColor = t.MutedForeground
+			stateStyles = append(stateStyles, s.Hover(s.Background(hoverBg), s.TextColor(t.Foreground)))
+		} else {
+			stateStyles = append(stateStyles,
+				s.Hover(s.Background(hoverBg)),
+				s.When(isSel, s.Background(t.SidebarAccent), s.TextColor(t.SidebarAccentFg)),
+			)
 		}
-		if icon == "arrow-left" {
-			color = t.MutedForeground
-			if b.Hovered() {
-				color = t.Foreground
-			}
+		attrs := []s.Attr{
+			s.Direction(s.Horizontal),
+			s.Align(s.Center),
+			s.Justify(s.Start),
+			s.Height(k.Px(h)),
+			s.Gap(k.Px(8)),
+			s.PaddingX(k.Px(8)),
+			s.Radius(k.Px(5)),
+			s.Cursor(s.CursorPointer),
+			s.TextColor(baseColor),
 		}
+		attrs = append(attrs, stateStyles...)
+		b := ui.ButtonBase().Label(label).AccessSelected(isSel).Style(attrs...).OnClick(onClick)
 		b.Children(func() {
-			k.Icon(c, icon, 14, color)
+			k.Icon(icon, 14, s.Color{})
 			size, lh := float32(12), float32(18)
-			if a.narrow {
+			if narrow {
 				size, lh = 15, 22
 			}
-			k.Text(c, label, size, lh).TextColor(color).SingleLine().Grow(1)
-			if a.narrow && icon != "arrow-left" {
-				k.Icon(c, "chevron-right", 14, t.MutedForeground)
+			k.Text(label, size, lh).Style(s.SingleLine(true), s.Grow(1))
+			if narrow && !isBack {
+				k.Icon("chevron-right", 14, t.MutedForeground)
 			}
 		})
 		return b
 	}
+
 	// sections lists Settings' sections, beside the one shown, or, on a
 	// narrow window, as a page of their own.
-	sections := func(col ui.Element) {
+	sections := func(narrow bool) {
 		top := float32(44)
 		if a.cfg.Phone {
 			top = k.Px(8)
 		}
-		col.Role(ui.RoleGroup).Label(L("Settings sections")).Gap(k.Px(2)).Padding(top, k.Px(8), k.Px(12), k.Px(8)).
-			BorderWidth(0, 1, 0, 0).BorderColor(t.Border).DragWindow().Children(func() {
-			if nav("arrow-left", L("Back"), false).Margin(0, 0, k.Px(8), 0).Clicked() {
-				a.Go(s.back)
-			}
-			group := ""
-			for _, tab := range tabs {
-				if tab.group != group {
-					top := k.Px(12)
-					if group == "" {
-						top = 0
+		colAttrs := []s.Attr{
+			s.Gap(k.Px(2)),
+			s.Padding(top, k.Px(8), k.Px(12), k.Px(8)),
+			s.BorderWidth(0, 1, 0, 0),
+			s.BorderColor(t.Border),
+		}
+		if narrow {
+			colAttrs = append(colAttrs, s.Grow(1))
+		} else {
+			colAttrs = append(colAttrs,
+				s.Width(func() s.Length { return s.Px(a.sidebarWidth()) }),
+				s.NoShrink(true),
+			)
+		}
+		ui.Column().Role(ui.RoleGroup).Label(L("Settings sections")).DragWindow().Style(colAttrs...).Children(func() {
+			nav("arrow-left", L("Back"), func() bool { return false }, narrow, func() {
+				a.Go(st.back)
+			}).Style(s.MarginBottom(k.Px(8)))
+
+			ui.DynamicOn(func() string {
+				return settingsTabsKey(a.visibleSettingsTabs())
+			}, func(_ string) {
+				tabs := ui.Untrack(a.visibleSettingsTabs)
+				group := ""
+				for _, tab := range tabs {
+					tab := tab
+					if tab.group != group {
+						gTop := k.Px(12)
+						if group == "" {
+							gTop = 0
+						}
+						group = tab.group
+						k.Text(l10n.T(group), 11, 16).Key("group:"+group).Style(
+							s.FontWeight(s.Medium),
+							s.TextColor(t.MutedForeground),
+							s.SingleLine(true),
+							s.Padding(gTop, k.Px(8), k.Px(4), k.Px(8)),
+						)
 					}
-					group = tab.group
-					k.Text(c, l10n.T(group), 11, 16).Key("group:"+group).FontWeight(500).TextColor(t.MutedForeground).SingleLine().Padding(top, k.Px(8), k.Px(4), k.Px(8))
+					nav(tab.icon, l10n.T(tab.label), func() bool { return currentTab().id == tab.id }, narrow, func() {
+						a.setRouteTab(tab.id)
+					}).Key(tab.id)
 				}
-				if nav(tab.icon, l10n.T(tab.label), tab.id == current.id).Key(tab.id).Clicked() {
-					a.route.Tab = tab.id
-				}
-			}
+			})
+
 			if a.following() {
-				k.Text(c, L("Account, Memory, Remote Access and Advanced are changed on %s.", a.computerName()), 12, 18).Role(ui.RoleStatus).
-					TextColor(t.MutedForeground).Padding(k.Px(8), k.Px(8), 0, k.Px(8))
+				k.Text(L("Account, Memory, Remote Access and Advanced are changed on %s.", a.computerName()), 12, 18).
+					Role(ui.RoleStatus).
+					Style(s.TextColor(t.MutedForeground), s.Padding(k.Px(8), k.Px(8), 0, k.Px(8)))
 			}
 		})
 	}
-	content := func() {
-		if usage {
-			a.usageTab(c)
-			return
+
+	content := func(narrow bool) {
+		type contentKey struct {
+			id    string
+			label string
+			usage bool
 		}
-		ui.Scroll(c).Grow(1).MinWidth(0).FillHeight().Background(t.Background).Children(func() {
-			padX := k.Px(32)
-			if a.narrow {
-				padX = k.Px(16)
-				ui.Row(c).Height(k.Px(44)).PaddingX(k.Px(8)).AlignItems(ui.Center).Children(func() {
-					if k.IconButton(c, "chevron-left", L("Back"), 32).Clicked() {
-						a.route.Tab = ""
+		ui.DynamicOn(func() contentKey {
+			cur := currentTab()
+			usage := cur.id == "usage" && !a.settingHidden("usage") && (!narrow || a.routeSig.Get().Tab != "")
+			return contentKey{id: cur.id, label: cur.label, usage: usage}
+		}, func(ck contentKey) {
+			if ck.usage {
+				a.usageTab()
+				return
+			}
+			ui.ScrollView().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Background(t.Background)).Children(func() {
+				padX := k.Px(32)
+				if narrow {
+					padX = k.Px(16)
+					ui.Row().Style(s.Height(k.Px(44)), s.PaddingX(k.Px(8)), s.Align(s.Center)).Children(func() {
+						k.IconButton("chevron-left", L("Back"), 32).OnClick(func() {
+							a.setRouteTab("")
+						})
+					})
+				} else {
+					ui.Box().DragWindow().Style(s.Height(44))
+				}
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.MaxWidth(k.Px(760)),
+					s.AlignSelf(s.Center),
+					s.Gap(k.Px(28)),
+					s.Padding(0, padX, k.Px(48), padX),
+				).Children(func() {
+					k.Text(l10n.T(ck.label), 20, 28).Role(ui.RoleHeading).Style(s.FontWeight(s.Semibold), s.LetterSpacing(-k.Px(0.3)))
+					ui.Show(func() bool { return st.err.Get() != "" }, func() {
+						kit.TextOf(k, st.err, 14, 20).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+					})
+					// A section of an app's own may have taken a hidden one's id.
+					id := ck.id
+					if a.settingHidden(id) {
+						id = ""
+					}
+					switch id {
+					case "account":
+						a.accountTab()
+					case "general":
+						a.generalTab()
+					case "computer":
+						a.computerTab()
+					case "defaults":
+						a.defaultsTab()
+					case "memory":
+						a.memoryTab()
+					case "worktrees":
+						a.worktreesTab()
+					case "notifications":
+						a.notificationsTab()
+					case "remote":
+						a.remoteTab()
+					case "advanced":
+						a.advancedTab()
+					case "about":
+						a.aboutTab()
+					default:
+						a.extensionTab(ck.id)
 					}
 				})
-			} else {
-				ui.Box(c).Height(44).DragWindow()
-			}
-			ui.Column(c).FillWidth().MaxWidth(k.Px(760)).AlignSelf(ui.Center).Gap(k.Px(28)).Padding(0, padX, k.Px(48), padX).Children(func() {
-				k.Text(c, l10n.T(current.label), 20, 28).Role(ui.RoleHeading).FontWeight(600).LetterSpacing(-k.Px(0.3))
-				if s.err != "" {
-					k.Text(c, s.err, 14, 20).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
-				}
-				// A section of an app's own may have taken a hidden one's id.
-				id := current.id
-				if a.settingHidden(id) {
-					id = ""
-				}
-				switch id {
-				case "account":
-					a.accountTab(c)
-				case "general":
-					a.generalTab(c)
-				case "computer":
-					a.computerTab(c)
-				case "defaults":
-					a.defaultsTab(c)
-				case "memory":
-					a.memoryTab(c)
-				case "worktrees":
-					a.worktreesTab(c)
-				case "notifications":
-					a.notificationsTab(c)
-				case "remote":
-					a.remoteTab(c)
-				case "advanced":
-					a.advancedTab(c)
-				case "about":
-					a.aboutTab(c)
-				default:
-					a.extensionTab(c, current.id)
-				}
 			})
 		})
 	}
-	root := t.Sidebar
-	if a.narrow && a.route.Tab != "" {
-		root = t.Background
-	}
-	ui.Row(c).Role(ui.RoleGroup).Label(L("Settings")).Fill().AlignItems(ui.Stretch).Background(root).TextColor(t.Foreground).Children(func() {
-		if a.narrow {
-			if a.route.Tab == "" {
-				sections(ui.Column(c).Grow(1))
-			} else {
-				content()
-			}
-			return
+
+	rootBg := func() s.Color {
+		if a.isNarrow() && a.routeSig.Get().Tab != "" {
+			return t.Background
 		}
-		sections(ui.Column(c).Width(a.sidebarWidth()).Shrink(0))
-		content()
+		return t.Sidebar
+	}
+	ui.Row().Role(ui.RoleGroup).Label(L("Settings")).Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Align(s.Stretch),
+		s.Background(rootBg),
+		s.TextColor(t.Foreground),
+	).Children(func() {
+		ui.Show(a.isNarrow, func() {
+			ui.Show(func() bool { return a.routeSig.Get().Tab == "" }, func() {
+				sections(true)
+			}, func() {
+				content(true)
+			})
+		}, func() {
+			sections(false)
+			content(false)
+		})
 	})
 }
+
 func derefOr(p *string) string {
 	if p == nil {
 		return ""
@@ -239,93 +370,99 @@ func derefOr(p *string) string {
 	return *p
 }
 
-// settingGroup is one card of related settings, a divider between rows.
-func (a *App) settingGroup(c *ui.Context, title, footer string, rows ...func()) {
-	a.kit.SettingGroup(c, title, footer, rows...)
-}
-
-func (a *App) settingRow(c *ui.Context, title, description string, control, below func()) {
-	a.kit.SettingRow(c, title, description, control, below)
-}
-
-func (a *App) settingRowWith(c *ui.Context, title func(), description string, control, below func()) {
-	a.kit.SettingRowWith(c, title, description, control, below)
-}
-
-// fieldSelect is a settings row's Select, its list kept open from frame to
-// frame by its label.
-func (a *App) fieldSelect(c *ui.Context, label, value string, options []kit.Option, disabled bool) (string, bool) {
-	return a.settings.Select(c, label, value, options, disabled)
-}
-
-func (a *App) toggle(c *ui.Context, label string, on, disabled bool) bool {
-	return a.kit.Toggle(c, label, on, disabled)
-}
-
-func (a *App) field(c *ui.Context, value *string, label, placeholder string, mono, password bool) ui.Element {
-	return a.kit.Field(c, value, label, placeholder, mono, password)
-}
-
-func (a *App) smallButton(c *ui.Context, v kit.Variant, label, icon string, disabled bool) ui.Element {
-	return a.kit.SmallButton(c, v, label, icon, disabled)
-}
-
-func (a *App) statusPill(c *ui.Context, ok bool, label string) { a.kit.StatusPill(c, ok, label) }
-
-func (a *App) generalTab(c *ui.Context) {
-	a.settings.General(c, a.applyPrefs)
-	a.settingGroup(c, L("Sidebar"), "", func() {
-		a.settingRow(c, L("Show archived sessions"), L("List archived sessions in the sidebar alongside the active ones."), func() {
-			on := prefs.ShowArchived.Get(a.prefs)
-			if a.toggle(c, L("Show archived sessions"), on, false) {
-				prefs.ShowArchived.Set(a.prefs, !on)
-				go a.reloadList()
-			}
+func (a *App) generalTab() {
+	a.settings.General(a.applyPrefs)
+	a.kit.SettingGroup(L("Sidebar"), "", func() {
+		a.kit.SettingRow(L("Show archived sessions"), L("List archived sessions in the sidebar alongside the active ones."), func() {
+			a.kit.ToggleWith(L("Show archived sessions"),
+				func() bool { a.prefsRev(); return prefs.ShowArchived.Get(a.prefs) },
+				nil,
+				func() {
+					prefs.ShowArchived.Set(a.prefs, !prefs.ShowArchived.Get(a.prefs))
+					go a.reloadList()
+				},
+			)
 		}, nil)
 	}, func() {
-		a.settingRow(c, L("Show Workstreams"), L("Show the Workstreams group in the sidebar. When off, your Workstreams keep running."), func() {
-			on := prefs.ShowWorkstreams.Get(a.prefs)
-			if a.toggle(c, L("Show Workstreams"), on, false) {
-				prefs.ShowWorkstreams.Set(a.prefs, !on)
-			}
+		a.kit.SettingRow(L("Show Workstreams"), L("Show the Workstreams group in the sidebar. When off, your Workstreams keep running."), func() {
+			a.kit.ToggleWith(L("Show Workstreams"),
+				func() bool { a.prefsRev(); return prefs.ShowWorkstreams.Get(a.prefs) },
+				nil,
+				func() {
+					prefs.ShowWorkstreams.Set(a.prefs, !prefs.ShowWorkstreams.Get(a.prefs))
+				},
+			)
 		}, nil)
 	})
 }
 
-func (a *App) aboutTab(c *ui.Context) {
+func (a *App) aboutTab() {
 	version := a.cfg.Version
-	rows := []func(){func() {
-		var control, below func()
-		if a.cfg.Updater != nil {
-			control = func() { a.updateControl(c) }
-			if s := a.cfg.Updater.State(); showsNotes(s) {
-				below = func() { a.updateNotes(c, s) }
-			}
-		}
-		a.settingRow(c, L("Droi %s", version), "", control, below)
-	}}
-	if h := a.cfg.Host; h != nil && h.DroiDroidState().Enabled {
+	h := a.cfg.Host
+	if h != nil {
 		h.RefreshDroiDroid()
-		p := h.DroiDroidState()
-		rows = append(rows, func() { a.droiDroidAboutRow(c, p) })
 	}
-	a.settingGroup(c, "", "", append(rows,
-		func() {
-			if a.cfg.Updater == nil {
-				return
-			}
-			a.settingRow(c, L("Install updates automatically"), L("When off, Droi asks before it updates: choose Update or Skip this version. When on, it downloads updates and restarts when no session is running and its window is in the background."), func() {
-				on := autoUpdate(a.cfg)
-				if a.toggle(c, L("Install updates automatically"), on, false) {
-					prefs.AutoUpdate.Set(a.prefs, !on)
-					a.cfg.Updater.SetAutomatic(!on)
+
+	type aboutKey struct {
+		droiDroid bool
+		hasNotes  bool
+	}
+	ui.DynamicOn(func() aboutKey {
+		var k aboutKey
+		if h != nil {
+			a.hostRev()
+			k.droiDroid = h.DroiDroidState().Enabled
+		}
+		if a.cfg.Updater != nil {
+			a.updaterRev()
+			k.hasNotes = showsNotes(a.cfg.Updater.State())
+		}
+		return k
+	}, func(ak aboutKey) {
+		rows := []func(){func() {
+			var control, below func()
+			if a.cfg.Updater != nil {
+				control = a.updateControl
+				if ak.hasNotes {
+					below = func() {
+						ui.Dynamic(func() {
+							a.updaterRev()
+							st := a.cfg.Updater.State()
+							if showsNotes(st) {
+								a.updateNotes(st)
+							}
+						})
+					}
 				}
-			}, nil)
-		},
-		func() {
-			a.settingRow(c, L("Data and privacy"), L("Sessions, settings, and your Factory API key stay on this computer; paired phones connect through the Gateway. Prompts and context are sent to Factory to run the models."), nil, nil)
-		},
-	)...)
+			}
+			a.kit.SettingRow(L("Droi %s", version), "", control, below)
+		}}
+		if ak.droiDroid {
+			rows = append(rows, a.droiDroidAboutRow)
+		}
+		rows = append(rows,
+			func() {
+				if a.cfg.Updater == nil {
+					return
+				}
+				a.kit.SettingRow(L("Install updates automatically"), L("When off, Droi asks before it updates: choose Update or Skip this version. When on, it downloads updates and restarts when no session is running and its window is in the background."), func() {
+					a.kit.ToggleWith(L("Install updates automatically"),
+						func() bool { a.prefsRev(); return autoUpdate(a.cfg) },
+						nil,
+						func() {
+							next := !autoUpdate(a.cfg)
+							prefs.AutoUpdate.Set(a.prefs, next)
+							a.cfg.Updater.SetAutomatic(next)
+						},
+					)
+				}, nil)
+			},
+			func() {
+				a.kit.SettingRow(L("Data and privacy"), L("Sessions, settings, and your Factory API key stay on this computer; paired phones connect through the Gateway. Prompts and context are sent to Factory to run the models."), nil, nil)
+			},
+		)
+		a.kit.SettingGroup("", "", rows...)
+	})
 }
 
 // hostUpdate saves Shell settings and restarts the Daemon when they change
@@ -333,7 +470,7 @@ func (a *App) aboutTab(c *ui.Context) {
 func (a *App) hostUpdate(restart bool, fn func(*host.Settings)) {
 	h := a.cfg.Host
 	if err := h.Settings.Update(fn); err != nil {
-		a.settings.err = err.Error()
+		a.setSettingsErr(err.Error())
 		return
 	}
 	h.Changed()
@@ -342,60 +479,95 @@ func (a *App) hostUpdate(restart bool, fn func(*host.Settings)) {
 	}
 }
 
-func (a *App) accountTab(c *ui.Context) {
-	login := a.cfg.Host.LoginState()
-	a.openSignInPage(c, login)
-	a.accountsGroup(c, login)
-	a.settingGroup(c, "", "", func() { a.apiKeyRow(c, login) })
+func (a *App) accountTab() {
+	h := a.cfg.Host
+	c := ui.Current()
+	a.signIn.init()
+
+	// Send the browser to the device flow's page once per code when signing in
+	// from Account settings, matching signInPage.
+	type pendingURL struct{ code, url string }
+	ui.Watch(func() pendingURL {
+		a.hostRev()
+		login := h.LoginState()
+		if login.Status == host.Pending && login.Pending != nil {
+			return pendingURL{code: login.Pending.UserCode, url: login.Pending.VerificationURIComplete}
+		}
+		return pendingURL{}
+	}, func(p, _ pendingURL) {
+		if p.url != "" && p.code != "" && a.signIn.opened != p.code {
+			a.signIn.opened = p.code
+			c.OpenURL(p.url)
+		}
+	})
+
+	a.accountsGroup()
+	a.kit.SettingGroup("", "", a.apiKeyRow)
 }
 
-func (a *App) apiKeyRow(c *ui.Context, login host.LoginState) {
+func (a *App) apiKeyRow() {
 	h := a.cfg.Host
 	k, t := a.kit, a.kit.T
-	s := &a.settings
+	st := &a.settings
 	fromEnv := a.cfg.Env != nil && a.cfg.Env("FACTORY_API_KEY") != ""
-	hasKey := h.Settings.APIKey() != ""
-	signedIn := login.Status == host.SignedIn
+
+	hasKey := func() bool { a.hostRev(); return h.Settings.APIKey() != "" }
+	signedIn := func() bool { a.hostRev(); return h.LoginState().Status == host.SignedIn }
 	desc := L("Only used when neither Droi nor the droid CLI is signed in. Stored on this computer; phones never see it.")
 	if fromEnv {
 		desc = L("Supplied by FACTORY_API_KEY in the environment; the stored key is ignored.")
 	}
-	pill := L("Missing")
-	switch {
-	case hasKey:
-		pill = L("Set")
-	case signedIn:
-		pill = L("Not needed")
+	pill := func() string {
+		switch {
+		case hasKey():
+			return L("Set")
+		case signedIn():
+			return L("Not needed")
+		}
+		return L("Missing")
 	}
 	save := func(key string) {
-		a.hostUpdate(!signedIn, func(st *host.Settings) { st.APIKey = host.OptString(key) })
-		s.apiKey = ""
+		a.hostUpdate(h.LoginState().Status != host.SignedIn, func(hs *host.Settings) { hs.APIKey = host.OptString(key) })
+		st.apiKey.Set("")
 	}
-	a.settingRow(c, L("Factory API key"), desc, func() { a.statusPill(c, hasKey, pill) }, func() {
-		ui.Row(c).Gap(k.Px(8)).Children(func() {
-			placeholder := "fk-…"
-			if hasKey {
-				placeholder = L("•••••••••••• (key stored)")
-			}
-			in := a.field(c, &s.apiKey, L("Factory API key"), placeholder, false, true).Disabled(fromEnv)
-			if in.Submitted() && strings.TrimSpace(s.apiKey) != "" {
-				save(s.apiKey)
-			}
-			if a.smallButton(c, kit.Outline, L("Save"), "", strings.TrimSpace(s.apiKey) == "" || fromEnv).Label(L("Save key")).Clicked() {
-				save(s.apiKey)
-			}
-			if hasKey && !fromEnv && a.smallButton(c, kit.Outline, L("Remove"), "", false).Clicked() {
-				save("")
-			}
+
+	k.SettingRow(L("Factory API key"), desc, func() {
+		k.StatusPillWith(hasKey, pill)
+	}, func() {
+		ui.Row().Style(s.Gap(k.Px(8))).Children(func() {
+			in := k.Field(st.apiKey, L("Factory API key"), "fk-…", false, true).
+				Placeholder(func() string {
+					if hasKey() {
+						return L("•••••••••••• (key stored)")
+					}
+					return "fk-…"
+				}).
+				OnSubmit(func() {
+					if key := st.apiKey.Peek(); strings.TrimSpace(key) != "" {
+						save(key)
+					}
+				})
+			in.Disabled(fromEnv)
+			k.SmallButton(kit.Outline, L("Save"), "").
+				Label(L("Save key")).
+				Disabled(func() bool { return strings.TrimSpace(st.apiKey.Get()) == "" || fromEnv }).
+				OnClick(func() { save(st.apiKey.Peek()) })
+			ui.Show(func() bool { return hasKey() && !fromEnv }, func() {
+				k.SmallButton(kit.Outline, L("Remove"), "").OnClick(func() { save("") })
+			})
 		})
-		msg := L("No key set. The Daemon cannot authenticate without one.")
-		switch {
-		case hasKey:
-			msg = L("A key is set.")
-		case signedIn:
-			msg = L("No key set. None is needed while signed in.")
-		}
-		k.Text(c, msg, 12, 16).Role(ui.RoleStatus).Label(L("API key status")).TextColor(t.MutedForeground).Margin(k.Px(8), 0, 0, 0)
+		kit.TextOf(k, func() string {
+			switch {
+			case hasKey():
+				return L("A key is set.")
+			case signedIn():
+				return L("No key set. None is needed while signed in.")
+			}
+			return L("No key set. The Daemon cannot authenticate without one.")
+		}, 12, 16).Role(ui.RoleStatus).Label(L("API key status")).Style(
+			s.TextColor(t.MutedForeground),
+			s.MarginTop(k.Px(8)),
+		)
 	})
 }
 
@@ -415,190 +587,272 @@ func daemonStatusText(st host.DaemonState) (ok bool, label, detail string) {
 }
 
 // saveRow is a field and its Save button under a settings row.
-func (a *App) saveRow(c *ui.Context, value *string, label, placeholder, button string, mono bool, save func(string)) func() {
+func (a *App) saveRow(value *ui.Signal[string], label, placeholder, button string, mono bool, save func(string)) func() {
 	k := a.kit
 	return func() {
-		ui.Row(c).Gap(k.Px(8)).Children(func() {
-			in := a.field(c, value, label, placeholder, mono, false)
-			if in.Submitted() {
-				save(*value)
-			}
-			if a.smallButton(c, kit.Outline, L("Save"), "", false).Label(button).Clicked() {
-				save(*value)
-			}
+		ui.Row().Style(s.Gap(k.Px(8))).Children(func() {
+			k.Field(value, label, placeholder, mono, false).
+				OnSubmit(func() { save(value.Peek()) })
+			k.SmallButton(kit.Outline, L("Save"), "").Label(button).OnClick(func() {
+				save(value.Peek())
+			})
 		})
 	}
 }
 
-func (a *App) advancedTab(c *ui.Context) {
+func (a *App) advancedTab() {
 	h := a.cfg.Host
 	k, t := a.kit, a.kit.T
-	s := &a.settings
-	st := h.Settings.Get()
-	a.settingGroup(c, L("Daemon"), "",
+	st := &a.settings
+
+	k.SettingGroup(L("Daemon"), "",
 		func() {
-			ok, label, detail := daemonStatusText(h.Daemon.State())
-			a.settingRow(c, L("Status"), detail, func() {
-				a.statusPill(c, ok, label)
-				if a.smallButton(c, kit.Outline, L("Restart Daemon"), "refresh-cw", false).Clicked() {
+			readStatus := func() (bool, string, string) {
+				a.hostRev()
+				return daemonStatusText(h.Daemon.State())
+			}
+			k.SettingRowWith(func() {
+				k.Text(L("Status"), k.Dense(13, 14), k.Dense(18, 20)).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium))
+				kit.TextOf(k, func() string {
+					_, _, detail := readStatus()
+					return detail
+				}, k.Dense(12, 13), k.Dense(18, 20)).Style(s.TextColor(t.MutedForeground), s.MarginTop(k.Px(3)))
+			}, "", func() {
+				k.StatusPillWith(
+					func() bool { ok, _, _ := readStatus(); return ok },
+					func() string { _, label, _ := readStatus(); return label },
+				)
+				k.SmallButton(kit.Outline, L("Restart Daemon"), "refresh-cw").OnClick(func() {
 					go h.RestartDaemon()
-				}
-			}, func() {
-				log := host.ReadDaemonLogTail(h.DaemonLogPath())
-				if ok || log == "" {
-					return
-				}
-				ui.Scroll(c).MaxHeight(k.Px(160)).Radius(k.Px(10)).Border(1, t.Border).Background(t.Background).Children(func() {
-					k.Text(c, log, 12, 20).Font(k.Mono).Label(L("Daemon log")).TextColor(t.MutedForeground).Selectable().Padding(k.Px(8), k.Px(12))
 				})
-				if a.smallButton(c, kit.Ghost, L("Show log file"), "", false).AlignSelf(ui.Start).Margin(k.Px(8), 0, 0, 0).Clicked() && a.cfg.ShowInFolder != nil {
-					a.cfg.ShowInFolder(h.DaemonLogPath())
+			}, func() {
+				readLog := func() string {
+					ok, _, _ := readStatus()
+					if ok {
+						return ""
+					}
+					return host.ReadDaemonLogTail(h.DaemonLogPath())
 				}
+				ui.Show(func() bool { return readLog() != "" }, func() {
+					ui.ScrollView().Style(
+						s.MaxHeight(k.Px(160)),
+						theme.Surface(t.Background, t.Border, k.Px(10)),
+					).Children(func() {
+						kit.TextOf(k, readLog, 12, 20).Label(L("Daemon log")).Selectable().Style(
+							s.Font(k.Mono),
+							s.TextColor(t.MutedForeground),
+							s.Padding(k.Px(8), k.Px(12)),
+						)
+					})
+					k.SmallButton(kit.Ghost, L("Show log file"), "").Style(
+						s.AlignSelf(s.Start),
+						s.MarginTop(k.Px(8)),
+					).OnClick(func() {
+						if a.cfg.ShowInFolder != nil {
+							a.cfg.ShowInFolder(h.DaemonLogPath())
+						}
+					})
+				})
 			})
 		},
 		func() {
-			found := h.DroidPath()
-			desc := L("droid was not found on PATH or in ~/.local/bin. Enter its full path.")
-			if found != "" {
-				desc = L("Using %s", found)
-			}
-			label := L("Not found")
-			if found != "" {
-				label = L("Found")
-			}
-			a.settingRow(c, L("droid executable"), desc, func() { a.statusPill(c, found != "", label) },
-				a.saveRow(c, &s.droidPath, L("droid path override"), L("Leave empty to auto-detect"), L("Save path"), true, func(v string) {
-					a.hostUpdate(true, func(st *host.Settings) { st.DroidPath = host.OptString(v) })
-				}))
+			readFound := func() string { a.hostRev(); return h.DroidPath() }
+			k.SettingRowWith(func() {
+				k.Text(L("droid executable"), k.Dense(13, 14), k.Dense(18, 20)).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium))
+				kit.TextOf(k, func() string {
+					if found := readFound(); found != "" {
+						return L("Using %s", found)
+					}
+					return L("droid was not found on PATH or in ~/.local/bin. Enter its full path.")
+				}, k.Dense(12, 13), k.Dense(18, 20)).Style(s.TextColor(t.MutedForeground), s.MarginTop(k.Px(3)))
+			}, "", func() {
+				k.StatusPillWith(
+					func() bool { return readFound() != "" },
+					func() string {
+						if readFound() != "" {
+							return L("Found")
+						}
+						return L("Not found")
+					},
+				)
+			}, a.saveRow(st.droidPath, L("droid path override"), L("Leave empty to auto-detect"), L("Save path"), true, func(v string) {
+				a.hostUpdate(true, func(hs *host.Settings) { hs.DroidPath = host.OptString(v) })
+			}))
 		},
 	)
-	a.droiDroidGroup(c)
-	a.settingGroup(c, L("Factory API"), "", func() {
-		desc := L("Leave empty to talk to Factory directly. Set it to route the Daemon through a local proxy such as droid-proxy (for example http://127.0.0.1:37650).")
+
+	a.droiDroidGroup()
+
+	k.SettingGroup(L("Factory API"), "", func() {
 		inherited := ""
 		if a.cfg.Env != nil {
 			inherited = a.cfg.Env("FACTORY_API_BASE_URL")
-		}
-		switch {
-		case st.FactoryAPIBaseURL != nil:
-			desc = L("The Daemon sends its Factory API traffic to this URL (FACTORY_API_BASE_URL). Use it for a local proxy such as droid-proxy.")
-		case inherited != "":
-			desc = L("Inherited from the environment: %s. Set a value here to override it.", inherited)
 		}
 		placeholder := "https://api.factory.ai"
 		if inherited != "" {
 			placeholder = inherited
 		}
-		if h.DroiDroidState().Enabled && st.FactoryAPIBaseURL == nil && inherited == "" {
-			a.settingRow(c, L("Factory API base URL"), L("Not used while the Key Pool is on: model requests carry the pool's keys straight to Factory. Turn the Key Pool off to set a URL."), nil, nil)
-			return
-		}
-		a.settingRow(c, L("Factory API base URL"), desc, nil, a.saveRow(c, &s.baseURL, L("Factory API base URL"), placeholder, L("Save URL"), true, func(v string) {
-			a.hostUpdate(true, func(st *host.Settings) { st.FactoryAPIBaseURL = host.OptString(v) })
-		}))
+		ui.DynamicOn(func() bool {
+			a.hostRev()
+			hs := h.Settings.Get()
+			return h.DroiDroidState().Enabled && hs.FactoryAPIBaseURL == nil && inherited == ""
+		}, func(blockedByKeyPool bool) {
+			if blockedByKeyPool {
+				k.SettingRow(L("Factory API base URL"), L("Not used while the Key Pool is on: model requests carry the pool's keys straight to Factory. Turn the Key Pool off to set a URL."), nil, nil)
+				return
+			}
+			k.SettingRowWith(func() {
+				k.Text(L("Factory API base URL"), k.Dense(13, 14), k.Dense(18, 20)).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium))
+				kit.TextOf(k, func() string {
+					a.hostRev()
+					switch {
+					case h.Settings.Get().FactoryAPIBaseURL != nil:
+						return L("The Daemon sends its Factory API traffic to this URL (FACTORY_API_BASE_URL). Use it for a local proxy such as droid-proxy.")
+					case inherited != "":
+						return L("Inherited from the environment: %s. Set a value here to override it.", inherited)
+					default:
+						return L("Leave empty to talk to Factory directly. Set it to route the Daemon through a local proxy such as droid-proxy (for example http://127.0.0.1:37650).")
+					}
+				}, k.Dense(12, 13), k.Dense(18, 20)).Style(s.TextColor(t.MutedForeground), s.MarginTop(k.Px(3)))
+			}, "", nil, a.saveRow(st.baseURL, L("Factory API base URL"), placeholder, L("Save URL"), true, func(v string) {
+				a.hostUpdate(true, func(hs *host.Settings) { hs.FactoryAPIBaseURL = host.OptString(v) })
+			}))
+		})
 	})
-	a.magpieGroup(c)
+
+	a.magpieGroup()
 }
 
 // magpieGroup offers a Magpie gateway's models to this computer's Daemon. Droi
 // writes them into the Runtime Overlay only: the droid CLI's settings.json and
 // the CLI itself keep their own models.
-func (a *App) magpieGroup(c *ui.Context) {
+func (a *App) magpieGroup() {
 	h := a.cfg.Host
-	s := &a.settings
-	st := h.Settings.Get()
-	rows := []func(){
-		func() {
-			on := st.MagpieEnabled
-			a.settingRow(c, L("Offer Magpie's models"),
-				L("Changing this restarts the Daemon. Sessions using a Magpie model fall back to another model; reselect their model after the restart."),
-				func() {
-					if a.toggle(c, L("Offer Magpie's models"), on, false) {
-						next := !on
-						a.hostUpdate(false, func(st *host.Settings) { st.MagpieEnabled = next })
+	k, t := a.kit, a.kit.T
+	st := &a.settings
+
+	ui.DynamicOn(func() bool {
+		a.hostRev()
+		return h.Settings.Get().MagpieEnabled
+	}, func(magpieEnabled bool) {
+		rows := []func(){
+			func() {
+				k.SettingRow(L("Offer Magpie's models"),
+					L("Changing this restarts the Daemon. Sessions using a Magpie model fall back to another model; reselect their model after the restart."),
+					func() {
+						k.ToggleWith(L("Offer Magpie's models"),
+							func() bool { a.hostRev(); return h.Settings.Get().MagpieEnabled },
+							nil,
+							func() {
+								next := !h.Settings.Get().MagpieEnabled
+								a.hostUpdate(false, func(hs *host.Settings) { hs.MagpieEnabled = next })
+								go func() {
+									if next {
+										h.RefreshMagpie()
+									}
+									h.RestartDaemon()
+								}()
+							},
+						)
+					}, nil)
+			},
+			func() {
+				k.SettingRow(L("Gateway"), L("Leave empty for %s, or set MAGPIE_BASE_URL.", host.DefaultMagpieBaseURL), nil,
+					a.saveRow(st.magpieURL, L("Magpie base URL"), host.DefaultMagpieBaseURL, L("Save URL"), true, func(v string) {
+						a.hostUpdate(false, func(hs *host.Settings) { hs.MagpieBaseURL = host.OptString(v) })
 						go func() {
-							if next {
-								h.RefreshMagpie()
+							h.RefreshMagpie()
+							if h.Settings.Get().MagpieEnabled {
+								h.RestartDaemon()
 							}
-							h.RestartDaemon()
 						}()
-					}
+					}))
+			},
+		}
+		if magpieEnabled {
+			rows = append(rows, func() {
+				readCat := func() host.MagpieCatalog { a.hostRev(); return h.Magpie() }
+				k.SettingRowWith(func() {
+					k.Text(L("Models"), k.Dense(13, 14), k.Dense(18, 20)).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium))
+					kit.TextOf(k, func() string {
+						if readCat().Err != "" {
+							return L("Could not read the model list at %s. Make sure Magpie is running, then refresh.", h.MagpieBaseURL())
+						}
+						return L("Loaded when the Daemon starts. Refresh reloads the list and restarts the Daemon if it changed, which interrupts working Sessions.")
+					}, k.Dense(12, 13), k.Dense(18, 20)).Style(s.TextColor(t.MutedForeground), s.MarginTop(k.Px(3)))
+				}, "", func() {
+					k.StatusPillWith(
+						func() bool { return readCat().Running() },
+						func() string {
+							cat := readCat()
+							switch {
+							case cat.Running() && len(cat.Models) > 0:
+								return L("%d models", len(cat.Models))
+							case cat.Running():
+								return L("Running, no models")
+							}
+							return L("Not reachable")
+						},
+					)
+					k.SmallButton(kit.Outline, L("Refresh"), "refresh-cw").OnClick(func() {
+						go func() {
+							if h.RefreshMagpie() {
+								h.RestartDaemon()
+							}
+						}()
+					})
 				}, nil)
-		},
-		func() {
-			a.settingRow(c, L("Gateway"), L("Leave empty for %s, or set MAGPIE_BASE_URL.", host.DefaultMagpieBaseURL), nil,
-				a.saveRow(c, &s.magpieURL, L("Magpie base URL"), host.DefaultMagpieBaseURL, L("Save URL"), true, func(v string) {
-					a.hostUpdate(false, func(st *host.Settings) { st.MagpieBaseURL = host.OptString(v) })
-					go func() {
-						h.RefreshMagpie()
-						if h.Settings.Get().MagpieEnabled {
-							h.RestartDaemon()
-						}
-					}()
-				}))
-		},
-	}
-	if st.MagpieEnabled {
-		rows = append(rows, func() {
-			cat := h.Magpie()
-			ok, label := false, L("Not reachable")
-			switch {
-			case cat.Running() && len(cat.Models) > 0:
-				ok, label = true, L("%d models", len(cat.Models))
-			case cat.Running():
-				ok, label = true, L("Running, no models")
-			}
-			desc := L("Loaded when the Daemon starts. Refresh reloads the list and restarts the Daemon if it changed, which interrupts working Sessions.")
-			if cat.Err != "" {
-				desc = L("Could not read the model list at %s. Make sure Magpie is running, then refresh.", h.MagpieBaseURL())
-			}
-			a.settingRow(c, L("Models"), desc, func() {
-				a.statusPill(c, ok, label)
-				if a.smallButton(c, kit.Outline, L("Refresh"), "refresh-cw", false).Clicked() {
-					go func() {
-						if h.RefreshMagpie() {
-							h.RestartDaemon()
-						}
-					}()
-				}
-			}, nil)
-		})
-	}
-	a.settingGroup(c, L("Magpie"),
-		L("Routes coding agents to models from multiple providers through one local endpoint. Its models appear in the model picker for new Sessions on this computer without changing your droid CLI or Factory App settings."),
-		rows...)
+			})
+		}
+		k.SettingGroup(L("Magpie"),
+			L("Routes coding agents to models from multiple providers through one local endpoint. Its models appear in the model picker for new Sessions on this computer without changing your droid CLI or Factory App settings."),
+			rows...)
+	})
 }
 
 // newSessionsGroup is what this computer's Host adds to every new Session.
-func (a *App) newSessionsGroup(c *ui.Context) {
+func (a *App) newSessionsGroup() {
 	h := a.cfg.Host
 	k, t := a.kit, a.kit.T
-	s := &a.settings
-	st := h.Settings.Get()
-	a.settingGroup(c, L("New Sessions in Droi"), L("Applies to new Sessions started from this computer or a paired phone, without affecting the droid CLI or the Factory App."),
+	st := &a.settings
+
+	storedPrompt := func() string {
+		a.hostRev()
+		return derefOr(h.Settings.Get().AppendSystemPrompt)
+	}
+	k.SettingGroup(L("New Sessions in Droi"), L("Applies to new Sessions started from this computer or a paired phone, without affecting the droid CLI or the Factory App."),
 		func() {
-			a.settingRow(c, L("System prompt addition"), L("Appended to Droid's system prompt in every new Session from this computer or a paired phone. Existing Sessions and subagents keep theirs."), nil, func() {
-				ui.Row(c).Radius(k.Px(10)).Border(1, t.Border).Background(t.Background).Children(func() {
-					k.TextArea(c, &s.prompt, L("System prompt addition"), L("e.g. Reply in the language I write in. Prefer small, reviewable commits."),
+			k.SettingRow(L("System prompt addition"), L("Appended to Droid's system prompt in every new Session from this computer or a paired phone. Existing Sessions and subagents keep theirs."), nil, func() {
+				ui.Row().Style(theme.Surface(t.Background, t.Border, k.Px(10))).Children(func() {
+					k.TextArea(st.prompt, L("System prompt addition"), L("e.g. Reply in the language I write in. Prefer small, reviewable commits."),
 						kit.AreaStyle{Pad: [4]float32{8, 12, 8, 12}, Size: 14, Line: 20, MinLines: 4, Color: t.Foreground})
 				})
-				stored := derefOr(st.AppendSystemPrompt)
-				ui.Row(c).Gap(k.Px(8)).Margin(k.Px(8), 0, 0, 0).Children(func() {
-					if a.smallButton(c, kit.Outline, L("Save"), "", strings.TrimSpace(s.prompt) == stored).Label(L("Save system prompt")).Clicked() {
-						a.hostUpdate(false, func(st *host.Settings) { st.AppendSystemPrompt = host.OptString(s.prompt) })
-					}
-					if stored != "" && a.smallButton(c, kit.Ghost, L("Clear"), "", false).Clicked() {
-						s.prompt = ""
-						a.hostUpdate(false, func(st *host.Settings) { st.AppendSystemPrompt = nil })
-					}
+				ui.Row().Style(s.Gap(k.Px(8)), s.MarginTop(k.Px(8))).Children(func() {
+					k.SmallButton(kit.Outline, L("Save"), "").
+						Label(L("Save system prompt")).
+						Disabled(func() bool { return strings.TrimSpace(st.prompt.Get()) == storedPrompt() }).
+						OnClick(func() {
+							a.hostUpdate(false, func(hs *host.Settings) { hs.AppendSystemPrompt = host.OptString(st.prompt.Peek()) })
+						})
+					ui.Show(func() bool { return storedPrompt() != "" }, func() {
+						k.SmallButton(kit.Ghost, L("Clear"), "").OnClick(func() {
+							st.prompt.Set("")
+							a.hostUpdate(false, func(hs *host.Settings) { hs.AppendSystemPrompt = nil })
+						})
+					})
 				})
 			})
 		},
 		func() {
-			a.settingRow(c, L("Scratch folder"), L("Sessions started outside a project get their own folder in %s, which moves to the Trash when archived. Changes apply to new Sessions only.", h.ScratchFolder()), nil,
-				a.saveRow(c, &s.scratch, L("Scratch folder"), "~/."+brand.Current().ID+"/chats", L("Save folder"), true, func(v string) {
-					a.hostUpdate(false, func(st *host.Settings) { st.ScratchFolder = host.OptString(v) })
-				}))
+			k.SettingRowWith(func() {
+				k.Text(L("Scratch folder"), k.Dense(13, 14), k.Dense(18, 20)).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium))
+				kit.TextOf(k, func() string {
+					a.hostRev()
+					return L("Sessions started outside a project get their own folder in %s, which moves to the Trash when archived. Changes apply to new Sessions only.", h.ScratchFolder())
+				}, k.Dense(12, 13), k.Dense(18, 20)).Style(s.TextColor(t.MutedForeground), s.MarginTop(k.Px(3)))
+			}, "", nil, a.saveRow(st.scratch, L("Scratch folder"), "~/."+brand.Current().ID+"/chats", L("Save folder"), true, func(v string) {
+				a.hostUpdate(false, func(hs *host.Settings) { hs.ScratchFolder = host.OptString(v) })
+			}))
 		},
 	)
 }
@@ -622,42 +876,40 @@ func (a *App) pickFolder(title string) string {
 
 // defaultsTab is the Session defaults, with the notice that the Daemon
 // runs an older droid than the one installed.
-func (a *App) defaultsTab(c *ui.Context) {
+func (a *App) defaultsTab() {
 	note := ""
 	if a.following() {
 		note = L("These are the settings of %s. Existing Sessions keep their settings.", a.computerName())
 	}
-	a.settings.SessionDefaults(c, note, func() {
+	a.settings.SessionDefaults(note, func() {
 		h := a.cfg.Host
-		if h == nil || !h.DroidUpdated() {
+		if h == nil {
 			return
 		}
-		a.settingGroup(c, "", "", func() {
-			a.settingRow(c, L("droid was updated"), L("The Daemon is still running the previous version, so newer models are not shown yet. Restart the Daemon to load them; working Sessions will be interrupted."), func() {
-				if a.smallButton(c, kit.Primary, L("Restart Daemon"), "refresh-cw", false).Clicked() {
-					go h.RestartDaemon()
-				}
-			}, nil)
+		ui.Show(func() bool { a.hostRev(); return h.DroidUpdated() }, func() {
+			a.kit.SettingGroup("", "", func() {
+				a.kit.SettingRow(L("droid was updated"), L("The Daemon is still running the previous version, so newer models are not shown yet. Restart the Daemon to load them; working Sessions will be interrupted."), func() {
+					a.kit.SmallButton(kit.Primary, L("Restart Daemon"), "refresh-cw").OnClick(func() {
+						go h.RestartDaemon()
+					})
+				}, nil)
+			})
 		})
 	})
 	if a.cfg.Host != nil && !a.following() {
-		a.newSessionsGroup(c)
+		a.newSessionsGroup()
 	}
 }
 
-// customSoundRow is the chosen file under a Sound row set to Custom, nil
-// otherwise so the row keeps its height.
-func (a *App) customSoundRow(c *ui.Context, choice string, custom *string, pick func()) func() {
-	if choice != "custom" || custom == nil || *custom == "" {
-		return nil
-	}
+// customSoundRow is the chosen file under a Sound row set to Custom.
+func (a *App) customSoundRow(custom func() string, pick func()) func() {
 	return func() {
 		k, t := a.kit, a.kit.T
-		ui.Row(c).Gap(k.Px(8)).Children(func() {
-			k.Text(c, L("Custom file: %s", filepath.Base(*custom)), 13, 19.5).TextColor(t.MutedForeground).SingleLine().Grow(1).MinWidth(0).Tooltip(*custom)
-			if a.smallButton(c, kit.Outline, L("Choose…"), "", false).Clicked() {
-				pick()
-			}
+		ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
+			kit.TextOf(k, func() string { return L("Custom file: %s", filepath.Base(custom())) }, 13, 19.5).
+				Tooltip(custom).
+				Style(s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+			k.SmallButton(kit.Outline, L("Choose…"), "").OnClick(pick)
 		})
 	}
 }
@@ -694,19 +946,24 @@ func (a *App) setAlertPrefs(p alertPrefs) {
 	prefs.Alerts.Set(a.prefs, string(b))
 }
 
-func (a *App) notificationsTab(c *ui.Context) {
-	p := a.alertPrefs()
-	soundRow := func(title, label, desc string, value *string, custom **string, def string) func() {
+func (a *App) notificationsTab() {
+	k := a.kit
+	readAlerts := func() alertPrefs {
+		a.prefsRev()
+		return a.alertPrefs()
+	}
+
+	soundRow := func(title, label, desc, def string, isCompletion bool) func() {
 		pick := func() {
 			go func() {
 				paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: L("Choose a sound"), Filters: []mygo.FileFilter{{Name: L("Audio"), Extensions: soundFileExtensions}}})
 				if err != nil || len(paths) == 0 {
 					return
 				}
-				a.cfg.Update(func() {
+				a.post(func() {
 					p := a.alertPrefs()
 					path := paths[0]
-					if label == "Completion sound" {
+					if isCompletion {
 						p.CompletionSound, p.CustomCompletionSound = "custom", &path
 					} else {
 						p.AwaitingInputSound, p.CustomAwaitingInputSound = "custom", &path
@@ -715,60 +972,119 @@ func (a *App) notificationsTab(c *ui.Context) {
 				})
 			}()
 		}
+		getVal := func() string {
+			p := readAlerts()
+			if isCompletion {
+				return p.CompletionSound
+			}
+			return p.AwaitingInputSound
+		}
+		getCustom := func() string {
+			p := readAlerts()
+			if isCompletion {
+				return derefOr(p.CustomCompletionSound)
+			}
+			return derefOr(p.CustomAwaitingInputSound)
+		}
 		return func() {
 			opts := make([]kit.Option, len(soundChoices))
-			for i, s := range soundChoices {
-				l := l10n.T(soundLabels[s])
-				if s == def {
+			for i, choice := range soundChoices {
+				l := l10n.T(soundLabels[choice])
+				if choice == def {
 					l = L("%s (default)", l)
 				}
-				opts[i] = kit.Option{Value: s, Label: l}
+				opts[i] = kit.Option{Value: choice, Label: l}
 			}
-			a.settingRow(c, L("Sound"), desc, func() {
-				if next, ok := a.fieldSelect(c, label, *value, opts, false); ok {
-					// "Custom…" needs a file first; without one the old choice stays.
-					if next == "custom" && (*custom == nil || **custom == "") {
-						pick()
-					} else {
-						*value = next
+			ui.DynamicOn(func() bool {
+				return getVal() == "custom" && getCustom() != ""
+			}, func(hasCustom bool) {
+				var below func()
+				if hasCustom {
+					below = a.customSoundRow(getCustom, pick)
+				}
+				k.SettingRow(L("Sound"), desc, func() {
+					k.FieldSelectWith(label, getVal, func() []kit.Option { return opts }, nil, func(next string) {
+						p := a.alertPrefs()
+						custom := derefOr(p.CustomAwaitingInputSound)
+						if isCompletion {
+							custom = derefOr(p.CustomCompletionSound)
+						}
+						// "Custom…" needs a file first; without one the old choice stays.
+						if next == "custom" && custom == "" {
+							pick()
+							return
+						}
+						if isCompletion {
+							p.CompletionSound = next
+						} else {
+							p.AwaitingInputSound = next
+						}
 						a.setAlertPrefs(p)
-					}
-				}
-				if a.smallButton(c, kit.Outline, L("Test"), "", false).Label(L("Test %s", strings.ToLower(l10n.T(title)))).Clicked() && a.cfg.PlaySound != nil {
-					ev := alerts.Completion
-					if label != "Completion sound" {
-						ev = alerts.AwaitingInput
-					}
-					a.cfg.PlaySound(soundFor(p, ev))
-				}
-			}, a.customSoundRow(c, *value, *custom, pick))
+					})
+					k.SmallButton(kit.Outline, L("Test"), "").
+						Label(L("Test %s", strings.ToLower(l10n.T(title)))).
+						OnClick(func() {
+							if a.cfg.PlaySound == nil {
+								return
+							}
+							ev := alerts.AwaitingInput
+							if isCompletion {
+								ev = alerts.Completion
+							}
+							a.cfg.PlaySound(soundFor(a.alertPrefs(), ev))
+						})
+				}, below)
+			})
 		}
 	}
-	notifyRow := func(label, desc string, value *bool) func() {
+
+	notifyRow := func(label, desc string, get func(alertPrefs) bool, set func(*alertPrefs, bool)) func() {
 		return func() {
-			a.settingRow(c, L("Desktop notification"), desc, func() {
-				if a.toggle(c, l10n.T(label), *value, false) {
-					*value = !*value
-					a.setAlertPrefs(p)
-				}
+			k.SettingRow(L("Desktop notification"), desc, func() {
+				k.ToggleWith(l10n.T(label),
+					func() bool { return get(readAlerts()) },
+					nil,
+					func() {
+						p := a.alertPrefs()
+						set(&p, !get(p))
+						a.setAlertPrefs(p)
+					},
+				)
 			}, nil)
 		}
 	}
-	a.settingGroup(c, L("When Droid finishes"), "",
-		soundRow(l10n.N("Completion sound"), l10n.N("Completion sound"), L("Plays when Droid finishes and the Session stops."), &p.CompletionSound, &p.CustomCompletionSound, "fx-ok01"),
-		notifyRow(l10n.N("Notify when Droid finishes"), L("Notifies you when you are not viewing that Session."), &p.NotifyOnComplete),
+
+	k.SettingGroup(L("When Droid finishes"), "",
+		soundRow(l10n.N("Completion sound"), l10n.N("Completion sound"), L("Plays when Droid finishes and the Session stops."), "fx-ok01", true),
+		notifyRow(l10n.N("Notify when Droid finishes"), L("Notifies you when you are not viewing that Session."),
+			func(p alertPrefs) bool { return p.NotifyOnComplete },
+			func(p *alertPrefs, v bool) { p.NotifyOnComplete = v },
+		),
 	)
-	a.settingGroup(c, L("When Droid needs input"), "",
-		soundRow(l10n.N("Needs-input sound"), l10n.N("Needs-input sound"), L("Plays when Droid stops to ask for permission or an answer."), &p.AwaitingInputSound, &p.CustomAwaitingInputSound, "fx-ack01"),
-		notifyRow(l10n.N("Notify when Droid needs input"), L("Notifies you when a Session waits for permission or an answer."), &p.NotifyOnWaitingForInput),
+	k.SettingGroup(L("When Droid needs input"), "",
+		soundRow(l10n.N("Needs-input sound"), l10n.N("Needs-input sound"), L("Plays when Droid stops to ask for permission or an answer."), "fx-ack01", false),
+		notifyRow(l10n.N("Notify when Droid needs input"), L("Notifies you when a Session waits for permission or an answer."),
+			func(p alertPrefs) bool { return p.NotifyOnWaitingForInput },
+			func(p *alertPrefs, v bool) { p.NotifyOnWaitingForInput = v },
+		),
 	)
-	a.settingGroup(c, L("Sounds"), "", func() {
-		opts := []kit.Option{{Value: "always", Label: L("Always")}, {Value: "focused", Label: L("Only when Droi is focused")}, {Value: "unfocused", Label: L("Only when Droi is in the background")}}
-		a.settingRow(c, L("When to play sounds"), "", func() {
-			if next, ok := a.fieldSelect(c, l10n.N("When to play sounds"), p.FocusMode, opts, false); ok {
-				p.FocusMode = next
-				a.setAlertPrefs(p)
-			}
+	k.SettingGroup(L("Sounds"), "", func() {
+		opts := []kit.Option{
+			{Value: "always", Label: L("Always")},
+			{Value: "focused", Label: L("Only when Droi is focused")},
+			{Value: "unfocused", Label: L("Only when Droi is in the background")},
+		}
+		k.SettingRow(L("When to play sounds"), "", func() {
+			k.FieldSelectWith(l10n.N("When to play sounds"),
+				func() string { return readAlerts().FocusMode },
+				func() []kit.Option { return opts },
+				nil,
+				func(next string) {
+					p := a.alertPrefs()
+					p.FocusMode = next
+					a.setAlertPrefs(p)
+				},
+			)
 		}, nil)
 	})
 }

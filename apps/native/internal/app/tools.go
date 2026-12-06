@@ -5,29 +5,39 @@ import (
 	"sync"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	droid "github.com/kkkk2323/droid-sdk-go"
+	"github.com/kkkk2323/droid-sdk-go/protocol"
 
 	"github.com/kkkk2323/droi/apps/native/internal/mcp"
 	"github.com/kkkk2323/droi/apps/native/internal/skills"
 	"github.com/kkkk2323/droi/apps/native/pkg/brand"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
-	droid "github.com/kkkk2323/droid-sdk-go"
-	"github.com/kkkk2323/droid-sdk-go/protocol"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 // toolsState is the Skills and MCP servers dialog of one Session: what the
-// Daemon listed and what the dialog is showing.
+// Daemon listed and what the dialog is showing. Zero value is ready to use.
 type toolsState struct {
-	open bool
-	tab  string
-	// view is the MCP tab's page: "" for the list, "catalogue" or "form".
-	view    string
-	from    *protocol.MCPRegistryServer
-	form    mcp.ServerForm
-	problem string
-	query   string
-	remove  string // the server whose removal waits for a second click
+	openSig *ui.Signal[bool]
+	tabSig  *ui.Signal[string]
+	// viewSig is the MCP tab's page: "" for the list, "catalogue" or "form".
+	viewSig    *ui.Signal[string]
+	fromSig    *ui.Signal[*protocol.MCPRegistryServer]
+	formName   *ui.Signal[string]
+	formType   *ui.Signal[string]
+	formCmd    *ui.Signal[string]
+	formArgs   *ui.Signal[string]
+	formURL    *ui.Signal[string]
+	formHdrs   *ui.Signal[string]
+	problemSig *ui.Signal[string]
+	querySig   *ui.Signal[string]
+	removeSig  *ui.Signal[string] // the server whose removal waits for a second click
+
+	revSig   *ui.Signal[uint64] // bumped when background fetch/action updates data
+	staleSig *ui.Signal[uint64] // bumped by toolsStale() to trigger re-fetch
 
 	// Guarded by mu: filled by goroutines.
 	mu               sync.Mutex
@@ -46,28 +56,106 @@ type toolsState struct {
 	actErr           string
 }
 
-// toolsStale makes the next frame list the skills and servers again, as an
-// MCP notification or a switch changed them.
+func (ts *toolsState) init() {
+	if ts.openSig == nil {
+		ts.openSig = ui.NewSignal(false)
+	}
+	if ts.tabSig == nil {
+		ts.tabSig = ui.NewSignal("skills")
+	}
+	if ts.viewSig == nil {
+		ts.viewSig = ui.NewSignal("")
+	}
+	if ts.fromSig == nil {
+		ts.fromSig = ui.NewSignalFunc[*protocol.MCPRegistryServer](nil, nil)
+	}
+	if ts.formName == nil {
+		ts.formName = ui.NewSignal("")
+	}
+	if ts.formType == nil {
+		ts.formType = ui.NewSignal(string(mcp.EmptyServerForm.Type))
+	}
+	if ts.formCmd == nil {
+		ts.formCmd = ui.NewSignal("")
+	}
+	if ts.formArgs == nil {
+		ts.formArgs = ui.NewSignal("")
+	}
+	if ts.formURL == nil {
+		ts.formURL = ui.NewSignal("")
+	}
+	if ts.formHdrs == nil {
+		ts.formHdrs = ui.NewSignal("")
+	}
+	if ts.problemSig == nil {
+		ts.problemSig = ui.NewSignal("")
+	}
+	if ts.querySig == nil {
+		ts.querySig = ui.NewSignal("")
+	}
+	if ts.removeSig == nil {
+		ts.removeSig = ui.NewSignal("")
+	}
+	if ts.revSig == nil {
+		ts.revSig = ui.NewSignal[uint64](0)
+	}
+	if ts.staleSig == nil {
+		ts.staleSig = ui.NewSignal[uint64](0)
+	}
+}
+
+func (ts *toolsState) setForm(f mcp.ServerForm) {
+	ts.init()
+	ts.formName.Set(f.Name)
+	ts.formType.Set(string(f.Type))
+	ts.formCmd.Set(f.Command)
+	ts.formArgs.Set(f.Args)
+	ts.formURL.Set(f.URL)
+	ts.formHdrs.Set(f.Headers)
+}
+
+func (ts *toolsState) currentForm() mcp.ServerForm {
+	ts.init()
+	return mcp.ServerForm{
+		Name:    ts.formName.Peek(),
+		Type:    protocol.MCPServerType(ts.formType.Peek()),
+		Command: ts.formCmd.Peek(),
+		Args:    ts.formArgs.Peek(),
+		URL:     ts.formURL.Peek(),
+		Headers: ts.formHdrs.Peek(),
+	}
+}
+
+func (ts *toolsState) bump() {
+	ts.init()
+	ts.revSig.Update(func(n uint64) uint64 { return n + 1 })
+}
+
+// toolsStale triggers a fresh list of skills and servers, as an MCP
+// notification or a switch changed them. Main thread only.
 func (v *sessionView) toolsStale() {
-	v.tools.mu.Lock()
-	v.tools.loadedAt = time.Time{}
-	v.tools.mu.Unlock()
+	ts := &v.tools
+	ts.init()
+	ts.mu.Lock()
+	ts.loadedAt = time.Time{}
+	ts.mu.Unlock()
+	ts.staleSig.Update(func(n uint64) uint64 { return n + 1 })
+}
+
+// skillsShown are the skills without their bodies and resources, which the
+// Daemon sends whole and the window never shows: tens of skills hold MBs.
+func skillsShown(list []protocol.SkillInfo) []protocol.SkillInfo {
+	out := make([]protocol.SkillInfo, len(list))
+	for i, sk := range list {
+		sk.Content, sk.Resources = "", nil
+		out[i] = sk
+	}
+	return out
 }
 
 // loadTools lists the Session's skills, servers and tools when the last
 // list is older than 30 seconds: the droid CLI or the Factory App may have
 // switched one meanwhile.
-// skillsShown are the skills without their bodies and resources, which the
-// Daemon sends whole and the window never shows: tens of skills hold MBs.
-func skillsShown(list []protocol.SkillInfo) []protocol.SkillInfo {
-	out := make([]protocol.SkillInfo, len(list))
-	for i, s := range list {
-		s.Content, s.Resources = "", nil
-		out[i] = s
-	}
-	return out
-}
-
 func (v *sessionView) loadTools() {
 	ts := &v.tools
 	ts.mu.Lock()
@@ -78,7 +166,7 @@ func (v *sessionView) loadTools() {
 	ts.loadedAt = time.Now()
 	ts.mu.Unlock()
 	go func() {
-		defer v.a.redraw()
+		defer v.a.post(ts.bump)
 		cl, err := v.a.ctl.Client()
 		if err != nil {
 			ts.mu.Lock()
@@ -115,9 +203,11 @@ func (v *sessionView) loadTools() {
 // server), then lists everything again. It reports whether it went through.
 func (v *sessionView) toolsAct(name string, run func() error, done func(ok bool)) {
 	ts := &v.tools
+	ts.init()
 	ts.mu.Lock()
 	ts.busy, ts.actErr = name, ""
 	ts.mu.Unlock()
+	ts.bump()
 	go func() {
 		err := run()
 		ts.mu.Lock()
@@ -127,10 +217,10 @@ func (v *sessionView) toolsAct(name string, run func() error, done func(ok bool)
 		}
 		ts.loadedAt = time.Time{}
 		ts.mu.Unlock()
-		v.composer.mu.Lock()
-		v.composer.slashAt = time.Time{}
-		v.composer.mu.Unlock()
-		v.a.cfg.Update(func() {
+		v.a.post(func() {
+			ts.bump()
+			v.toolsStale()
+			v.slashStale()
 			if done != nil {
 				done(err == nil)
 			}
@@ -138,325 +228,533 @@ func (v *sessionView) toolsAct(name string, run func() error, done func(ok bool)
 	}()
 }
 
-var mcpDot = map[string]func(k *kit.Kit) ui.Color{
-	"connected":    func(k *kit.Kit) ui.Color { return k.T.Success },
-	"connecting":   func(k *kit.Kit) ui.Color { return k.T.Attention },
-	"failed":       func(k *kit.Kit) ui.Color { return k.T.DestructiveForeground },
-	"disconnected": func(k *kit.Kit) ui.Color { return k.T.MutedForeground.Alpha(0.4) },
-	"disabled":     func(k *kit.Kit) ui.Color { return k.T.MutedForeground.Alpha(0.4) },
+var mcpDot = map[string]func(k *kit.Kit) s.Color{
+	"connected":    func(k *kit.Kit) s.Color { return k.T.Success },
+	"connecting":   func(k *kit.Kit) s.Color { return k.T.Attention },
+	"failed":       func(k *kit.Kit) s.Color { return k.T.DestructiveForeground },
+	"disconnected": func(k *kit.Kit) s.Color { return k.T.MutedForeground.Alpha(0.4) },
+	"disabled":     func(k *kit.Kit) s.Color { return k.T.MutedForeground.Alpha(0.4) },
 }
 
 // toolsButton is the footer's count of skills and MCP servers, which opens
 // their dialog; hovering lists the servers. They are read only while the
 // Session is loaded: a read would load again one the Daemon cleaned up.
-func (v *sessionView) toolsButton(c *ui.Context, loaded bool) {
+func (v *sessionView) toolsButton(loaded func() bool) {
 	k, t := v.a.kit, v.a.kit.T
 	ts := &v.tools
-	if loaded {
-		v.loadTools()
-	}
-	ts.mu.Lock()
-	skillList, servers := ts.skills, mcp.SortServers(ts.servers)
-	ts.mu.Unlock()
+	ts.init()
 
-	off := 0
-	for _, s := range skillList {
-		if s.Enabled != nil && !*s.Enabled {
-			off++
+	tick := kit.Clock(30 * time.Second)
+	type loadTrigger struct {
+		loaded bool
+		stale  uint64
+		tick   time.Time
+	}
+	ui.Watch(func() loadTrigger {
+		return loadTrigger{
+			loaded: loaded(),
+			stale:  ts.staleSig.Get(),
+			tick:   tick.Get(),
 		}
-	}
-	has := map[string]bool{}
-	for _, s := range servers {
-		has[string(s.Status)] = true
-	}
-	dot := t.MutedForeground.Alpha(0.4)
-	switch {
-	case has["failed"]:
-		dot = t.DestructiveForeground
-	case has["connected"]:
-		dot = t.Success
-	case has["connecting"]:
-		dot = t.Attention
-	}
-	var summary []string
-	if len(skillList) == 0 {
-		summary = append(summary, L("No skills"))
-	} else if off > 0 {
-		summary = append(summary, L("%d skills, %d disabled", len(skillList), off))
-	} else {
-		summary = append(summary, L("%d skills", len(skillList)))
-	}
-	if len(servers) == 0 {
-		summary = append(summary, L("No MCP servers"))
-	} else {
-		lines := make([]string, len(servers))
-		for i, s := range servers {
-			lines[i] = s.Name + " · " + l10n.T(trimOr(mcp.StatusLabels[string(s.Status)], string(s.Status)))
+	}, func(tr, _ loadTrigger) {
+		if tr.loaded {
+			v.loadTools()
 		}
-		summary = append(summary, strings.Join(lines, "\n"))
-	}
-
-	skillsLabel := L("Skills")
-	if len(skillList) > 0 {
-		skillsLabel += " "
-		if off > 0 {
-			skillsLabel += itoa(len(skillList)-off) + "/"
-		}
-		skillsLabel += itoa(len(skillList))
-	}
-	mcpLabel := "MCP"
-	if len(servers) > 0 {
-		mcpLabel += " " + itoa(len(servers))
-	}
-
-	b := ui.ButtonBase(c).Label(L("Skills and MCP servers")).Tooltip(strings.Join(summary, "\n\n")).Height(k.Px(28)).Shrink(0).
-		Gap(k.Px(6)).PaddingX(k.Px(8)).Radius(k.Px(6)).Cursor(ui.CursorPointer).Expanded(ts.open)
-	color := t.Foreground.Alpha(0.75)
-	if b.Hovered() || ts.open {
-		b.Background(t.Muted)
-		color = t.Foreground
-	}
-	b.Children(func() {
-		k.Icon(c, "wrench", 14, color)
-		if v.narrowBar {
-			kit.Dot(c, k.Px(6), dot)
-			return
-		}
-		k.Text(c, skillsLabel, 13, 19.5).TextColor(color).SingleLine()
-		k.Text(c, "·", 13, 19.5).TextColor(t.Foreground.Alpha(0.3))
-		kit.Dot(c, k.Px(6), dot)
-		k.Text(c, mcpLabel, 13, 19.5).TextColor(color).SingleLine()
 	})
-	if b.Clicked() {
-		ts.open = true
-		ts.view, ts.remove = "", ""
-		if ts.tab == "" {
-			ts.tab = "skills"
-		}
-		v.toolsStale()
+
+	type toolsSummary struct {
+		dot         s.Color
+		tooltip     string
+		skillsLabel string
+		mcpLabel    string
 	}
-	v.toolsDialog(c)
+	summaryMemo := ui.NewMemo(func() toolsSummary {
+		_ = ts.revSig.Get()
+		ts.mu.Lock()
+		skillList, servers := ts.skills, mcp.SortServers(ts.servers)
+		ts.mu.Unlock()
+
+		off := 0
+		for _, sk := range skillList {
+			if sk.Enabled != nil && !*sk.Enabled {
+				off++
+			}
+		}
+		has := map[string]bool{}
+		for _, sv := range servers {
+			has[string(sv.Status)] = true
+		}
+		dot := t.MutedForeground.Alpha(0.4)
+		switch {
+		case has["failed"]:
+			dot = t.DestructiveForeground
+		case has["connected"]:
+			dot = t.Success
+		case has["connecting"]:
+			dot = t.Attention
+		}
+		var summary []string
+		if len(skillList) == 0 {
+			summary = append(summary, L("No skills"))
+		} else if off > 0 {
+			summary = append(summary, L("%d skills, %d disabled", len(skillList), off))
+		} else {
+			summary = append(summary, L("%d skills", len(skillList)))
+		}
+		if len(servers) == 0 {
+			summary = append(summary, L("No MCP servers"))
+		} else {
+			lines := make([]string, len(servers))
+			for i, sv := range servers {
+				lines[i] = sv.Name + " · " + l10n.T(trimOr(mcp.StatusLabels[string(sv.Status)], string(sv.Status)))
+			}
+			summary = append(summary, strings.Join(lines, "\n"))
+		}
+
+		skillsLabel := L("Skills")
+		if len(skillList) > 0 {
+			skillsLabel += " "
+			if off > 0 {
+				skillsLabel += itoa(len(skillList)-off) + "/"
+			}
+			skillsLabel += itoa(len(skillList))
+		}
+		mcpLabel := "MCP"
+		if len(servers) > 0 {
+			mcpLabel += " " + itoa(len(servers))
+		}
+		return toolsSummary{
+			dot:         dot,
+			tooltip:     strings.Join(summary, "\n\n"),
+			skillsLabel: skillsLabel,
+			mcpLabel:    mcpLabel,
+		}
+	})
+
+	b := ui.ButtonBase().
+		Label(L("Skills and MCP servers")).
+		Tooltip(func() string { return summaryMemo.Get().tooltip }).
+		Expanded(ts.openSig).
+		OnClick(func() {
+			ts.openSig.Set(true)
+			ts.viewSig.Set("")
+			ts.removeSig.Set("")
+			if ts.tabSig.Peek() == "" {
+				ts.tabSig.Set("skills")
+			}
+			v.toolsStale()
+		}).
+		Style(
+			s.Height(k.Px(28)), s.NoShrink(true),
+			s.Gap(k.Px(6)), s.PaddingX(k.Px(8)), s.Radius(k.Px(6)),
+			s.Cursor(s.CursorPointer),
+			s.TextColor(t.Foreground.Alpha(0.75)),
+			s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+			s.When(ts.openSig, s.Background(t.Muted), s.TextColor(t.Foreground)),
+		)
+	b.Children(func() {
+		k.Icon("wrench", 14, s.Color{})
+		ui.Show(func() bool { return v.a.composerCompact(v) }, func() {
+			kit.Dot(k.Px(6), s.Transparent).Style(s.Background(func() s.Color { return summaryMemo.Get().dot }))
+		}, func() {
+			kit.TextOf(k, func() string { return summaryMemo.Get().skillsLabel }, 13, 19.5).Style(s.SingleLine(true))
+			k.Text("·", 13, 19.5).Style(s.TextColor(t.Foreground.Alpha(0.3)))
+			kit.Dot(k.Px(6), s.Transparent).Style(s.Background(func() s.Color { return summaryMemo.Get().dot }))
+			kit.TextOf(k, func() string { return summaryMemo.Get().mcpLabel }, 13, 19.5).Style(s.SingleLine(true))
+		})
+	})
+	v.toolsDialog()
 }
 
-func (v *sessionView) toolsDialog(c *ui.Context) {
+func (v *sessionView) toolsDialog() {
 	k, t := v.a.kit, v.a.kit.T
 	ts := &v.tools
-	w, h := c.Size()
-	ui.DialogBase(c, &ts.open, func(backdrop, panel ui.Element) {
-		backdrop.Background(t.Scrim)
-		maxH := min(k.Px(640), h*0.85)
-		panel.Role(ui.RoleDialog).Label(L("Skills and MCP servers")).Width(min(k.Px(640), w-k.Px(32))).
-			Radius(k.Px(12)).Border(1, t.Border).Background(t.Popover).TextColor(t.PopoverForeground).Clip().
-			Shadow(0, k.Px(20), k.Px(25), -k.Px(5), t.Shadow)
-		ui.Column(c).FillWidth().Children(func() {
-			ui.Row(c).Gap(k.Px(4)).Padding(k.Px(8), k.Px(12)).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-				ui.Row(c).Role(ui.RoleTabList).Label(L("Skills and MCP servers")).Gap(k.Px(2)).Children(func() {
+	sizeR := ui.Current().Size()
+
+	k.Dialog(ts.openSig, L("Skills and MCP servers"), func(panel ui.Element) {
+		panel.Style(
+			s.Padding(0),
+			s.Width(func() s.Length { return s.Px(min(k.Px(640), sizeR.Get().Width-k.Px(32))) }),
+			s.Overflow(s.Clip),
+			s.Shadow(s.BoxShadow{Y: k.Px(20), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
+		)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			ui.Row().Style(
+				s.Gap(k.Px(4)), s.Padding(k.Px(8), k.Px(12)),
+				s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border),
+			).Children(func() {
+				ui.Row().Role(ui.RoleTabList).Label(L("Skills and MCP servers")).Style(s.Gap(k.Px(2))).Children(func() {
 					for _, tab := range [][2]string{{"skills", L("Skills")}, {"mcp", L("MCP servers")}} {
-						tb := kit.Selected(ui.ButtonBase(c).Role(ui.RoleTab).Label(tab[1]), ts.tab == tab[0]).Height(k.Px(28)).PaddingX(k.Px(10)).
-							Radius(k.Px(6)).Cursor(ui.CursorPointer)
-						color := t.MutedForeground
-						if ts.tab == tab[0] || tb.Hovered() {
-							tb.Background(t.Accent)
-							color = t.Foreground
-						}
-						tb.Children(func() { k.Text(c, tab[1], 13, 19.5).TextColor(color) })
-						if tb.Clicked() {
-							ts.tab = tab[0]
-						}
+						id, label := tab[0], tab[1]
+						selected := func() bool { return ts.tabSig.Get() == id }
+						ui.ButtonBase().Role(ui.RoleTab).Label(label).AccessSelected(selected).
+							OnClick(func() { ts.tabSig.Set(id) }).
+							Style(
+								s.Height(k.Px(28)), s.PaddingX(k.Px(10)),
+								s.Radius(k.Px(6)), s.Cursor(s.CursorPointer),
+								s.TextColor(t.MutedForeground),
+								s.Hover(s.Background(t.Accent), s.TextColor(t.Foreground)),
+								s.When(selected, s.Background(t.Accent), s.TextColor(t.Foreground)),
+							).
+							Children(func() { k.Text(label, 13, 19.5) })
 					}
 				})
-				ui.Box(c).Grow(1)
-				if k.IconButton(c, "x", L("Close"), 24).Clicked() {
-					ts.open = false
-				}
+				ui.Box().Style(s.Grow(1))
+				k.IconButton("x", L("Close"), 24).OnClick(func() { ts.openSig.Set(false) })
 			})
 			// The dialog takes the height of what it holds, so the panel
 			// gets one of its own: the dialog's room under the 45px tab row.
-			ui.Scroll(c).Role(ui.RoleGroup).Label(L("Tab panel")).MaxHeight(maxH - k.Px(45)).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Padding(k.Px(12)).Children(func() {
-					if ts.tab == "mcp" {
-						v.mcpTab(c)
-					} else {
-						v.skillsTab(c)
-					}
+			ui.ScrollView().Role(ui.RoleGroup).Label(L("Tab panel")).Style(
+				s.MaxHeight(func() s.Length {
+					maxH := min(k.Px(640), sizeR.Get().Height*0.85)
+					return s.Px(max(0, maxH-k.Px(45)))
+				}),
+				s.Width(s.Fill),
+			).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(k.Px(12))).Children(func() {
+					ui.DynamicOn(ts.tabSig.Get, func(tab string) {
+						if tab == "mcp" {
+							v.mcpTab()
+						} else {
+							v.skillsTab()
+						}
+					})
 				})
 			})
 		})
 	})
 }
 
-func (v *sessionView) toolBadge(c *ui.Context, label string) {
+func (v *sessionView) toolBadge(label string) {
+	v.toolBadgeOf(func() string { return label })
+}
+
+func (v *sessionView) toolBadgeOf(label func() string) {
 	k, t := v.a.kit, v.a.kit.T
-	ui.Box(c).Padding(k.Px(1), k.Px(6)).Radius(k.Px(6)).Background(t.Muted).Children(func() {
-		k.Text(c, label, 11, 16.5).TextColor(t.MutedForeground).SingleLine()
+	ui.Box().Style(s.Padding(k.Px(1), k.Px(6)), s.Radius(k.Px(6)), s.Background(t.Muted)).Children(func() {
+		kit.TextOf(k, label, 11, 16.5).Style(s.TextColor(t.MutedForeground), s.SingleLine(true))
 	})
 }
 
-func (v *sessionView) toolLoading(c *ui.Context, msg string) {
+func (v *sessionView) toolLoading(msg string) {
 	k, t := v.a.kit, v.a.kit.T
-	ui.Row(c).Gap(k.Px(8)).Padding(k.Px(8)).Children(func() {
-		k.Spinner(c, 14, t.MutedForeground)
-		k.Text(c, msg, 14, 20).TextColor(t.MutedForeground)
+	ui.Row().Style(s.Gap(k.Px(8)), s.Padding(k.Px(8))).Children(func() {
+		k.Spinner(14, t.MutedForeground)
+		k.Text(msg, 14, 20).Style(s.TextColor(t.MutedForeground))
 	})
 }
 
-func (v *sessionView) toolFailure(c *ui.Context, msg string) {
+func (v *sessionView) toolFailure(msg func() string) {
 	k, t := v.a.kit, v.a.kit.T
-	k.Text(c, msg, 14, 20).Role(ui.RoleStatus).TextColor(t.DestructiveForeground).Padding(k.Px(6), k.Px(8)).
-		Radius(k.Px(6)).Background(t.Destructive.Alpha(0.1))
+	kit.TextOf(k, msg, 14, 20).Role(ui.RoleStatus).Style(
+		s.TextColor(t.DestructiveForeground),
+		s.Padding(k.Px(6), k.Px(8)),
+		s.Radius(k.Px(6)),
+		s.Background(t.Destructive.Alpha(0.1)),
+	)
 }
 
-func (v *sessionView) toolNote(c *ui.Context, msg string) {
+func (v *sessionView) toolNote(msg string) {
 	k, t := v.a.kit, v.a.kit.T
-	k.Text(c, msg, 14, 20).TextColor(t.MutedForeground).Padding(k.Px(8))
+	k.Text(msg, 14, 20).Style(s.TextColor(t.MutedForeground), s.Padding(k.Px(8)))
+}
+
+type skillsSnap struct {
+	loaded, project bool
+	list            []protocol.SkillInfo
+	errMsg          string
+	busy, actErr    string
 }
 
 // skillsTab is the skills grouped by where they live, each with the switch
 // the Daemon allows; personal skills have none.
-func (v *sessionView) skillsTab(c *ui.Context) {
+func (v *sessionView) skillsTab() {
 	a := v.a
 	k, t := a.kit, a.kit.T
 	ts := &v.tools
-	ts.mu.Lock()
-	loaded, list, errMsg, project, busy, actErr := ts.loaded, ts.skills, ts.skillsErr, ts.projectAvailable, ts.busy, ts.actErr
-	ts.mu.Unlock()
-	switch {
-	case !loaded:
-		v.toolLoading(c, L("Loading skills…"))
-		return
-	case errMsg != "":
-		v.toolFailure(c, errMsg)
-		return
-	case len(list) == 0:
-		v.toolNote(c, L("No skills are installed."))
-		return
-	}
-	ui.Column(c).Gap(k.Px(16)).Children(func() {
-		if actErr != "" {
-			v.toolFailure(c, actErr)
+	snap := ui.NewMemoFunc(func() skillsSnap {
+		_ = ts.revSig.Get()
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		return skillsSnap{
+			loaded:  ts.loaded,
+			project: ts.projectAvailable,
+			list:    ts.skills,
+			errMsg:  ts.skillsErr,
+			busy:    ts.busy,
+			actErr:  ts.actErr,
 		}
-		for _, g := range skills.GroupSkills(list) {
-			label := l10n.T(trimOr(skills.LocationLabels[g.Location], g.Location))
-			ui.Column(c.Key("skills:" + g.Location)).Role(ui.RoleGroup).Label(label).Children(func() {
-				k.Text(c, label, 12, 16).FontWeight(500).TextColor(t.MutedForeground).Padding(0, k.Px(8), k.Px(4), k.Px(8))
-				ui.Column(c).Role(ui.RoleList).Gap(k.Px(2)).Children(func() {
-					for _, s := range g.Skills {
-						v.skillRow(c, s, project, busy == s.Name)
-					}
+	}, nil)
+
+	type skillsState uint8
+	const (
+		skillsLoading skillsState = iota
+		skillsError
+		skillsEmpty
+		skillsReady
+	)
+	ui.DynamicOn(func() skillsState {
+		st := snap.Get()
+		switch {
+		case !st.loaded:
+			return skillsLoading
+		case st.errMsg != "":
+			return skillsError
+		case len(st.list) == 0:
+			return skillsEmpty
+		default:
+			return skillsReady
+		}
+	}, func(state skillsState) {
+		switch state {
+		case skillsLoading:
+			v.toolLoading(L("Loading skills…"))
+		case skillsError:
+			v.toolFailure(func() string { return snap.Get().errMsg })
+		case skillsEmpty:
+			v.toolNote(L("No skills are installed."))
+		case skillsReady:
+			groupsMemo := ui.NewMemoFunc(func() []skills.Group {
+				return skills.GroupSkills(snap.Get().list)
+			}, nil)
+			ui.Column().Style(s.Gap(k.Px(16))).Children(func() {
+				ui.Show(func() bool { return snap.Get().actErr != "" }, func() {
+					v.toolFailure(func() string { return snap.Get().actErr })
+				})
+				ui.For(groupsMemo, func(g skills.Group) string { return g.Location }, func(g skills.Group) {
+					loc := g.Location
+					label := l10n.T(trimOr(skills.LocationLabels[loc], loc))
+					ui.Column().Key("skills:" + loc).Role(ui.RoleGroup).Label(label).Children(func() {
+						k.Text(label, 12, 16).Style(
+							s.FontWeight(s.Medium), s.TextColor(t.MutedForeground),
+							s.Padding(0, k.Px(8), k.Px(4), k.Px(8)),
+						)
+						groupSkills := func() []protocol.SkillInfo {
+							for _, grp := range groupsMemo.Get() {
+								if grp.Location == loc {
+									return grp.Skills
+								}
+							}
+							return nil
+						}
+						ui.Column().Role(ui.RoleList).Style(s.Gap(k.Px(2))).Children(func() {
+							ui.For(groupSkills, func(sk protocol.SkillInfo) string {
+								return string(sk.Location) + ":" + sk.Name
+							}, func(sk protocol.SkillInfo) {
+								v.skillRow(sk.Location, sk.Name, snap)
+							})
+						})
+					})
 				})
 			})
 		}
 	})
 }
 
-func (v *sessionView) skillRow(c *ui.Context, s protocol.SkillInfo, project, saving bool) {
+func (v *sessionView) skillRow(loc protocol.SkillLocation, name string, snap *ui.Memo[skillsSnap]) {
 	a := v.a
 	k, t := a.kit, a.kit.T
-	off := s.Enabled != nil && !*s.Enabled
-	issues := skills.FrontmatterIssues(s)
-	sw, can := skills.SkillSwitch(s, project)
-	row := ui.Row(c.Key(string(s.Location)+":"+s.Name)).Role(ui.RoleListItem).Label(s.Name).AlignItems(ui.Start).Gap(k.Px(12)).
-		Padding(k.Px(6), k.Px(8)).Radius(k.Px(10))
-	if off {
-		row.Opacity(0.7)
+
+	skillMemo := ui.NewMemoFunc(func() protocol.SkillInfo {
+		for _, sk := range snap.Get().list {
+			if sk.Location == loc && sk.Name == name {
+				return sk
+			}
+		}
+		return protocol.SkillInfo{Location: loc, Name: name}
+	}, nil)
+
+	off := func() bool {
+		sk := skillMemo.Get()
+		return sk.Enabled != nil && !*sk.Enabled
 	}
+	issues := func() string { return skills.FrontmatterIssues(skillMemo.Get()) }
+	saving := func() bool { return snap.Get().busy == name }
+
+	row := ui.Row().Key(string(loc)+":"+name).Role(ui.RoleListItem).Label(name).Style(
+		s.Align(s.Start), s.Gap(k.Px(12)), s.Padding(k.Px(6), k.Px(8)), s.Radius(k.Px(10)),
+		s.Opacity(func() float32 {
+			if off() {
+				return 0.7
+			}
+			return 1
+		}),
+	)
 	row.Children(func() {
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			ui.Row(c).Wrap().Gap(k.Px(6)).Children(func() {
-				k.Text(c, s.Name, 14, 20).FontWeight(500)
-				if off {
-					v.toolBadge(c, l10n.T(skills.DisabledLabel(s)))
-				}
-				if issues != "" {
-					v.toolBadge(c, L("Invalid frontmatter"))
-				}
-				if s.UserInvocable != nil && !*s.UserInvocable {
-					v.toolBadge(c, L("Model only"))
-				}
-				if saving {
-					k.Spinner(c, 12, t.MutedForeground)
-				}
+		ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+			ui.Row().Style(s.Wrap(true), s.Gap(k.Px(6))).Children(func() {
+				k.Text(name, 14, 20).Style(s.FontWeight(s.Medium))
+				ui.Show(off, func() {
+					v.toolBadgeOf(func() string { return l10n.T(skills.DisabledLabel(skillMemo.Get())) })
+				})
+				ui.Show(func() bool { return issues() != "" }, func() {
+					v.toolBadge(L("Invalid frontmatter"))
+				})
+				ui.Show(func() bool {
+					sk := skillMemo.Get()
+					return sk.UserInvocable != nil && !*sk.UserInvocable
+				}, func() {
+					v.toolBadge(L("Model only"))
+				})
+				ui.Show(saving, func() {
+					k.Spinner(12, t.MutedForeground)
+				})
 			})
-			if s.Description != "" {
-				k.Text(c, s.Description, 13, 20).TextColor(t.MutedForeground).MaxLines(2).Margin(k.Px(2), 0, 0, 0)
-			}
-			if issues != "" {
-				k.Text(c, issues, 12, 18).TextColor(t.DestructiveForeground).MaxLines(3).Margin(k.Px(2), 0, 0, 0)
-			}
+			ui.Show(func() bool { return skillMemo.Get().Description != "" }, func() {
+				kit.TextOf(k, func() string { return skillMemo.Get().Description }, 13, 20).Style(
+					s.TextColor(t.MutedForeground), s.MaxLines(2), s.MarginTop(k.Px(2)),
+				)
+			})
+			ui.Show(func() bool { return issues() != "" }, func() {
+				kit.TextOf(k, issues, 12, 18).Style(
+					s.TextColor(t.DestructiveForeground), s.MaxLines(3), s.MarginTop(k.Px(2)),
+				)
+			})
 		})
-		if string(s.Location) == "personal" {
+		if string(loc) == "personal" {
 			return
 		}
-		if a.toggle(c, L("%s enabled", s.Name), !off, !can || saving) && can {
-			name, level := s.Name, sw.Level
-			v.toolsAct(name, func() error {
-				cl, err := a.ctl.Client()
-				if err != nil {
-					return err
+		a.kit.ToggleWith(
+			L("%s enabled", name),
+			func() bool { return !off() },
+			func() bool {
+				_, can := skills.SkillSwitch(skillMemo.Get(), snap.Get().project)
+				return !can || saving()
+			},
+			func() {
+				sk := skillMemo.Peek()
+				sw, can := skills.SkillSwitch(sk, snap.Peek().project)
+				if !can {
+					return
 				}
-				_, err = cl.SetSkillDisabled(a.ctx, protocol.SetSkillDisabledParams{SessionID: v.id, SkillName: name, Disabled: !off,
-					SettingsLevel: protocol.ConfigItemsParamsLevel(level)})
-				return err
-			}, nil)
-		}
+				isOff := sk.Enabled != nil && !*sk.Enabled
+				level := sw.Level
+				v.toolsAct(name, func() error {
+					cl, err := a.ctl.Client()
+					if err != nil {
+						return err
+					}
+					_, err = cl.SetSkillDisabled(a.ctx, protocol.SetSkillDisabledParams{
+						SessionID:     v.id,
+						SkillName:     name,
+						Disabled:      !isOff,
+						SettingsLevel: protocol.ConfigItemsParamsLevel(level),
+					})
+					return err
+				}, nil)
+			},
+		)
 	})
+}
+
+type mcpSnap struct {
+	loaded        bool
+	errMsg        string
+	servers       []protocol.MCPServerStatusInfo
+	summary       protocol.MCPStatusSummary
+	mcpTools      []protocol.MCPToolInfo
+	registry      []protocol.MCPRegistryServer
+	registryState int
+	busy, actErr  string
 }
 
 // mcpTab is the MCP servers with their switches, or the catalogue, or the
 // form adding a server by hand.
-func (v *sessionView) mcpTab(c *ui.Context) {
+func (v *sessionView) mcpTab() {
 	ts := &v.tools
-	ts.mu.Lock()
-	loaded, errMsg, servers, summary, actErr := ts.loaded, ts.serversErr, mcp.SortServers(ts.servers), ts.summary, ts.actErr
-	ts.mu.Unlock()
-	if !loaded {
-		v.toolLoading(c, L("Loading MCP servers…"))
-		return
-	}
-	if errMsg != "" {
-		v.toolFailure(c, errMsg)
-		return
-	}
-	taken := make([]string, len(servers))
-	for i, s := range servers {
-		taken[i] = s.Name
-	}
-	switch ts.view {
-	case "catalogue":
-		v.mcpCatalogue(c, taken)
-		return
-	case "form":
-		v.mcpForm(c, taken)
-		return
-	}
 	k := v.a.kit
-	ui.Column(c).Gap(k.Px(12)).Children(func() {
-		if ce := summary.ConfigError; ce != nil {
-			v.toolFailure(c, ce.Path+": "+ce.Message)
+	snap := ui.NewMemoFunc(func() mcpSnap {
+		_ = ts.revSig.Get()
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		return mcpSnap{
+			loaded:        ts.loaded,
+			errMsg:        ts.serversErr,
+			servers:       mcp.SortServers(ts.servers),
+			summary:       ts.summary,
+			mcpTools:      ts.mcpTools,
+			registry:      ts.registry,
+			registryState: ts.registryState,
+			busy:          ts.busy,
+			actErr:        ts.actErr,
 		}
-		if actErr != "" {
-			v.toolFailure(c, actErr)
+	}, nil)
+
+	taken := func() []string {
+		servers := snap.Get().servers
+		names := make([]string, len(servers))
+		for i, sv := range servers {
+			names[i] = sv.Name
 		}
-		if len(servers) == 0 {
-			v.toolNote(c, L("No MCP servers are configured."))
-		} else {
-			ui.Column(c).Role(ui.RoleList).Label(L("MCP servers")).Gap(k.Px(2)).Children(func() {
-				for _, s := range servers {
-					v.serverRow(c, s)
-				}
+		return names
+	}
+
+	type mcpPage string
+	ui.DynamicOn(func() mcpPage {
+		st := snap.Get()
+		if !st.loaded {
+			return "loading"
+		}
+		if st.errMsg != "" {
+			return "error"
+		}
+		switch ts.viewSig.Get() {
+		case "catalogue":
+			return "catalogue"
+		case "form":
+			return "form"
+		default:
+			return "list"
+		}
+	}, func(page mcpPage) {
+		switch page {
+		case "loading":
+			v.toolLoading(L("Loading MCP servers…"))
+		case "error":
+			v.toolFailure(func() string { return snap.Get().errMsg })
+		case "catalogue":
+			v.mcpCatalogue(snap, taken)
+		case "form":
+			v.mcpForm(snap, taken)
+		default:
+			ui.Column().Style(s.Gap(k.Px(12))).Children(func() {
+				ui.Show(func() bool { return snap.Get().summary.ConfigError != nil }, func() {
+					v.toolFailure(func() string {
+						if ce := snap.Get().summary.ConfigError; ce != nil {
+							return ce.Path + ": " + ce.Message
+						}
+						return ""
+					})
+				})
+				ui.Show(func() bool { return snap.Get().actErr != "" }, func() {
+					v.toolFailure(func() string { return snap.Get().actErr })
+				})
+				ui.Show(func() bool { return len(snap.Get().servers) == 0 }, func() {
+					v.toolNote(L("No MCP servers are configured."))
+				}, func() {
+					ui.Column().Role(ui.RoleList).Label(L("MCP servers")).Style(s.Gap(k.Px(2))).Children(func() {
+						ui.For(func() []protocol.MCPServerStatusInfo { return snap.Get().servers }, func(sv protocol.MCPServerStatusInfo) string {
+							return sv.Name
+						}, func(sv protocol.MCPServerStatusInfo) {
+							v.serverRow(sv.Name, snap)
+						})
+					})
+				})
+				ui.Row().Style(s.PaddingX(k.Px(8))).Children(func() {
+					k.SmallButton(kit.Outline, L("Add server"), "plus").OnClick(func() {
+						ts.viewSig.Set("catalogue")
+						ts.querySig.Set("")
+						v.loadRegistry()
+					})
+				})
 			})
 		}
-		ui.Row(c).PaddingX(k.Px(8)).Children(func() {
-			if v.a.smallButton(c, kit.Outline, L("Add server"), "plus", false).Clicked() {
-				ts.view, ts.query = "catalogue", ""
-				v.loadRegistry()
-			}
-		})
 	})
 }
 
 func (v *sessionView) loadRegistry() {
 	ts := &v.tools
+	ts.init()
 	ts.mu.Lock()
 	if ts.registryState == 1 || ts.registryState == 2 {
 		ts.mu.Unlock()
@@ -464,8 +762,9 @@ func (v *sessionView) loadRegistry() {
 	}
 	ts.registryState = 1
 	ts.mu.Unlock()
+	ts.bump()
 	go func() {
-		defer v.a.redraw()
+		defer v.a.post(ts.bump)
 		cl, err := v.a.ctl.Client()
 		var res *protocol.ListMCPRegistryResult
 		if err == nil {
@@ -494,201 +793,303 @@ func (v *sessionView) mcpCall(name string, run func(cl mcpClient) error, done fu
 	}, done)
 }
 
-func (v *sessionView) serverRow(c *ui.Context, s protocol.MCPServerStatusInfo) {
+func (v *sessionView) serverRow(name string, snap *ui.Memo[mcpSnap]) {
 	a := v.a
 	k, t := a.kit, a.kit.T
 	ts := &v.tools
-	ts.mu.Lock()
-	busy := ts.busy == s.Name
-	var tools []protocol.MCPToolInfo
-	for _, tool := range ts.mcpTools {
-		if tool.ServerName == s.Name {
-			tools = append(tools, tool)
+
+	srvMemo := ui.NewMemoFunc(func() protocol.MCPServerStatusInfo {
+		for _, sv := range snap.Get().servers {
+			if sv.Name == name {
+				return sv
+			}
 		}
-	}
-	ts.mu.Unlock()
-	status := string(s.Status)
-	label := l10n.T(trimOr(mcp.StatusLabels[status], status))
-	readOnly, droi, on := mcp.IsReadOnly(s), mcp.IsDroiMemory(s), status != "disabled"
-	toolCount := len(tools)
-	if s.ToolCount != nil {
-		toolCount = int(*s.ToolCount)
-	}
-	name := s.Name
-	ui.Column(c.Key("server:"+s.Name)).Role(ui.RoleListItem).Label(s.Name).Padding(k.Px(6), k.Px(8)).Radius(k.Px(10)).Children(func() {
-		ui.Row(c).AlignItems(ui.Start).Gap(k.Px(12)).Children(func() {
-			dot := t.MutedForeground.Alpha(0.4)
-			if f := mcpDot[status]; f != nil {
-				dot = f(k)
+		return protocol.MCPServerStatusInfo{Name: name}
+	}, nil)
+	toolsMemo := ui.NewMemoFunc(func() []protocol.MCPToolInfo {
+		var list []protocol.MCPToolInfo
+		for _, tool := range snap.Get().mcpTools {
+			if tool.ServerName == name {
+				list = append(list, tool)
 			}
-			var d ui.Element
-			if status == "connecting" {
-				d = kit.PulseDot(c, k.Px(8), func(w float32) ui.Color { return dot.Alpha(0.5 + 0.5*w) })
-			} else {
-				d = kit.Dot(c, k.Px(8), dot)
-			}
-			d.Role(ui.RoleImage).Label(label).Tooltip(label).Margin(k.Px(7), 0, 0, 0)
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				ui.Row(c).Wrap().Gap(k.Px(6)).Children(func() {
-					k.Text(c, s.Name, 14, 20).FontWeight(500)
-					v.toolBadge(c, string(s.ServerType))
-					switch string(s.Source) {
-					case "org":
-						v.toolBadge(c, L("Organization"))
-					case "project":
-						v.toolBadge(c, L("Project"))
-					}
-					if droi {
-						v.toolBadge(c, brand.Name())
-					}
+		}
+		return list
+	}, nil)
+
+	busy := func() bool { return snap.Get().busy == name }
+	status := func() string { return string(srvMemo.Get().Status) }
+	statusLabel := func() string {
+		st := status()
+		return l10n.T(trimOr(mcp.StatusLabels[st], st))
+	}
+	readOnly := func() bool { return mcp.IsReadOnly(srvMemo.Get()) }
+	droi := func() bool { return mcp.IsDroiMemory(srvMemo.Get()) }
+	on := func() bool { return status() != "disabled" }
+	toolCount := func() int {
+		sv := srvMemo.Get()
+		if sv.ToolCount != nil {
+			return int(*sv.ToolCount)
+		}
+		return len(toolsMemo.Get())
+	}
+
+	open := v.Flag("mcp-tools:"+name, false)
+
+	ui.Column().Key("server:"+name).Role(ui.RoleListItem).Label(name).Style(
+		s.Padding(k.Px(6), k.Px(8)), s.Radius(k.Px(10)),
+	).Children(func() {
+		ui.Row().Style(s.Align(s.Start), s.Gap(k.Px(12))).Children(func() {
+			ui.DynamicOn(status, func(st string) {
+				dot := t.MutedForeground.Alpha(0.4)
+				if f := mcpDot[st]; f != nil {
+					dot = f(k)
+				}
+				var d ui.Element
+				if st == "connecting" {
+					d = kit.PulseDot(k.Px(8), func(w float32) s.Color { return dot.Alpha(0.5 + 0.5*w) })
+				} else {
+					d = kit.Dot(k.Px(8), dot)
+				}
+				d.Role(ui.RoleImage).Label(statusLabel).Tooltip(statusLabel).Style(s.MarginTop(k.Px(7)))
+			})
+
+			ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Row().Style(s.Wrap(true), s.Gap(k.Px(6))).Children(func() {
+					k.Text(name, 14, 20).Style(s.FontWeight(s.Medium))
+					v.toolBadgeOf(func() string { return string(srvMemo.Get().ServerType) })
+					ui.DynamicOn(func() string { return string(srvMemo.Get().Source) }, func(src string) {
+						switch src {
+						case "org":
+							v.toolBadge(L("Organization"))
+						case "project":
+							v.toolBadge(L("Project"))
+						}
+					})
+					ui.Show(droi, func() {
+						v.toolBadge(brand.Name())
+					})
 				})
-				line := label
-				if toolCount > 0 && on {
-					line += " · " + toolCountLabel(toolCount)
-				}
-				if s.Error != "" {
-					line += " · " + s.Error
-				}
-				k.Text(c, line, 13, 20).TextColor(t.MutedForeground).Margin(k.Px(2), 0, 0, 0)
-				if droi {
-					k.Text(c, L("Droi’s Memory. Turn it on or off on the computer in Settings → Memory."), 13, 20).TextColor(t.MutedForeground)
-				}
-				if s.PendingAuthURL != "" {
-					v.signInNotice(c, s)
-				}
-				open := v.Flag("mcp-tools:"+s.Name, false)
-				ui.Row(c).Wrap().Gap(k.Px(4)).Margin(k.Px(4), 0, 0, 0).Children(func() {
-					if on && toolCount > 0 {
-						b := k.Button(c, kit.Ghost, 24, false, toolCountLabel(toolCount)).Expanded(*open).PaddingX(k.Px(8)).Gap(k.Px(4))
-						b.Children(func() {
-							rot := float32(0)
-							if *open {
-								rot = 90
-							}
-							k.Icon(c, "chevron-right", 12, t.MutedForeground).Rotate(rot)
-							k.Text(c, toolCountLabel(toolCount), 12, 16).FontWeight(500).TextColor(t.MutedForeground)
+
+				kit.TextOf(k, func() string {
+					sv := srvMemo.Get()
+					line := statusLabel()
+					if tc := toolCount(); tc > 0 && on() {
+						line += " · " + toolCountLabel(tc)
+					}
+					if sv.Error != "" {
+						line += " · " + sv.Error
+					}
+					return line
+				}, 13, 20).Style(s.TextColor(t.MutedForeground), s.MarginTop(k.Px(2)))
+
+				ui.Show(droi, func() {
+					k.Text(L("Droi’s Memory. Turn it on or off on the computer in Settings → Memory."), 13, 20).Style(s.TextColor(t.MutedForeground))
+				})
+				ui.Show(func() bool { return srvMemo.Get().PendingAuthURL != "" }, func() {
+					v.signInNotice(name, srvMemo)
+				})
+
+				small := func(variant kit.Variant, label string, onClick func()) {
+					color := t.Foreground
+					if variant == kit.Destructive {
+						color = t.Destructive
+					}
+					k.Button(variant, 24, false, label).
+						Disabled(busy).
+						OnClick(onClick).
+						Style(s.PaddingX(k.Px(8))).
+						Children(func() {
+							k.Text(label, 12, 16).Style(s.FontWeight(s.Medium), s.TextColor(color))
 						})
-						if b.Clicked() {
-							*open = !*open
-						}
-					}
-					small := func(variant kit.Variant, label string) bool {
-						b := k.Button(c, variant, 24, false, label).PaddingX(k.Px(8)).Disabled(busy)
-						color := t.Foreground
-						if variant == kit.Destructive {
-							color = t.Destructive
-						}
-						b.Children(func() { k.Text(c, label, 12, 16).FontWeight(500).TextColor(color) })
-						return b.Clicked()
-					}
-					if !readOnly && on && mcp.NeedsSignIn(s) && s.PendingAuthURL == "" && small(kit.Outline, L("Sign in")) {
-						v.mcpCall(name, func(cl mcpClient) error {
-							_, err := cl.AuthenticateMCPServer(a.ctx, protocol.AuthenticateMCPServerParams{SessionID: v.id, ServerName: name})
-							return err
-						}, nil)
-					}
-					if !readOnly && s.HasAuthTokens != nil && *s.HasAuthTokens && small(kit.Ghost, L("Sign out")) {
-						v.mcpCall(name, func(cl mcpClient) error {
-							_, err := cl.ClearMCPAuth(a.ctx, protocol.ClearMCPAuthParams{SessionID: v.id, ServerName: name})
-							return err
-						}, nil)
-					}
-					if mcp.CanRemove(s) {
-						if ts.remove == s.Name {
-							if small(kit.Destructive, L("Remove %s", s.Name)) {
-								ts.remove = ""
+				}
+
+				ui.Row().Style(s.Wrap(true), s.Gap(k.Px(4)), s.MarginTop(k.Px(4))).Children(func() {
+					ui.Show(func() bool { return on() && toolCount() > 0 }, func() {
+						countText := func() string { return toolCountLabel(toolCount()) }
+						k.Button(kit.Ghost, 24, false, "").
+							Label(countText).
+							Expanded(open).
+							OnClick(func() { open.Set(!open.Peek()) }).
+							Style(s.PaddingX(k.Px(8)), s.Gap(k.Px(4))).
+							Children(func() {
+								k.Icon("chevron-right", 12, t.MutedForeground).Style(s.Rotate(func() float32 {
+									if open.Get() {
+										return 90
+									}
+									return 0
+								}))
+								kit.TextOf(k, countText, 12, 16).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground))
+							})
+					})
+
+					ui.Show(func() bool {
+						sv := srvMemo.Get()
+						return !readOnly() && on() && mcp.NeedsSignIn(sv) && sv.PendingAuthURL == ""
+					}, func() {
+						small(kit.Outline, L("Sign in"), func() {
+							v.mcpCall(name, func(cl mcpClient) error {
+								_, err := cl.AuthenticateMCPServer(a.ctx, protocol.AuthenticateMCPServerParams{SessionID: v.id, ServerName: name})
+								return err
+							}, nil)
+						})
+					})
+
+					ui.Show(func() bool {
+						sv := srvMemo.Get()
+						return !readOnly() && sv.HasAuthTokens != nil && *sv.HasAuthTokens
+					}, func() {
+						small(kit.Ghost, L("Sign out"), func() {
+							v.mcpCall(name, func(cl mcpClient) error {
+								_, err := cl.ClearMCPAuth(a.ctx, protocol.ClearMCPAuthParams{SessionID: v.id, ServerName: name})
+								return err
+							}, nil)
+						})
+					})
+
+					ui.Show(func() bool { return mcp.CanRemove(srvMemo.Get()) }, func() {
+						ui.Show(func() bool { return ts.removeSig.Get() == name }, func() {
+							small(kit.Destructive, L("Remove %s", name), func() {
+								ts.removeSig.Set("")
 								v.mcpCall(name, func(cl mcpClient) error {
 									_, err := cl.RemoveMCPServer(a.ctx, protocol.RemoveMCPServerParams{SessionID: v.id, ServerName: name, SettingsLevel: "user"})
 									return err
 								}, nil)
-							}
-							if small(kit.Ghost, L("Keep")) {
-								ts.remove = ""
-							}
-						} else if small(kit.Ghost, L("Remove")) {
-							ts.remove = s.Name
+							})
+							small(kit.Ghost, L("Keep"), func() {
+								ts.removeSig.Set("")
+							})
+						}, func() {
+							small(kit.Ghost, L("Remove"), func() {
+								ts.removeSig.Set(name)
+							})
+						})
+					})
+				})
+
+				ui.Show(func() bool { return on() && toolCount() > 0 && open.Get() }, func() {
+					v.toolList(name, toolsMemo, readOnly)
+				})
+			})
+
+			ui.Show(func() bool { return !droi() }, func() {
+				a.kit.ToggleWith(
+					L("%s enabled", name),
+					on,
+					func() bool { return readOnly() || busy() },
+					func() {
+						if ui.Untrack(readOnly) {
+							return
+						}
+						enabled := !ui.Untrack(on)
+						v.mcpCall(name, func(cl mcpClient) error {
+							_, err := cl.ToggleMCPServer(a.ctx, protocol.ToggleMCPServerParams{
+								SessionID:     v.id,
+								ServerName:    name,
+								Enabled:       enabled,
+								SettingsLevel: "user",
+							})
+							return err
+						}, nil)
+					},
+				)
+			})
+		})
+	})
+}
+
+func (v *sessionView) toolList(serverName string, toolsMemo *ui.Memo[[]protocol.MCPToolInfo], readOnly func() bool) {
+	a := v.a
+	k, t := a.kit, a.kit.T
+	ui.Show(func() bool { return len(toolsMemo.Get()) == 0 }, func() {
+		v.toolLoading(L("Loading tools…"))
+	}, func() {
+		ui.Column().Role(ui.RoleList).Label(L("%s tools", serverName)).Style(
+			s.Gap(k.Px(2)), s.Padding(k.Px(4), 0, 0, k.Px(4)),
+		).Children(func() {
+			ui.For(toolsMemo, func(tool protocol.MCPToolInfo) string { return tool.Name }, func(tool protocol.MCPToolInfo) {
+				toolName := tool.Name
+				toolMemo := ui.NewMemoFunc(func() protocol.MCPToolInfo {
+					for _, tl := range toolsMemo.Get() {
+						if tl.Name == toolName {
+							return tl
 						}
 					}
+					return protocol.MCPToolInfo{ServerName: serverName, Name: toolName}
+				}, nil)
+				ui.Row().Key("tool:"+toolName).Style(s.Gap(k.Px(12)), s.PaddingY(k.Px(2))).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+						k.Text(toolName, 12, 16).Style(s.Font(k.Mono))
+						ui.Show(func() bool { return toolMemo.Get().Description != "" }, func() {
+							kit.TextOf(k, func() string { return toolMemo.Get().Description }, 12, 16).Style(
+								s.TextColor(t.MutedForeground), s.MaxLines(1),
+							)
+						})
+					})
+					a.kit.ToggleWith(
+						L("%s enabled", toolName),
+						func() bool { return toolMemo.Get().IsEnabled },
+						readOnly,
+						func() {
+							if ui.Untrack(readOnly) {
+								return
+							}
+							enabled := !toolMemo.Peek().IsEnabled
+							v.mcpCall(serverName, func(cl mcpClient) error {
+								_, err := cl.ToggleMCPTool(a.ctx, protocol.ToggleMCPToolParams{
+									SessionID:  v.id,
+									ServerName: serverName,
+									ToolName:   toolName,
+									Enabled:    enabled,
+								})
+								return err
+							}, nil)
+						},
+					)
 				})
-				if on && toolCount > 0 && *open {
-					v.toolList(c, s, tools, readOnly)
-				}
 			})
-			if droi {
-				return
-			}
-			if a.toggle(c, L("%s enabled", s.Name), on, readOnly || busy) && !readOnly {
-				enabled := !on
+		})
+	})
+}
+
+func (v *sessionView) signInNotice(name string, srvMemo *ui.Memo[protocol.MCPServerStatusInfo]) {
+	a := v.a
+	k, t := a.kit, a.kit.T
+	c := ui.Current()
+	ui.Row().Role(ui.RoleStatus).Label(L("Sign in to %s", name)).Style(
+		s.Wrap(true), s.Gap(k.Px(8)), s.MarginTop(k.Px(4)),
+		s.Padding(k.Px(6), k.Px(8)), s.Radius(k.Px(6)), s.Background(t.Attention.Alpha(0.1)),
+	).Children(func() {
+		kit.TextOf(k, func() string {
+			return trimOr(srvMemo.Get().PendingAuthMessage, L("Sign in to continue"))
+		}, 13, 20).Style(s.Grow(1), s.MinWidth(0))
+		ui.ButtonBase().Role(ui.RoleLink).Label(L("Open sign-in page")).
+			OnClick(func() {
+				if url := srvMemo.Peek().PendingAuthURL; url != "" {
+					c.OpenURL(url)
+				}
+			}).
+			Style(s.Gap(k.Px(4)), s.Cursor(s.CursorPointer)).
+			Children(func() {
+				k.Text(L("Open sign-in page"), 13, 20).Style(s.FontWeight(s.Medium), s.Underline(true))
+				k.Icon("external-link", 12, t.Foreground)
+			})
+		k.Button(kit.Ghost, 24, false, L("Cancel")).
+			OnClick(func() {
 				v.mcpCall(name, func(cl mcpClient) error {
-					_, err := cl.ToggleMCPServer(a.ctx, protocol.ToggleMCPServerParams{SessionID: v.id, ServerName: name, Enabled: enabled, SettingsLevel: "user"})
+					_, err := cl.CancelMCPAuth(a.ctx, protocol.CancelMCPAuthParams{SessionID: v.id, ServerName: name})
 					return err
 				}, nil)
-			}
-		})
+			}).
+			Style(s.PaddingX(k.Px(8))).
+			Children(func() { k.Text(L("Cancel"), 12, 16).Style(s.FontWeight(s.Medium)) })
 	})
 }
 
-func (v *sessionView) toolList(c *ui.Context, s protocol.MCPServerStatusInfo, tools []protocol.MCPToolInfo, readOnly bool) {
-	a := v.a
-	k, t := a.kit, a.kit.T
-	if len(tools) == 0 {
-		v.toolLoading(c, L("Loading tools…"))
-		return
-	}
-	ui.Column(c).Role(ui.RoleList).Label(L("%s tools", s.Name)).Gap(k.Px(2)).Padding(k.Px(4), 0, 0, k.Px(4)).Children(func() {
-		for _, tool := range tools {
-			ui.Row(c.Key("tool:" + tool.Name)).Gap(k.Px(12)).PaddingY(k.Px(2)).Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					k.Text(c, tool.Name, 12, 16).Font(k.Mono)
-					if tool.Description != "" {
-						k.Text(c, tool.Description, 12, 16).TextColor(t.MutedForeground).MaxLines(1)
-					}
-				})
-				if a.toggle(c, L("%s enabled", tool.Name), tool.IsEnabled, readOnly) && !readOnly {
-					server, name, enabled := s.Name, tool.Name, !tool.IsEnabled
-					v.mcpCall(server, func(cl mcpClient) error {
-						_, err := cl.ToggleMCPTool(a.ctx, protocol.ToggleMCPToolParams{SessionID: v.id, ServerName: server, ToolName: name, Enabled: enabled})
-						return err
-					}, nil)
-				}
-			})
-		}
-	})
-}
-
-func (v *sessionView) signInNotice(c *ui.Context, s protocol.MCPServerStatusInfo) {
-	a := v.a
-	k, t := a.kit, a.kit.T
-	name, url := s.Name, s.PendingAuthURL
-	ui.Row(c).Role(ui.RoleStatus).Label(L("Sign in to %s", name)).Wrap().Gap(k.Px(8)).Margin(k.Px(4), 0, 0, 0).Padding(k.Px(6), k.Px(8)).
-		Radius(k.Px(6)).Background(t.Attention.Alpha(0.1)).Children(func() {
-		k.Text(c, trimOr(s.PendingAuthMessage, L("Sign in to continue")), 13, 20).Grow(1).MinWidth(0)
-		l := ui.ButtonBase(c).Role(ui.RoleLink).Label(L("Open sign-in page")).Gap(k.Px(4)).Cursor(ui.CursorPointer)
-		l.Children(func() {
-			k.Text(c, L("Open sign-in page"), 13, 20).FontWeight(500).Underline()
-			k.Icon(c, "external-link", 12, t.Foreground)
-		})
-		if l.Clicked() {
-			c.OpenURL(url)
-		}
-		b := k.Button(c, kit.Ghost, 24, false, L("Cancel")).PaddingX(k.Px(8))
-		b.Children(func() { k.Text(c, L("Cancel"), 12, 16).FontWeight(500) })
-		if b.Clicked() {
-			v.mcpCall(name, func(cl mcpClient) error {
-				_, err := cl.CancelMCPAuth(a.ctx, protocol.CancelMCPAuthParams{SessionID: v.id, ServerName: name})
-				return err
-			}, nil)
-		}
-	})
-}
-
-func (v *sessionView) subHeader(c *ui.Context, title string, back func()) {
+func (v *sessionView) subHeader(title func() string, back func()) {
 	k := v.a.kit
-	ui.Row(c).Gap(k.Px(4)).Children(func() {
-		if k.IconButton(c, "chevron-left", L("Back"), 24).Clicked() {
-			back()
-		}
-		k.Text(c, title, 14, 20).Role(ui.RoleHeading).FontWeight(500)
+	ui.Row().Style(s.Gap(k.Px(4))).Children(func() {
+		k.IconButton("chevron-left", L("Back"), 24).OnClick(back)
+		kit.TextOf(k, title, 14, 20).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium))
 	})
 }
 
@@ -700,93 +1101,129 @@ func (v *sessionView) addServer(params protocol.AddMCPServerParams) {
 		return err
 	}, func(ok bool) {
 		if ok {
-			v.tools.view = ""
+			v.tools.viewSig.Set("")
 		}
 	})
 }
 
 // mcpCatalogue is Factory's catalogue of servers not added yet, searchable.
-func (v *sessionView) mcpCatalogue(c *ui.Context, taken []string) {
+func (v *sessionView) mcpCatalogue(snap *ui.Memo[mcpSnap], taken func() []string) {
 	a := v.a
 	k, t := a.kit, a.kit.T
 	ts := &v.tools
-	ts.mu.Lock()
-	state, registry, busy, actErr := ts.registryState, ts.registry, ts.busy, ts.actErr
-	ts.mu.Unlock()
-	ui.Column(c).Gap(k.Px(8)).Children(func() {
-		v.subHeader(c, L("Add MCP server"), func() { ts.view = "" })
-		ui.Row(c).Children(func() {
-			in := a.field(c, &ts.query, L("Search the catalogue"), L("Search Factory's catalogue"), false, false).Padding(0, k.Px(12), 0, k.Px(32)).AutoFocus()
-			_ = in
-			k.Icon(c, "search", 14, t.MutedForeground).Absolute().Left(k.Px(10)).Top(k.Px(11))
+
+	entriesMemo := ui.NewMemoFunc(func() []protocol.MCPRegistryServer {
+		return mcp.FilterRegistry(snap.Get().registry, ts.querySig.Get(), taken())
+	}, nil)
+
+	ui.Column().Style(s.Gap(k.Px(8))).Children(func() {
+		v.subHeader(func() string { return L("Add MCP server") }, func() { ts.viewSig.Set("") })
+		ui.Row().Style(s.Position(s.Relative)).Children(func() {
+			a.kit.Field(ts.querySig, L("Search the catalogue"), L("Search Factory's catalogue"), false, false).
+				AutoFocus().Style(s.Padding(0, k.Px(12), 0, k.Px(32)))
+			k.Icon("search", 14, t.MutedForeground).Style(s.Position(s.Absolute), s.Left(k.Px(10)), s.Top(k.Px(11)))
 		})
-		if actErr != "" {
-			v.toolFailure(c, actErr)
-		}
-		entries := mcp.FilterRegistry(registry, ts.query, taken)
-		switch {
-		case state <= 1:
-			v.toolLoading(c, L("Loading the catalogue…"))
-		case state == 3:
-			k.Text(c, L("The catalogue is not available."), 14, 20).TextColor(t.MutedForeground).PaddingX(k.Px(8))
-		case len(entries) == 0:
-			msg := L("Everything in the catalogue is added.")
-			if q := strings.TrimSpace(ts.query); q != "" {
-				msg = L("Nothing in the catalogue matches “%s”.", q)
+		ui.Show(func() bool { return snap.Get().actErr != "" }, func() {
+			v.toolFailure(func() string { return snap.Get().actErr })
+		})
+
+		type catState uint8
+		const (
+			catLoading catState = iota
+			catFailed
+			catEmpty
+			catReady
+		)
+		ui.DynamicOn(func() catState {
+			st := snap.Get().registryState
+			switch {
+			case st <= 1:
+				return catLoading
+			case st == 3:
+				return catFailed
+			case len(entriesMemo.Get()) == 0:
+				return catEmpty
+			default:
+				return catReady
 			}
-			k.Text(c, msg, 14, 20).TextColor(t.MutedForeground).PaddingX(k.Px(8))
-		default:
-			ui.Column(c).Role(ui.RoleList).Label(L("Catalogue")).Gap(k.Px(2)).Children(func() {
-				for _, e := range entries {
-					entry := e
-					setup := mcp.NeedsSetup(entry)
-					row := ui.Row(c.Key("reg:"+entry.Name)).Role(ui.RoleListItem).Label(entry.Name).AlignItems(ui.Start).Gap(k.Px(12)).
-						Padding(k.Px(6), k.Px(8)).Radius(k.Px(10))
-					if row.Hovered() {
-						row.Background(t.Muted.Alpha(0.5))
+		}, func(state catState) {
+			switch state {
+			case catLoading:
+				v.toolLoading(L("Loading the catalogue…"))
+			case catFailed:
+				k.Text(L("The catalogue is not available."), 14, 20).Style(s.TextColor(t.MutedForeground), s.PaddingX(k.Px(8)))
+			case catEmpty:
+				kit.TextOf(k, func() string {
+					if q := strings.TrimSpace(ts.querySig.Get()); q != "" {
+						return L("Nothing in the catalogue matches “%s”.", q)
 					}
-					row.Children(func() {
-						ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-							ui.Row(c).Gap(k.Px(6)).Children(func() {
-								k.Text(c, entry.Name, 14, 20).FontWeight(500)
-								v.toolBadge(c, string(entry.Type))
+					return L("Everything in the catalogue is added.")
+				}, 14, 20).Style(s.TextColor(t.MutedForeground), s.PaddingX(k.Px(8)))
+			case catReady:
+				ui.Column().Role(ui.RoleList).Label(L("Catalogue")).Style(s.Gap(k.Px(2))).Children(func() {
+					ui.For(entriesMemo, func(e protocol.MCPRegistryServer) string { return e.Name }, func(e protocol.MCPRegistryServer) {
+						entry := e
+						setup := mcp.NeedsSetup(entry)
+						ui.Row().Key("reg:"+entry.Name).Role(ui.RoleListItem).Label(entry.Name).Style(
+							s.Align(s.Start), s.Gap(k.Px(12)), s.Padding(k.Px(6), k.Px(8)), s.Radius(k.Px(10)),
+							s.Hover(s.Background(t.Muted.Alpha(0.5))),
+						).Children(func() {
+							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Row().Style(s.Gap(k.Px(6))).Children(func() {
+									k.Text(entry.Name, 14, 20).Style(s.FontWeight(s.Medium))
+									v.toolBadge(string(entry.Type))
+								})
+								k.Text(entry.Description, 13, 20).Style(s.TextColor(t.MutedForeground), s.MaxLines(2))
+								if entry.Note != "" {
+									k.Text(entry.Note, 12, 16).Style(s.TextColor(t.MutedForeground.Alpha(0.8)), s.MarginTop(k.Px(2)))
+								}
 							})
-							k.Text(c, entry.Description, 13, 20).TextColor(t.MutedForeground).MaxLines(2)
-							if entry.Note != "" {
-								k.Text(c, entry.Note, 12, 16).TextColor(t.MutedForeground.Alpha(0.8)).Margin(k.Px(2), 0, 0, 0)
+							verb, label := L("Add"), L("Add %s", entry.Name)
+							if setup {
+								verb, label = L("Set up"), L("Set up %s", entry.Name)
 							}
+							k.Button(kit.Outline, 24, false, label).
+								Disabled(func() bool { return snap.Get().busy != "" }).
+								OnClick(func() {
+									form := mcp.FormFromRegistry(entry)
+									params, err := mcp.ParseServerForm(form)
+									if setup || err != nil {
+										eCopy := entry
+										ts.fromSig.Set(&eCopy)
+										ts.setForm(form)
+										ts.problemSig.Set("")
+										ts.viewSig.Set("form")
+									} else {
+										v.addServer(params)
+									}
+								}).
+								Style(s.PaddingX(k.Px(8)), s.MarginTop(k.Px(2)), s.NoShrink(true)).
+								Children(func() {
+									ui.Show(func() bool { return snap.Get().busy == entry.Name }, func() {
+										k.Spinner(12, t.Foreground)
+									})
+									k.Text(verb, 12, 16).Style(s.FontWeight(s.Medium))
+								})
 						})
-						verb, label := L("Add"), L("Add %s", entry.Name)
-						if setup {
-							verb, label = L("Set up"), L("Set up %s", entry.Name)
-						}
-						b := k.Button(c, kit.Outline, 24, false, label).PaddingX(k.Px(8)).Margin(k.Px(2), 0, 0, 0).Shrink(0).Disabled(busy != "")
-						b.Children(func() {
-							if busy == entry.Name {
-								k.Spinner(c, 12, t.Foreground)
-							}
-							k.Text(c, verb, 12, 16).FontWeight(500)
-						})
-						if b.Clicked() {
-							form := mcp.FormFromRegistry(entry)
-							params, err := mcp.ParseServerForm(form)
-							if setup || err != nil {
-								ts.view, ts.from, ts.form, ts.problem = "form", &entry, form, ""
-							} else {
-								v.addServer(params)
-							}
-						}
 					})
-				}
-			})
-		}
-		ui.Row(c).Gap(k.Px(4)).Padding(k.Px(8), k.Px(8), 0, k.Px(8)).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Children(func() {
-			k.Text(c, L("Not in the catalogue?"), 13, 20).TextColor(t.MutedForeground)
-			b := k.Button(c, kit.Ghost, 24, false, L("Add a server by hand")).PaddingX(k.Px(8))
-			b.Children(func() { k.Text(c, L("Add a server by hand"), 12, 16).FontWeight(500) })
-			if b.Clicked() {
-				ts.view, ts.from, ts.form, ts.problem = "form", nil, mcp.EmptyServerForm, ""
+				})
 			}
+		})
+
+		ui.Row().Style(
+			s.Gap(k.Px(4)), s.Padding(k.Px(8), k.Px(8), 0, k.Px(8)),
+			s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border),
+		).Children(func() {
+			k.Text(L("Not in the catalogue?"), 13, 20).Style(s.TextColor(t.MutedForeground))
+			k.Button(kit.Ghost, 24, false, L("Add a server by hand")).
+				OnClick(func() {
+					ts.fromSig.Set(nil)
+					ts.setForm(mcp.EmptyServerForm)
+					ts.problemSig.Set("")
+					ts.viewSig.Set("form")
+				}).
+				Style(s.PaddingX(k.Px(8))).
+				Children(func() { k.Text(L("Add a server by hand"), 12, 16).Style(s.FontWeight(s.Medium)) })
 		})
 	})
 }
@@ -806,66 +1243,81 @@ var serverTypes = []kit.Option{
 }
 
 // mcpForm adds a server by hand, or sets up a catalogue entry.
-func (v *sessionView) mcpForm(c *ui.Context, taken []string) {
+func (v *sessionView) mcpForm(snap *ui.Memo[mcpSnap], taken func() []string) {
 	a := v.a
 	k, t := a.kit, a.kit.T
 	ts := &v.tools
-	ts.mu.Lock()
-	busy, actErr := ts.busy, ts.actErr
-	ts.mu.Unlock()
-	f := &ts.form
-	types := make([]kit.Option, len(serverTypes))
-	for i, o := range serverTypes {
-		types[i] = kit.Option{Value: o.Value, Label: l10n.T(o.Label)}
+
+	title := func() string {
+		if from := ts.fromSig.Get(); from != nil {
+			return L("Set up %s", from.Name)
+		}
+		return L("Add a server by hand")
 	}
-	title := L("Add a server by hand")
-	if ts.from != nil {
-		title = L("Set up %s", ts.from.Name)
+	problem := func() string {
+		if p := ts.problemSig.Get(); p != "" {
+			return p
+		}
+		return snap.Get().actErr
 	}
-	ui.Column(c).Role(ui.RoleGroup).Label(L("Add MCP server")).Gap(k.Px(8)).Children(func() {
-		v.subHeader(c, title, func() { ts.view = "catalogue" })
-		if ts.from != nil && ts.from.Note != "" {
-			k.Text(c, ts.from.Note, 13, 20).Padding(k.Px(6), k.Px(10)).Radius(k.Px(6)).Background(t.Attention.Alpha(0.1))
-		}
-		ui.Row(c).Wrap().Gap(k.Px(8)).Children(func() {
-			a.field(c, &f.Name, L("Server name"), L("Name"), false, false)
-			if typ, ok := a.fieldSelect(c, L("Server type"), string(f.Type), types, false); ok {
-				f.Type = protocol.MCPServerType(typ)
-			}
-		})
-		if f.Type != protocol.MCPServerTypeStdio {
-			a.field(c, &f.URL, L("Server URL"), "https://…", false, false)
-			ui.Row(c).Radius(k.Px(10)).Border(1, t.Border).Background(t.Background).Children(func() {
-				k.TextArea(c, &f.Headers, L("Headers"), L("Headers, one per line: Authorization: Bearer …"),
-					kit.AreaStyle{Pad: [4]float32{8, 12, 8, 12}, Size: 12, Line: 16, Mono: true, MinLines: 2, Color: t.Foreground})
-			})
-		} else {
-			a.field(c, &f.Command, L("Command"), L("Command, e.g. npx"), true, false)
-			a.field(c, &f.Args, L("Arguments"), L("Arguments, separated by spaces"), true, false)
-		}
-		problem := ts.problem
-		if problem == "" {
-			problem = actErr
-		}
-		if problem != "" {
-			v.toolFailure(c, problem)
-		}
-		ui.Row(c).Gap(k.Px(4)).Justify(ui.End).Children(func() {
-			if a.smallButton(c, kit.Ghost, L("Cancel"), "", false).Clicked() {
-				ts.view = "catalogue"
-			}
-			if a.smallButton(c, kit.Primary, L("Add server"), "", busy != "").Clicked() {
-				params, err := mcp.ParseServerForm(*f)
-				switch {
-				case err != nil:
-					ts.problem = err.Error()
-				case contains(taken, params.Name):
-					ts.problem = L("There is already a server named \"%s\".", params.Name)
-				default:
-					ts.problem = ""
-					v.addServer(params)
+
+	ui.Column().Role(ui.RoleGroup).Label(L("Add MCP server")).Style(s.Gap(k.Px(8))).Children(func() {
+		v.subHeader(title, func() { ts.viewSig.Set("catalogue") })
+		ui.Show(func() bool {
+			from := ts.fromSig.Get()
+			return from != nil && from.Note != ""
+		}, func() {
+			kit.TextOf(k, func() string {
+				if from := ts.fromSig.Get(); from != nil {
+					return from.Note
 				}
-			}
+				return ""
+			}, 13, 20).Style(
+				s.Padding(k.Px(6), k.Px(10)), s.Radius(k.Px(6)), s.Background(t.Attention.Alpha(0.1)),
+			)
+		})
+
+		ui.Row().Style(s.Wrap(true), s.Gap(k.Px(8))).Children(func() {
+			a.kit.Field(ts.formName, L("Server name"), L("Name"), false, false)
+			a.kit.FieldSelectWith(L("Server type"), ts.formType.Get, func() []kit.Option { return serverTypes }, nil, func(typ string) {
+				ts.formType.Set(typ)
+			})
+		})
+
+		ui.Show(func() bool { return protocol.MCPServerType(ts.formType.Get()) != protocol.MCPServerTypeStdio }, func() {
+			a.kit.Field(ts.formURL, L("Server URL"), "https://…", false, false)
+			ui.Row().Style(s.Radius(k.Px(10)), theme.Border(t.Border), s.Background(t.Background)).Children(func() {
+				k.TextArea(ts.formHdrs, L("Headers"), L("Headers, one per line: Authorization: Bearer …"), kit.AreaStyle{
+					Pad: [4]float32{8, 12, 8, 12}, Size: 12, Line: 16, Mono: true, MinLines: 2, Color: t.Foreground,
+				})
+			})
+		}, func() {
+			a.kit.Field(ts.formCmd, L("Command"), L("Command, e.g. npx"), true, false)
+			a.kit.Field(ts.formArgs, L("Arguments"), L("Arguments, separated by spaces"), true, false)
+		})
+
+		ui.Show(func() bool { return problem() != "" }, func() {
+			v.toolFailure(problem)
+		})
+
+		ui.Row().Style(s.Gap(k.Px(4)), s.Justify(s.End)).Children(func() {
+			a.kit.SmallButton(kit.Ghost, L("Cancel"), "").OnClick(func() {
+				ts.viewSig.Set("catalogue")
+			})
+			a.kit.SmallButton(kit.Primary, L("Add server"), "").
+				Disabled(func() bool { return snap.Get().busy != "" }).
+				OnClick(func() {
+					params, err := mcp.ParseServerForm(ts.currentForm())
+					switch {
+					case err != nil:
+						ts.problemSig.Set(err.Error())
+					case contains(ui.Untrack(taken), params.Name):
+						ts.problemSig.Set(L("There is already a server named \"%s\".", params.Name))
+					default:
+						ts.problemSig.Set("")
+						v.addServer(params)
+					}
+				})
 		})
 	})
 }

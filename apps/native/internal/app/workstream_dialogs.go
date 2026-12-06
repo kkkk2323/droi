@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 	"github.com/kkkk2323/droi/apps/native/pkg/settingsview"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 // workstreamNameMax is the longest name of a Workstream, in characters.
@@ -25,184 +27,280 @@ const workstreamNameMax = 120
 // openNewWorkstream shows the New Workstream dialog, its fields blank but
 // for the workspace of the Session used last.
 func (a *App) openNewWorkstream() {
-	s := &a.workstreams
-	s.newOpen = true
-	s.form = workstreamForm{symbol: sessions.DefaultWorkstreamSymbol}
-	s.checks, s.typed, s.notice = nil, "", ""
+	ws := &a.workstreams
+	ws.ensure()
+	ws.form.ensure()
+	ws.form.nameSig.Set("")
+	ws.form.symbolSig.Set(sessions.DefaultWorkstreamSymbol)
+	ws.form.symbolOpenSig.Set(false)
+	ws.form.errSig.Set(formErr{})
+	workspace := ""
 	if recent := a.recentWorkspaces(a.listedNow()); len(recent) > 0 {
-		s.form.workspace = recent[0].Path
+		workspace = recent[0].Path
 	}
+	ws.form.workspaceSig.Set(workspace)
+	ws.checks = nil
+	ws.bumpChecksVer()
+	a.clearWsNotice()
+	ws.newOpenSig.Set(true)
 }
 
 // newWorkstreamDialog is the dialog that starts a Workstream: a symbol and a
 // name, and the folder its orchestrator works in. Enter in the name starts
 // it.
-func (a *App) newWorkstreamDialog(c *ui.Context) {
-	s := &a.workstreams
-	if !s.newOpen {
-		return
-	}
+func (a *App) newWorkstreamDialog() {
+	ws := &a.workstreams
+	ws.ensure()
+	ws.form.ensure()
 	k, t := a.kit, a.kit.T
-	f := &s.form
-	width, _ := c.Size()
-	if utf8.RuneCountInString(f.name) > workstreamNameMax {
-		f.name = string([]rune(f.name)[:workstreamNameMax])
-	}
-	dir := strings.TrimSpace(f.workspace)
-	check := a.checkWorkspace(c, dir)
-	problem := func(field string) string {
-		switch {
-		case f.errOn == field && f.err != "" && map[string]string{"name": f.name, "workspace": f.workspace}[field] == f.errFor:
-			return f.err
-		case field == "workspace":
-			return check.problem
-		}
-		return ""
-	}
-	empty := strings.TrimSpace(f.name) == ""
+	c := ui.Current()
+	f := &ws.form
+
 	label := func(text string, required bool) {
-		ui.Row(c).Gap(k.Px(4)).Children(func() {
-			k.Text(c, strings.ToUpper(text), 11, 16).Font(k.Mono).TextColor(t.MutedForeground)
+		ui.Row().Style(s.Gap(k.Px(4))).Children(func() {
+			k.Text(strings.ToUpper(text), 11, 16).Style(s.Font(k.Mono), s.TextColor(t.MutedForeground))
 			if required {
-				k.Text(c, "*", 11, 16).TextColor(t.DestructiveForeground).Label(L("required"))
+				k.Text("*", 11, 16).Label(L("required")).Style(s.TextColor(t.DestructiveForeground))
 			}
 		})
 	}
-	open := true
-	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
-		backdrop.Background(t.Scrim)
-		panel.Role(ui.RoleDialog).Label(L("New Workstream")).Width(min(k.Px(560), width-k.Px(32))).Padding(k.Px(24)).Radius(k.Px(12)).Border(1, t.Border).
-			Background(t.Popover).TextColor(t.PopoverForeground).Shadow(0, k.Px(20), k.Px(25), -k.Px(5), t.Shadow)
-		ui.Column(c).FillWidth().Gap(k.Px(14)).Children(func() {
-			ui.Row(c).AlignItems(ui.Start).Children(func() {
-				ui.Column(c).Grow(1).Gap(k.Px(4)).Children(func() {
-					k.Text(c, L("BETA"), 11, 16).FontWeight(500).TextColor(t.AttentionForeground).Font(k.Mono)
-					k.Text(c, L("New Workstream"), k.Dense(16, 18), 24).Role(ui.RoleHeading).FontWeight(500)
-				})
-				if k.IconButton(c, "x", L("Close"), 28).Clicked() {
-					open = false
+
+	ui.DialogBase(ws.newOpenSig, func(backdrop, panel ui.Element) {
+		// Clamp name length reactively, including programmatic edits in tests.
+		ui.Watch(f.nameSig.Get, func(v, _ string) {
+			if utf8.RuneCountInString(v) > workstreamNameMax {
+				f.nameSig.Set(string([]rune(v)[:workstreamNameMax]))
+			}
+		})
+
+		// Debounced workspace validation whenever the directory changes while open.
+		var checkCancel func()
+		ui.OnCleanup(func() {
+			if checkCancel != nil {
+				checkCancel()
+			}
+		})
+		ui.Watch(func() string {
+			return strings.TrimSpace(f.workspaceSig.Get())
+		}, func(dir, _ string) {
+			if checkCancel != nil {
+				checkCancel()
+				checkCancel = nil
+			}
+			if dir == "" {
+				return
+			}
+			if _, ok := ws.checks[dir]; ok {
+				return
+			}
+			checkCancel = c.After(workspaceCheckDelay, func() {
+				if !ws.newOpenSig.Peek() {
+					return
 				}
-			})
-			ui.Column(c).Gap(k.Px(6)).Children(func() {
-				label(L("Workstream name"), true)
-				ui.Row(c).Gap(k.Px(8)).AlignItems(ui.Center).Children(func() {
-					a.symbolPicker(c, f)
-					in := a.field(c, &f.name, L("Workstream name"), L("What should this workstream accomplish?"), false, false)
-					in.Bind(&s.nameBox).AutoFocus()
-					if problem("name") != "" {
-						in.Border(1, t.Destructive.Alpha(0.6))
-					}
-					if in.Submitted() {
-						a.startWorkstream()
-					}
-				})
-				ui.Row(c).Justify(ui.End).Children(func() {
-					k.Text(c, L("%d/%d", utf8.RuneCountInString(f.name), workstreamNameMax), 11, 16).Font(k.Mono).TextColor(t.MutedForeground).FontFeatures("tnum")
-				})
-				if p := problem("name"); p != "" {
-					k.Text(c, p, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
-				}
-			})
-			ui.Column(c).Gap(k.Px(6)).Children(func() {
-				label(L("Working directory"), false)
-				ui.Row(c).Gap(k.Px(8)).Children(func() {
-					in := a.field(c, &f.workspace, L("Workstream workspace"), "/Users/you/project", true, false).Bind(&s.workspaceBox)
-					if problem("workspace") != "" {
-						in.Border(1, t.Destructive.Alpha(0.6))
-					}
-					if !a.following() && a.smallButton(c, kit.Outline, L("Choose…"), "folder-open", false).Height(k.Px(k.Dense(30, 36))).Label(L("Choose a workspace")).Clicked() {
-						go func() {
-							if picked := a.pickFolder(L("Choose a workspace")); picked != "" {
-								a.cfg.Update(func() { f.workspace = picked })
-							}
-						}()
-					}
-				})
-				if p := problem("workspace"); p != "" {
-					k.Text(c, p, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
-				} else if dir != "" {
-					k.Text(c, L("The orchestrator starts in %s. Agents on this machine start there too.", dir), k.Dense(11, 12), k.Dense(16, 18)).TextColor(t.MutedForeground)
-				}
-				if check.done && !check.unknown && check.problem == "" && !check.git {
-					note := L("This folder is not a git repository, so agents share it instead of working in worktrees of their own.")
-					ui.Row(c).Role(ui.RoleStatus).Label(note).Gap(k.Px(6)).AlignItems(ui.Start).Children(func() {
-						k.Icon(c, "info", 12, t.MutedForeground).Margin(k.Px(3), 0, 0, 0)
-						k.Text(c, note, k.Dense(11, 12), 18).TextColor(t.MutedForeground).Grow(1).MinWidth(0)
-					})
-				}
-				if check.git && check.branch != "" {
-					ui.Row(c).Gap(k.Px(8)).AlignItems(ui.Center).Margin(k.Px(4), 0, 0, 0).Children(func() {
-						k.Text(c, strings.ToUpper(L("Branch")), 11, 16).Font(k.Mono).TextColor(t.MutedForeground)
-						k.Icon(c, "git-branch", 12, t.MutedForeground)
-						k.Text(c, check.branch, k.Dense(12, 13), 18).Font(k.Mono)
-					})
-				}
-			})
-			a.workstreamNotice(c)
-			ui.Row(c).Gap(k.Px(8)).AlignItems(ui.Center).Margin(k.Px(6), 0, 0, 0).Children(func() {
-				ui.Row(c).Grow(1).Gap(k.Px(6)).AlignItems(ui.Center).Children(func() {
-					ui.Row(c).Size(k.Px(20), k.Px(20)).Center().Radius(k.Px(4)).Border(1, t.Border).Children(func() {
-						k.Icon(c, "corner-down-left", 12, t.MutedForeground)
-					})
-					k.Text(c, L("to start"), 11, 16).Font(k.Mono).TextColor(t.MutedForeground)
-				})
-				if a.smallButton(c, kit.Outline, L("Cancel"), "", false).Clicked() {
-					open = false
-				}
-				if a.smallButton(c, kit.Primary, L("Start"), "", empty || s.acting != "").Label(L("Start")).Clicked() {
-					a.startWorkstream()
+				if strings.TrimSpace(f.workspaceSig.Peek()) == dir {
+					a.askWorkspace(dir)
 				}
 			})
 		})
+
+		dirMemo := ui.NewMemo(func() string { return strings.TrimSpace(f.workspaceSig.Get()) })
+		checkMemo := ui.NewMemo(func() workspaceCheck {
+			dir := dirMemo.Get()
+			ws.checksVerSig.Get()
+			if dir == "" {
+				return workspaceCheck{}
+			}
+			return ws.checks[dir]
+		})
+		problem := func(field string) string {
+			fe := f.errSig.Get()
+			cur := f.nameSig.Get()
+			if field == "workspace" {
+				cur = f.workspaceSig.Get()
+			}
+			if fe.on == field && fe.msg != "" && cur == fe.forVal {
+				return fe.msg
+			}
+			if field == "workspace" {
+				return checkMemo.Get().problem
+			}
+			return ""
+		}
+		nameProblem := ui.NewMemo(func() string { return problem("name") })
+		wsProblem := ui.NewMemo(func() string { return problem("workspace") })
+		startDisabled := func() bool {
+			return strings.TrimSpace(f.nameSig.Get()) == "" || ws.actingSig.Get() != ""
+		}
+
+		backdrop.Style(s.Background(t.Scrim))
+		panel.Role(ui.RoleDialog).Label(L("New Workstream")).Style(
+			s.Width(func() s.Length { return s.Px(min(k.Px(560), c.Size().Get().Width-k.Px(32))) }),
+			s.Padding(k.Px(24)), theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.TextColor(t.PopoverForeground),
+			s.Shadow(s.BoxShadow{Y: k.Px(20), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
+		)
+
+		ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(14))).Children(func() {
+			ui.Row().Style(s.Align(s.Start)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.Gap(k.Px(4))).Children(func() {
+					k.Text(L("BETA"), 11, 16).Style(s.FontWeight(s.Medium), s.TextColor(t.AttentionForeground), s.Font(k.Mono))
+					k.Text(L("New Workstream"), k.Dense(16, 18), 24).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium))
+				})
+				k.IconButton("x", L("Close"), 28).OnClick(func() { ws.newOpenSig.Set(false) })
+			})
+
+			ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
+				label(L("Workstream name"), true)
+				ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
+					a.symbolPicker(f, nil)
+					in := a.kit.Field(f.nameSig, L("Workstream name"), L("What should this workstream accomplish?"), false, false).
+						MaxLength(workstreamNameMax).
+						OnSubmit(a.startWorkstream)
+					in.Ref(&ws.nameEl).AutoFocus().Style(
+						s.When(func() bool { return nameProblem.Get() != "" }, s.BorderColor(t.Destructive.Alpha(0.6))),
+					)
+				})
+				ui.Row().Style(s.Justify(s.End)).Children(func() {
+					kit.TextOf(k, func() string {
+						return L("%d/%d", utf8.RuneCountInString(f.nameSig.Get()), workstreamNameMax)
+					}, 11, 16).Style(s.Font(k.Mono), s.TextColor(t.MutedForeground), s.FontFeatures("tnum"))
+				})
+				ui.Show(func() bool { return nameProblem.Get() != "" }, func() {
+					kit.TextOf(k, nameProblem.Get, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+				})
+			})
+
+			ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
+				label(L("Working directory"), false)
+				ui.Row().Style(s.Gap(k.Px(8))).Children(func() {
+					in := a.kit.Field(f.workspaceSig, L("Workstream workspace"), "/Users/you/project", true, false)
+					in.Ref(&ws.workspaceEl).Style(
+						s.When(func() bool { return wsProblem.Get() != "" }, s.BorderColor(t.Destructive.Alpha(0.6))),
+					)
+					if !a.following() {
+						a.kit.SmallButton(kit.Outline, L("Choose…"), "folder-open").
+							Label(L("Choose a workspace")).
+							Style(s.Height(k.Px(k.Dense(30, 36)))).
+							OnClick(func() {
+								go func() {
+									if picked := a.pickFolder(L("Choose a workspace")); picked != "" {
+										a.post(func() { f.workspaceSig.Set(picked) })
+									}
+								}()
+							})
+					}
+				})
+				ui.Show(func() bool { return wsProblem.Get() != "" }, func() {
+					kit.TextOf(k, wsProblem.Get, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+				}, func() {
+					ui.Show(func() bool { return dirMemo.Get() != "" }, func() {
+						kit.TextOf(k, func() string {
+							return L("The orchestrator starts in %s. Agents on this machine start there too.", dirMemo.Get())
+						}, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground))
+					})
+				})
+				ui.Show(func() bool {
+					ch := checkMemo.Get()
+					return ch.done && !ch.unknown && ch.problem == "" && !ch.git
+				}, func() {
+					note := L("This folder is not a git repository, so agents share it instead of working in worktrees of their own.")
+					ui.Row().Role(ui.RoleStatus).Label(note).Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
+						k.Icon("info", 12, t.MutedForeground).Style(s.MarginTop(k.Px(3)))
+						k.Text(note, k.Dense(11, 12), 18).Style(s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0))
+					})
+				})
+				ui.Show(func() bool {
+					ch := checkMemo.Get()
+					return ch.git && ch.branch != ""
+				}, func() {
+					ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(4))).Children(func() {
+						k.Text(strings.ToUpper(L("Branch")), 11, 16).Style(s.Font(k.Mono), s.TextColor(t.MutedForeground))
+						k.Icon("git-branch", 12, t.MutedForeground)
+						kit.TextOf(k, func() string { return checkMemo.Get().branch }, k.Dense(12, 13), 18).Style(s.Font(k.Mono))
+					})
+				})
+			})
+
+			a.workstreamNotice()
+
+			ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(6))).Children(func() {
+				ui.Row().Style(s.Grow(1), s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+					ui.Row().Style(
+						s.Width(k.Px(20)), s.Height(k.Px(20)), s.Align(s.Center), s.Justify(s.Center),
+						s.Radius(k.Px(4)), theme.Border(t.Border),
+					).Children(func() {
+						k.Icon("corner-down-left", 12, t.MutedForeground)
+					})
+					k.Text(L("to start"), 11, 16).Style(s.Font(k.Mono), s.TextColor(t.MutedForeground))
+				})
+				a.kit.SmallButton(kit.Outline, L("Cancel"), "").OnClick(func() { ws.newOpenSig.Set(false) })
+				a.kit.SmallButton(kit.Primary, L("Start"), "").Label(L("Start")).Disabled(startDisabled).OnClick(a.startWorkstream)
+			})
+		})
 	})
-	if !open {
-		s.newOpen = false
-	}
 }
 
 // symbolPicker is the button by the name that picks the Workstream's symbol
 // from a grid of them.
-func (a *App) symbolPicker(c *ui.Context, f *workstreamForm) {
+func (a *App) symbolPicker(f *workstreamForm, onPick func(string)) {
+	f.ensure()
 	k, t := a.kit, a.kit.T
-	name := f.symbol
-	b := ui.ButtonBase(c).Label(L("Workstream symbol: %s", name)).Tooltip(L("Workstream symbol")).Expanded(f.symbolOpen).Size(k.Px(k.Dense(30, 36)), k.Px(k.Dense(30, 36))).Radius(k.Px(8)).
-		Border(1, t.Input).Center().Cursor(ui.CursorPointer)
-	if b.Hovered() || f.symbolOpen {
-		b.Background(t.Muted)
-	}
-	b.Children(func() { k.Icon(c, name, 16, t.Foreground) })
-	if b.Clicked() {
-		f.symbolOpen = !f.symbolOpen
-	}
-	ui.PopoverBase(c, b, &f.symbolOpen, func(p ui.Element) {
-		a.symbolGrid(c, p, f.symbol, func(sym string) {
-			f.symbol, f.symbolOpen = sym, false
+	size := k.Px(k.Dense(30, 36))
+	var b ui.Element
+	b = ui.ButtonBase().Ref(&b).
+		Label(func() string { return L("Workstream symbol: %s", f.symbolSig.Get()) }).
+		Tooltip(L("Workstream symbol")).
+		Expanded(f.symbolOpenSig).
+		Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+			s.Width(size), s.Height(size), s.Radius(k.Px(8)), theme.Border(t.Input),
+			s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(t.Muted)),
+			s.When(f.symbolOpenSig, s.Background(t.Muted)),
+		).
+		OnClick(func() { f.symbolOpenSig.Set(!f.symbolOpenSig.Peek()) }).
+		Children(func() {
+			k.DynamicIcon(f.symbolSig.Get, 16, t.Foreground)
+		})
+	ui.PopoverBase(b, f.symbolOpenSig, func(p ui.Element) {
+		a.symbolGrid(p, f.symbolSig.Get, func(sym string) {
+			prev := f.symbolSig.Peek()
+			f.symbolSig.Set(sym)
+			f.symbolOpenSig.Set(false)
+			if onPick != nil && sym != prev {
+				onPick(sym)
+			}
 		})
 	})
 }
 
 // symbolGrid draws the 6-column Workstream symbol popover grid.
-func (a *App) symbolGrid(c *ui.Context, p ui.Element, current string, onPick func(string)) {
+func (a *App) symbolGrid(p ui.Element, current func() string, onPick func(string)) {
 	k, t := a.kit, a.kit.T
-	p.Role(ui.RoleDialog).Label(L("Workstream symbol")).Margin(k.Px(6), 0, 0, 0).Padding(k.Px(8)).Radius(k.Px(8)).Border(1, t.Border).Background(t.Popover).
-		Shadow(0, k.Px(10), k.Px(15), -k.Px(3), t.Shadow)
-	ui.Column(c).Gap(k.Px(2)).Children(func() {
+	p.Role(ui.RoleDialog).Label(L("Workstream symbol")).Style(
+		s.MarginTop(k.Px(6)), s.Padding(k.Px(8)), theme.Surface(t.Popover, t.Border, k.Px(8)),
+		s.Shadow(s.BoxShadow{Y: k.Px(10), Blur: k.Px(15), Spread: -k.Px(3), Color: t.Shadow}),
+	)
+	ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
 		const perRow = 6
 		for start := 0; start < len(sessions.WorkstreamSymbols); start += perRow {
-			ui.Row(c).Gap(k.Px(2)).Children(func() {
+			ui.Row().Style(s.Gap(k.Px(2))).Children(func() {
 				for _, sym := range sessions.WorkstreamSymbols[start:min(start+perRow, len(sessions.WorkstreamSymbols))] {
-					on := sym == current
-					cell := kit.Selected(ui.ButtonBase(c.Key(sym)).Label(L("Workstream symbol: %s", sym)).Tooltip(sym), on).Size(k.Px(32), k.Px(32)).Radius(k.Px(6)).Center().Cursor(ui.CursorPointer)
-					switch {
-					case on:
-						cell.Background(t.Accent)
-					case cell.Hovered():
-						cell.Background(t.Muted)
-					}
-					cell.Children(func() { k.Icon(c, sym, 16, t.Foreground) })
-					if cell.Clicked() {
-						onPick(sym)
-					}
+					sym := sym
+					on := func() bool { return sym == current() }
+					ui.ButtonBase().Key(sym).
+						Label(L("Workstream symbol: %s", sym)).
+						Tooltip(sym).
+						AccessSelected(on).
+						Style(
+							s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+							s.Width(k.Px(32)), s.Height(k.Px(32)), s.Radius(k.Px(6)),
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(t.Muted)),
+							s.When(on, s.Background(t.Accent)),
+						).
+						OnClick(func() { onPick(sym) }).
+						Children(func() { k.Icon(sym, 16, t.Foreground) })
 				}
 			})
 		}
@@ -213,39 +311,45 @@ func (a *App) symbolGrid(c *ui.Context, p ui.Element, current string, onPick fun
 // shows, then opens its orchestrator's Session; a field in error takes the
 // focus.
 func (a *App) startWorkstream() {
-	s := &a.workstreams
-	f := &s.form
-	f.err, f.errOn = "", ""
-	name, workspace := strings.TrimSpace(f.name), strings.TrimSpace(f.workspace)
+	ws := &a.workstreams
+	ws.ensure()
+	f := &ws.form
+	f.ensure()
+	rawName, rawWorkspace := f.nameSig.Peek(), f.workspaceSig.Peek()
+	name, workspace := strings.TrimSpace(rawName), strings.TrimSpace(rawWorkspace)
+	var fe formErr
 	switch {
 	case name == "":
-		f.err, f.errOn = L("Enter a name."), "name"
-		s.nameBox.Focus()
+		fe = formErr{msg: L("Enter a name."), on: "name", forVal: rawName}
+		if ws.nameEl.Valid() {
+			ws.nameEl.Focus()
+		}
 	case workspace == "":
-		f.err, f.errOn = L("Choose a workspace."), "workspace"
-		s.workspaceBox.Focus()
+		fe = formErr{msg: L("Choose a workspace."), on: "workspace", forVal: rawWorkspace}
+		if ws.workspaceEl.Valid() {
+			ws.workspaceEl.Focus()
+		}
 	}
-	if f.err == "" && s.checks[workspace].problem != "" {
+	f.errSig.Set(fe)
+	if fe.msg == "" && ws.checks[workspace].problem != "" {
 		// The folder may have been made since: the Host decides, and the
 		// dialog asks again.
-		delete(s.checks, workspace)
+		delete(ws.checks, workspace)
+		ws.bumpChecksVer()
 		a.askWorkspace(workspace)
 	}
 	gw := a.cfg.Gateway
-	if f.err != "" {
-		f.errFor = map[string]string{"name": f.name, "workspace": f.workspace}[f.errOn]
-	}
-	if f.err != "" || gw == nil {
+	if fe.msg != "" || gw == nil {
 		return
 	}
-	in := newWorkstreamOf(name, workspace, f.symbol)
+	in := newWorkstreamOf(name, workspace, f.symbolSig.Peek())
 	var made gateway.WorkstreamCreated
 	a.wsAct("start", func() (string, error) {
 		var err error
 		made, err = gw.CreateWorkstream(a.ctx, in)
 		return "", err
 	}, func(err error) string { return a.startFailed(err) }, func() {
-		s.newOpen = false
+		ws.newOpenSig.Set(false)
 		go a.refreshList()
 		a.Go(Route{Name: "session", SessionID: made.OrchestratorID})
 	})
@@ -352,36 +456,57 @@ func (a *App) startFailed(err error) string {
 
 // settingsForm is what the Workstream settings dialog's fields hold.
 type settingsForm struct {
-	name        string
-	nameBox     ui.Handle
-	symbol      workstreamForm
-	orchOpen    bool
-	orchPicker  pickerState
-	agentOpen   bool
-	agentPicker pickerState
+	nameSig      *ui.Signal[string]
+	nameEl       ui.Element
+	symbol       workstreamForm
+	orchOpenSig  *ui.Signal[bool]
+	orchPicker   pickerState
+	agentOpenSig *ui.Signal[bool]
+	agentPicker  pickerState
+}
+
+func (f *settingsForm) ensure() {
+	if f.nameSig == nil {
+		f.nameSig = ui.NewSignal("")
+	}
+	f.symbol.ensure()
+	if f.orchOpenSig == nil {
+		f.orchOpenSig = ui.NewSignal(false)
+	}
+	if f.agentOpenSig == nil {
+		f.agentOpenSig = ui.NewSignal(false)
+	}
 }
 
 // openWorkstreamSettings shows the settings dialog of Workstream id.
 func (a *App) openWorkstreamSettings(id string) {
-	s := &a.workstreams
-	s.settingsFor = id
-	s.settings = settingsForm{}
-	s.settings.symbol.symbol = sessions.DefaultWorkstreamSymbol
+	ws := &a.workstreams
+	ws.ensure()
+	ws.settings.ensure()
+	name := ""
+	sym := sessions.DefaultWorkstreamSymbol
 	if w := a.findWorkstream(id); w != nil {
-		s.settings.name = w.Title
+		name = w.Title
 		if w.Symbol != "" {
-			s.settings.symbol.symbol = w.Symbol
+			sym = w.Symbol
 		}
 	}
 	if orch := a.orchestratorSession(id); orch != "" {
 		if sel := findSummary(a.listedNow(), orch); sel != nil {
 			if sel.Title != "" {
-				s.settings.name = sel.Title
+				name = sel.Title
 			}
-			s.settings.symbol.symbol = sessions.WorkstreamSymbol(sel.Tags)
+			sym = sessions.WorkstreamSymbol(sel.Tags)
 		}
 	}
-	if a.defaults != nil && a.sessionDefaults() == nil {
+	ws.settings.nameSig.Set(name)
+	ws.settings.symbol.symbolSig.Set(sym)
+	ws.settings.symbol.symbolOpenSig.Set(false)
+	ws.settings.orchOpenSig.Set(false)
+	ws.settings.agentOpenSig.Set(false)
+	ws.settingsForSig.Set(id)
+	ws.settingsOpenSig.Set(true)
+	if a.defaults != nil && a.defaults.Get() == nil {
 		a.defaults.Reload()
 	}
 	a.loadScriptModels(true)
@@ -389,173 +514,282 @@ func (a *App) openWorkstreamSettings(id string) {
 
 // settingsRow is a row of the settings dialog: its name and what it does at
 // the left, its control at the right.
-func (a *App) settingsRow(c *ui.Context, title, text string, control func()) {
+func (a *App) settingsRow(title, text string, control func()) {
 	k, t := a.kit, a.kit.T
-	ui.Row(c).FillWidth().Gap(k.Px(16)).AlignItems(ui.Center).Padding(k.Px(12), 0).BorderWidth(0, 0, 1, 0).BorderColor(t.Border.Alpha(0.6)).Children(func() {
-		ui.Column(c).Grow(1).MinWidth(0).Gap(k.Px(2)).Children(func() {
-			k.Text(c, title, k.Dense(13, 14), 20).FontWeight(500)
+	ui.Row().Style(
+		s.Width(s.Fill), s.Gap(k.Px(16)), s.Align(s.Center), s.Padding(k.Px(12), 0),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
+	).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(k.Px(2))).Children(func() {
+			k.Text(title, k.Dense(13, 14), 20).Style(s.FontWeight(s.Medium))
 			if text != "" {
-				k.Text(c, text, k.Dense(11, 12), k.Dense(16, 18)).TextColor(t.MutedForeground)
+				k.Text(text, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground))
 			}
 		})
-		ui.Row(c).Width(k.Px(240)).Shrink(0).Justify(ui.End).Children(control)
+		ui.Row().Style(s.Width(k.Px(240)), s.NoShrink(true), s.Justify(s.End)).Children(control)
 	})
 }
 
 // workstreamSettingsDialog is the dialog of a Workstream's name and models: the
 // orchestrator's, which its Session takes from its next turn, and the
 // agents', which the Host moves them to.
-func (a *App) workstreamSettingsDialog(c *ui.Context) {
-	s := &a.workstreams
-	w := a.findWorkstream(s.settingsFor)
-	if s.settingsFor == "" {
-		return
-	}
+func (a *App) workstreamSettingsDialog() {
+	ws := &a.workstreams
+	ws.ensure()
+	ws.settings.ensure()
 	k, t := a.kit, a.kit.T
-	f := &s.settings
-	width, _ := c.Size()
-	id := s.settingsFor
-	orch := a.orchestratorSession(id)
-	var choices []models.Choice
-	var defaultModel, defaultEffort string
-	if dv := a.sessionDefaults(); dv != nil {
-		choices, defaultModel, defaultEffort = dv.Models, dv.ModelID, dv.ReasoningEffort
-	}
-	orchModel, orchEffort := defaultModel, defaultEffort
-	if os := a.sessionOf(orch); os != nil && a.loaded(orch) {
-		set := os.Settings()
-		if set.ModelID != "" {
-			orchModel, orchEffort = set.ModelID, string(set.ReasoningEffort)
+	c := ui.Current()
+	f := &ws.settings
+
+	// Persist any edited title when the dialog closes.
+	ui.Watch(ws.settingsOpenSig.Get, func(open, prev bool) {
+		if prev && !open {
+			id := ws.settingsForSig.Peek()
+			if id != "" {
+				if a.findWorkstream(id) != nil {
+					title := f.nameSig.Peek()
+					a.editWorkstream(id, &title, nil)
+				}
+				ws.settingsForSig.Set("")
+			}
 		}
-		choices = mergeWorkstreamChoices(choices, models.ToChoices(os.AvailableModels()))
-	}
-	setOrch := func(p protocol.UpdateSessionSettingsParams) {
-		p.SessionID = orch
-		go func() {
-			cl, err := a.ctl.Client()
-			if err == nil {
-				_, err = cl.UpdateSessionSettings(a.ctx, p)
+	})
+
+	ui.DialogBase(ws.settingsOpenSig, func(backdrop, panel ui.Element) {
+		type modelSnap struct {
+			id          string
+			w           *gateway.Workstream
+			orch        string
+			choices     []models.Choice
+			orchModel   string
+			orchEffort  string
+			agentModel  string
+			agentEffort string
+		}
+		snap := ui.NewMemoFunc(func() modelSnap {
+			id := ws.settingsForSig.Get()
+			w := a.workstreamReactive(id)
+			ws.trackActivity()
+			a.allListed()
+			a.storeMetaRev()
+			orch := a.orchestratorSession(id)
+			var choices []models.Choice
+			var defaultModel, defaultEffort string
+			if dv := a.sessionDefaults(); dv != nil {
+				choices, defaultModel, defaultEffort = dv.Models, dv.ModelID, dv.ReasoningEffort
 			}
-			if err != nil {
-				a.cfg.Update(func() {
-					s.noticeAt, s.noticeErr, s.notice = a.cfg.Now(), true, L("Could not save the orchestrator’s model: %s", err)
-				})
-			}
-		}()
-	}
-	var agentModel, agentEffort string
-	if w != nil {
-		agentModel, agentEffort = w.AgentModel, w.AgentReasoningEffort
-	}
-	open := true
-	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
-		backdrop.Background(t.Scrim)
-		panel.Role(ui.RoleDialog).Label(L("Workstream settings")).Width(min(k.Px(640), width-k.Px(32))).Padding(k.Px(24)).Radius(k.Px(12)).Border(1, t.Border).
-			Background(t.Popover).TextColor(t.PopoverForeground).Shadow(0, k.Px(20), k.Px(25), -k.Px(5), t.Shadow)
-		ui.Column(c).FillWidth().Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				k.Text(c, L("Workstream settings"), k.Dense(16, 18), 24).Role(ui.RoleHeading).FontWeight(500).Grow(1)
-				if k.IconButton(c, "x", L("Close"), 28).Clicked() {
-					open = false
+			orchModel, orchEffort := defaultModel, defaultEffort
+			if os := a.sessionOf(orch); os != nil && a.loaded(orch) {
+				set := os.Settings()
+				if set.ModelID != "" {
+					orchModel, orchEffort = set.ModelID, string(set.ReasoningEffort)
 				}
+				choices = mergeWorkstreamChoices(choices, models.ToChoices(os.AvailableModels()))
+			}
+			var agentModel, agentEffort string
+			if w != nil {
+				agentModel, agentEffort = w.AgentModel, w.AgentReasoningEffort
+			}
+			return modelSnap{
+				id:          id,
+				w:           w,
+				orch:        orch,
+				choices:     choices,
+				orchModel:   orchModel,
+				orchEffort:  orchEffort,
+				agentModel:  agentModel,
+				agentEffort: agentEffort,
+			}
+		}, nil)
+
+		setOrch := func(p protocol.UpdateSessionSettingsParams) {
+			p.SessionID = snap.Peek().orch
+			go func() {
+				cl, err := a.ctl.Client()
+				if err == nil {
+					_, err = cl.UpdateSessionSettings(a.ctx, p)
+				}
+				if err != nil {
+					a.post(func() {
+						a.setWsNotice(L("Could not save the orchestrator’s model: %s", err), true)
+					})
+				}
+			}()
+		}
+
+		orchEfforts := ui.NewMemoFunc(func() []string {
+			ms := snap.Get()
+			return workstreamEffortLevels(ms.choices, ms.orchModel, ms.orchEffort)
+		}, slices.Equal)
+
+		backdrop.Style(s.Background(t.Scrim))
+		panel.Role(ui.RoleDialog).Label(L("Workstream settings")).Style(
+			s.Width(func() s.Length { return s.Px(min(k.Px(640), c.Size().Get().Width-k.Px(32))) }),
+			s.Padding(k.Px(24)), theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.TextColor(t.PopoverForeground),
+			s.Shadow(s.BoxShadow{Y: k.Px(20), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
+		)
+
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			ui.Row().Style(s.Align(s.Center)).Children(func() {
+				k.Text(L("Workstream settings"), k.Dense(16, 18), 24).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium), s.Grow(1))
+				k.IconButton("x", L("Close"), 28).OnClick(func() { ws.settingsOpenSig.Set(false) })
 			})
-			a.settingsRow(c, L("Name"), L("Shown in the sidebar and above the workstream."), func() {
-				ui.Row(c).Grow(1).Gap(k.Px(8)).AlignItems(ui.Center).Children(func() {
-					before := f.symbol.symbol
-					a.symbolPicker(c, &f.symbol)
-					if f.symbol.symbol != before {
-						sym := f.symbol.symbol
+
+			a.settingsRow(L("Name"), L("Shown in the sidebar and above the workstream."), func() {
+				ui.Row().Style(s.Grow(1), s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
+					a.symbolPicker(&f.symbol, func(sym string) {
+						id := ws.settingsForSig.Peek()
 						a.editWorkstream(id, nil, &sym)
-					}
-					in := a.field(c, &f.name, L("Workstream name"), "", false, false).Bind(&f.nameBox)
-					if in.Submitted() {
-						title := f.name
-						a.editWorkstream(id, &title, nil)
-					}
+					})
+					in := a.kit.Field(f.nameSig, L("Workstream name"), "", false, false).OnSubmit(func() {
+						title := f.nameSig.Peek()
+						a.editWorkstream(ws.settingsForSig.Peek(), &title, nil)
+					})
+					in.Ref(&f.nameEl)
 				})
 			})
-			k.Text(c, L("Models"), k.Dense(12, 13), 18).FontWeight(500).TextColor(t.MutedForeground).Margin(k.Px(14), 0, 0, 0)
-			a.settingsRow(c, L("Orchestrator model"), L("Plans the workstream and coordinates its agents. Applies from its next turn."), func() {
-				settingsview.ModelField(c, a.kit, a.prefs, L("Orchestrator model"), orch == "", &f.orchOpen, &f.orchPicker, choices, orchModel, func(next string) {
-					p := protocol.UpdateSessionSettingsParams{ModelID: next}
-					if sup := models.ReasoningEffortsOf(choices, next); len(sup) > 0 && !slices.Contains(sup, orchEffort) {
-						if def := models.DefaultReasoningEffortOf(choices, next); def != "" {
-							p.ReasoningEffort = protocol.ReasoningEffort(def)
+
+			k.Text(L("Models"), k.Dense(12, 13), 18).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.MarginTop(k.Px(14)))
+
+			a.settingsRow(L("Orchestrator model"), L("Plans the workstream and coordinates its agents. Applies from its next turn."), func() {
+				settingsview.ModelField(
+					a.kit, a.prefs, L("Orchestrator model"),
+					func() bool { return snap.Get().orch == "" },
+					f.orchOpenSig, &f.orchPicker,
+					func() []models.Choice { return snap.Get().choices },
+					func() string { return snap.Get().orchModel },
+					func(next string) {
+						ms := snap.Peek()
+						p := protocol.UpdateSessionSettingsParams{ModelID: next}
+						if sup := models.ReasoningEffortsOf(ms.choices, next); len(sup) > 0 && !slices.Contains(sup, ms.orchEffort) {
+							if def := models.DefaultReasoningEffortOf(ms.choices, next); def != "" {
+								p.ReasoningEffort = protocol.ReasoningEffort(def)
+							}
 						}
-					}
-					setOrch(p)
+						setOrch(p)
+					},
+				)
+			})
+
+			ui.Show(func() bool {
+				levels := orchEfforts.Get()
+				return len(levels) > 0 && !(len(levels) == 1 && levels[0] == "none")
+			}, func() {
+				a.settingsRow(L("Orchestrator reasoning"), L("Reasoning level for the orchestrator."), func() {
+					a.kit.FieldSelectWith(
+						L("Orchestrator reasoning level"),
+						func() string {
+							ms := snap.Get()
+							return cmp.Or(ms.orchEffort, models.DefaultReasoningEffortOf(ms.choices, ms.orchModel))
+						},
+						func() []kit.Option { return effortOptions(orchEfforts.Get()) },
+						func() bool { return snap.Get().orch == "" },
+						func(next string) {
+							setOrch(protocol.UpdateSessionSettingsParams{ReasoningEffort: protocol.ReasoningEffort(next)})
+						},
+					)
 				})
 			})
-			if orchEfforts := workstreamEffortLevels(choices, orchModel, orchEffort); len(orchEfforts) > 0 && !(len(orchEfforts) == 1 && orchEfforts[0] == "none") {
-				a.settingsRow(c, L("Orchestrator reasoning"), L("Reasoning level for the orchestrator."), func() {
-					opts := effortOptions(orchEfforts)
-					cur := cmp.Or(orchEffort, models.DefaultReasoningEffortOf(choices, orchModel))
-					if next, ok := a.kit.FieldSelect(c, L("Orchestrator reasoning level"), cur, opts, orch == ""); ok {
-						setOrch(protocol.UpdateSessionSettingsParams{ReasoningEffort: protocol.ReasoningEffort(next)})
-					}
-				})
-			}
-			a.settingsRow(c, L("Agent model"), L("Model for all agents. Running agents switch at their next turn; Inherit applies only to new agents."), func() {
-				settingsview.ModelFieldOr(c, a.kit, a.prefs, L("Agent model"), inheritLabel(choices, orchModel, orchEffort), w == nil, &f.agentOpen, &f.agentPicker, choices, agentModel, func(next string) {
-					nextEffort := ""
-					if agentEffort != "" {
-						effTarget := cmp.Or(next, orchModel)
-						nextEffort = fitEffort(choices, effTarget, agentEffort)
-					}
-					a.saveAgentModel(id, next, nextEffort)
-				})
+
+			a.settingsRow(L("Agent model"), L("Model for all agents. Running agents switch at their next turn; Inherit applies only to new agents."), func() {
+				settingsview.ModelFieldOr(
+					a.kit, a.prefs, L("Agent model"),
+					func() string {
+						ms := snap.Get()
+						return inheritLabel(ms.choices, ms.orchModel, ms.orchEffort)
+					},
+					func() bool { return snap.Get().w == nil },
+					f.agentOpenSig, &f.agentPicker,
+					func() []models.Choice { return snap.Get().choices },
+					func() string { return snap.Get().agentModel },
+					func(next string) {
+						ms := snap.Peek()
+						nextEffort := ""
+						if ms.agentEffort != "" {
+							effTarget := cmp.Or(next, ms.orchModel)
+							nextEffort = fitEffort(ms.choices, effTarget, ms.agentEffort)
+						}
+						a.saveAgentModel(ms.id, next, nextEffort)
+					},
+				)
 			})
-			a.settingsRow(c, L("Agent reasoning"), L("Reasoning level for agents. Inherit follows the orchestrator."), func() {
+
+			a.settingsRow(L("Agent reasoning"), L("Reasoning level for agents. Inherit follows the orchestrator."), func() {
 				const inheritEffort = "__inherit__"
-				effTarget := cmp.Or(agentModel, orchModel)
-				levels := workstreamEffortLevels(choices, effTarget, cmp.Or(agentEffort, orchEffort))
-				opts := append([]kit.Option{{Value: inheritEffort, Label: inheritEffortLabel(orchEffort)}}, effortOptions(levels)...)
-				cur := inheritEffort
-				if agentEffort != "" {
-					cur = agentEffort
-				}
-				if next, ok := a.kit.FieldSelect(c, L("Agent reasoning level"), cur, opts, w == nil); ok {
-					if next == inheritEffort {
-						next = ""
-					}
-					a.saveAgentModel(id, agentModel, next)
-				}
+				a.kit.FieldSelectWith(
+					L("Agent reasoning level"),
+					func() string {
+						if eff := snap.Get().agentEffort; eff != "" {
+							return eff
+						}
+						return inheritEffort
+					},
+					func() []kit.Option {
+						ms := snap.Get()
+						effTarget := cmp.Or(ms.agentModel, ms.orchModel)
+						levels := workstreamEffortLevels(ms.choices, effTarget, cmp.Or(ms.agentEffort, ms.orchEffort))
+						return append([]kit.Option{{Value: inheritEffort, Label: inheritEffortLabel(ms.orchEffort)}}, effortOptions(levels)...)
+					},
+					func() bool { return snap.Get().w == nil },
+					func(next string) {
+						if next == inheritEffort {
+							next = ""
+						}
+						ms := snap.Peek()
+						a.saveAgentModel(ms.id, ms.agentModel, next)
+					},
+				)
 			})
-			a.scriptHint(c, orchModel, agentModel)
-			a.workstreamNotice(c)
+
+			a.scriptHint(
+				func() string { return snap.Get().orchModel },
+				func() string { return snap.Get().agentModel },
+			)
+			a.workstreamNotice()
 		})
 	})
-	if !open {
-		if w != nil {
-			title := f.name
-			a.editWorkstream(id, &title, nil)
-		}
-		s.settingsFor = ""
-	}
 }
 
 // scriptHint tells that the model the agents will use runs only Direct tools,
 // and offers to allow Script for it on this computer.
-func (a *App) scriptHint(c *ui.Context, orchModel, agentModel string) {
-	model := agentModel
-	if model == "" {
-		model = orchModel
-	}
-	if model == "" || a.scriptCapable(model) != scriptNo {
-		return
-	}
+func (a *App) scriptHint(orchModel, agentModel func() string) {
 	k, t := a.kit, a.kit.T
-	text := L("This model can only use Direct tools: it cannot run tools as scripts.")
-	ui.Row(c).Role(ui.RoleStatus).Label(text).FillWidth().Gap(k.Px(8)).AlignItems(ui.Center).Margin(k.Px(10), 0, 0, 0).Padding(k.Px(8), k.Px(10)).Radius(k.Px(8)).
-		Background(t.Attention.Alpha(0.08)).Children(func() {
-		k.Icon(c, "info", 14, t.Attention)
-		k.Text(c, text, k.Dense(11, 12), k.Dense(16, 18)).TextColor(t.MutedForeground).Grow(1).MinWidth(0)
-		if !a.following() && a.smallButton(c, kit.Outline, L("Allow Script"), "", false).Clicked() {
-			list := prefs.ScriptModels.Get(a.prefs)
-			if !slices.Contains(list, model) {
-				prefs.ScriptModels.Set(a.prefs, append(list, model))
-			}
-			a.loadScriptModels(true)
+	modelMemo := ui.NewMemo(func() string {
+		if m := agentModel(); m != "" {
+			return m
 		}
+		return orchModel()
+	})
+	show := ui.NewMemo(func() bool {
+		a.prefsRev()
+		a.workstreams.scriptVerSig.Get()
+		m := modelMemo.Get()
+		return m != "" && a.scriptCapable(m) == scriptNo
+	})
+	ui.Show(show, func() {
+		text := L("This model can only use Direct tools: it cannot run tools as scripts.")
+		ui.Row().Role(ui.RoleStatus).Label(text).Style(
+			s.Width(s.Fill), s.Gap(k.Px(8)), s.Align(s.Center),
+			s.MarginTop(k.Px(10)), s.Padding(k.Px(8), k.Px(10)), s.Radius(k.Px(8)),
+			s.Background(t.Attention.Alpha(0.08)),
+		).Children(func() {
+			k.Icon("info", 14, t.Attention)
+			k.Text(text, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0))
+			if !a.following() {
+				a.kit.SmallButton(kit.Outline, L("Allow Script"), "").OnClick(func() {
+					m := modelMemo.Peek()
+					if m == "" {
+						return
+					}
+					list := prefs.ScriptModels.Get(a.prefs)
+					if !slices.Contains(list, m) {
+						prefs.ScriptModels.Set(a.prefs, append(list, m))
+						a.syncPrefs()
+					}
+					a.loadScriptModels(true)
+				})
+			}
+		})
 	})
 }

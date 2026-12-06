@@ -395,7 +395,8 @@ func (m *Markdown) enlargeableImage(k *kit.Kit, url, alt, title string, pending 
 		}
 		src, err := m.Load(u)
 		if err != nil {
-			return nil, err
+			m.images.Store(u, (*ui.Bitmap)(nil))
+			return nil, nil
 		}
 		bm, _ := src.(*ui.Bitmap)
 		m.images.Store(u, bm)
@@ -413,7 +414,7 @@ func (m *Markdown) enlargeableImage(k *kit.Kit, url, alt, title string, pending 
 		}
 		st := s.Of(s.Cursor(s.CursorPointer), s.Radius(em*0.3), s.MaxWidth(s.Percent(100)))
 		if w > 0 && h > 0 {
-			st = s.Of(st, s.AspectRatio(float32(w)/float32(h)))
+			st = s.Of(st, s.Height(s.Auto), s.AspectRatio(float32(w)/float32(h)))
 		}
 		ui.Image(bm).Label(alt).Role(ui.RoleButton).Focusable().Tooltip(tip).Style(st).OnClick(func() {
 			m.Enlarge(bm, alt)

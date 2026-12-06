@@ -28,7 +28,7 @@ func TestTwoStartingRowsOfOneNameShowTogether(t *testing.T) {
 // it, from the same buttons.
 func TestANarrowWindowOpensThePanelOverThePage(t *testing.T) {
 	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
-	h.tt.SetSize(700, 700)
+	h.tt.Resize(700, 700)
 	h.frame()
 	h.a.Go(Route{Name: "session", SessionID: "orch-1"})
 	h.until("the button", func() bool { return h.finds("Show panel") })
@@ -45,7 +45,7 @@ func TestANarrowWindowOpensThePanelOverThePage(t *testing.T) {
 	if !ok {
 		t.Fatal("no composer")
 	}
-	h.tt.ClickAt(box.X+box.W-70, box.Y-20)
+	h.tt.ClickAt(ui.Point{X: box.X + box.W - 70, Y: box.Y - 20})
 	h.frame()
 	h.until("the drawer from the count", func() bool { return h.finds("Workstream panel") })
 	h.click("gRPC endpoints, Idle")
@@ -71,7 +71,7 @@ func TestTheFilesPanelKeepsTheNewestAndReadsRarely(t *testing.T) {
 	w := paymentWorkstream()
 	w.SharedFolder = dir
 	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{w}}, nil)
-	h.tt.SetSize(refW, 900)
+	h.tt.Resize(refW, 900)
 	h.openOrchestrator()
 	h.click("Files")
 	h.until("the newest folder", func() bool { return h.finds("zz") })
@@ -176,20 +176,21 @@ func TestInheritNamesTheModelItComesTo(t *testing.T) {
 // Any other Session keeps the words of its bar at the widths between the
 // narrow window and a wide one, where it wraps if it must.
 func TestAPlainSessionKeepsItsBarInWordsWhenTheWindowIsModest(t *testing.T) {
-	for _, width := range []int{900, 800, 780} {
+	for _, width := range []float32{900, 800, 780} {
 		h := newHarness(t, workstreamsScenario(), "")
-		h.tt.SetSize(width, 640)
+		h.tt.Resize(width, 640)
 		h.frame()
 		h.until("the list", func() bool { return h.hasText("Fix the login race") })
 		h.click("Fix the login race")
 		h.until("the bar", func() bool { return h.hasText("Spec") && h.hasText("Skills") && h.hasText("Low autonomy") })
+		h.assertClean()
 	}
 }
 
 // The drawer is shut by going to another page.
 func TestTheDrawerDoesNotOutliveItsPage(t *testing.T) {
 	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
-	h.tt.SetSize(700, 700)
+	h.tt.Resize(700, 700)
 	h.frame()
 	h.a.Go(Route{Name: "session", SessionID: "orch-1"})
 	h.until("the button", func() bool { return h.finds("Show panel") })
@@ -211,7 +212,7 @@ func TestTheDrawerLeavesThePanelsSavedChoiceAlone(t *testing.T) {
 	h.openOrchestrator()
 	h.click("Hide panel")
 	h.until("hidden", func() bool { return h.a.wsState("ws-1").Closed })
-	h.tt.SetSize(700, 700)
+	h.tt.Resize(700, 700)
 	h.frame()
 	h.until("the button", func() bool { return h.finds("Show panel") })
 	h.click("Show panel")
@@ -220,7 +221,7 @@ func TestTheDrawerLeavesThePanelsSavedChoiceAlone(t *testing.T) {
 		t.Fatal("the drawer opened the panel for the wide window")
 	}
 	h.click("Hide panel")
-	h.tt.SetSize(1024, 640)
+	h.tt.Resize(1024, 640)
 	h.frame()
 	h.until("wide again", func() bool { return h.finds("Show panel") && !h.finds("Workstream panel") })
 }

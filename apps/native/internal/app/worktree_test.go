@@ -91,7 +91,7 @@ func TestTheNewSessionPageStartsASessionInAWorktree(t *testing.T) {
 	}
 	h.until("the Session's branch in the sidebar", func() bool { return h.hasText("droid/fix-the-flaky-login-test") })
 	var found bool
-	for _, s := range h.a.listed {
+	for _, s := range h.a.listedNow() {
 		if s.Worktree != nil {
 			found = true
 			if s.Worktree.RepoRoot != acmeWeb || s.Worktree.Lifecycle != "persistent" {
@@ -102,6 +102,7 @@ func TestTheNewSessionPageStartsASessionInAWorktree(t *testing.T) {
 	if !found {
 		t.Fatal("no listed Session has a worktree")
 	}
+	h.assertClean()
 }
 
 // Work locally asks for no worktree, and a folder that is no Git
@@ -119,6 +120,7 @@ func TestTheNewSessionPageWorksLocallyByDefault(t *testing.T) {
 			t.Fatalf("working locally asked for a worktree: %s", r.Params)
 		}
 	}
+	h.assertClean()
 
 	plain := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{
 		{Title: "Notes", Cwd: "/Users/dev/notes", Messages: []fakedaemon.Message{{Role: "user", Text: "hi"}}},
@@ -129,6 +131,7 @@ func TestTheNewSessionPageWorksLocallyByDefault(t *testing.T) {
 	if plain.hasText("Work locally") || plain.hasText("New worktree") {
 		t.Fatal("a folder outside Git offers a worktree")
 	}
+	plain.assertClean()
 }
 
 // Archiving a Session in an ephemeral worktree says the worktree goes
@@ -156,6 +159,7 @@ func TestArchivingASessionInAnEphemeralWorktreeAsksFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.until("the Session to leave the list", func() bool { return !h.hasText("Fix the flaky login test") })
+	h.assertClean()
 }
 
 // Settings → Worktrees lists the Daemon's worktrees and deletes one after
@@ -187,6 +191,7 @@ func TestSettingsDeletesAManagedWorktree(t *testing.T) {
 		t.Fatalf("cleanup_worktree %v", p)
 	}
 	h.until("the list to empty", func() bool { return h.hasText("No Factory-managed worktrees.") })
+	h.assertClean()
 }
 
 // The worktree directory is the Daemon's setting, saved from Settings.
@@ -211,6 +216,7 @@ func TestSettingsSavesTheWorktreeDirectory(t *testing.T) {
 	if p["worktreeDirectory"] != "/Users/dev/trees" {
 		t.Fatalf("update_session_defaults %v", p)
 	}
+	h.assertClean()
 }
 
 // start types the first message on the New session page and starts the Session.

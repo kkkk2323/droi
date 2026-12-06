@@ -36,6 +36,7 @@ func TestAnotherAccountsSessionsStayListedAndOfferASwitch(t *testing.T) {
 	h.click("Switch to b@y.dev")
 	h.until("the switch", func() bool { return h0.ActiveAccount() == "b1" })
 	h.until("the wait for b@y.dev's Daemon", func() bool { return h.hasText("Switching to b@y.dev") && h.hasText("Side project plan") })
+	h.assertClean()
 }
 
 // Opening another account's Session moves it to the account in use, with no
@@ -63,6 +64,7 @@ func TestOpeningAnotherAccountsSessionMovesItHere(t *testing.T) {
 	if h0.ActiveAccount() != "" {
 		t.Fatalf("switched to %q", h0.ActiveAccount())
 	}
+	h.assertClean()
 }
 
 // A Session that cannot be moved offers the switch to its account.
@@ -78,4 +80,5 @@ func TestASessionThatCannotMoveOffersTheSwitch(t *testing.T) {
 	h.until("the switch offer", func() bool {
 		return h.hasText("Could not move it to a@x.dev: the session's transcript is not on this computer") && h.hasText("Switch to b@y.dev")
 	})
+	h.assertClean()
 }

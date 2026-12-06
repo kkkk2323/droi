@@ -25,9 +25,8 @@ func TestARunningSubagentShowsItsLatestToolAndStops(t *testing.T) {
 	h.until("the latest tool and the count", func() bool { return h.hasText("src/strings.ts") && h.hasText("1 tool") })
 
 	// The list the views read stays the same slice from frame to frame.
-	_, listed, _, _, _, rev := h.a.snapshot()
-	one, _ := h.a.knownSubagents(listed, rev)
-	two, _ := h.a.knownSubagents(listed, rev)
+	one := h.a.knownSubagentsMemo.Peek()
+	two := h.a.knownSubagentsMemo.Peek()
 	if len(one) == 0 || &one[0] != &two[0] {
 		t.Error("knownSubagents built the list again for the same snapshot")
 	}

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 )
 
@@ -19,16 +20,16 @@ func railScenario(turns int) fakedaemon.Scenario {
 
 func TestTurnRailJumpsToAMessage(t *testing.T) {
 	h := newHarness(t, railScenario(12), "")
-	h.tt.SetSize(1400, 800)
+	h.tt.Resize(1400, 800)
 	h.openSession("Long")
 	h.until("the rail", func() bool { _, ok := h.tt.Find("Jump to message 1"); return ok })
 	h.settle()
 	if _, ok := h.tt.Find("Jump to message 12, current"); !ok {
 		t.Fatalf("the last message is not current: %q", h.tt.Texts())
 	}
-	h.tt.Move(0, 0)
+	h.tt.MoveTo(ui.Point{X: 0, Y: 0})
 	r, _ := h.tt.Find("Jump to message 2")
-	h.tt.Move(r.X+r.W-4, r.Y+r.H/2)
+	h.tt.MoveTo(ui.Point{X: r.X + r.W - 4, Y: r.Y + r.H/2})
 	h.frame()
 	if !h.hasText("Question 1") || !h.hasText("Answer 1.") {
 		t.Errorf("no preview of message 2")
@@ -46,18 +47,18 @@ func TestTurnRailJumpsToAMessage(t *testing.T) {
 func TestTurnRailLoadsAnOlderMessage(t *testing.T) {
 	// Older pages than the transcript loads on its own at the first frame.
 	h := newHarness(t, railScenario(LoadedMessageLimit), "")
-	h.tt.SetSize(1400, 800)
+	h.tt.Resize(1400, 800)
 	h.openSession("Long")
 	h.until("every message on the rail", func() bool { _, ok := h.tt.Find("Jump to message 1"); return ok })
 	v := h.a.views[h.a.Route().SessionID]
 	before := len(v.Entries())
-	h.until("the rail's whole list", func() bool { return len(v.rail.all) == LoadedMessageLimit })
+	h.until("the rail's whole list", func() bool { return len(v.rail.allSig.Peek()) == LoadedMessageLimit })
 	h.settle()
 	// Scroll the rail to its first mark, the pointer over it.
 	cur, _ := h.tt.Find(fmt.Sprintf("Jump to message %d, current", LoadedMessageLimit))
-	x, y := cur.X+cur.W-4, cur.Y+cur.H/2
-	h.tt.Move(x, y)
-	h.tt.Scroll(x, y, 0, -100000)
+	pt := ui.Point{X: cur.X + cur.W - 4, Y: cur.Y + cur.H/2}
+	h.tt.MoveTo(pt)
+	h.tt.Scroll(pt, 0, -100000)
 	h.frame()
 	h.frame()
 	first, ok := h.tt.Find("Jump to message 1")
