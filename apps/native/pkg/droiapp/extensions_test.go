@@ -4,8 +4,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/egoist/mygo/ui"
-
 	"github.com/kkkk2323/droi/apps/native/pkg/extension"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 	"github.com/kkkk2323/droi/apps/native/pkg/icons"
@@ -37,9 +35,9 @@ func TestExtensionsJoin(t *testing.T) {
 	signedIn := ""
 	c := extension.Extension{
 		SystemPrompt: func() string { return "Wiki has the runbooks." },
-		SignIn:       func(*ui.Context, extension.Env) { signedIn = "c" },
+		SignIn:       func(extension.Env) { signedIn = "c" },
 	}
-	d := extension.Extension{SignIn: func(*ui.Context, extension.Env) { signedIn = "d" }}
+	d := extension.Extension{SignIn: func(extension.Env) { signedIn = "d" }}
 	x := newExtensions([]extension.Extension{a, b, c, d})
 	o := x.overlay(nil)
 	if len(o.MCPServers) != 2 || o.MCPServers["db"].Autonomy != "low" {
@@ -60,7 +58,7 @@ func TestExtensionsJoin(t *testing.T) {
 	if x.signIn == nil {
 		t.Fatal("no sign-in page")
 	}
-	if x.signIn(nil, extension.Env{}); signedIn != "c" {
+	if x.signIn(extension.Env{}); signedIn != "c" {
 		t.Errorf("sign-in page of %q, want the first's", signedIn)
 	}
 	if newExtensions(nil).signIn != nil {
@@ -88,7 +86,7 @@ func TestExtensionsRegister(t *testing.T) {
 		Icons:      map[string][]byte{"droiapp-test-db": []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16"/></svg>`)},
 		Chinese:    map[string]string{"Orders board (droiapp test)": "订单看板"},
 		ToolViews:  map[string]sessionview.ToolView{"droiapp-test___q": {Open: true}},
-		Components: map[string]sessionview.Component{"DroiappTest": func(*ui.Context, *kit.Kit, map[string]any, func()) {}},
+		Components: map[string]sessionview.Component{"DroiappTest": func(*kit.Kit, map[string]any, func()) {}},
 	}}).register()
 	if icons.Get("droiapp-test-db") == nil {
 		t.Error("icon")

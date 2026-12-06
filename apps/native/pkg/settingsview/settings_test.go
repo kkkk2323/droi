@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	droid "github.com/kkkk2323/droid-sdk-go"
 	"github.com/kkkk2323/droid-sdk-go/controller"
@@ -18,9 +19,26 @@ import (
 
 	"github.com/kkkk2323/droi/apps/native/pkg/defaults"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
+	"github.com/kkkk2323/droi/apps/native/pkg/models"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
+
+func assertCleanGraph(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Errorf("untracked signal reads: %v", got)
+	}
+	if got := tt.StaticEffects(); len(got) > 0 {
+		t.Errorf("static effects: %v", got)
+	}
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Errorf("owned writes: %v", got)
+	}
+	if got := tt.StoreWrites(); len(got) > 0 {
+		t.Errorf("store writes: %v", got)
+	}
+}
 
 // harness draws one section against a Fake Daemon: Update queues work for
 // the test goroutine, which runs it before every frame.
@@ -35,7 +53,7 @@ type harness struct {
 	queue []func()
 }
 
-func newHarness(t *testing.T, build func(c *ui.Context, s *Settings)) *harness {
+func newHarness(t *testing.T, build func(sv *Settings)) *harness {
 	t.Helper()
 	theme.RegisterFonts()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{})
@@ -58,10 +76,10 @@ func newHarness(t *testing.T, build func(c *ui.Context, s *Settings)) *harness {
 		Defaults: &Defaults{Controller: ctl, Update: h.update},
 		Failed:   func(msg string) { t.Errorf("failed: %s", msg) },
 	})
-	h.tt = ui.NewTester(func(c *ui.Context) {
-		c.SetTheme(k.UITheme(c.Theme()))
-		ui.Scroll(c).Fill().Children(func() {
-			ui.Column(c).FillWidth().Gap(k.Px(24)).Padding(k.Px(32)).Children(func() { build(c, h.s) })
+	h.tt = ui.NewTester(func() {
+		k.BindTheme()
+		ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(24)), s.Padding(k.Px(32))).Children(func() { build(h.s) })
 		})
 	}, 900, 2000)
 	h.frame()
@@ -82,16 +100,7 @@ func (h *harness) frame() {
 	for _, fn := range q {
 		fn()
 	}
-	keepTime(h.tt)
 	h.tt.Frame()
-}
-
-// keepTime moves the Tester's clock to the system's: the Fake Daemon answers
-// in real time, so the view's animations and timers have to follow it.
-func keepTime(tt *ui.Tester) {
-	if d := time.Since(tt.Now()); d > 0 {
-		tt.Advance(d)
-	}
 }
 
 func (h *harness) until(what string, ok func() bool) {
@@ -118,8 +127,8 @@ func (h *harness) click(name string) {
 }
 
 func (h *harness) hasText(sub string) bool {
-	for _, s := range h.tt.Texts() {
-		if strings.Contains(s, sub) {
+	for _, txt := range h.tt.Texts() {
+		if strings.Contains(txt, sub) {
 			return true
 		}
 	}
@@ -129,14 +138,16 @@ func (h *harness) hasText(sub string) bool {
 // Picking a theme keeps it in the preferences and has the app apply it.
 func TestGeneralKeepsTheThemePicked(t *testing.T) {
 	applied := 0
-	h := newHarness(t, func(c *ui.Context, s *Settings) { s.General(c, func() { applied++ }) })
+	h := newHarness(t, func(sv *Settings) { sv.General(func() { applied++ }) })
+	assertCleanGraph(t, h.tt)
 	for _, want := range []string{"Appearance", "Language", "Font", "Text size"} {
 		if !h.hasText(want) {
 			t.Errorf("no %q in %q", want, h.tt.Texts())
 		}
 	}
-	h.click("Light")
+	h.click("Theme")
 	h.click("Dark")
+	assertCleanGraph(t, h.tt)
 	if got := prefs.Theme.Get(h.prefs); got != string(theme.Dark) || applied != 1 {
 		t.Fatalf("theme %q, applied %d times", got, applied)
 	}
@@ -144,10 +155,11 @@ func TestGeneralKeepsTheThemePicked(t *testing.T) {
 
 // A Session default picked is saved through the Daemon and shown at once.
 func TestSessionDefaultsSavesAPick(t *testing.T) {
-	h := newHarness(t, func(c *ui.Context, s *Settings) {
-		s.SessionDefaults(c, "", func() { ui.Text(c, "From the app") })
+	h := newHarness(t, func(sv *Settings) {
+		sv.SessionDefaults("", func() { ui.Text("From the app") })
 	})
 	h.until("the defaults", func() bool { return h.hasText("Limits for specific models") })
+	assertCleanGraph(t, h.tt)
 	if !h.hasText("Shared with the droid CLI") || !h.hasText("From the app") {
 		t.Fatalf("no note or banner: %q", h.tt.Texts())
 	}
@@ -163,6 +175,173 @@ func TestSessionDefaultsSavesAPick(t *testing.T) {
 	if dv := h.s.env.Defaults.Get(); dv == nil || dv.InteractionMode != "spec" {
 		t.Fatalf("the defaults shown: %+v", dv)
 	}
+	// Toggling Compact automatically updates the switch and saves without
+	// rebuilding the section tree.
+	madeBefore := h.tt.Stats().Made
+	h.click("Compact automatically")
+	if _, err := h.d.WaitForRequest("daemon.update_session_defaults", 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.tt.Stats().Made; got != madeBefore {
+		t.Fatalf("toggling switch created %d elements (want 0)", got-madeBefore)
+	}
+	assertCleanGraph(t, h.tt)
+}
+
+func sampleChoices() []models.Choice {
+	m1 := 1.0
+	m2 := 0.5
+	return []models.Choice{
+		{ID: "claude-opus-4-6", Label: "Claude Opus 4.6", Provider: "anthropic", ReasoningEfforts: []string{"low", "medium", "high"}, Multiplier: &m1},
+		{ID: "gpt-5.4", Label: "GPT-5.4", Provider: "openai", ReasoningEfforts: []string{"medium", "high"}, Multiplier: &m2},
+		{ID: "gemini-3-pro", Label: "Gemini 3 Pro", Provider: "google", ReasoningEfforts: []string{"low", "high"}},
+	}
+}
+
+func TestModelPickerPopoverSearchKeyboardAndStar(t *testing.T) {
+	theme.RegisterFonts()
+	k := kit.New(theme.Light, "", "", 1)
+	store := prefs.Memory()
+	open := ui.NewSignal(false)
+	var st PickerState
+	model := ui.NewSignal("claude-opus-4-6")
+	effort := ui.NewSignal("high")
+	toolMode := ui.NewSignal(defaults.DirectOnly)
+	choices := sampleChoices()
+
+	tt := ui.NewTester(func() {
+		k.BindTheme()
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Start), s.Justify(s.End), s.Padding(24)).Children(func() {
+			ModelPicker(k, store, open, &st,
+				func() []models.Choice { return choices },
+				model.Get, effort.Get,
+				model.Set, effort.Set,
+				&ToolModeChoice{Value: toolMode.Get, OnChange: toolMode.Set},
+			)
+		})
+	}, 700, 500)
+	tt.Frame()
+	assertCleanGraph(t, tt)
+	if !tt.HasText("Claude Opus 4.6") || !tt.HasText("High") {
+		t.Fatalf("trigger texts: %q", tt.Texts())
+	}
+
+	// Open the popover: Search models has AutoFocus so typing filters right away.
+	if err := tt.Click("Model and reasoning effort"); err != nil {
+		t.Fatalf("open picker: %v", err)
+	}
+	tt.Frame()
+	assertCleanGraph(t, tt)
+	if !open.Peek() || !tt.HasText("GPT-5.4") {
+		t.Fatalf("popover did not open: open=%v texts=%q", open.Peek(), tt.Texts())
+	}
+	tt.Type("gpt")
+	tt.Frame()
+	if tt.HasText("Gemini 3 Pro") || !tt.HasText("GPT-5.4") {
+		t.Fatalf("autofocused search did not filter: %q", tt.Texts())
+	}
+	st.query.Set("")
+	tt.Frame()
+
+	// Clicking the star button toggles favorites without closing or picking the model.
+	if err := tt.Click("Star GPT-5.4"); err != nil {
+		t.Fatalf("star model: %v", err)
+	}
+	tt.Frame()
+	if !open.Peek() {
+		t.Fatal("starring a model closed the picker")
+	}
+	if model.Peek() != "claude-opus-4-6" {
+		t.Fatalf("starring changed model to %q", model.Peek())
+	}
+	if !prefs.FavoriteModels.Has(store, "gpt-5.4") {
+		t.Fatal("gpt-5.4 was not starred")
+	}
+
+	// Change reasoning effort and tool mode inside the popover.
+	if err := tt.Click("Medium"); err != nil {
+		t.Fatalf("pick effort: %v", err)
+	}
+	tt.Frame()
+	if effort.Peek() != "medium" {
+		t.Fatalf("effort = %q, want medium", effort.Peek())
+	}
+	if err := tt.Click("Script"); err != nil {
+		t.Fatalf("pick tool mode: %v", err)
+	}
+	tt.Frame()
+	if toolMode.Peek() != defaults.ScriptOnly {
+		t.Fatalf("toolMode = %q, want %q", toolMode.Peek(), defaults.ScriptOnly)
+	}
+
+	// Re-focus Search models. Clicking Star GPT-5.4 hovered row 1 (GPT-5.4);
+	// KeyDown moves to row 2 (Gemini 3 Pro), KeyUp returns to row 1, and Enter picks it.
+	if err := tt.Click("Search models"); err != nil {
+		t.Fatalf("focus search: %v", err)
+	}
+	tt.Frame()
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if st.highlight.Peek() != 2 {
+		t.Fatalf("highlight after KeyDown = %d, want 2", st.highlight.Peek())
+	}
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if st.highlight.Peek() != 1 {
+		t.Fatalf("highlight after KeyUp = %d, want 1", st.highlight.Peek())
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if open.Peek() {
+		t.Fatal("Enter did not close picker")
+	}
+	if model.Peek() != "gpt-5.4" {
+		t.Fatalf("model = %q, want gpt-5.4", model.Peek())
+	}
+	assertCleanGraph(t, tt)
+}
+
+func TestModelPickerPhoneSheet(t *testing.T) {
+	theme.RegisterFonts()
+	k := kit.NewAppearance(kit.Appearance{Theme: theme.Light, Phone: true})
+	store := prefs.Memory()
+	open := ui.NewSignal(false)
+	var st PickerState
+	model := ui.NewSignal("claude-opus-4-6")
+	effort := ui.NewSignal("high")
+	choices := sampleChoices()
+
+	tt := ui.NewTester(func() {
+		k.BindTheme()
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16)).Children(func() {
+			ModelPickerCompact(k, store, open, &st,
+				func() []models.Choice { return choices },
+				model.Get, effort.Get,
+				model.Set, effort.Set,
+				nil,
+			)
+		})
+	}, 390, 844)
+	tt.Frame()
+	assertCleanGraph(t, tt)
+
+	if err := tt.Click("Model and reasoning effort"); err != nil {
+		t.Fatalf("open sheet: %v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	assertCleanGraph(t, tt)
+	if !open.Peek() || !tt.HasText("Choose a model") || !tt.HasText("GPT-5.4") {
+		t.Fatalf("sheet did not open: open=%v texts=%q", open.Peek(), tt.Texts())
+	}
+
+	if err := tt.Click("GPT-5.4"); err != nil {
+		t.Fatalf("pick model in sheet: %v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	if open.Peek() || model.Peek() != "gpt-5.4" {
+		t.Fatalf("after pick: open=%v model=%q", open.Peek(), model.Peek())
+	}
+	assertCleanGraph(t, tt)
 }
 
 // When droid's legacy-model-upgrade layer rewrites a newly picked older model
@@ -242,8 +421,8 @@ func TestDefaultsSaveAcknowledgesLegacyModel(t *testing.T) {
 					}
 					if sub, ok := req.Params["subagentModelSettings"].(map[string]any); ok {
 						for k, v := range sub {
-							if s, ok := v.(string); ok {
-								subagentModels[k] = s
+							if str, ok := v.(string); ok {
+								subagentModels[k] = str
 							}
 						}
 					}

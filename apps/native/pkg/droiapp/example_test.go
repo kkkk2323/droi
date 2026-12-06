@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/brand"
@@ -57,32 +58,32 @@ func ExampleRun() {
 				return 0
 			},
 		},
-		Pages: []extension.Page{{ID: "orders", Label: "Orders", Icon: "list-filter", Draw: func(c *ui.Context, env extension.Env) {
-			look := dashkit.New(env.Kit, c)
-			ui.Column(c).Fill().Padding(look.Px(24)).Gap(look.Px(16)).Children(func() {
-				look.MetricStrip(c, []dashkit.MetricView{{Title: "Orders today", Value: "1,284"}, {Title: "Refunds", Value: "12", Tone: dashkit.ToneWarning}})
+		Pages: []extension.Page{{ID: "orders", Label: "Orders", Icon: "list-filter", View: func(env extension.Env) {
+			look := dashkit.New(env.Kit)
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(look.Px(24)), s.Gap(look.Px(16))).Children(func() {
+				look.MetricStrip([]dashkit.MetricView{{Title: "Orders today", Value: "1,284"}, {Title: "Refunds", Value: "12", Tone: dashkit.ToneWarning}})
 			})
 		}}},
 		ToolViews: map[string]sessionview.ToolView{
-			"acme-db___query": {Open: true, Detail: func(c *ui.Context, t sessionview.ToolContext) {
+			"acme-db___query": {Open: true, Detail: func(t sessionview.ToolContext) {
 				for _, line := range strings.Split(t.Result.Text, "\n") {
-					t.Kit.Text(c, line, 12, 18)
+					t.Kit.Text(line, 12, 18)
 				}
 			}},
 		},
 		Chinese: map[string]string{"Orders": "订单"},
 		// People sign in with Acme's own identity provider, which hands out
 		// their Factory API key, instead of with Factory.
-		SignIn: func(c *ui.Context, env extension.Env) {
-			ui.Column(c).Fill().Center().Gap(env.Kit.Px(16)).Children(func() {
-				env.Kit.Text(c, "Sign in to Acme Agent", 20, 28)
-				if env.Kit.SmallButton(c, kit.Primary, "Sign in with Acme SSO", "", false).Clicked() {
+		SignIn: func(env extension.Env) {
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(env.Kit.Px(16))).Children(func() {
+				env.Kit.Text("Sign in to Acme Agent", 20, 28)
+				env.Kit.SmallButton(kit.Primary, "Sign in with Acme SSO", "").OnClick(func() {
 					go func() {
 						if key, err := acmeKey(env.Ctx); err == nil {
 							_ = env.Host.SetAPIKey(key)
 						}
 					}()
-				}
+				})
 			})
 		},
 	}

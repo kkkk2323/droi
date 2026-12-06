@@ -5,8 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/egoist/mygo/ui"
-
 	"github.com/kkkk2323/droi/apps/native/pkg/extension"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 	"github.com/kkkk2323/droi/apps/native/pkg/icons"
@@ -21,7 +19,7 @@ type extensions struct {
 	pages        []extension.Page
 	settingsTabs []extension.SettingsTab
 	// signIn is the first extension's sign-in page, nil when none has one.
-	signIn func(*ui.Context, extension.Env)
+	signIn func(extension.Env)
 }
 
 func newExtensions(list []extension.Extension) *extensions {

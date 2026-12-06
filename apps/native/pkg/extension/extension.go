@@ -7,7 +7,6 @@ package extension
 import (
 	"context"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/controller"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
@@ -60,12 +59,12 @@ type Extension struct {
 	Icons map[string][]byte
 	// Chinese are the Chinese words of its own texts, by English key (l10n.Add).
 	Chinese map[string]string
-	// SignIn draws the window, in place of Droi's sign-in page, while this
-	// computer's Host has nothing to authenticate with: no Factory login and
-	// no API key. It fills the window between the top strip and the Settings
+	// SignIn mounts the sign-in view, in place of Droi's sign-in page, while
+	// this computer's Host has nothing to authenticate with: no Factory login
+	// and no API key. It fills the window between the top strip and the Settings
 	// button; once it hands the Host a credential (env.Host.SetAPIKey), the
 	// app shows. The first extension's is used.
-	SignIn func(c *ui.Context, env Env)
+	SignIn func(env Env)
 }
 
 // Page is a page of the main panel, opened from the sidebar.
@@ -73,9 +72,9 @@ type Page struct {
 	// ID tells the page from the others; Label and Icon (a name of package
 	// icons) are its sidebar row.
 	ID, Label, Icon string
-	// Draw builds the page under the window's top strip, every frame; it
-	// fills the panel and scrolls what it needs to.
-	Draw func(c *ui.Context, env Env)
+	// View mounts the page under the window's top strip; it fills the panel
+	// and scrolls what it needs to.
+	View func(env Env)
 }
 
 // SettingsTab is a section of Settings.
@@ -88,12 +87,12 @@ type SettingsTab struct {
 	// NeedsHost leaves the section out while the window shows another
 	// computer, whose Host is not this app's.
 	NeedsHost bool
-	// Draw builds the section under its title, every frame; kit.Kit's
-	// SettingGroup and SettingRow draw Droi's rows.
-	Draw func(c *ui.Context, env Env)
+	// View mounts the section under its title; kit.Kit's SettingGroup and
+	// SettingRow build Droi's rows.
+	View func(env Env)
 }
 
-// Env is what a Page or a SettingsTab draws with.
+// Env is what a Page, SettingsTab or SignIn view mounts with.
 type Env struct {
 	Kit *kit.Kit
 	// Controller is the window's to the Daemon it shows.
@@ -102,10 +101,8 @@ type Env struct {
 	Host  *host.Host
 	Prefs *prefs.Store
 	// Ctx ends when the window's insides are built again or the app quits.
+	// Inside a mounted view, kit.NewScope() also cancels when the view unmounts.
 	Ctx context.Context
-	// Update runs fn on the main thread and draws: for work done on another
-	// goroutine.
-	Update func(fn func())
 	// OpenSession shows a Session.
 	OpenSession func(id string)
 }
