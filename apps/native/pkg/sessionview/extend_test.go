@@ -14,9 +14,9 @@ import (
 // in place of the input and the result.
 func TestARegisteredToolViewDrawsItsCalls(t *testing.T) {
 	const name = "corp-db___query"
-	RegisterToolView(name, ToolView{Icon: "list-filter", Open: true, Detail: func(c *ui.Context, tc ToolContext) {
+	RegisterToolView(name, ToolView{Icon: "list-filter", Open: true, Detail: func(tc ToolContext) {
 		rows := strings.Count(tc.Result.Text, "\n") + 1
-		tc.Kit.Text(c, "Rows: "+strings.Repeat("|", rows), 13, 20)
+		tc.Kit.Text("Rows: "+strings.Repeat("|", rows), 13, 20)
 	}})
 	t.Cleanup(func() {
 		extendMu.Lock()
@@ -42,9 +42,9 @@ func TestARegisteredToolViewDrawsItsCalls(t *testing.T) {
 // A json-render element of a registered type draws with its Component, and
 // its children inside it.
 func TestARegisteredComponentDrawsItsElements(t *testing.T) {
-	RegisterComponent("CorpGauge", func(c *ui.Context, k *kit.Kit, props map[string]any, children func()) {
+	RegisterComponent("CorpGauge", func(k *kit.Kit, props map[string]any, children func()) {
 		label, _ := props["label"].(string)
-		ui.Column(c).Label("Gauge " + label).Children(children)
+		ui.Column().Label("Gauge " + label).Children(children)
 	})
 	t.Cleanup(func() {
 		extendMu.Lock()

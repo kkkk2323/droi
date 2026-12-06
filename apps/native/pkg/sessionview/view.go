@@ -10,10 +10,12 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/controller"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
@@ -47,26 +49,22 @@ const (
 // the Prompts and the composer share.
 const ColumnWidth = 768
 
-// imageIdleFrames is how many builds of its view a picture stays decoded
-// without being drawn.
-const imageIdleFrames = 600
-
 // Env is what a View needs from its app.
 type Env struct {
 	// Controller is the Daemon's.
 	Controller *controller.Controller
 	// Ctx ends the calls the View makes; context.Background when nil.
 	Ctx context.Context
-	// Kit is what to draw with, read as the View is built: it changes with
-	// the theme, the font, the text size and the zoom.
+	// Kit is what to draw with, read as the View mounts and when its
+	// Appearance changes.
 	Kit func() *kit.Kit
-	// Update runs fn on the UI thread and draws a frame; it is called from
-	// any goroutine.
+	// Update, optional, runs fn on the UI thread when the View is not mounted;
+	// while mounted, updates marshal directly through MyGo's Context.Post.
 	Update func(fn func())
 	// Now is the clock, for the turns' times; time.Now when nil.
 	Now func() time.Time
-	// Revisions counts the Store's changes to each Session, so that the
-	// transcript is built again only when its own Session changed.
+	// Revisions, optional, counts the Store's changes to each Session
+	// (preserved for ADR 0022 callers; mounted Views subscribe directly).
 	Revisions *Revisions
 
 	// OpenSession opens a subagent's Session from its card; nil leaves the
@@ -78,9 +76,9 @@ type Env struct {
 	// ScrollShortcut is how the shortcut that scrolls to the latest reads,
 	// such as "⌘J", for the button's tooltip; "" tells none.
 	ScrollShortcut string
-	// Overlay draws over the transcript's list once it is built, in a box
-	// the list fills; width is the list's.
-	Overlay func(c *ui.Context, s *session.Session, width float32)
+	// Overlay mounts over the transcript's list, in a box the list fills;
+	// width follows the list's outer width reactively.
+	Overlay func(sess ui.Reader[*session.Session], width ui.Reader[float32])
 	// Agent tells of the Workstream agent whose Session is id, for the rows
 	// of the orchestrator's tools; nil when no Workstream is shown.
 	Agent func(id string) (AgentInfo, bool)
@@ -91,25 +89,21 @@ type Env struct {
 	// background command's output file and process can be looked at; nil
 	// when it never does.
 	Local func() bool
-	// Empty draws what stands in for a Session with no messages yet, and
+	// Empty mounts what stands in for a Session with no messages yet, and
 	// reports whether it did; false keeps the prompt to start.
-	Empty func(c *ui.Context) bool
+	Empty func() bool
 	// FoldActivity collapses consecutive thinking and non-Workstream tool
 	// blocks into expandable Activity segments (used for Workstream
 	// orchestrator sessions).
 	FoldActivity bool
 }
 
-// Revisions counts each Session's changes in the Store, for its View to
-// build its transcript again.
+// Revisions counts each Session's changes in the Store. Kept as a public
+// ADR 0022 bridge; mounted Views subscribe directly to the Store.
 type Revisions struct {
 	m sync.Map // Session id → *revision
 }
 
-// revision counts a Session's changes, and apart those that can change its
-// messages: a working state, its settings or its stats leave the transcript
-// as it was, and building a long one again for each was most of a running
-// Session's cost.
 type revision struct {
 	all, messages atomic.Int64
 }
@@ -119,8 +113,7 @@ func (r *Revisions) of(id string) *revision {
 	return n.(*revision)
 }
 
-// Bump counts a change to Session id, which may be to its messages. Any
-// goroutine.
+// Bump counts a change to Session id, which may be to its messages. Any goroutine.
 func (r *Revisions) Bump(id string) {
 	n := r.of(id)
 	n.all.Add(1)
@@ -141,8 +134,7 @@ func (r *Revisions) Note(e session.Event) {
 // Load is the count of Session id's changes.
 func (r *Revisions) Load(id string) int64 { return r.of(id).all.Load() }
 
-// Messages is the count of the changes that could change Session id's
-// messages.
+// Messages is the count of the changes that could change Session id's messages.
 func (r *Revisions) Messages(id string) int64 { return r.of(id).messages.Load() }
 
 // Watch counts every change the Store reports, then calls changed, until
@@ -156,76 +148,102 @@ func (r *Revisions) Watch(store *session.Store, changed func()) (unsubscribe fun
 	})
 }
 
+type loadStatus struct {
+	loading      bool
+	loadErr      string
+	olderLoading bool
+	olderErr     string
+}
+
+type zoomState struct {
+	bm    *ui.Bitmap
+	label string
+}
+
 // View is the state of one Session's page, kept while its app shows it so
 // that going back finds it where it was.
 type View struct {
 	env Env
 	id  string
 
-	list    ui.ListState
-	entries []*transcript.Entry
-	builder transcript.Builder
-	// noticeReader reads the Notices the transcript shows where they woke
-	// the Session; notices are the last it read.
+	builder      transcript.Builder
 	noticeReader transcript.NoticeReader
 	notices      []transcript.Notice
-	built        int64 // the Session's revision entries were built at
-	// frameRows are the list's rows of the frame being built.
-	frameRows []transcriptRow
-	rowCache  rowCache
-	// rowsGen counts the folds opened or closed that change the rows.
-	rowsGen uint64
+	entries      []*transcript.Entry
+	built        int64
+	rowCache     rowCache
+	rowsGen      uint64
+	// rowSlots backs listItems: [0]=lead, [1..n]=rows, [n+1]=activity.
+	rowSlots     []*rowSlot
+	slotMap      map[string]*rowSlot
+	leadSlot     *rowSlot
+	activitySlot *rowSlot
 
-	// Guarded by mu: written by the goroutines loading the Session.
+	// Reactive signals driving the retained UI.
+	sessionSig      *ui.Signal[*session.Session]
+	loadedSig       *ui.Signal[bool]
+	hasLoadedSig    *ui.Signal[bool]
+	loadSig         *ui.Signal[loadStatus]
+	workingSig      *ui.Signal[string]
+	compactingSig   *ui.Signal[bool]
+	retryAttemptSig *ui.Signal[int]
+	hasOlderSig     *ui.Signal[bool]
+	msgCountSig     *ui.Signal[int]
+	hasEntriesSig   *ui.Signal[bool]
+	entriesSig      *ui.Signal[[]*transcript.Entry]
+	noticesSig      *ui.Signal[[]transcript.Notice]
+	listItems       *ui.Signal[[]*rowSlot]
+	listWidthSig    *ui.Signal[float32]
+	permsSig        *ui.Signal[[]controller.Permission]
+	asksSig         *ui.Signal[[]controller.AskUser]
+	errSig          *ui.Signal[string]
+	promptErrSig    *ui.Signal[string]
+	foldActivitySig *ui.Signal[bool]
+	pendingJumpSig  *ui.Signal[string]
+	zoomOpenSig     *ui.Signal[bool]
+	zoomImgSig      *ui.Signal[zoomState]
+	listedSig       *ui.Signal[[]sessions.Summary]
+	linksMemo       *ui.Memo[*subagents.Links]
+	jobsSig         *ui.Signal[[]transcript.Job]
+	jobsStopping    *ui.Set[string]
+
+	// Currently mounted virtual list element (nil while unmounted).
+	listEl          *ui.ListElement[*rowSlot, string]
+	disableAutoTrim bool
+
+	// Guarded by mu: written by background goroutines (Open, loadOlder, Fail,
+	// answerFailed, StopJob) and synced onto UI signals on the main thread.
 	mu           sync.Mutex
 	loading      bool
 	loadErr      string
 	olderLoading bool
 	olderErr     string
+	errMsg       string
+	promptErrMsg string
 
-	// flags are the disclosures' open states, by the block or call they open.
-	flags map[string]*bool
-	// md are the transcript's Markdown options.
-	md    Markdown
-	frame int64
-	// calls caches what a tool call's result reads as, decoded from its
-	// JSON once: the transcript keeps a call's ToolCall while it stays the
-	// same, and builds a new one when it changes.
+	// Mount / subscription lifecycle (ref-counted on UI thread).
+	mountCount int
+	postMu     sync.Mutex
+	postFn     func(func())
+	subCancel  func()
+	dirtyBg    atomic.Bool
+
+	// flags are the disclosures' open signals, by the block or call they open.
+	flags map[string]*ui.Signal[bool]
+	// md holds the transcript's Markdown state and caches.
+	md Markdown
+	// calls memoizes decoded tool call views per immutable *transcript.ToolCall.
 	calls map[*transcript.ToolCall]*callView
-	// pendingJump is a jump to a message whose page just loaded.
-	pendingJump string
-	// links and streamingID are the frame's, for the transcript's rows;
-	// linksAt is what links were built from.
-	links       *subagents.Links
-	linksAt     linksKey
-	streamingID string
-	// progress is what each subagent's Session shows of its run, read
-	// again when that Session changes.
-	progress map[string]*subagentProgress
-	// While a fold the user opened holds the transcript in place: whether
-	// the list has left its end since, and the rows it had.
-	leftEnd  bool
-	heldRows int
-	images   map[string]*ui.Bitmap
-	imageAt  map[string]int64
-	// zoom is the picture shown enlarged while zoomOpen.
-	zoom      *ui.Bitmap
-	zoomLabel string
-	zoomOpen  bool
+	// images caches decoded bitmaps by block/call id until Release().
+	images map[string]*ui.Bitmap
+	// subagentSigs holds per-subagent reactive revision signals.
+	subagentMu   sync.Mutex
+	subagentSigs map[string]*ui.Signal[int64]
 
-	jobs jobsState
-
-	compacting bool
-	// hasLoaded: the Session was loaded once. The Daemon cleans up an idle
-	// one, and the Controller loads it again before the next call, so the
-	// composer stays usable.
-	hasLoaded bool
-	// err is the composer's error line.
-	err       string
-	promptErr string
-	asks      map[string]*askState
-	specs     map[string]*specAnswer
-	plain     plainComposer
+	jobs  jobsState
+	asks  map[string]*askState
+	specs map[string]*specAnswer
+	plain plainComposer
 }
 
 // New makes the view of Session id; Open loads it.
@@ -236,19 +254,88 @@ func New(id string, env Env) *View {
 	if env.Now == nil {
 		env.Now = time.Now
 	}
-	if env.Update == nil {
-		env.Update = func(fn func()) { fn() }
+	lead := &rowSlot{key: "lead", kind: rowLead}
+	activity := &rowSlot{key: "activity", kind: rowActivity}
+	initialSlots := []*rowSlot{lead, activity}
+	v := &View{
+		env:             env,
+		id:              id,
+		leadSlot:        lead,
+		activitySlot:    activity,
+		rowSlots:        initialSlots,
+		slotMap:         map[string]*rowSlot{},
+		sessionSig:      ui.NewSignal[*session.Session](nil),
+		loadedSig:       ui.NewSignal(false),
+		hasLoadedSig:    ui.NewSignal(false),
+		loadSig:         ui.NewSignal(loadStatus{}),
+		workingSig:      ui.NewSignal(string(protocol.DroidWorkingStateIdle)),
+		compactingSig:   ui.NewSignal(false),
+		retryAttemptSig: ui.NewSignal(0),
+		hasOlderSig:     ui.NewSignal(false),
+		msgCountSig:     ui.NewSignal(0),
+		hasEntriesSig:   ui.NewSignal(false),
+		entriesSig:      ui.NewSignalFunc[[]*transcript.Entry](nil, nil),
+		noticesSig:      ui.NewSignalFunc[[]transcript.Notice](nil, nil),
+		listItems:       ui.NewSignalFunc[[]*rowSlot](initialSlots, nil),
+		listWidthSig:    ui.NewSignal[float32](0),
+		permsSig:        ui.NewSignalFunc[[]controller.Permission](nil, nil),
+		asksSig:         ui.NewSignalFunc[[]controller.AskUser](nil, nil),
+		errSig:          ui.NewSignal(""),
+		promptErrSig:    ui.NewSignal(""),
+		foldActivitySig: ui.NewSignal(env.FoldActivity),
+		pendingJumpSig:  ui.NewSignal(""),
+		zoomOpenSig:     ui.NewSignal(false),
+		zoomImgSig:      ui.NewSignal(zoomState{}),
+		listedSig:       ui.NewSignalFunc[[]sessions.Summary](nil, sameSummarySlice),
+		jobsSig:         ui.NewSignalFunc[[]transcript.Job](nil, nil),
+		jobsStopping:    ui.NewSet[string](),
+		flags:           map[string]*ui.Signal[bool]{},
+		calls:           map[*transcript.ToolCall]*callView{},
+		images:          map[string]*ui.Bitmap{},
+		subagentSigs:    map[string]*ui.Signal[int64]{},
+		plain:           plainComposer{text: ui.NewSignal("")},
 	}
-	v := &View{env: env, id: id, built: -1, flags: map[string]*bool{}, images: map[string]*ui.Bitmap{}, imageAt: map[string]int64{},
-		calls: map[*transcript.ToolCall]*callView{}, progress: map[string]*subagentProgress{}}
-	v.list.FollowEnd = true
+	v.linksMemo = ui.NewMemoFunc(func() *subagents.Links {
+		entries := v.entriesSig.Get()
+		listed := v.listedSig.Get()
+		by := subagents.ByToolUse(listed)
+		return &subagents.Links{ByToolUse: by, RunOf: v.subagentRun, Latest: subagents.LatestCalls(entries, by)}
+	}, func(a, b *subagents.Links) bool { return a == b })
 	v.md.Load = v.loadImage
-	v.md.Enlarge = func(bm *ui.Bitmap, label string) { v.zoom, v.zoomLabel, v.zoomOpen = bm, label, true }
+	v.md.Enlarge = func(bm *ui.Bitmap, label string) {
+		v.zoomImgSig.Set(zoomState{bm: bm, label: label})
+		v.zoomOpenSig.Set(true)
+	}
+	v.syncAll()
 	return v
+}
+
+func sameSummarySlice(a, b []sessions.Summary) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	if &a[0] == &b[0] {
+		return true
+	}
+	return slices.EqualFunc(a, b, func(x, y sessions.Summary) bool {
+		return x.SessionID == y.SessionID && x.Title == y.Title && x.CallingSessionID == y.CallingSessionID && x.CallingToolUseID == y.CallingToolUseID
+	})
 }
 
 // ID is the Session's id.
 func (v *View) ID() string { return v.id }
+
+// Session returns the current *session.Session reactively (nil until the Store has it).
+func (v *View) Session() *session.Session { return v.sessionSig.Get() }
+
+// Permissions returns pending permission requests for this Session reactively.
+func (v *View) Permissions() []controller.Permission { return v.permsSig.Get() }
+
+// AskUsers returns pending AskUser prompts for this Session reactively.
+func (v *View) AskUsers() []controller.AskUser { return v.asksSig.Get() }
 
 func (v *View) kit() *kit.Kit { return v.env.Kit() }
 
@@ -257,7 +344,396 @@ func (v *View) look() (*kit.Kit, *theme.Tokens) {
 	return k, k.T
 }
 
-func (v *View) redraw() { v.env.Update(func() {}) }
+// postUI runs fn on the UI thread when mounted; otherwise records dirtyBg and
+// uses Env.Update if provided.
+func (v *View) postUI(fn func()) {
+	v.postMu.Lock()
+	post := v.postFn
+	v.postMu.Unlock()
+	if post != nil {
+		post(fn)
+		return
+	}
+	v.dirtyBg.Store(true)
+	if v.env.Update != nil {
+		v.env.Update(fn)
+	}
+}
+
+// Mount attaches the View's Store and Controller subscriptions to the current
+// component owner. Calling Mount is optional when using Build, Transcript, or
+// Composer (each ensures the View is mounted), and safe to call at the top of
+// a custom session page so header/composer share one subscription.
+func (v *View) Mount() {
+	v.ensureMounted()
+}
+
+func (v *View) ensureMounted() {
+	c := ui.Current()
+	v.mountCount++
+	if v.mountCount == 1 {
+		var alive atomic.Bool
+		alive.Store(true)
+		post := func(fn func()) {
+			if !alive.Load() {
+				return
+			}
+			c.Post(func() {
+				if alive.Load() {
+					fn()
+				}
+			})
+		}
+		v.postMu.Lock()
+		v.postFn = post
+		v.postMu.Unlock()
+
+		var (
+			pending  atomic.Bool
+			dirtyMsg atomic.Bool
+			dirtyAll atomic.Bool
+			dirtySub struct {
+				mu  sync.Mutex
+				ids map[string]struct{}
+			}
+		)
+		flush := func() {
+			if !alive.Load() || !pending.CompareAndSwap(false, true) {
+				return
+			}
+			post(func() {
+				pending.Store(false)
+				if !alive.Load() {
+					return
+				}
+				msgs := dirtyMsg.Swap(false)
+				all := dirtyAll.Swap(false)
+				if all {
+					v.syncAll()
+				} else if msgs {
+					v.syncSession(true)
+					v.syncJobs(true)
+				} else {
+					v.syncSession(false)
+					v.syncJobs(false)
+				}
+				dirtySub.mu.Lock()
+				ids := dirtySub.ids
+				dirtySub.ids = nil
+				dirtySub.mu.Unlock()
+				for sid := range ids {
+					v.bumpSubagent(sid)
+				}
+			})
+		}
+
+		var unsubs []func()
+		if ctl := v.env.Controller; ctl != nil {
+			unsubs = append(unsubs, ctl.Store().Subscribe(func(e session.Event) {
+				if e.SessionID == v.id {
+					switch e.Kind {
+					case session.EventMessagesUpdated, session.EventLoadStateChanged, session.EventRegistered, session.EventRemoved:
+						dirtyMsg.Store(true)
+						flush()
+					case session.EventWorkingStateChanged, session.EventMetadataUpdated, session.EventSettingsUpdated, session.EventStreamingPlaceholderUpdated:
+						flush()
+					}
+					return
+				}
+				// Subagent session updates wake only that subagent card's signal.
+				switch e.Kind {
+				case session.EventSubagentSummaryUpdated, session.EventMessagesUpdated, session.EventWorkingStateChanged,
+					session.EventSettingsUpdated, session.EventLoadStateChanged, session.EventRegistered, session.EventRemoved:
+					if v.hasSubagentWatcher(e.SessionID) {
+						dirtySub.mu.Lock()
+						if dirtySub.ids == nil {
+							dirtySub.ids = map[string]struct{}{}
+						}
+						dirtySub.ids[e.SessionID] = struct{}{}
+						dirtySub.mu.Unlock()
+						flush()
+					}
+				}
+			}))
+			unsubs = append(unsubs, ctl.Subscribe(func(e controller.Event) {
+				switch ev := e.(type) {
+				case controller.PermissionRequested:
+					if ev.Permission.SessionID == v.id {
+						dirtyAll.Store(true)
+						flush()
+					}
+				case controller.PermissionResolved:
+					if ev.SessionID == v.id {
+						dirtyAll.Store(true)
+						flush()
+					}
+				case controller.AskUserRequested:
+					if ev.AskUser.SessionID == v.id {
+						dirtyAll.Store(true)
+						flush()
+					}
+				case controller.AskUserResolved:
+					if ev.SessionID == v.id {
+						dirtyAll.Store(true)
+						flush()
+					}
+				case controller.SessionNotification:
+					if ev.SessionID == v.id {
+						flush()
+					}
+				case controller.SessionLoaded:
+					if ev.SessionID == v.id {
+						dirtyMsg.Store(true)
+						flush()
+					}
+				case controller.SessionNotFound:
+					if ev.SessionID == v.id {
+						dirtyAll.Store(true)
+						flush()
+					}
+				}
+			}))
+		}
+
+		// Sync any state that changed between New() and mount, outside the view body.
+		post(func() {
+			v.dirtyBg.Store(false)
+			v.syncAll()
+		})
+
+		v.subCancel = func() {
+			alive.Store(false)
+			v.postMu.Lock()
+			v.postFn = nil
+			v.postMu.Unlock()
+			for _, u := range unsubs {
+				if u != nil {
+					u()
+				}
+			}
+		}
+	}
+	ui.OnCleanup(func() {
+		v.mountCount--
+		if v.mountCount == 0 && v.subCancel != nil {
+			v.subCancel()
+			v.subCancel = nil
+		}
+	})
+}
+
+func (v *View) syncErr() {
+	v.mu.Lock()
+	e, pe := v.errMsg, v.promptErrMsg
+	v.mu.Unlock()
+	v.errSig.Set(e)
+	v.promptErrSig.Set(pe)
+}
+
+func (v *View) syncLoad() {
+	v.mu.Lock()
+	st := loadStatus{
+		loading:      v.loading,
+		loadErr:      v.loadErr,
+		olderLoading: v.olderLoading,
+		olderErr:     v.olderErr,
+	}
+	v.mu.Unlock()
+	v.loadSig.Set(st)
+}
+
+func (v *View) syncPrompts() {
+	ctl := v.env.Controller
+	if ctl == nil {
+		return
+	}
+	perms := ctl.PendingPermissions(v.id)
+	asks := ctl.PendingAskUsers(v.id)
+	if len(v.specs) > 0 {
+		keep := make(map[string]bool, len(perms))
+		for _, p := range perms {
+			keep[p.RequestID] = true
+		}
+		for id := range v.specs {
+			if !keep[id] {
+				delete(v.specs, id)
+			}
+		}
+	}
+	if len(v.asks) > 0 {
+		keep := make(map[string]bool, len(asks))
+		for _, q := range asks {
+			keep[q.RequestID] = true
+		}
+		for id := range v.asks {
+			if !keep[id] {
+				delete(v.asks, id)
+			}
+		}
+	}
+	v.permsSig.Set(perms)
+	v.asksSig.Set(asks)
+}
+
+func (v *View) syncAll() {
+	v.syncLoad()
+	v.syncErr()
+	v.syncSession(true)
+	v.syncPrompts()
+	v.syncJobs(true)
+}
+
+// syncSession updates session metadata signals and, when msgsChanged is true,
+// incrementally updates the transcript via BuildWithNoticesDelta and updates
+// ONLY the dirty row signals from DirtyFrom.
+func (v *View) syncSession(msgsChanged bool) {
+	var sess *session.Session
+	if ctl := v.env.Controller; ctl != nil {
+		sess = ctl.Store().Session(v.id)
+	}
+	v.sessionSig.Set(sess)
+	loaded := sess != nil && sess.LoadState() == session.Loaded
+	v.loadedSig.Set(loaded)
+	if loaded {
+		v.hasLoadedSig.Set(true)
+	}
+	if sess == nil && v.hasLoadedSig.Peek() && !v.loadFailed() {
+		// The Store drops a Session another connection closed
+		// (session_closed), also while its page is open: load it again.
+		v.Open()
+	}
+
+	ws := string(protocol.DroidWorkingStateIdle)
+	retryAttempt := 0
+	hasOlder := false
+	msgCount := 0
+	if sess != nil {
+		ws = string(sess.WorkingState())
+		if r := sess.LLMRetry(); r != nil {
+			retryAttempt = r.Attempt
+		}
+		hasOlder = sess.HasOlderMessages()
+		msgCount = sess.MessageCount()
+	}
+	v.workingSig.Set(ws)
+	v.retryAttemptSig.Set(retryAttempt)
+	v.hasOlderSig.Set(hasOlder)
+	v.msgCountSig.Set(msgCount)
+
+	dirtyFrom := len(v.entries)
+	entriesChanged := false
+	if msgsChanged && sess != nil {
+		var delta transcript.BuildDelta
+		sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) {
+			v.notices = v.noticeReader.Read(msgs)
+		})
+		sess.ReadDisplayMessages(func(msgs []protocol.FactoryDroidMessage) {
+			delta = v.builder.BuildWithNoticesDelta(msgs, v.notices)
+		})
+		if delta.Changed || len(delta.Entries) != len(v.entries) {
+			v.built++
+			v.entries = delta.Entries
+			dirtyFrom = delta.DirtyFrom
+			entriesChanged = true
+			v.hasEntriesSig.Set(len(v.entries) > 0)
+			v.entriesSig.Set(v.entries)
+			v.noticesSig.Set(v.notices)
+		}
+	}
+	v.syncRows(dirtyFrom, entriesChanged)
+}
+
+func (v *View) effectiveWorking() (ws string, running bool, streamingID string) {
+	ws = v.workingSig.Peek()
+	if v.compactingSig.Peek() {
+		ws = string(protocol.DroidWorkingStateCompactingConversation)
+	}
+	running = ws != string(protocol.DroidWorkingStateIdle)
+	if ws == string(protocol.DroidWorkingStateStreamingAssistantMessage) && len(v.entries) > 0 && !v.entries[len(v.entries)-1].User {
+		streamingID = v.entries[len(v.entries)-1].ID
+	}
+	return ws, running, streamingID
+}
+
+// syncRows incrementally updates rowCache from dirtyFrom and propagates ONLY
+// dirty rows into their *rowSlot signals (never touching unchanged rows).
+func (v *View) syncRows(dirtyFrom int, entriesChanged bool) {
+	_, running, streamingID := v.effectiveWorking()
+	rows, rowDirtyFrom, changed := v.cutRowsIncremental(&v.rowCache, v.entries, dirtyFrom, entriesChanged, streamingID, running)
+	if !changed && len(v.rowSlots) == len(rows)+2 {
+		return
+	}
+	v.applyRowDelta(rows, rowDirtyFrom)
+}
+
+// applyRowDelta updates v.rowSlots and row signals from rowDirtyFrom onward.
+// When row keys did not change (the common streaming / tool-result path), it
+// updates only the dirty slot signals in place without touching listItems!
+func (v *View) applyRowDelta(rows []transcriptRow, rowDirtyFrom int) {
+	if rowDirtyFrom < 0 {
+		rowDirtyFrom = 0
+	}
+	oldRowsLen := len(v.rowSlots) - 2
+	if rowDirtyFrom > oldRowsLen {
+		rowDirtyFrom = oldRowsLen
+	}
+	// Fast path: same row count & identical keys/kinds in the dirty suffix.
+	if len(rows) == oldRowsLen {
+		sameKeys := true
+		for i := rowDirtyFrom; i < len(rows); i++ {
+			sl := v.rowSlots[1+i]
+			r := rows[i]
+			if sl.key != r.key || sl.kind != r.kind || sl.blockKind != rowBlockKind(r) {
+				sameKeys = false
+				break
+			}
+		}
+		if sameKeys {
+			for i := rowDirtyFrom; i < len(rows); i++ {
+				v.rowSlots[1+i].data.Set(rows[i])
+			}
+			return
+		}
+	}
+
+	// Structural path: rebuild only the tail [1+rowDirtyFrom ..] of rowSlots.
+	oldTail := v.rowSlots[1+rowDirtyFrom : len(v.rowSlots)-1]
+	newTailLen := len(rows) - rowDirtyFrom
+	newTail := make([]*rowSlot, newTailLen)
+	kept := make(map[string]struct{}, newTailLen)
+	for j := range newTailLen {
+		r := rows[rowDirtyFrom+j]
+		bk := rowBlockKind(r)
+		sl := v.slotMap[r.key]
+		if sl == nil || sl.kind != r.kind || sl.blockKind != bk {
+			sl = &rowSlot{
+				key:       r.key,
+				kind:      r.kind,
+				blockKind: bk,
+				data:      ui.NewSignalFunc(r, sameTranscriptRow),
+			}
+			v.slotMap[r.key] = sl
+		} else {
+			sl.data.Set(r)
+		}
+		newTail[j] = sl
+		kept[r.key] = struct{}{}
+	}
+	for _, old := range oldTail {
+		if _, ok := kept[old.key]; !ok {
+			if cur, exists := v.slotMap[old.key]; exists && cur == old {
+				delete(v.slotMap, old.key)
+			}
+		}
+	}
+	prefix := v.rowSlots[:1+rowDirtyFrom]
+	updated := make([]*rowSlot, 0, len(rows)+2)
+	updated = append(updated, prefix...)
+	updated = append(updated, newTail...)
+	updated = append(updated, v.activitySlot)
+	v.rowSlots = updated
+	v.listItems.Set(v.rowSlots)
+}
 
 // Open loads the Session from the Daemon unless it is loaded or loading.
 func (v *View) Open() {
@@ -265,7 +741,7 @@ func (v *View) Open() {
 	if ctl == nil {
 		return
 	}
-	if s := ctl.Store().Session(v.id); s != nil && s.LoadState() == session.Loaded {
+	if sess := ctl.Store().Session(v.id); sess != nil && sess.LoadState() == session.Loaded {
 		return
 	}
 	v.mu.Lock()
@@ -275,6 +751,7 @@ func (v *View) Open() {
 	}
 	v.loading, v.loadErr = true, ""
 	v.mu.Unlock()
+	v.postUI(func() { v.syncLoad() })
 	go func() {
 		limit := int64(LoadedMessageLimit)
 		err := loadKeepingArchived(v.env.Ctx, v.id, func() error {
@@ -295,7 +772,10 @@ func (v *View) Open() {
 			v.loadErr = err.Error()
 		}
 		v.mu.Unlock()
-		v.redraw()
+		v.postUI(func() {
+			v.syncLoad()
+			v.syncSession(true)
+		})
 	}()
 }
 
@@ -334,11 +814,14 @@ func loadKeepingArchived(ctx context.Context, id string, load func() error, daem
 // few are loaded, more pages at once the more are (olderPages).
 func (v *View) loadOlder() {
 	ctl := v.env.Controller
-	s := ctl.Store().Session(v.id)
-	if s == nil || !s.HasOlderMessages() {
+	if ctl == nil {
 		return
 	}
-	cursor, ok := s.OlderMessagesCursor()
+	sess := ctl.Store().Session(v.id)
+	if sess == nil || !sess.HasOlderMessages() {
+		return
+	}
+	cursor, ok := sess.OlderMessagesCursor()
 	v.mu.Lock()
 	if !ok || v.olderLoading {
 		v.mu.Unlock()
@@ -346,9 +829,9 @@ func (v *View) loadOlder() {
 	}
 	v.olderLoading, v.olderErr = true, ""
 	v.mu.Unlock()
-	pages := olderPages(s.MessageCount())
+	v.syncLoad()
+	pages := olderPages(sess.MessageCount())
 	go func() {
-		defer v.redraw()
 		var newest []protocol.FactoryDroidMessage // newest first, as the Daemon pages
 		more := true
 		cl, err := ctl.Client()
@@ -373,160 +856,116 @@ func (v *View) loadOlder() {
 			}
 		}
 		v.mu.Lock()
-		defer v.mu.Unlock()
 		v.olderLoading = false
 		if err != nil && len(newest) == 0 {
 			v.olderErr = err.Error()
+			v.mu.Unlock()
+			v.postUI(func() { v.syncLoad() })
 			return
 		}
 		if err != nil {
 			// What came is kept, and the next call asks again from there.
 			more = true
 		}
+		v.mu.Unlock()
 		page := make([]protocol.FactoryDroidMessage, len(newest))
 		for i, m := range newest {
 			page[len(page)-1-i] = m
 		}
 		ctl.Store().PrependOlderMessages(v.id, page, more)
+		v.postUI(func() { v.syncLoad() })
 	}()
 }
 
 // olderPages is how many pages of older messages one loadOlder brings with
-// loaded messages in the Store. Each merge of a page reads every message
-// loaded, so a page at a time made reading a long Session back to its start
-// cost the square of its length: 270 merges of 27,000 messages. Growing the
-// batch with what is loaded makes it a few dozen.
+// loaded messages in the Store.
 func olderPages(loaded int) int {
 	return min(max(1, loaded/(4*olderPage)), 50)
 }
 
-// Hold stops the transcript following its end, as the web Client's list
-// follows only rows added: a fold opened near the end grows below the row
-// clicked instead of pushing it up. Scrolling back to the end follows
-// again (resume). ListState.HoldPlace holds only the next layout, and a
-// fold here opens over several frames.
+// Hold stops the transcript following its end for the next layout so a fold
+// opened near the end grows below the row clicked instead of pushing it up.
+// Scrolling back to the end follows again automatically.
 func (v *View) Hold() {
-	v.list.FollowEnd = false
-	v.leftEnd = false
-	v.heldRows = len(v.entries)
+	if v.listEl != nil && v.listEl.Valid() {
+		v.listEl.HoldPlace()
+	}
 }
 
 func (v *View) hold() { v.Hold() }
 
-func (v *View) holdOnToggle(trigger ui.Element) {
-	if trigger.Changed() {
-		v.hold()
-	}
-}
-
-// resume follows the end again when the user scrolls back to it, or when
-// rows are added while it shows, as the web Client follows new output.
-func (v *View) resume() {
-	if v.list.FollowEnd {
-		return
-	}
-	atEnd := v.list.AtEnd()
-	if !atEnd {
-		v.leftEnd = true
-		return
-	}
-	if v.leftEnd || len(v.entries) != v.heldRows {
-		v.list.FollowEnd = true
-	}
-}
-
 // ScrollToLatest scrolls the transcript to its end and follows it again.
 func (v *View) ScrollToLatest() {
-	v.list.FollowEnd = true
-	v.list.ScrollToEnd()
-}
-
-// Flag is the open state kept under key, def until it is set: the
-// transcript's folds keep theirs here, and so can the page's own.
-func (v *View) Flag(key string, def bool) *bool {
-	p := v.flags[key]
-	if p == nil {
-		p = new(bool)
-		*p = def
-		v.flags[key] = p
+	if v.listEl != nil && v.listEl.Valid() {
+		v.listEl.ScrollToEnd()
 	}
-	return p
 }
 
-func (v *View) flag(key string, def bool) *bool { return v.Flag(key, def) }
+// Flag is the open state signal kept under key, initialized to def until set:
+// the transcript's folds keep theirs here, and so can the page's own.
+func (v *View) Flag(key string, def bool) *ui.Signal[bool] {
+	sig := v.flags[key]
+	if sig == nil {
+		sig = ui.NewSignal(def)
+		v.flags[key] = sig
+	}
+	return sig
+}
+
+func (v *View) flag(key string, def bool) *ui.Signal[bool] { return v.Flag(key, def) }
 
 // SetFoldActivity switches activity segment folding for this View,
-// invalidating cached rows when the setting changes.
+// recutting rows when the setting changes.
 func (v *View) SetFoldActivity(on bool) {
-	if v.env.FoldActivity != on {
+	if v.foldActivitySig.Peek() != on {
 		v.env.FoldActivity = on
+		v.foldActivitySig.Set(on)
 		v.rowsGen++
+		v.syncRows(0, true)
 	}
 }
 
-// sweep drops the decoded results and pictures no frame used lately.
-func (v *View) sweep() {
-	v.frame++
-	if v.frame%120 != 0 {
-		return
-	}
-	for call, cv := range v.calls {
-		if v.frame-cv.usedAt > 60 {
-			delete(v.calls, call)
-		}
-	}
-	// A decoded picture is width × height × 4 bytes; one the list scrolled
-	// away from long ago is decoded again if it comes back.
-	for id, at := range v.imageAt {
-		if v.frame-at > imageIdleFrames {
-			delete(v.images, id)
-			delete(v.imageAt, id)
-		}
-	}
-}
-
-// Release lets go of what the view holds of its Session while it is not
-// shown. The Store keeps only the latest messages, as a load brings them,
-// when the transcript was at its end or holds more than releaseAbove; and
-// the view drops what it decoded and cut, built again from what is loaded
-// when it shows. A long Session read back to its start kept every message
-// and all that was made of them until Droi quit.
+// Release lets go of what the view holds of its Session while it is not shown.
 func (v *View) Release() {
 	if v.Busy() {
 		return
 	}
-	// FollowEnd stays set as the user scrolls away from the end; only a
-	// fold held open clears it. AtEnd is where the list was last shown.
-	atEnd := v.list.AtEnd()
+	atEnd := v.listEl == nil || !v.listEl.Valid() || ui.Untrack(func() bool { return v.listEl.AtEnd() })
 	if ctl := v.env.Controller; ctl != nil {
-		if s := ctl.Store().Session(v.id); s != nil {
-			if n := s.MessageCount(); n > LoadedMessageLimit && (atEnd || n > releaseAbove) {
-				atEnd = ctl.Store().TrimOlderMessages(v.id, LoadedMessageLimit) || atEnd
+		if sess := ctl.Store().Session(v.id); sess != nil {
+			if n := sess.MessageCount(); n > LoadedMessageLimit && (atEnd || n > releaseAbove) {
+				ctl.Store().TrimOlderMessages(v.id, LoadedMessageLimit)
 			}
 		}
 	}
-	if atEnd {
-		// The list holds its last frame, whose rows hold every entry, until
-		// it is shown again; one at its end starts there again as it was.
-		v.list, v.leftEnd = ui.ListState{FollowEnd: true}, false
-	}
-	v.builder, v.noticeReader, v.notices = transcript.Builder{}, transcript.NoticeReader{}, nil
-	v.entries, v.frameRows, v.rowCache, v.built = nil, nil, rowCache{}, -1
-	v.links, v.linksAt = nil, linksKey{}
+	v.builder.Reset()
+	v.noticeReader, v.notices = transcript.NoticeReader{}, nil
+	v.entries, v.rowCache = nil, rowCache{}
+	clear(v.slotMap)
+	v.rowSlots = []*rowSlot{v.leadSlot, v.activitySlot}
+	v.listItems.Set(v.rowSlots)
+	v.hasEntriesSig.Set(false)
+	v.entriesSig.Set(nil)
+	v.noticesSig.Set(nil)
 	clear(v.calls)
 	clear(v.images)
-	clear(v.imageAt)
-	v.jobs.reader, v.jobs.byID = transcript.JobReader{}, nil
+	v.jobs.reader, v.jobs.byID, v.jobs.list = transcript.JobReader{}, nil, nil
+	v.jobsSig.Set(nil)
 }
 
 // trimAtEnd lets go of the older messages the user read back to once the
 // transcript follows its end again, and keeps a running Session's loaded
 // messages from growing without end while it is watched.
-func (v *View) trimAtEnd(s *session.Session) {
-	if !v.list.FollowEnd || !v.list.AtEnd() || s.MessageCount() <= keepLoadedAtEnd || v.Busy() {
+func (v *View) trimAtEnd() {
+	ctl := v.env.Controller
+	if v.disableAutoTrim || ctl == nil || v.Busy() {
 		return
 	}
-	v.env.Controller.Store().TrimOlderMessages(v.id, LoadedMessageLimit)
+	sess := ctl.Store().Session(v.id)
+	if sess == nil || sess.MessageCount() <= keepLoadedAtEnd {
+		return
+	}
+	ctl.Store().TrimOlderMessages(v.id, LoadedMessageLimit)
 }
 
 // Busy: the view holds what would be lost with it, a load or a compaction
@@ -537,54 +976,67 @@ func (v *View) Busy() bool {
 	v.mu.Unlock()
 	ctl := v.env.Controller
 	asking := len(v.asks) > 0 && ctl != nil && len(ctl.PendingAskUsers(v.id)) > 0
-	return loading || v.compacting || asking
+	return loading || v.compactingSig.Peek() || asking
 }
 
 // SetCompacting tells the view that its app compacts the Session, which the
 // transcript's activity row and the composer then show as a running turn.
-func (v *View) SetCompacting(on bool) { v.compacting = on }
+func (v *View) SetCompacting(on bool) {
+	if v.compactingSig.Peek() == on {
+		return
+	}
+	v.compactingSig.Set(on)
+	v.syncRows(len(v.entries), false)
+}
 
-// Compacting reports what SetCompacting set.
-func (v *View) Compacting() bool { return v.compacting }
+// Compacting reports what SetCompacting set. Reactive when read in a binding.
+func (v *View) Compacting() bool { return v.compactingSig.Get() }
 
 // Ready reports whether the Session was loaded once, which keeps the
-// composer usable while the Controller loads it again.
-func (v *View) Ready() bool { return v.hasLoaded }
+// composer usable while the Controller loads it again. Reactive.
+func (v *View) Ready() bool { return v.hasLoadedSig.Get() }
 
-// Built is the Session's revision the transcript was last built at.
+// Built is the number of transcript builds performed so far.
 func (v *View) Built() int64 { return v.built }
 
-// Entries are the transcript's entries, as last built.
-func (v *View) Entries() []*transcript.Entry { return v.entries }
+// Entries are the transcript's entries, as last built. Reactive.
+func (v *View) Entries() []*transcript.Entry { return v.entriesSig.Get() }
 
 // ReadingEntry is the entry of the first row in view, nil while the list
 // shows its end or its lead.
 func (v *View) ReadingEntry() *transcript.Entry {
-	rows := v.frameRows
-	if first, _ := v.list.Visible(); !v.list.AtEnd() && first >= 1 && first-1 < len(rows) {
+	if v.listEl == nil || !v.listEl.Valid() {
+		return nil
+	}
+	rows := v.rowCache.rows
+	if first, _ := v.listEl.Visible(); !v.listEl.AtEnd() && first >= 1 && first-1 < len(rows) {
 		return rows[first-1].e
 	}
 	return nil
 }
 
-// ScrollToEntry scrolls the transcript to where entry e starts, among this
-// frame's rows, and holds it there.
+// ScrollToEntry scrolls the transcript to where entry e starts, among the
+// current rows, and holds it there.
 func (v *View) ScrollToEntry(e *transcript.Entry) {
-	if row := rowOf(v.frameRows, e); row >= 0 {
+	if v.listEl == nil || !v.listEl.Valid() {
+		return
+	}
+	if row := rowOf(v.rowCache.rows, e); row >= 0 {
 		v.hold()
-		v.list.ScrollTo(row, ui.Start)
+		v.listEl.ScrollTo(row, s.Start)
 	}
 }
 
-// JumpTo scrolls to the message with id at the transcript's next build,
+// JumpTo scrolls to the message with id once it is in the transcript,
 // for a message whose page is loading.
-func (v *View) JumpTo(id string) { v.pendingJump = id }
+func (v *View) JumpTo(id string) {
+	v.pendingJumpSig.Set(id)
+}
 
-// Zoomed reports whether a picture is shown enlarged.
-func (v *View) Zoomed() bool { return v.zoomOpen }
+// Zoomed reports whether a picture is shown enlarged. Reactive.
+func (v *View) Zoomed() bool { return v.zoomOpenSig.Get() }
 
 type callView struct {
-	usedAt  int64
 	result  *transcript.ToolResultView
 	run     *transcript.ScriptRun
 	summary *string
@@ -596,7 +1048,6 @@ func (v *View) callView(call *transcript.ToolCall) *callView {
 		cv = &callView{}
 		v.calls[call] = cv
 	}
-	cv.usedAt = v.frame
 	return cv
 }
 
@@ -621,14 +1072,13 @@ func (v *View) scriptRun(call *transcript.ToolCall) transcript.ScriptRun {
 func (v *View) scriptSummary(call *transcript.ToolCall) string {
 	cv := v.callView(call)
 	if cv.summary == nil {
-		s := transcript.ScriptSummary(call)
-		cv.summary = &s
+		str := transcript.ScriptSummary(call)
+		cv.summary = &str
 	}
 	return *cv.summary
 }
 
 func (v *View) image(id string, img transcript.Image) *ui.Bitmap {
-	v.imageAt[id] = v.frame
 	return CachedBitmap(v.images, id, img)
 }
 
@@ -646,47 +1096,6 @@ func CachedBitmap(cache map[string]*ui.Bitmap, id string, img transcript.Image) 
 	return b
 }
 
-// refresh builds the transcript again when the Session changed, keeping the
-// entries that did not change so that their rows keep their state.
-func (v *View) refresh(s *session.Session) {
-	rev := v.env.Revisions.Messages(v.id)
-	if rev == v.built || s == nil {
-		return
-	}
-	v.built = rev
-	var next []*transcript.Entry
-	// Read in place: copying a long Session's messages on each change was
-	// most of what its window allocated while its agent worked. The
-	// Notices are for the model only, so only the stored messages have them.
-	s.ReadMessages(func(msgs []protocol.FactoryDroidMessage) { v.notices = v.noticeReader.Read(msgs) })
-	s.ReadDisplayMessages(func(msgs []protocol.FactoryDroidMessage) { next = v.builder.BuildWithNotices(msgs, v.notices) })
-	v.entries, _ = transcript.ReuseUnchanged(v.entries, next)
-}
-
-// Frame starts a frame of the view: it drops what no frame used lately,
-// follows the transcript's end again when it should, and builds the
-// transcript again if the Session changed. It returns the Session, nil
-// until the Store has it. Call it once a frame, before the view's parts.
-func (v *View) Frame() *session.Session {
-	v.sweep()
-	v.resume()
-	var s *session.Session
-	if ctl := v.env.Controller; ctl != nil {
-		s = ctl.Store().Session(v.id)
-	}
-	v.refresh(s)
-	v.Jobs()
-	if s != nil && s.LoadState() == session.Loaded {
-		v.hasLoaded = true
-	}
-	if s == nil && v.hasLoaded && !v.loadFailed() {
-		// The Store drops a Session another connection closed
-		// (session_closed), also while its page is open: load it again.
-		v.Open()
-	}
-	return s
-}
-
 func (v *View) loadFailed() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -695,48 +1104,73 @@ func (v *View) loadFailed() bool {
 
 // Transcript is the room under a page's header: the transcript, a spinner
 // while the Session loads, or why it did not load. It grows to fill its
-// column. listed are the Sessions the app lists, for the subagents' cards;
-// nil reads the subagents from the Store alone.
-func (v *View) Transcript(c *ui.Context, s *session.Session, listed []sessions.Summary) {
-	k, t := v.look()
-	v.mu.Lock()
-	loadErr, loading := v.loadErr, v.loading
-	v.mu.Unlock()
-	loaded := s != nil && s.LoadState() == session.Loaded
-	ui.Box(c).Grow(1).MinHeight(0).Children(func() {
-		switch {
-		case loadErr != "":
-			ui.Column(c).FillWidth().MaxWidth(k.Px(ColumnWidth)).AlignSelf(ui.Center).Padding(k.Px(24)).Children(func() {
-				k.Text(c, loadErr, 14, 20).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
+// column. listed is a reactive getter for the Sessions the app lists, for the
+// subagents' cards; nil reads the subagents from the Store alone.
+func (v *View) Transcript(listed func() []sessions.Summary) {
+	v.ensureMounted()
+	if listed != nil {
+		ui.WatchFunc(listed, func(next, _ []sessions.Summary) {
+			v.listedSig.Set(next)
+		}, sameSummarySlice)
+	}
+	ui.Box().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.DynamicOn(func() kit.Appearance { return v.kit().Appearance() }, func(_ kit.Appearance) {
+			k, t := v.look()
+			mode := ui.NewMemo(func() int {
+				ls := v.loadSig.Get()
+				if ls.loadErr != "" {
+					return 1 // error
+				}
+				sess := v.sessionSig.Get()
+				loaded := v.loadedSig.Get()
+				hasEntries := v.hasEntriesSig.Get()
+				if sess == nil || (!loaded && !hasEntries) {
+					if ls.loading || sess == nil || !loaded {
+						return 2 // loading
+					}
+					return 0 // blank
+				}
+				return 3 // transcript
 			})
-		case s == nil || !loaded && len(v.entries) == 0:
-			if loading || s == nil || s.LoadState() != session.Loaded {
-				ui.Row(c).Fill().Center().Gap(k.Px(8)).Children(func() {
-					k.Spinner(c, 16, t.MutedForeground)
-					k.Text(c, l10n.L("Loading session…"), 14, 20).TextColor(t.MutedForeground)
-				})
-			}
-		default:
-			v.transcriptView(c, s, listed)
-		}
+			ui.DynamicOn(mode.Get, func(m int) {
+				switch m {
+				case 1:
+					ui.Column().Style(
+						s.Width(s.Fill), s.MaxWidth(k.Px(ColumnWidth)), s.AlignSelf(s.Center), s.Padding(k.Px(24)),
+					).Children(func() {
+						kit.TextOf(k, func() string { return v.loadSig.Get().loadErr }, 14, 20).Role(ui.RoleStatus).Style(
+							s.TextColor(t.DestructiveForeground),
+						)
+					})
+				case 2:
+					ui.Row().Style(
+						s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(k.Px(8)),
+					).Children(func() {
+						k.Spinner(16, t.MutedForeground)
+						k.Text(l10n.L("Loading session…"), 14, 20).Style(s.TextColor(t.MutedForeground))
+					})
+				case 3:
+					v.transcriptView()
+				}
+			})
+		})
 	})
 }
 
 // Zoom is the picture clicked in the transcript, enlarged over the window
-// while it is open. Build it after the rest of the page.
-func (v *View) Zoom(c *ui.Context) {
-	if v.zoomOpen {
-		v.zoomView(c)
-	}
+// while it is open. Mount it after the rest of the page.
+func (v *View) Zoom() {
+	v.ensureMounted()
+	v.zoomView()
 }
 
 // Build is the whole view: the transcript over the plain composer, filling
 // the room it is given, and the enlarged picture.
-func (v *View) Build(c *ui.Context, listed []sessions.Summary) {
-	s := v.Frame()
-	ui.Column(c).Fill().Children(func() {
-		v.Transcript(c, s, listed)
-		v.Composer(c, s)
+func (v *View) Build(listed func() []sessions.Summary) {
+	v.ensureMounted()
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		v.Transcript(listed)
+		v.Composer()
 	})
-	v.Zoom(c)
+	v.Zoom()
 }

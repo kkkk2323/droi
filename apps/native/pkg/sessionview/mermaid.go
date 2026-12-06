@@ -3,28 +3,22 @@ package sessionview
 import (
 	"math"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/mermaid"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
-// diagramKey is a laid-out diagram's source and label size.
-type diagramKey struct {
-	src  string
-	size float32
-}
-
-// diagram is a Mermaid block laid out once, with its shapes as the
-// Painter draws them: laying out is the costly part, and the transcript
-// builds its blocks again as it streams.
+// diagram is a Mermaid block laid out once with its shapes as the Painter
+// draws them.
 type diagram struct {
 	scene *mermaid.Scene
 	err   error
 	draws []shapeDraw // per shape
-	code  bool        // the block shows its source, not the drawing
 }
 
 // shapeDraw is a shape as the Painter draws it. The Painter draws a path
@@ -47,94 +41,103 @@ const (
 	maxPiece  = 128
 )
 
-// maxDiagrams bounds a page's cache of laid-out diagrams.
-const maxDiagrams = 64
-
-func (m *Markdown) diagram(src string, size float32) *diagram {
-	key := diagramKey{src, size}
-	if d := m.diagrams[key]; d != nil {
-		return d
-	}
-	if m.diagrams == nil || len(m.diagrams) >= maxDiagrams {
-		m.diagrams = map[diagramKey]*diagram{}
-	}
+func layoutDiagram(src string, size float32) *diagram {
 	d := &diagram{}
 	d.scene, d.err = mermaid.Render(src, mermaid.Options{FontSize: size})
 	if d.err == nil {
 		d.draws = make([]shapeDraw, len(d.scene.Shapes))
-		for i, s := range d.scene.Shapes {
-			d.draws[i] = drawOf(s)
+		for i, sh := range d.scene.Shapes {
+			d.draws[i] = drawOf(sh)
 		}
 	}
-	m.diagrams[key] = d
 	return d
 }
 
-// mermaidBlock draws a closed ```mermaid block as its diagram, with a
-// button to its source; one still streaming, or one it cannot draw, stays
-// a code block.
-func (m *Markdown) mermaidBlock(c *ui.Context, k *kit.Kit, b *markdown.CodeBlockView, em float32) {
-	if b.Open {
-		markdown.DefaultCodeBlock(c, b)
-		return
-	}
-	d := m.diagram(b.Code(), float32(math.Round(float64(em*0.8*2)))/2)
-	if d.err != nil {
-		markdown.DefaultCodeBlock(c, b)
-		return
-	}
-	t := k.T
-	box := ui.Column(c).Direction(ui.LeftToRight).Background(t.Background).Border(1, t.Border).Radius(k.Px(10)).AlignSelf(ui.Stretch).Clip()
-	box.Role(ui.RoleGroup).Label(l10n.L("Mermaid diagram"))
-	box.Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(em*0.25).Padding(em*0.35, em*0.4, 0, em*0.75).Children(func() {
-			ui.Text(c, "mermaid").FontSize(em * 0.8).TextColor(t.MutedForeground).Unselectable()
-			ui.Spacer(c)
-			label := l10n.L("Show source")
-			if d.code {
-				label = l10n.L("Show diagram")
-			}
-			btn := ui.ButtonBase(c).Padding(em*0.2, em*0.45).Radius(5).Label(label).Cursor(ui.CursorPointer)
-			if btn.Hovered() {
-				btn.Background(t.Foreground.Alpha(0.08))
-			}
-			btn.Children(func() { ui.Text(c, label).FontSize(em * 0.8).TextColor(t.MutedForeground) })
-			if btn.Clicked() {
-				d.code = !d.code
-			}
-			b.CopyButton(c)
-		})
-		if d.code {
-			b.Body(c)
-			return
+// mermaidBlock mounts a ```mermaid code block ONCE: while streaming (b.Open)
+// or when layout fails it shows DefaultCodeBlock; once closed and rendered it
+// shows the diagram with a reactive toggle to its source.
+func (m *Markdown) mermaidBlock(k *kit.Kit, b *markdown.CodeBlockView, em float32) {
+	size := float32(math.Round(float64(em*0.8*2))) / 2
+	diag := ui.NewMemoFunc(func() *diagram {
+		if b.Open() {
+			return nil
 		}
-		s := d.scene
-		pad := em * 0.75
-		ui.ScrollHorizontal(c).AlignSelf(ui.Stretch).Children(func() {
-			ui.Box(c).Role(ui.RoleImage).Label(l10n.L("Diagram: %s", s.Kind)).Size(s.Width+2*pad, s.Height+2*pad).Shrink(0).
-				Draw(func(p *ui.Painter, r ui.Rect) { paintDiagram(p, k, d, r.X+pad, r.Y+pad) })
+		return layoutDiagram(b.Code(), size)
+	}, func(a, b *diagram) bool { return a == b })
+
+	ui.Show(func() bool {
+		d := diag.Get()
+		return d != nil && d.err == nil
+	}, func() {
+		t := k.T
+		showCode := ui.NewSignal(false)
+		labelFn := func() string {
+			if showCode.Get() {
+				return l10n.L("Show diagram")
+			}
+			return l10n.L("Show source")
+		}
+		box := ui.Column().Direction(ui.LeftToRight).Role(ui.RoleGroup).Label(l10n.L("Mermaid diagram")).Style(
+			theme.Surface(t.Background, t.Border, k.Px(10)), s.AlignSelf(s.Stretch), s.Overflow(s.Clip),
+		)
+		box.Children(func() {
+			ui.Row().Style(
+				s.Align(s.Center), s.Gap(em*0.25), s.Padding(em*0.35, em*0.4, 0, em*0.75),
+			).Children(func() {
+				ui.Text("mermaid").Unselectable().Style(s.FontSize(em*0.8), s.TextColor(t.MutedForeground))
+				ui.Spacer()
+				btn := ui.ButtonBase().Label(labelFn).Style(
+					s.Padding(em*0.2, em*0.45), s.Radius(5), s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(t.Foreground.Alpha(0.08))),
+				).OnClick(func() { showCode.Set(!showCode.Peek()) })
+				btn.Children(func() {
+					ui.Text(labelFn).Style(s.FontSize(em*0.8), s.TextColor(t.MutedForeground))
+				})
+				b.CopyButton()
+			})
+			ui.Show(showCode, func() {
+				b.Body()
+			}, func() {
+				ui.DynamicOn(diag.Get, func(d *diagram) {
+					if d == nil || d.err != nil {
+						return
+					}
+					sc := d.scene
+					pad := em * 0.75
+					ui.ScrollView().Style(
+						s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.AlignSelf(s.Stretch),
+					).Children(func() {
+						ui.Box().Role(ui.RoleImage).Label(l10n.L("Diagram: %s", sc.Kind)).Style(
+							s.Width(sc.Width+2*pad), s.Height(sc.Height+2*pad), s.NoShrink(true),
+						).Draw(func(p *ui.Painter, r ui.Rect) {
+							paintDiagram(p, k, d, r.X+pad, r.Y+pad)
+						})
+					})
+				})
+			})
 		})
+	}, func() {
+		markdown.DefaultCodeBlock(b)
 	})
 }
 
 // paintDiagram draws a laid-out diagram with its top-left corner at (x, y),
-// in the theme's colors, its labels in the monospace font it was measured
-// for.
+// in the theme's colors, its labels in the monospace font it was measured for.
 func paintDiagram(p *ui.Painter, k *kit.Kit, d *diagram, x, y float32) {
-	p.Transform(ui.Translation(x, y), 0, 0, func() {
-		for i, s := range d.scene.Shapes {
+	p.Transform(ui.Translation(x, y), func() {
+		for i, sh := range d.scene.Shapes {
 			dr := d.draws[i]
-			fill, filled := diagramColor(k, s.Fill)
-			stroke, stroked := diagramColor(k, s.Stroke)
-			stroked = stroked && s.StrokeWidth > 0
+			fill, filled := diagramColor(k, sh.Fill)
+			stroke, stroked := diagramColor(k, sh.Stroke)
+			stroked = stroked && sh.StrokeWidth > 0
 			if r := dr.box; r != nil {
 				if filled {
 					p.Fill(*r, fill, 0)
 				}
-				if w := s.StrokeWidth; stroked {
-					// Stroke draws inside the rectangle; a path's stroke is
-					// centred on its outline.
-					p.Stroke(ui.Rect{X: r.X - w/2, Y: r.Y - w/2, W: r.W + w, H: r.H + w}, stroke, 0, w)
+				if w := sh.StrokeWidth; stroked {
+					// Border draws inside the rectangle; a path's stroke is
+					// centred on its outline. Width precedes radius in MyGo 1.0!
+					p.Border(ui.Rect{X: r.X - w/2, Y: r.Y - w/2, W: r.W + w, H: r.H + w}, stroke, w, 0)
 				}
 				continue
 			}
@@ -143,10 +146,10 @@ func paintDiagram(p *ui.Painter, k *kit.Kit, d *diagram, x, y float32) {
 			}
 			if stroked {
 				for _, path := range dr.stroke {
-					p.StrokePath(path, s.StrokeWidth, stroke)
+					p.StrokePath(path, sh.StrokeWidth, stroke)
 				}
 				for _, l := range dr.lines {
-					p.Line(l[0], l[1], l[2], l[3], s.StrokeWidth, stroke)
+					p.Line(l[0], l[1], l[2], l[3], sh.StrokeWidth, stroke)
 				}
 			}
 		}
@@ -155,12 +158,12 @@ func paintDiagram(p *ui.Painter, k *kit.Kit, d *diagram, x, y float32) {
 			if !ok {
 				continue
 			}
-			weight := 400
+			weight := s.Regular
 			if tx.Bold {
-				weight = 600
+				weight = s.Semibold
 			}
-			span := ui.Span{Text: tx.Text, Font: k.Mono, Size: tx.Size, Weight: weight, Color: color}
-			w, h := p.MeasureText(0, span)
+			l := p.ShapeText(tx.Text, s.Of(s.Font(k.Mono), s.FontSize(tx.Size), s.FontWeight(weight)), 0)
+			w, h := l.Width, l.Height
 			left := tx.X
 			switch tx.Align {
 			case mermaid.AlignCenter:
@@ -168,7 +171,7 @@ func paintDiagram(p *ui.Painter, k *kit.Kit, d *diagram, x, y float32) {
 			case mermaid.AlignEnd:
 				left += tx.W - w
 			}
-			p.RichText(left, tx.Y+(tx.H-h)/2, 0, span)
+			p.Text(l, left, tx.Y+(tx.H-h)/2, color)
 		}
 	})
 }
@@ -176,7 +179,7 @@ func paintDiagram(p *ui.Painter, k *kit.Kit, d *diagram, x, y float32) {
 // diagramColor is a diagram's paint in the theme; false for none. Every
 // color is opaque, so that the segments of an outline do not show darker
 // where they meet.
-func diagramColor(k *kit.Kit, paint mermaid.Paint) (ui.Color, bool) {
+func diagramColor(k *kit.Kit, paint mermaid.Paint) (s.Color, bool) {
 	t := k.T
 	switch paint {
 	case mermaid.PaintBackground:
@@ -196,20 +199,20 @@ func diagramColor(k *kit.Kit, paint mermaid.Paint) (ui.Color, bool) {
 	case mermaid.PaintAccent:
 		return t.Primary, true
 	}
-	return ui.Color{}, false
+	return s.Color{}, false
 }
 
 // drawOf is how a shape draws: dashed, as one path per dash (the Painter
 // strokes paths solid) and unfilled.
-func drawOf(s mermaid.Shape) shapeDraw {
-	if len(s.Dash) > 0 {
-		return shapeDraw{stroke: dashes(flatten(s.Path), s.Dash)}
+func drawOf(sh mermaid.Shape) shapeDraw {
+	if len(sh.Dash) > 0 {
+		return shapeDraw{stroke: dashes(flatten(sh.Path), sh.Dash)}
 	}
-	if r, ok := axisBox(s.Path); ok {
+	if r, ok := axisBox(sh.Path); ok {
 		return shapeDraw{box: &r}
 	}
 	whole := new(ui.Path)
-	for _, op := range s.Path {
+	for _, op := range sh.Path {
 		switch op.Kind {
 		case mermaid.MoveTo:
 			whole.MoveTo(op.X, op.Y)
@@ -225,7 +228,7 @@ func drawOf(s mermaid.Shape) shapeDraw {
 	}
 	d := shapeDraw{fill: whole, stroke: []*ui.Path{whole}}
 	if b := whole.Bounds(); b.W*b.H > splitArea {
-		d.lines, d.stroke = pieces(s.Path)
+		d.lines, d.stroke = pieces(sh.Path)
 	}
 	return d
 }

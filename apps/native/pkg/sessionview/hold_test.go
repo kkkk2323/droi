@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 )
@@ -43,8 +44,11 @@ func TestAFoldOpenedAtTheEndKeepsItsPlace(t *testing.T) {
 		t.Fatalf("the fold moved from %v to %v as it opened", before.Y, after.Y)
 	}
 
-	h.tt.Scroll(450, 320, 0, 100000)
-	h.until("the end", func() bool { h.tt.Scroll(450, 320, 0, 100000); return h.v.list.AtEnd() })
+	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 100000)
+	h.until("the end", func() bool {
+		h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 100000)
+		return h.v.listEl != nil && h.v.listEl.AtEnd()
+	})
 	id := h.v.ID()
 	var parent string
 	h.ctl.Store().Session(id).ReadMessages(func(ms []protocol.FactoryDroidMessage) { parent = ms[len(ms)-1].ID })
@@ -76,7 +80,7 @@ func TestATableOfMentionsIsMeasuredWithThem(t *testing.T) {
 	issue := strings.Repeat("some-organization/some-repository#12345 ", 3)
 	reply := "Prose above the table.\n\n| Who | Issue | Also |\n| --- | --- | --- |\n| " + who + "| " + issue + "| " + issue + "|\n\nProse under the table."
 	h := newHarness(t, wideTableScenario(reply))
-	h.tt.SetSize(1400, 900)
+	h.tt.Resize(1400, 900)
 	h.until("the reply", func() bool { return h.hasText("Prose under the table.") })
 	h.until("the table past the column", func() bool {
 		prose, _ := h.box("Prose above the table.")

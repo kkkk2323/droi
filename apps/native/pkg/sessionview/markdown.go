@@ -1,11 +1,14 @@
 package sessionview
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/markdown/parser"
@@ -37,8 +40,11 @@ var (
 	mdReport   = MarkdownStyle{Size: 13}
 )
 
-// Markdown is the Markdown options of a page, one per style. A page keeps
-// the images it loaded in its options, so they last as long as the page.
+type mdRoom struct {
+	textW, wideW float32
+}
+
+// Markdown holds the Markdown options and loaded images of a page.
 type Markdown struct {
 	// Load reads an image a reply names; nil shows images as their
 	// descriptions.
@@ -50,35 +56,11 @@ type Markdown struct {
 	// outside the transcript's selectable rows.
 	Own bool
 
-	kit      *kit.Kit
-	opts     map[MarkdownStyle]*markdown.Options
-	tables   map[tableOptionsKey]*markdown.Options
-	measured map[tableKey]tableLayout
-	images   sync.Map // url → *mdImage
-	diagrams map[diagramKey]*diagram
-	// textW is the reading column's width inside its padding, and wideW
-	// how wide a Wide style's table may be, centered on the column.
-	textW, wideW float32
+	appearance kit.Appearance
+	opts       map[MarkdownStyle]*markdown.Options
+	images     sync.Map // url → ui.ImageSource
+	roomSig    *ui.Signal[mdRoom]
 }
-
-// tableOptionsKey keys the options of the tables a Wide style lays out
-// itself: open while one is still being written, and col the widest its
-// columns' text may be, in quarter ems.
-type tableOptionsKey struct {
-	style MarkdownStyle
-	open  bool
-	col   int
-}
-
-// tableKey keys a table's measures: its source, at a theme's sizes.
-type tableKey struct {
-	src string
-	th  *markdown.Theme
-}
-
-// wideTableScroll keys the sideways scrolling of a table wider than the
-// room there is.
-type wideTableScroll struct{}
 
 const (
 	// wideTableMax is how wide, in px of the default text size, a table
@@ -93,37 +75,42 @@ const (
 	tableMinColumn = 10
 )
 
+func (m *Markdown) room() *ui.Signal[mdRoom] {
+	if m.roomSig == nil {
+		m.roomSig = ui.NewSignal(mdRoom{})
+	}
+	return m.roomSig
+}
+
 // SetRoom sets the width the reading column's text takes and how wide a
 // table may grow past it, centered on it; a table stays in the column
 // while wide is not the larger.
-func (m *Markdown) SetRoom(text, wide float32) { m.textW, m.wideW = text, wide }
-
-// mdImage is an image a reply names, loading or loaded.
-type mdImage struct {
-	mu  sync.Mutex
-	src ui.ImageSource
+func (m *Markdown) SetRoom(text, wide float32) {
+	m.room().Set(mdRoom{textW: text, wideW: wide})
 }
 
-// Options are the options of style s for kit k, made anew when the kit
+// Options are the options of style st for kit k, rebuilt when k's Appearance
 // changes (the theme, the font, the text size, the density or the zoom).
-func (m *Markdown) Options(k *kit.Kit, s MarkdownStyle) *markdown.Options {
-	if m.kit != k || m.opts == nil {
-		m.kit, m.opts, m.tables, m.measured = k, map[MarkdownStyle]*markdown.Options{}, map[tableOptionsKey]*markdown.Options{}, nil
+func (m *Markdown) Options(k *kit.Kit, st MarkdownStyle) *markdown.Options {
+	app := ui.Untrack(k.Appearance)
+	if m.opts == nil || m.appearance != app {
+		m.appearance = app
+		m.opts = map[MarkdownStyle]*markdown.Options{}
 	}
-	if o := m.opts[s]; o != nil {
+	if o := m.opts[st]; o != nil {
 		return o
 	}
 	t := k.T
 	color := t.Foreground
 	switch {
-	case s.Err:
+	case st.Err:
 		color = t.DestructiveForeground
-	case s.Muted:
+	case st.Muted:
 		color = t.MutedForeground
 	}
-	size := s.Size
-	if s.Roomy > 0 {
-		size = k.Dense(s.Size, s.Roomy)
+	size := st.Size
+	if st.Roomy > 0 {
+		size = k.Dense(st.Size, st.Roomy)
 	}
 	math := &inlineMath{font: k.Sans, color: color}
 	o := &markdown.Options{
@@ -134,23 +121,23 @@ func (m *Markdown) Options(k *kit.Kit, s MarkdownStyle) *markdown.Options {
 		ShareSelection: !m.Own,
 	}
 	em := o.Theme.FontSize
-	o.Code = map[string]func(c *ui.Context, b *markdown.CodeBlockView){
-		"mermaid": func(c *ui.Context, b *markdown.CodeBlockView) { m.mermaidBlock(c, k, b, em) },
+	o.Code = map[string]func(b *markdown.CodeBlockView){
+		"mermaid": func(b *markdown.CodeBlockView) { m.mermaidBlock(k, b, em) },
 	}
 	images := m.Load != nil && m.Enlarge != nil
-	if images || s.Wide {
-		o.Block = func(c *ui.Context, d *parser.Document, i int) bool {
+	if images || st.Wide {
+		o.Block = func(d *parser.Document, i int) bool {
 			switch b := d.Block(i); {
-			case s.Wide && b.Kind == parser.Table:
-				return m.wideTable(c, k, d, i, s)
+			case st.Wide && b.Kind == parser.Table:
+				return m.wideTable(k, d, i, st, o)
 			case images && b.Kind == parser.Paragraph && imagesOnly(d.Inlines(i)):
-				m.imageRow(c, k, d.Inlines(i), em)
+				m.imageRow(k, d.Inlines(i), em)
 				return true
 			}
 			return false
 		}
 	}
-	m.opts[s] = o
+	m.opts[st] = o
 	return o
 }
 
@@ -158,48 +145,86 @@ func (m *Markdown) Options(k *kit.Kit, s MarkdownStyle) *markdown.Options {
 // past the column, centered on it, as wide as its columns ask up to the
 // room there is. Where they ask for more, its widest columns wrap
 // sooner, down to tableMinColumn ems, and beyond that it scrolls
-// sideways, faded at the edges that hide more of it. markdown.View lays a
-// table out within its own column, so such a table is a view of its own.
-func (m *Markdown) wideTable(c *ui.Context, k *kit.Kit, d *parser.Document, i int, s MarkdownStyle) bool {
+// sideways, faded at the edges that hide more of it.
+func (m *Markdown) wideTable(k *kit.Kit, d *parser.Document, i int, st MarkdownStyle, base *markdown.Options) bool {
 	b := d.Block(i)
-	if b.Parent != 0 || m.textW <= 0 {
+	if b.Parent != 0 {
 		return false
 	}
 	src := tableSource(d, b)
-	l := m.measure(c, src, d, i, m.opts[s].Theme)
-	if l.width(l.maxCol) <= m.textW {
+	open := b.Open
+	l := measureTable(d, i, base.Theme)
+	colCap := k.Px(ColumnWidth) - 2*k.Px(24)
+	if cur := m.room().Peek(); cur.textW > 0 && l.width(l.maxCol) <= min(cur.textW, colCap) {
 		return false
 	}
-	room := max(m.textW, m.wideW)
-	col := l.fit(room)
-	w := l.width(col)
-	o := m.tableOptions(k, s, b.Open, col)
-	show := func() {
-		// The outer view reveals the table as it streams in: this one shows
-		// what it is given at once, and carries on its parse once it ends.
-		if b.Open {
-			markdown.Stream(c, src, o)
-		} else {
-			markdown.View(c, src, o)
-		}
+
+	type widePlan struct {
+		wide bool
+		colQ int
+		room int
 	}
-	box := ui.Column(c).Width(min(w, room)).Shrink(0).AlignSelf(ui.Center)
-	box.Children(func() {
-		if w <= room {
-			show()
+	plan := ui.NewMemo(func() widePlan {
+		rm := m.room().Get()
+		if rm.textW <= 0 || l.width(l.maxCol) <= rm.textW {
+			return widePlan{}
+		}
+		room := max(rm.textW, rm.wideW)
+		col := l.fit(room)
+		return widePlan{
+			wide: true,
+			colQ: int(col * 4),
+			room: int(math.Floor(float64(room))),
+		}
+	})
+
+	ui.DynamicOn(plan.Get, func(p widePlan) {
+		if !p.wide {
+			o := m.tableOptions(base, open, l.maxCol)
+			if open {
+				markdown.Stream(src, false, o)
+			} else {
+				markdown.View(src, o)
+			}
 			return
 		}
-		st := *ui.Local(box, wideTableScroll{}, func() *ui.ScrollState { return new(ui.ScrollState) })
-		ui.ScrollHorizontal(c).TrackScroll(st).FillWidth().Children(func() {
-			ui.Column(c).Width(w).Shrink(0).Children(show)
+		col := float32(p.colQ) / 4
+		w := l.width(col)
+		rm := m.room().Peek()
+		room := max(rm.textW, rm.wideW)
+		o := m.tableOptions(base, open, col)
+		show := func() {
+			if open {
+				markdown.Stream(src, false, o)
+			} else {
+				markdown.View(src, o)
+			}
+		}
+		ui.Column().Style(s.Width(min(w, room)), s.NoShrink(true), s.AlignSelf(s.Center)).Children(func() {
+			if w <= room {
+				show()
+				return
+			}
+			sc := ui.NewScrollState()
+			ui.ScrollView().TrackScroll(sc).Style(
+				s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Width(s.Fill),
+			).Children(func() {
+				ui.Column().Style(s.Width(w), s.NoShrink(true)).Children(show)
+			})
+			bg, fade := k.T.Background, k.Px(32)
+			ui.Show(func() bool { return sc.X() > 0 }, func() {
+				ui.Box().PassThrough(true).Style(
+					s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Width(fade),
+					ui.GradientFill(ui.LinearGradient{From: bg, To: bg.Alpha(0), Angle: 90}),
+				)
+			})
+			ui.Show(func() bool { return sc.X() < sc.MaxX() }, func() {
+				ui.Box().PassThrough(true).Style(
+					s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Right(0), s.Width(fade),
+					ui.GradientFill(ui.LinearGradient{From: bg.Alpha(0), To: bg, Angle: 90}),
+				)
+			})
 		})
-		bg, fade := k.T.Background, k.Px(32)
-		if st.X > 0 {
-			ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Width(fade).Gradient(bg, bg.Alpha(0), 90).PassThrough()
-		}
-		if st.X < st.MaxX {
-			ui.Box(c).Absolute().Top(0).Bottom(0).Right(0).Width(fade).Gradient(bg.Alpha(0), bg, 90).PassThrough()
-		}
 	})
 	return true
 }
@@ -223,22 +248,19 @@ func tableSource(d *parser.Document, b *parser.Block) string {
 	return strings.TrimRight(src[b.Start:end], "\n") + "\n\n"
 }
 
-// tableOptions are style s's options for a table it lays out itself,
-// open while the table is still being written, its columns' text wrapping
-// at col ems.
-func (m *Markdown) tableOptions(k *kit.Kit, s MarkdownStyle, open bool, col float32) *markdown.Options {
-	key := tableOptionsKey{s, open, int(col * 4)}
-	if o := m.tables[key]; o != nil {
-		return o
-	}
-	base := m.Options(k, s)
+func (m *Markdown) tableOptions(base *markdown.Options, open bool, col float32) *markdown.Options {
 	th := *base.Theme
 	th.TableMaxColumn = col
-	o := &markdown.Options{Theme: &th, Extensions: base.Extensions, InlineMath: base.InlineMath, LoadImage: m.Load, ShareSelection: !m.Own}
+	o := &markdown.Options{
+		Theme:          &th,
+		Extensions:     base.Extensions,
+		InlineMath:     base.InlineMath,
+		LoadImage:      m.Load,
+		ShareSelection: !m.Own,
+	}
 	if open {
 		o.Reveal = &markdown.Reveal{Unit: markdown.AtOnce, Fade: -1}
 	}
-	m.tables[key] = o
 	return o
 }
 
@@ -272,25 +294,10 @@ func (l tableLayout) fit(room float32) float32 {
 	return tableMinColumn
 }
 
-// measure measures table i, whose source is src, as markdown.View draws
-// it with theme th, once for each source and theme.
-func (m *Markdown) measure(c *ui.Context, src string, d *parser.Document, i int, th *markdown.Theme) tableLayout {
-	key := tableKey{src, th}
-	if l, ok := m.measured[key]; ok {
-		return l
-	}
-	if m.measured == nil || len(m.measured) >= 64 {
-		m.measured = map[tableKey]tableLayout{}
-	}
-	l := measureTable(c, d, i, th)
-	m.measured[key] = l
-	return l
-}
-
 // measureTable measures each cell's text in the fonts markdown.View draws
 // it with: the header's and strong text bold, code in the code font, with
 // the room its background takes past the glyphs.
-func measureTable(c *ui.Context, d *parser.Document, i int, th *markdown.Theme) tableLayout {
+func measureTable(d *parser.Document, i int, th *markdown.Theme) tableLayout {
 	em := th.FontSize
 	maxCol, padX, code := th.TableMaxColumn, th.TableCellPadding[0], th.CodeSize
 	if maxCol == 0 {
@@ -305,9 +312,9 @@ func measureTable(c *ui.Context, d *parser.Document, i int, th *markdown.Theme) 
 	l := tableLayout{text: make([]float32, len(d.Block(i).Align)), pad: 2*em*padX + 1, em: em, maxCol: maxCol}
 	var spans []ui.Span
 	for r := i + 1; r < d.Block(i).Next; r = d.Block(r).Next {
-		weight := 400
+		weight := s.Regular
 		if d.Block(r).Header {
-			weight = 600
+			weight = s.Semibold
 		}
 		col := 0
 		for cell := r + 1; cell < d.Block(r).Next && col < len(l.text); cell = d.Block(cell).Next {
@@ -324,21 +331,22 @@ func measureTable(c *ui.Context, d *parser.Document, i int, th *markdown.Theme) 
 				}
 				wt := weight
 				if j < strongTo {
-					wt = 600
+					wt = s.Semibold
 				}
 				switch n.Kind {
 				case parser.Text, parser.HTML, parser.Math, parser.Mention, parser.Reference:
-					spans = append(spans, ui.Span{Text: n.Text, Font: th.Font, Size: em, Weight: wt})
+					spans = append(spans, ui.Span{Text: n.Text, Style: s.Of(s.Font(th.Font), s.FontSize(em), s.FontWeight(wt))})
 				case parser.Code:
-					spans = append(spans, ui.Span{Text: n.Text, Font: th.CodeFont, Size: em * code, Weight: wt})
+					spans = append(spans, ui.Span{Text: n.Text, Style: s.Of(s.Font(th.CodeFont), s.FontSize(em*code), s.FontWeight(wt))})
 					slack += em * 0.3
 				case parser.SoftBreak, parser.LineBreak:
-					spans = append(spans, ui.Span{Text: " ", Font: th.Font, Size: em, Weight: wt})
+					spans = append(spans, ui.Span{Text: " ", Style: s.Of(s.Font(th.Font), s.FontSize(em), s.FontWeight(wt))})
 				}
 			}
 			var tw float32
 			if len(spans) > 0 {
-				tw, _ = c.MeasureText(0, spans...)
+				layout := ui.ShapeRichText(spans, s.Attr{}, 0)
+				tw = layout.Width
 			}
 			l.text[col] = max(l.text[col], tw+slack)
 			col++
@@ -349,69 +357,68 @@ func measureTable(c *ui.Context, d *parser.Document, i int, th *markdown.Theme) 
 
 // imageRow shows a paragraph of images alone as markdown.View does, each
 // at most as wide as the view, its description until it loads, but each
-// one a button that enlarges it. markdown.View has no hook for clicks on
-// its images, so the paragraph is built here.
-func (m *Markdown) imageRow(c *ui.Context, k *kit.Kit, in []parser.Inline, em float32) {
-	ui.Row(c).Wrap().Gap(em * 0.5).AlignSelf(ui.Stretch).Children(func() {
+// one a button that enlarges it.
+func (m *Markdown) imageRow(k *kit.Kit, in []parser.Inline, em float32) {
+	ui.Row().Style(s.Wrap(true), s.Gap(em*0.5), s.AlignSelf(s.Stretch)).Children(func() {
 		for j := 0; j < len(in); j = in[j].Next {
 			n := &in[j]
 			if n.Kind != parser.Image {
 				continue
 			}
 			alt := parser.PlainText(in[j+1 : n.Next])
-			var src ui.ImageSource
-			if !n.Pending {
-				src = m.image(c, n.Dest)
-			}
-			bm, _ := src.(*ui.Bitmap)
-			if bm == nil {
-				label := alt
-				if label == "" {
-					label = l10n.L("Image")
-				}
-				ph := ui.Row(c).Padding(em*0.5, em*0.75).Radius(em * 0.3).Background(k.T.Foreground.Alpha(0.07))
-				ph.Role(ui.RoleImage).Label(alt)
-				ph.Children(func() { ui.Text(c, label).TextColor(k.T.MutedForeground).FontSize(em * 0.875) })
-				continue
-			}
-			w, h := bm.Size()
-			tip := n.Title
-			if tip == "" {
-				tip = l10n.L("Click to enlarge")
-			}
-			img := ui.Image(c, bm).Label(alt).Role(ui.RoleButton).Focusable().Tooltip(tip).Cursor(ui.CursorPointer).
-				Radius(em * 0.3).MaxWidthPercent(100)
-			if w > 0 && h > 0 {
-				img.AspectRatio(float32(w) / float32(h))
-			}
-			if img.Clicked() {
-				m.Enlarge(bm, alt)
-			}
+			dest, title, pending := n.Dest, n.Title, n.Pending
+			m.enlargeableImage(k, dest, alt, title, pending, em)
 		}
 	})
 }
 
-// image returns the image at url once Load has read it, starting it the
-// first time, on a goroutine of its own.
-func (m *Markdown) image(c *ui.Context, url string) ui.ImageSource {
-	if url == "" {
-		return nil
+func (m *Markdown) enlargeableImage(k *kit.Kit, url, alt, title string, pending bool, em float32) {
+	placeholder := func() {
+		label := alt
+		if label == "" {
+			label = l10n.L("Image")
+		}
+		ui.Row().Role(ui.RoleImage).Label(alt).Style(
+			s.Padding(em*0.5, em*0.75), s.Radius(em*0.3), s.Background(k.T.Foreground.Alpha(0.07)),
+		).Children(func() {
+			ui.Text(label).Style(s.TextColor(k.T.MutedForeground), s.FontSize(em*0.875))
+		})
 	}
-	v, loaded := m.images.LoadOrStore(url, &mdImage{})
-	e := v.(*mdImage)
-	if !loaded {
-		load, services := m.Load, c.Services()
-		go func() {
-			src, _ := load(url)
-			e.mu.Lock()
-			e.src = src
-			e.mu.Unlock()
-			services.Invalidate()
-		}()
+	if pending || url == "" {
+		placeholder()
+		return
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.src
+	loaded := ui.NewAsync(func() string { return url }, func(_ context.Context, u string) (*ui.Bitmap, error) {
+		if cached, ok := m.images.Load(u); ok {
+			bm, _ := cached.(*ui.Bitmap)
+			return bm, nil
+		}
+		src, err := m.Load(u)
+		if err != nil {
+			return nil, err
+		}
+		bm, _ := src.(*ui.Bitmap)
+		m.images.Store(u, bm)
+		return bm, nil
+	})
+	ui.DynamicOn(func() *ui.Bitmap { return loaded.Get() }, func(bm *ui.Bitmap) {
+		if bm == nil {
+			placeholder()
+			return
+		}
+		w, h := bm.Size()
+		tip := title
+		if tip == "" {
+			tip = l10n.L("Click to enlarge")
+		}
+		st := s.Of(s.Cursor(s.CursorPointer), s.Radius(em*0.3), s.MaxWidth(s.Percent(100)))
+		if w > 0 && h > 0 {
+			st = s.Of(st, s.AspectRatio(float32(w)/float32(h)))
+		}
+		ui.Image(bm).Label(alt).Role(ui.RoleButton).Focusable().Tooltip(tip).Style(st).OnClick(func() {
+			m.Enlarge(bm, alt)
+		})
+	})
 }
 
 // imagesOnly reports whether the inlines are images, and the spaces
@@ -434,33 +441,72 @@ func imagesOnly(in []parser.Inline) bool {
 	return n > 0
 }
 
-// markdownText shows Markdown, as it streams in while streaming.
-func markdownText(c *ui.Context, text string, o *markdown.Options, streaming bool) ui.Element {
-	if streaming {
-		return markdown.Stream(c, text, o)
+// markdownText mounts Markdown once: as markdown.Stream for a streaming
+// reply's entire lifetime (flipping done from false to true when complete),
+// or markdown.View for already-complete Markdown.
+func markdownText(src func() string, done func() bool, o *markdown.Options, startStreaming bool) *markdown.ViewElement {
+	if startStreaming {
+		return markdown.Stream(src, done, o)
 	}
-	return markdown.View(c, text, o)
+	return markdown.View(src, o)
 }
 
-// reply is a text block: Markdown, with the json-render blocks a reply
-// can carry drawn as their components.
-func (v *View) reply(c *ui.Context, text string, style MarkdownStyle, streaming bool) {
+// replyRow mounts a reactive transcript text block ONCE. When no <json-render>
+// tag is present, markdown.Stream/View stays mounted across all streaming deltas.
+func (v *View) replyRow(slot *rowSlot, style MarkdownStyle) {
+	k := v.kit()
+	o := v.md.Options(k, style)
+	textFn := func() string {
+		r := slot.data.Get()
+		if r.e == nil || r.block < 0 || r.block >= len(r.e.Blocks) {
+			return ""
+		}
+		return r.e.Blocks[r.block].Text
+	}
+	doneFn := func() bool { return !slot.data.Get().streaming }
+	hasRender := ui.NewMemo(func() bool { return jsonrender.HasRenderTag(textFn()) })
+	ui.Show(hasRender, func() {
+		type renderKey struct {
+			text      string
+			streaming bool
+		}
+		ui.DynamicOn(func() renderKey {
+			return renderKey{text: textFn(), streaming: !doneFn()}
+		}, func(rk renderKey) {
+			v.replySegments(rk.text, o, rk.streaming)
+		})
+	}, func() {
+		markdownText(textFn, doneFn, o, slot.data.Peek().streaming)
+	})
+}
+
+// reply draws a static text block (Markdown with optional json-render blocks).
+func (v *View) reply(text string, style MarkdownStyle) {
 	k := v.kit()
 	o := v.md.Options(k, style)
 	if !jsonrender.HasRenderTag(text) {
-		markdownText(c, text, o, streaming)
+		markdown.View(text, o)
 		return
 	}
+	v.replySegments(text, o, false)
+}
+
+func (v *View) replySegments(text string, o *markdown.Options, streaming bool) {
+	k := v.kit()
 	segs := jsonrender.SplitReply(text)
-	ui.Column(c).Gap(k.Px(12)).Children(func() {
+	ui.Column().Style(s.Gap(k.Px(12))).Children(func() {
 		for i, seg := range segs {
 			switch seg.Kind {
 			case jsonrender.Markdown:
-				markdownText(c, seg.Text, o, streaming && i == len(segs)-1)
+				if streaming && i == len(segs)-1 {
+					markdown.Stream(seg.Text, false, o)
+				} else {
+					markdown.View(seg.Text, o)
+				}
 			case jsonrender.Render:
-				renderTree(c, k, seg.Spec)
+				renderTree(k, seg.Spec)
 			case jsonrender.Pending:
-				k.Text(c, l10n.L("Rendering…"), 13, 19.5).TextColor(k.T.MutedForeground)
+				k.Text(l10n.L("Rendering…"), 13, 19.5).Style(s.TextColor(k.T.MutedForeground))
 			}
 		}
 	})
@@ -481,8 +527,11 @@ func (v *View) loadImage(url string) (ui.ImageSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := cl.GetWorkspaceFileContent(v.env.Ctx, protocol.GetWorkspaceFileContentParams{SessionID: v.id, FilePath: path,
-		Encoding: protocol.GetWorkspaceFileContentParamsEncodingBase64})
+	f, err := cl.GetWorkspaceFileContent(v.env.Ctx, protocol.GetWorkspaceFileContentParams{
+		SessionID: v.id,
+		FilePath:  path,
+		Encoding:  protocol.GetWorkspaceFileContentParamsEncodingBase64,
+	})
 	if err != nil {
 		return nil, err
 	}

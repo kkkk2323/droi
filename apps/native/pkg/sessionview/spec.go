@@ -3,13 +3,16 @@ package sessionview
 import (
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 	"github.com/kkkk2323/droid-sdk-go/controller"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/models"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
@@ -17,7 +20,22 @@ var mdSpec = MarkdownStyle{Size: 14}
 
 // specCard is an ExitSpecMode call in the transcript: the plan Spec mode
 // made, under its title and how the user answered it.
-func (v *View) specCard(c *ui.Context, call *transcript.ToolCall) {
+func (v *View) specCard(slot *rowSlot) {
+	ui.DynamicOn(func() *transcript.ToolCall {
+		r := slot.data.Get()
+		if r.e == nil || r.block < 0 || r.block >= len(r.e.Blocks) {
+			return nil
+		}
+		return r.e.Blocks[r.block].Call
+	}, func(call *transcript.ToolCall) {
+		if call == nil {
+			return
+		}
+		v.renderSpecCard(call)
+	})
+}
+
+func (v *View) renderSpecCard(call *transcript.ToolCall) {
 	k, t := v.look()
 	spec := transcript.ReadSpec(call)
 	title := spec.Title
@@ -25,39 +43,49 @@ func (v *View) specCard(c *ui.Context, call *transcript.ToolCall) {
 		title = l10n.L("Plan")
 	}
 	open := v.flag("spec:"+call.Use.ID, true)
-	ui.Column(c).Role(ui.RoleGroup).Label(l10n.L("Spec: %s", title)).Radius(k.Px(12)).Border(1, t.Border).Background(t.Card.Alpha(0.6)).Clip().Children(func() {
-		p := ui.CollapsibleBase(c, open)
-		v.holdOnToggle(p.Trigger)
-		tr := p.Trigger.Label(l10n.L("Spec: %s", title)).FillWidth().Gap(k.Px(10)).Padding(k.Px(8), k.Px(10)).Cursor(ui.CursorPointer)
-		if tr.Hovered() {
-			tr.Background(t.Muted.Alpha(0.6))
-		}
-		tr.Children(func() {
-			ui.Box(c).Size(k.Px(28), k.Px(28)).Radius(k.Px(8)).Background(t.Muted).Center().Shrink(0).Children(func() {
-				k.Icon(c, "list-checks", 14, t.MutedForeground)
+	ui.Column().Role(ui.RoleGroup).Label(l10n.L("Spec: %s", title)).Style(
+		theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(12)), s.Overflow(s.Clip),
+	).Children(func() {
+		p := ui.CollapsibleBase(open)
+		p.Trigger.Label(l10n.L("Spec: %s", title)).OnChange(func() { v.hold() }).Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
+			s.Gap(k.Px(10)), s.Padding(k.Px(8), k.Px(10)), s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(t.Muted.Alpha(0.6))),
+		).Children(func() {
+			ui.Box().Style(
+				s.Width(k.Px(28)), s.Height(k.Px(28)), s.Radius(k.Px(8)),
+				s.Background(t.Muted), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			).Children(func() {
+				k.Icon("list-checks", 14, t.MutedForeground)
 			})
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				ui.Row(c).Gap(k.Px(6)).AlignItems(ui.End).Children(func() {
-					k.Text(c, "Spec", 13, 19.5).FontWeight(500).TextColor(t.Foreground).Shrink(0)
-					k.Text(c, title, 13, 19.5).TextColor(t.MutedForeground).SingleLine().Shrink(1)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.End)).Children(func() {
+					k.Text("Spec", 13, 19.5).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.NoShrink(true))
+					k.Text(title, 13, 19.5).Style(s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1))
 				})
-				specState(c, k, spec)
+				specState(k, spec)
 			})
-			k.Icon(c, "chevron-right", 14, t.MutedForeground).Rotate(90 * p.Progress())
+			v.chevron(open, 14, t.MutedForeground)
 		})
-		p.Panel(func() {
-			ui.Column(c).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)).Gap(k.Px(8)).Children(func() {
+		p.Panel(func(ui.Element) {
+			ui.Column().Style(
+				s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border),
+				s.Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)), s.Gap(k.Px(8)),
+			).Children(func() {
 				if spec.Plan == "" {
-					k.Text(c, l10n.L("Writing the plan…"), 13, 19.5).TextColor(t.MutedForeground)
+					k.Text(l10n.L("Writing the plan…"), 13, 19.5).Style(s.TextColor(t.MutedForeground))
 					return
 				}
-				ui.Column(c).Selectable().Children(func() {
-					markdownText(c, spec.Plan, v.md.Options(k, mdSpec), false)
+				ui.Column().Selectable().Children(func() {
+					markdown.View(spec.Plan, v.md.Options(k, mdSpec))
 				})
 				if spec.Comment != "" {
-					ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Start).Padding(k.Px(6), k.Px(10)).Radius(k.Px(8)).Background(t.Muted.Alpha(0.6)).Children(func() {
-						k.Icon(c, "message-square", 12, t.MutedForeground).Margin(k.Px(3), 0, 0, 0)
-						k.Text(c, spec.Comment, 12.5, 19).TextColor(t.Foreground).Selectable().Grow(1).MinWidth(0)
+					ui.Row().Style(
+						s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(10)),
+						s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.6)),
+					).Children(func() {
+						k.Icon("message-square", 12, t.MutedForeground).Style(s.MarginTop(k.Px(3)))
+						k.Text(spec.Comment, 12.5, 19).Selectable().Style(s.TextColor(t.Foreground), s.Grow(1), s.MinWidth(0))
 					})
 				}
 			})
@@ -68,43 +96,53 @@ func (v *View) specCard(c *ui.Context, call *transcript.ToolCall) {
 // handoffCard is the first message of a Session an approved spec started:
 // the plan it carries out, folded under its title as the spec's card is,
 // with the user's note and the file that holds the planning.
-func (v *View) handoffCard(c *ui.Context, id string, h transcript.SpecHandoff) {
+func (v *View) handoffCard(id string, h transcript.SpecHandoff) {
 	k, t := v.look()
 	title := transcript.PlanTitle(h.Plan)
 	open := v.flag("handoff:"+id, false)
-	v.column(c).Role(ui.RoleGroup).Label(l10n.L("You")).AlignItems(ui.End).PaddingY(k.Px(12)).Children(func() {
-		ui.Column(c).Role(ui.RoleGroup).Label(l10n.L("Approved plan")).FillWidth().MaxWidthPercent(85).Radius(k.Px(12)).Border(1, t.Border).
-			Background(t.Card.Alpha(0.6)).Clip().Children(func() {
-			p := ui.CollapsibleBase(c, open)
-			v.holdOnToggle(p.Trigger)
-			tr := p.Trigger.Label(l10n.L("Approved plan")).FillWidth().Gap(k.Px(10)).Padding(k.Px(8), k.Px(10)).Cursor(ui.CursorPointer)
-			if tr.Hovered() {
-				tr.Background(t.Muted.Alpha(0.6))
-			}
-			tr.Children(func() {
-				ui.Box(c).Size(k.Px(28), k.Px(28)).Radius(k.Px(8)).Background(t.Muted).Center().Shrink(0).Children(func() {
-					k.Icon(c, "list-checks", 14, t.MutedForeground)
+	v.column().Role(ui.RoleGroup).Label(l10n.L("You")).Style(s.Align(s.End), s.PaddingY(k.Px(12))).Children(func() {
+		ui.Column().Role(ui.RoleGroup).Label(l10n.L("Approved plan")).Style(
+			s.Width(s.Fill), s.MaxWidth(s.Percent(85)),
+			theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(12)), s.Overflow(s.Clip),
+		).Children(func() {
+			p := ui.CollapsibleBase(open)
+			p.Trigger.Label(l10n.L("Approved plan")).OnChange(func() { v.hold() }).Style(
+				s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
+				s.Gap(k.Px(10)), s.Padding(k.Px(8), k.Px(10)), s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(t.Muted.Alpha(0.6))),
+			).Children(func() {
+				ui.Box().Style(
+					s.Width(k.Px(28)), s.Height(k.Px(28)), s.Radius(k.Px(8)),
+					s.Background(t.Muted), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				).Children(func() {
+					k.Icon("list-checks", 14, t.MutedForeground)
 				})
-				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					k.Text(c, l10n.L("Approved plan"), 13, 19.5).FontWeight(500).TextColor(t.Foreground)
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					k.Text(l10n.L("Approved plan"), 13, 19.5).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground))
 					if title != "" {
-						k.Text(c, title, 11.5, 17.25).TextColor(t.MutedForeground).SingleLine()
+						k.Text(title, 11.5, 17.25).Style(s.TextColor(t.MutedForeground), s.SingleLine(true))
 					}
 				})
-				k.Icon(c, "chevron-right", 14, t.MutedForeground).Rotate(90 * p.Progress())
+				v.chevron(open, 14, t.MutedForeground)
 			})
-			p.Panel(func() {
-				ui.Column(c).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)).Gap(k.Px(8)).Children(func() {
+			p.Panel(func(ui.Element) {
+				ui.Column().Style(
+					s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border),
+					s.Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)), s.Gap(k.Px(8)),
+				).Children(func() {
 					if h.Note != "" {
-						ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Start).Padding(k.Px(6), k.Px(10)).Radius(k.Px(8)).Background(t.Muted.Alpha(0.6)).Children(func() {
-							k.Icon(c, "message-square", 12, t.MutedForeground).Margin(k.Px(3), 0, 0, 0)
-							k.Text(c, h.Note, 12.5, 19).TextColor(t.Foreground).Selectable().Grow(1).MinWidth(0)
+						ui.Row().Style(
+							s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(10)),
+							s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.6)),
+						).Children(func() {
+							k.Icon("message-square", 12, t.MutedForeground).Style(s.MarginTop(k.Px(3)))
+							k.Text(h.Note, 12.5, 19).Selectable().Style(s.TextColor(t.Foreground), s.Grow(1), s.MinWidth(0))
 						})
 					}
-					ui.Column(c).Selectable().Children(func() {
-						markdownText(c, h.Plan, v.md.Options(k, mdSpec), false)
+					ui.Column().Selectable().Children(func() {
+						markdown.View(h.Plan, v.md.Options(k, mdSpec))
 					})
-					k.Text(c, l10n.L("Planning details are in %s", h.Source), 11.5, 17.25).TextColor(t.MutedForeground).Selectable()
+					k.Text(l10n.L("Planning details are in %s", h.Source), 11.5, 17.25).Selectable().Style(s.TextColor(t.MutedForeground))
 				})
 			})
 		})
@@ -113,7 +151,7 @@ func (v *View) handoffCard(c *ui.Context, id string, h transcript.SpecHandoff) {
 
 // specState is the line under a spec's title: waiting, approved (here or
 // in a new Session), or sent back to plan further.
-func specState(c *ui.Context, k *kit.Kit, spec transcript.SpecPlan) {
+func specState(k *kit.Kit, spec transcript.SpecPlan) {
 	t := k.T
 	icon, color, label := "clock", t.AttentionForeground, l10n.L("Waiting for your review")
 	switch spec.State {
@@ -125,9 +163,9 @@ func specState(c *ui.Context, k *kit.Kit, spec transcript.SpecPlan) {
 	case transcript.SpecRejected:
 		icon, color, label = "pencil", t.MutedForeground, l10n.L("Sent back to plan further")
 	}
-	ui.Row(c).Role(ui.RoleStatus).Label(label).Gap(k.Px(4)).Children(func() {
-		k.Icon(c, icon, 12, color)
-		k.Text(c, label, 11.5, 17.25).TextColor(t.MutedForeground).SingleLine().Shrink(1)
+	ui.Row().Role(ui.RoleStatus).Label(label).Style(s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
+		k.Icon(icon, 12, color)
+		k.Text(label, 11.5, 17.25).Style(s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1))
 	})
 }
 
@@ -153,9 +191,9 @@ var specLevels = []string{"off", "low", "medium", "high"}
 
 // specAnswer is what the user picked and typed on a spec review so far.
 type specAnswer struct {
-	level      string
-	newSession bool
-	comment    *string
+	level      *ui.Signal[string]
+	newSession *ui.Signal[bool]
+	comment    *ui.Signal[string]
 }
 
 // isSpecReview tells a permission that asks to approve Spec mode's plan.
@@ -165,15 +203,12 @@ func isSpecReview(p controller.Permission) bool {
 
 // specReview stands in for the composer while Spec mode's plan waits for
 // approval: the plan is the transcript's card above, and this asks how to
-// go on. The Daemon's options are an autonomy level times this Session or a
-// new one, so they show as a level menu and a switch; an option outside
-// that shows as a row of its own.
-func (v *View) specReview(c *ui.Context, p controller.Permission) {
+// go on.
+func (v *View) specReview(p controller.Permission) {
 	k, t := v.look()
 	if v.specs == nil {
 		v.specs = map[string]*specAnswer{}
 	}
-	st := v.specs[p.RequestID]
 	offered := map[specChoice]protocol.ToolConfirmationOutcome{}
 	var extra []protocol.ToolConfirmationListItem
 	cancel := protocol.ToolConfirmationOutcome("")
@@ -188,27 +223,33 @@ func (v *View) specReview(c *ui.Context, p controller.Permission) {
 		}
 		extra = append(extra, o)
 	}
+	st := v.specs[p.RequestID]
 	if st == nil {
-		st = &specAnswer{comment: new(string)}
-		if s := v.env.Controller.Store().Session(v.id); s != nil {
-			st.level = string(s.Settings().AutonomyLevel)
+		initLevel := ""
+		if sess := v.env.Controller.Store().Session(v.id); sess != nil {
+			initLevel = string(sess.Settings().AutonomyLevel)
 		}
-		if _, ok := offered[specChoice{st.level, false}]; !ok {
-			st.level = "off"
+		if _, ok := offered[specChoice{initLevel, false}]; !ok {
+			initLevel = "off"
+		}
+		st = &specAnswer{
+			level:      ui.NewSignal(initLevel),
+			newSession: ui.NewSignal(false),
+			comment:    ui.NewSignal(""),
 		}
 		v.specs[p.RequestID] = st
 	}
-	_, canNew := offered[specChoice{st.level, true}]
-	if !canNew {
-		st.newSession = false
-	}
+	canNew := ui.NewMemo(func() bool {
+		_, ok := offered[specChoice{st.level.Get(), true}]
+		return ok
+	})
 	answer := func(a controller.PermissionAnswer, after func()) {
 		id := p.RequestID
 		go func() {
 			err := v.env.Controller.RespondToPermission(v.env.Ctx, id, a)
 			v.answerFailed(err)
 			if err == nil && after != nil {
-				v.env.Update(after)
+				v.postUI(after)
 			}
 		}()
 	}
@@ -218,76 +259,96 @@ func (v *View) specReview(c *ui.Context, p controller.Permission) {
 			title = es.Title
 		}
 	}
-	v.promptCard(c, p.RequestID, l10n.L("Review the spec"), func() {
-		ui.Row(c).Gap(k.Px(6)).Children(func() {
-			k.Icon(c, "list-checks", 12, t.MutedForeground)
-			k.Text(c, "Spec", 11, 16.5).FontWeight(600).TextColor(t.MutedForeground).Shrink(0)
+	v.promptCard(p.RequestID, l10n.L("Review the spec"), func() {
+		ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+			k.Icon("list-checks", 12, t.MutedForeground)
+			k.Text("Spec", 11, 16.5).Style(s.FontWeight(s.Semibold), s.TextColor(t.MutedForeground), s.NoShrink(true))
 			if title != "" {
-				k.Text(c, title, 11, 16.5).TextColor(t.MutedForeground).SingleLine().Shrink(1)
+				k.Text(title, 11, 16.5).Style(s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1))
 			}
 		})
-		k.Text(c, l10n.L("Approve the plan above to start the work, or keep planning."), 13, 18).FontWeight(500).Margin(k.Px(6), 0, 0, 0)
-		ui.Box(c).Margin(k.Px(8), 0, 0, 0).Radius(k.Px(8)).Border(1, t.Input).Background(t.Background).Children(func() {
-			k.TextArea(c, st.comment, l10n.L("Comment for Droid"), l10n.L("Add a note for Droid (optional)"),
+		k.Text(l10n.L("Approve the plan above to start the work, or keep planning."), 13, 18).Style(
+			s.FontWeight(s.Medium), s.MarginTop(k.Px(6)),
+		)
+		ui.Box().Style(s.MarginTop(k.Px(8)), theme.Surface(t.Background, t.Input, k.Px(8))).Children(func() {
+			k.TextArea(st.comment, l10n.L("Comment for Droid"), l10n.L("Add a note for Droid (optional)"),
 				kit.AreaStyle{Pad: [4]float32{6, 10, 6, 10}, Size: 12.5, Line: 19, MinLines: 1, MaxLines: 5, Color: t.Foreground})
 		})
 		for _, o := range extra {
 			opt := o
-			row := v.optionRow(c, string(opt.Value), opt.Label, "", false, ui.RoleButton, func() { k.Icon(c, "check", 12, t.Primary) })
-			row.Margin(k.Px(4), 0, 0, 0)
-			if row.Clicked() {
-				answer(controller.PermissionAnswer{SelectedOption: opt.Value, Comment: strings.TrimSpace(*st.comment)}, nil)
-			}
+			v.optionRow(string(opt.Value), opt.Label, "", nil, ui.RoleButton, func() {
+				answer(controller.PermissionAnswer{SelectedOption: opt.Value, Comment: strings.TrimSpace(st.comment.Peek())}, nil)
+			}, func() {
+				k.Icon("check", 12, t.Primary)
+			}).Style(s.MarginTop(k.Px(4)))
 		}
-		ui.Row(c).Wrap().Gap(k.Px(8)).AlignItems(ui.Center).Margin(k.Px(8), 0, 0, 0).Children(func() {
-			opts := []kit.Option{}
-			for _, l := range specLevels {
-				if _, ok := offered[specChoice{l, st.newSession}]; ok {
-					opts = append(opts, kit.Option{Value: l, Label: l10n.T(models.AutonomyLabels[l])})
-				}
-			}
-			if len(opts) > 0 {
-				if next, ok := k.QuietSelect(c, l10n.L("Autonomy after approval"), "shield-check", st.level, opts); ok {
-					st.level = next
-				}
-			}
-			if canNew {
-				ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Center).Children(func() {
-					if k.Toggle(c, l10n.L("Start in a new session"), st.newSession, false) {
-						st.newSession = !st.newSession
+		ui.Row().Style(s.Wrap(true), s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(8))).Children(func() {
+			optsFn := func() []kit.Option {
+				ns := st.newSession.Get()
+				var opts []kit.Option
+				for _, l := range specLevels {
+					if _, ok := offered[specChoice{l, ns}]; ok {
+						opts = append(opts, kit.Option{Value: l, Label: l10n.T(models.AutonomyLabels[l])})
 					}
-					k.Text(c, l10n.L("New session"), 12, 16).TextColor(t.MutedForeground).Unselectable()
-				})
+				}
+				return opts
 			}
-			ui.Spacer(c)
-			small := func(variant kit.Variant, label string) ui.Element {
-				b := k.Button(c, variant, 28, false, label).PaddingX(k.Px(10)).FontSize(k.Px(12))
+			ui.Show(func() bool { return len(optsFn()) > 0 }, func() {
+				k.QuietSelectWith(l10n.L("Autonomy after approval"), "shield-check", st.level.Get, optsFn, func(next string) {
+					st.level.Set(next)
+					if _, ok := offered[specChoice{next, true}]; !ok {
+						st.newSession.Set(false)
+					}
+				})
+			})
+			ui.Show(canNew, func() {
+				ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+					k.Toggle(l10n.L("Start in a new session"), st.newSession)
+					k.Text(l10n.L("New session"), 12, 16).Unselectable().Style(s.TextColor(t.MutedForeground))
+				})
+			})
+			ui.Spacer()
+			small := func(variant kit.Variant, label func() string) ui.Element {
+				b := k.Button(variant, 28, false, "").Label(label).Style(s.PaddingX(k.Px(10)), s.FontSize(k.Px(12)))
 				color := t.Foreground
 				if variant == kit.Primary {
 					color = t.PrimaryForeground
 				}
-				b.Children(func() { k.Text(c, label, 12, 16).FontWeight(500).TextColor(color) })
+				b.Children(func() { kit.TextOf(k, label, 12, 16).Style(s.FontWeight(s.Medium), s.TextColor(color)) })
 				return b
 			}
-			if cancel != "" && small(kit.Outline, l10n.L("Keep planning")).Clicked() {
-				note := strings.TrimSpace(*st.comment)
-				// The Daemon does not hand a declined plan's comment to the
-				// model; it goes as the next message instead.
-				answer(controller.PermissionAnswer{SelectedOption: cancel}, func() {
-					if note != "" {
-						v.Send(note, nil, "")
-					}
+			if cancel != "" {
+				small(kit.Outline, func() string { return l10n.L("Keep planning") }).OnClick(func() {
+					note := strings.TrimSpace(st.comment.Peek())
+					// The Daemon does not hand a declined plan's comment to the
+					// model; it goes as the next message instead.
+					answer(controller.PermissionAnswer{SelectedOption: cancel}, func() {
+						if note != "" {
+							v.Send(note, nil, "")
+						}
+					})
 				})
 			}
-			choice, ok := offered[specChoice{st.level, st.newSession}]
-			label := l10n.L("Proceed")
-			if st.newSession {
-				label = l10n.L("Proceed in a new session")
+			proceedLabel := func() string {
+				if st.newSession.Get() {
+					return l10n.L("Proceed in a new session")
+				}
+				return l10n.L("Proceed")
 			}
-			go_ := small(kit.Primary, label).Disabled(!ok).AutoFocus()
-			if go_.Clicked() && ok {
-				answer(controller.PermissionAnswer{SelectedOption: choice, Comment: strings.TrimSpace(*st.comment), ClientStartsHandoffSession: st.newSession}, nil)
-			}
+			canProceed := ui.NewMemo(func() bool {
+				_, ok := offered[specChoice{st.level.Get(), st.newSession.Get()}]
+				return ok
+			})
+			small(kit.Primary, proceedLabel).Disabled(func() bool { return !canProceed.Get() }).AutoFocus().OnClick(func() {
+				ns := st.newSession.Peek()
+				if choice, ok := offered[specChoice{st.level.Peek(), ns}]; ok {
+					answer(controller.PermissionAnswer{
+						SelectedOption:             choice,
+						Comment:                    strings.TrimSpace(st.comment.Peek()),
+						ClientStartsHandoffSession: ns,
+					}, nil)
+				}
+			})
 		})
 	})
 }

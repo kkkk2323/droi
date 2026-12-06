@@ -3,8 +3,6 @@ package sessionview
 import (
 	"sync"
 
-	"github.com/egoist/mygo/ui"
-
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
@@ -18,9 +16,8 @@ type ToolView struct {
 	// Open shows the panel until the user closes it, rather than after a
 	// click.
 	Open bool
-	// Detail draws the panel's content, built every frame; nil keeps the
-	// input and the result.
-	Detail func(c *ui.Context, t ToolContext)
+	// Detail mounts the panel's content; nil keeps the input and the result.
+	Detail func(t ToolContext)
 }
 
 // ToolContext is what a ToolView draws from.
@@ -30,9 +27,9 @@ type ToolContext struct {
 	Result transcript.ToolResultView
 }
 
-// Component draws a json-render element of a type the Session view does
+// Component mounts a json-render element of a type the Session view does
 // not draw itself: its props as the reply gives them, and its children.
-type Component func(c *ui.Context, k *kit.Kit, props map[string]any, children func())
+type Component func(k *kit.Kit, props map[string]any, children func())
 
 var (
 	extendMu   sync.RWMutex
