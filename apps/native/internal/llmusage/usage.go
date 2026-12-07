@@ -306,15 +306,30 @@ func SummarizeWindow(pool []keys.KeyState, p Pool, w Window, now time.Time) Wind
 // Share of one key's monthly Standard quota that one weekly window holds.
 var weeklyShare = float64(WeeklyStandardCredits) / MonthlyStandardCredits * 100
 
+// QuotaSegment is one weekly (or final partial-week) window between now and a
+// key's monthly reset, with the most monthly percent it can carry under the
+// weekly and 5-hour limits.
+type QuotaSegment struct {
+	Start      time.Time
+	End        time.Time
+	Cap        float64
+	LiveWeekly bool
+}
+
 // MonthlyOutlook is a live monthly Standard window: what is left, when it
-// ends, and the most of it the weekly and 5-hour caps still let through
-// before then if use starts now (Usable) or only after the key rests
-// (UsableAfterRest). Percentages are of the monthly quota.
+// ends, the most of it the weekly and 5-hour caps still let through before
+// then if use starts now (Usable) or only after the key rests
+// (UsableAfterRest), the latest time to start before losing more quota
+// (StartBy), and the weekly/tail window breakdown (Segments). Percentages
+// are of the monthly quota.
 type MonthlyOutlook struct {
 	Left            float64
 	Usable          float64
 	UsableAfterRest float64
 	End             time.Time
+	StartBy         time.Time
+	HasStartBy      bool
+	Segments        []QuotaSegment
 }
 
 func MonthlyOutlookOf(p *keys.PoolLimits, now time.Time, rest time.Duration) (MonthlyOutlook, bool) {
@@ -333,10 +348,11 @@ func MonthlyOutlookForPlan(p *keys.PoolLimits, plan string, now time.Time, rest 
 	}
 	left := Remaining(p.Monthly)
 	fiveShare := FiveHourShare(plan)
-	usable := func(from time.Time) float64 {
+	segmentsFrom := func(from time.Time) ([]QuotaSegment, float64) {
 		if !end.After(from) {
-			return 0
+			return nil, 0
 		}
+		var segs []QuotaSegment
 		total := 0.0
 		t := from
 		if IsLive(p.Weekly, t) {
@@ -347,7 +363,9 @@ func MonthlyOutlookForPlan(p *keys.PoolLimits, plan string, now time.Time, rest 
 				}
 				wCap := Remaining(p.Weekly) / 100 * weeklyShare
 				fCap := capacityUntil(p.FiveHour, fiveShare, FiveHour.Length(), t, segEnd)
-				total += math.Min(wCap, fCap)
+				cap := math.Min(wCap, fCap)
+				segs = append(segs, QuotaSegment{Start: t, End: segEnd, Cap: cap, LiveWeekly: true})
+				total += cap
 				t = segEnd
 			}
 		}
@@ -361,12 +379,55 @@ func MonthlyOutlookForPlan(p *keys.PoolLimits, plan string, now time.Time, rest 
 				fWin = p.FiveHour
 			}
 			fCap := capacityUntil(fWin, fiveShare, FiveHour.Length(), t, segEnd)
-			total += math.Min(weeklyShare, fCap)
+			cap := math.Min(weeklyShare, fCap)
+			segs = append(segs, QuotaSegment{Start: t, End: segEnd, Cap: cap})
+			total += cap
 			t = segEnd
 		}
-		return math.Min(left, total)
+		return segs, math.Min(left, total)
 	}
-	return MonthlyOutlook{Left: left, Usable: usable(now), UsableAfterRest: usable(now.Add(rest)), End: end}, true
+	usable := func(from time.Time) float64 {
+		_, u := segmentsFrom(from)
+		return u
+	}
+	segs, base := segmentsFrom(now)
+	var startBy time.Time
+	hasStartBy := false
+	if base > 0 {
+		const eps = 1e-6
+		hasStartBy = true
+		if end.Sub(now) <= time.Minute || usable(now.Add(time.Minute)) < base-eps {
+			startBy = now
+		} else {
+			lo := int64(60)
+			hi := int64(math.Ceil(end.Sub(now).Seconds()))
+			for lo+1 < hi {
+				mid := lo + (hi-lo)/2
+				t := now.Add(time.Duration(mid) * time.Second)
+				if t.After(end) {
+					t = end
+				}
+				if usable(t) >= base-eps {
+					lo = mid
+				} else {
+					hi = mid
+				}
+			}
+			startBy = now.Add(time.Duration(hi) * time.Second)
+			if startBy.After(end) {
+				startBy = end
+			}
+		}
+	}
+	return MonthlyOutlook{
+		Left:            left,
+		Usable:          base,
+		UsableAfterRest: usable(now.Add(rest)),
+		End:             end,
+		StartBy:         startBy,
+		HasStartBy:      hasStartBy,
+		Segments:        segs,
+	}, true
 }
 
 // capacityUntil is the most a window of share and length lets through from
