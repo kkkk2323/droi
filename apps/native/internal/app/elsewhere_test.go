@@ -28,7 +28,9 @@ func TestAnotherAccountsSessionsStayListedAndOfferASwitch(t *testing.T) {
 		t.Fatalf("b@y.dev's Session is not marked: %q", h.tt.Texts())
 	}
 	h.click("Side project plan")
-	h.until("the switch offer", func() bool { return h.hasText("This session belongs to b@y.dev.") })
+	h.until("the switch offer", func() bool {
+		return h.hasText("This session belongs to b@y.dev.") && h.hasText("Switch to b@y.dev")
+	})
 	if h.a.Route().SessionID != "side-1" {
 		t.Fatalf("route %+v", h.a.Route())
 	}
