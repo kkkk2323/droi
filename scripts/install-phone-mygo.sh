@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the Phone App (apps/native/phone, MyGo) and install it on the connected
-# iPhone: `pnpm install:phone`. Signed with the Apple Development certificate
+# Build the MyGo Phone App example (apps/native/phone, ADR 0041) and install it
+# on the connected iPhone: `pnpm install:phone:mygo`. Signed with the Apple Development certificate
 # in the keychain; with a free Apple account the profile lasts seven days, so
 # run this again to renew it.
 # DROI_IPHONE picks a device (name or UDID) when several are connected;

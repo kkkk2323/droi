@@ -4,6 +4,8 @@ status: accepted
 
 # Droi wears Synara's design
 
+_Contrast and density-dependent sizes were amended by ADR 0026._
+
 Droi's look came from the web Client's `global.css`: Tailwind's greys on `oklch`, Geist Sans and
 Geist Mono, a 6–10px radius and full-height rows. It read well but dated: surfaces stepped grey by
 grey, borders as solid colours that fought the fills beside them, and code and interface set in the

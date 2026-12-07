@@ -15,7 +15,7 @@ The `/domain-modeling` skill (used directly or alongside `/grilling`, `/triage`,
 /
 ├── CONTEXT.md
 └── docs/adr/
-    ├── 0001-sdk-in-each-client-gateway-forwards-raw-frames.md
+    ├── 0001-client-talks-to-daemon-through-gateway.md
     └── ...
 ```
 
