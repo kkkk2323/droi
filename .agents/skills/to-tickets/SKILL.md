@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Break a plan, spec, or conversation into a set of **tickets**: tracer-bullet vertical slices, each declaring the tickets that **block** it.
 
-Use [docs/agents/issue-tracker.md](../../../docs/agents/issue-tracker.md) and [docs/agents/triage-labels.md](../../../docs/agents/triage-labels.md) when publishing.
+Use [docs/agents/issue-tracker.md](../../../docs/agents/issue-tracker.md) when publishing.
 
 ## Process
 

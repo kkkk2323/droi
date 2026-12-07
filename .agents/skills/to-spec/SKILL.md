@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 This skill takes the current conversation context and codebase understanding and produces a spec. Do NOT interview the user; just synthesize what you already know.
 
-Use [docs/agents/issue-tracker.md](../../../docs/agents/issue-tracker.md) and [docs/agents/triage-labels.md](../../../docs/agents/triage-labels.md) when publishing.
+Use [docs/agents/issue-tracker.md](../../../docs/agents/issue-tracker.md) when publishing.
 
 ## Process
 

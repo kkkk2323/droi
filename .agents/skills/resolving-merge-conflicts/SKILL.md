@@ -1,6 +1,7 @@
 ---
 name: resolving-merge-conflicts
-description: "Use when you need to resolve an in-progress git merge/rebase conflict."
+description: Intent-based resolution workflow for in-progress git merge or rebase conflicts.
+disable-model-invocation: true
 ---
 
 1. **See the current state** of the merge/rebase. Check git history, and the conflicting files.

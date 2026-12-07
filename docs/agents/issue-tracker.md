@@ -25,6 +25,10 @@ When set to `yes`, PRs run through the same labels and states as issues, using t
 
 GitHub shares one number space across issues and PRs, so a bare `#42` may be either: resolve with `gh pr view 42` and fall back to `gh issue view 42`.
 
+## Triage labels
+
+State labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix` (paired with category labels `bug`, `enhancement`, `question`).
+
 ## When a skill says "publish to the issue tracker"
 
 Create a GitHub issue.

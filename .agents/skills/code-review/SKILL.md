@@ -1,6 +1,7 @@
 ---
 name: code-review
-description: Two-axis code review (Standards and Spec) against a base ref. Use when reviewing a branch, PR, or changes since a commit or tag.
+description: Two-axis parallel code review (Standards and Spec) against a base ref.
+disable-model-invocation: true
 ---
 
 Two-axis review of the diff between `HEAD` and a fixed point the user supplies:

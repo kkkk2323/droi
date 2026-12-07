@@ -1,6 +1,7 @@
 ---
 name: research
-description: Primary-source research via a background agent, saved as Markdown. Use when investigating docs, specs, or APIs.
+description: Primary-source research via a background agent, captured as Markdown.
+disable-model-invocation: true
 ---
 
 Spin up a **background agent** to do the research, so you keep working while it reads.
