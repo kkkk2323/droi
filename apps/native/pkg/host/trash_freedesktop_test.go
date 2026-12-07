@@ -9,6 +9,7 @@ import (
 )
 
 func TestFreedesktopTrashKeepsTheFolderAndItsTrashInfo(t *testing.T) {
+	t.Parallel()
 	data := t.TempDir()
 	src := filepath.Join(t.TempDir(), "chats", "2026-10-14-ab12cd")
 	if err := os.MkdirAll(src, 0o755); err != nil {
@@ -38,6 +39,7 @@ func TestFreedesktopTrashKeepsTheFolderAndItsTrashInfo(t *testing.T) {
 }
 
 func TestFreedesktopTrashNamesDoNotCollide(t *testing.T) {
+	t.Parallel()
 	trash := &FreedesktopTrash{Dir: filepath.Join(t.TempDir(), "Trash")}
 	parent := t.TempDir()
 	for range 2 {
@@ -60,6 +62,7 @@ func TestFreedesktopTrashNamesDoNotCollide(t *testing.T) {
 }
 
 func TestFreedesktopTrashEncodesThePathInTheInfo(t *testing.T) {
+	t.Parallel()
 	trash := &FreedesktopTrash{Dir: filepath.Join(t.TempDir(), "Trash")}
 	src := filepath.Join(t.TempDir(), "my chats %1", "2026-10-14-ab12cd")
 	if err := os.MkdirAll(src, 0o755); err != nil {

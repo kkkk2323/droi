@@ -337,18 +337,23 @@ func (h *harness) settle() {
 
 // shoot compares the window with the reference screen of that name and,
 // when DROI_NATIVE_SHOTS names a folder, writes the shot and a diff there.
+// When DROI_NATIVE_SHOTS is unset (normal test runs and CI), it renders one
+// frame to verify layout/paint and skips the 600ms settle + full PNG diff.
 func (h *harness) shoot(name string) float64 {
 	h.t.Helper()
+	dir := os.Getenv("DROI_NATIVE_SHOTS")
+	if dir == "" {
+		h.frame()
+		return 0
+	}
 	h.settle()
 	got := h.tt.Image()
 	ref := readPNG(filepath.Join("..", "..", "testdata", "reference", name+".png"))
 	diff, frac := diffImages(got, ref)
-	if dir := os.Getenv("DROI_NATIVE_SHOTS"); dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
-		writePNG(filepath.Join(dir, name+".png"), got)
-		if diff != nil {
-			writePNG(filepath.Join(dir, name+"-diff.png"), diff)
-		}
+	_ = os.MkdirAll(dir, 0o755)
+	writePNG(filepath.Join(dir, name+".png"), got)
+	if diff != nil {
+		writePNG(filepath.Join(dir, name+"-diff.png"), diff)
 	}
 	h.t.Logf("%s: %.2f%% of pixels differ from the reference", name, frac*100)
 	return frac

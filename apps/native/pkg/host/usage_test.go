@@ -88,6 +88,7 @@ func waitUsage(t *testing.T, h *Host, id string) UsageState {
 }
 
 func TestUsageIsAskedTheWayDroidAsks(t *testing.T) {
+	t.Parallel()
 	s := newUsageServer(t)
 	h := usageHost(t, s)
 	h.RefreshUsage("")
@@ -120,6 +121,7 @@ func TestUsageIsAskedTheWayDroidAsks(t *testing.T) {
 }
 
 func TestUsageCarriesThePlanAskedForHourly(t *testing.T) {
+	t.Parallel()
 	s := newUsageServer(t)
 	h := usageHost(t, s)
 	h.RefreshUsage("")
@@ -142,6 +144,7 @@ func TestUsageCarriesThePlanAskedForHourly(t *testing.T) {
 }
 
 func TestParseSubscription(t *testing.T) {
+	t.Parallel()
 	if sub, err := parseSubscription([]byte(`{"organization":{"subscription":{"orbSubscription":null}}}`)); sub != nil || err != nil {
 		t.Fatalf("no plan: %+v %v", sub, err)
 	}
@@ -155,6 +158,7 @@ func TestParseSubscription(t *testing.T) {
 }
 
 func TestUsageSaysWhyItIsMissing(t *testing.T) {
+	t.Parallel()
 	s := newUsageServer(t)
 	s.status = http.StatusForbidden
 	h := usageHost(t, s)
@@ -167,6 +171,7 @@ func TestUsageSaysWhyItIsMissing(t *testing.T) {
 // An added account no one runs has its expired login renewed by Droi; the
 // one in use is left to the Daemon.
 func TestUsageRenewsTheLoginOfAnAccountNotInUse(t *testing.T) {
+	t.Parallel()
 	s := newUsageServer(t)
 	h := usageHost(t, s)
 	expired := jwt(map[string]any{"sub": "ub", "email": "b@y.dev", "org_id": "org_b", "external_org_id": "org_b", "exp": float64(time.Now().Add(-time.Hour).Unix())})

@@ -33,6 +33,7 @@ func roundTrip(t *testing.T, v any) any {
 }
 
 func TestTheRuntimeOverlayAttachesMemory(t *testing.T) {
+	t.Parallel()
 	command := `[{"type":"command","command":` + mustJSON(hookCommandLine(runtime.GOOS, attachment.MemoryDir, attachment.Executable)) + `,"timeout":10}]`
 	start := `[{"matcher":"^(startup|clear|compact)$","hooks":` + command + `}]`
 	want := `{
@@ -63,6 +64,7 @@ func mustJSON(s string) string {
 }
 
 func TestTheHookCommandLines(t *testing.T) {
+	t.Parallel()
 	if got := hookCommandLine("darwin", attachment.MemoryDir, attachment.Executable); got != hookCommand {
 		t.Errorf("sh: %s", got)
 	}
@@ -73,6 +75,7 @@ func TestTheHookCommandLines(t *testing.T) {
 }
 
 func TestTheHookCommandIsQuotedForTheShell(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("cmd.exe runs the hook on Windows: TestTheHookCommandRunsInCmd")
 	}
@@ -91,6 +94,7 @@ func TestTheHookCommandIsQuotedForTheShell(t *testing.T) {
 // A Host with Magpie on and Memory off writes the models alone: no Memory
 // Server, no hooks, nothing for a Session to block on.
 func TestTheRuntimeOverlayCarriesCustomModels(t *testing.T) {
+	t.Parallel()
 	models := MagpieCustomModels(MagpieCatalog{BaseURL: DefaultMagpieBaseURL, Models: []MagpieModel{{ID: "workbuddy/glm-5.3"}}})
 	got := BuildRuntimeOverlayWith(MemoryAttachment{}, OverlayOptions{CustomModels: models})
 	if len(got) != 1 {
@@ -109,6 +113,7 @@ func TestTheRuntimeOverlayCarriesCustomModels(t *testing.T) {
 // With both on, the overlay holds Memory's part and the models, and neither
 // gets in the other's way.
 func TestTheRuntimeOverlayCarriesMemoryAndCustomModels(t *testing.T) {
+	t.Parallel()
 	models := MagpieCustomModels(MagpieCatalog{BaseURL: DefaultMagpieBaseURL, Models: []MagpieModel{{ID: "a/b"}}})
 	got := BuildRuntimeOverlayWith(attachment, OverlayOptions{CustomModels: models})
 	if _, ok := got["hooks"]; !ok {
@@ -123,6 +128,7 @@ func TestTheRuntimeOverlayCarriesMemoryAndCustomModels(t *testing.T) {
 }
 
 func TestTheRuntimeOverlayIsWrittenForTheUserOnly(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "nested", "runtime-overlay.json")
 	if err := WriteRuntimeOverlay(path, BuildRuntimeOverlay(attachment)); err != nil {
 		t.Fatal(err)

@@ -505,6 +505,7 @@ func agentInWorkspace(workspace string) string {
 }
 
 func TestThePromptsReadAsWritten(t *testing.T) {
+	t.Parallel()
 	if got, want := OrchestratorPrompt("Payments", "/w/pay", "/d/ws/shared", true), wantOrchestratorPrompt("Payments", "/w/pay", "/d/ws/shared", orchestratorInRepo("/w/pay")); got != want {
 		t.Errorf("orchestrator in a repository:\n%s", got)
 	}
@@ -527,6 +528,7 @@ func TestThePromptsReadAsWritten(t *testing.T) {
 	}
 }
 func TestCreateStartsTheOrchestratorWithItsPromptTagsToolsAndGoal(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("Planning.")})
 	made := f.create("gpt-6", "")
 	shared := filepath.Join(f.dir, made.WorkstreamID, SharedDir)
@@ -568,6 +570,7 @@ func TestCreateStartsTheOrchestratorWithItsPromptTagsToolsAndGoal(t *testing.T) 
 }
 
 func TestAWorkstreamStartsWhenItsGoalDoesNotReachTheOrchestrator(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	f.setRefuse(func(method, _ string) *droid.RPCError {
 		if method == "daemon.add_user_message" {
@@ -591,6 +594,7 @@ func TestAWorkstreamStartsWhenItsGoalDoesNotReachTheOrchestrator(t *testing.T) {
 }
 
 func TestSpawnAgentStartsAnAgentOnABranchOfItsOwnWithItsTask(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("On it.")})
 	made := f.create("", "")
 	before := len(f.requests("daemon.initialize_session"))
@@ -652,6 +656,7 @@ func TestSpawnAgentStartsAnAgentOnABranchOfItsOwnWithItsTask(t *testing.T) {
 }
 
 func TestEachAgentGetsABranchNoOtherHas(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	run(t, f.repo, "branch", "droid/api")
@@ -691,6 +696,7 @@ func TestEachAgentGetsABranchNoOtherHas(t *testing.T) {
 }
 
 func TestAnAgentOnADetachedHeadGetsABranchFromItsCommit(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	run(t, f.repo, "checkout", "-q", "--detach")
@@ -705,6 +711,7 @@ func TestAnAgentOnADetachedHeadGetsABranchFromItsCommit(t *testing.T) {
 }
 
 func TestAnAgentOfAWorkspaceInsideARepositoryIsToldWhereItIs(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	sub := filepath.Join(f.repo, "svc", "pay")
 	if err := os.MkdirAll(sub, 0o777); err != nil {
@@ -727,6 +734,7 @@ func TestAnAgentOfAWorkspaceInsideARepositoryIsToldWhereItIs(t *testing.T) {
 }
 
 func TestAnAgentOutsideAGitRepositoryWorksInTheWorkspace(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	for _, plain := range []string{t.TempDir(), func() string {
 		// A repository with no commit has no branch to cut a worktree's from.
@@ -754,6 +762,7 @@ func TestAnAgentOutsideAGitRepositoryWorksInTheWorkspace(t *testing.T) {
 }
 
 func TestAReportReachesTheOrchestratorAndNoNoticeFollowsIt(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"Moving", " the", " endpoint", " now."}, DelayMs: 400}})
 	made := f.create("", "")
 	id := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -777,6 +786,7 @@ func TestAReportReachesTheOrchestratorAndNoNoticeFollowsIt(t *testing.T) {
 }
 
 func TestATurnWithoutAReportSendsTheNoticeAndAUsersTurnNothing(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("All", " green.")})
 	made := f.create("", "")
 	id := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -806,6 +816,7 @@ func TestATurnWithoutAReportSendsTheNoticeAndAUsersTurnNothing(t *testing.T) {
 }
 
 func TestAMessageAfterAReportIsWaitedOnWhileTheAgentWorksOn(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: long(12)})
 	made := f.create("", "")
 	id := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -840,6 +851,7 @@ func TestAMessageAfterAReportIsWaitedOnWhileTheAgentWorksOn(t *testing.T) {
 }
 
 func TestTheOrchestratorHearsOfAFailedTurnWithItsError(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	f.quietAgents(made.OrchestratorID)
@@ -878,6 +890,7 @@ func loseTheWorker(f *fixture, id string) {
 }
 
 func TestATurnWhoseWorkerWasLostIsNoticedAndSaysWhetherItReported(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	f.quietAgents(made.OrchestratorID)
@@ -899,6 +912,7 @@ func TestATurnWhoseWorkerWasLostIsNoticedAndSaysWhetherItReported(t *testing.T) 
 // then counts as archived, without a notice to the orchestrator, and an
 // orchestrator's Workstream still archives its agents when asked.
 func TestASessionTheDaemonNoLongerHasCountsAsArchived(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	f.quietAgents(made.OrchestratorID)
@@ -942,6 +956,7 @@ func TestASessionTheDaemonNoLongerHasCountsAsArchived(t *testing.T) {
 	}
 }
 func TestInterruptAgentStopsItsTurnWithoutANotice(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: long(10)})
 	made := f.create("", "")
 	id := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -961,6 +976,7 @@ func TestInterruptAgentStopsItsTurnWithoutANotice(t *testing.T) {
 }
 
 func TestAnOrchestratorActsOnlyOnItsOwnAgents(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	mine := f.create("", "")
 	other, err := f.c.Create(f.ctx, gateway.NewWorkstream{Title: "Other", Workspace: f.repo, Goal: "g"})
@@ -979,6 +995,7 @@ func TestAnOrchestratorActsOnlyOnItsOwnAgents(t *testing.T) {
 }
 
 func TestNewAgentSettingsMoveIdleAgentsButNotOneSwitchedByHand(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	a := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1047,6 +1064,7 @@ func (f *fixture) updates(before int) []update {
 }
 
 func TestAChangeOfEffortAloneIsTakenAndRecorded(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("glm-5.3-flash", "high")
 	id := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1066,6 +1084,7 @@ func TestAChangeOfEffortAloneIsTakenAndRecorded(t *testing.T) {
 }
 
 func TestSameAsOrchestratorKeepsAnAgentOnWhatItStartedWith(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	id := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1094,6 +1113,7 @@ func TestSameAsOrchestratorKeepsAnAgentOnWhatItStartedWith(t *testing.T) {
 }
 
 func TestSettledWaitsForTheSettingsAskedOrNewsOfOthers(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	model, effort := "glm-5.3-flash", "high"
 	current := func() (string, string) { mu.Lock(); defer mu.Unlock(); return model, effort }
@@ -1140,6 +1160,7 @@ type cleanup struct {
 }
 
 func TestArchiveAgentRemovesACleanWorktreeAndItsBranchAndKeepsOneWithChanges(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	clean := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1192,6 +1213,7 @@ func TestArchiveAgentRemovesACleanWorktreeAndItsBranchAndKeepsOneWithChanges(t *
 }
 
 func TestAMergedAgentsWorktreeAndBranchGo(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	id := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1215,6 +1237,7 @@ func TestAMergedAgentsWorktreeAndBranchGo(t *testing.T) {
 }
 
 func TestArchivingAWorkstreamArchivesItsAgentsAndOrchestratorAndNamesTheKeptWorktrees(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	committed := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1251,6 +1274,7 @@ func TestArchivingAWorkstreamArchivesItsAgentsAndOrchestratorAndNamesTheKeptWork
 }
 
 func TestArchivingAWorkstreamStopsEveryWorkingAgentAtOnce(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: long(10)})
 	made := f.create("", "")
 	a := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1283,6 +1307,7 @@ func TestArchivingAWorkstreamStopsEveryWorkingAgentAtOnce(t *testing.T) {
 }
 
 func TestAnArchiveCutShortGoesOnWhereItStopped(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	a := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1310,6 +1335,7 @@ func TestAnArchiveCutShortGoesOnWhereItStopped(t *testing.T) {
 }
 
 func TestSessionsArchivedFromAClientCountAsArchived(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	a := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1334,6 +1360,7 @@ func TestSessionsArchivedFromAClientCountAsArchived(t *testing.T) {
 }
 
 func TestAfterARestartTheOrchestratorHearsOnceOfAnIdleAgentItWaitedOn(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{
 		Sessions: []fakedaemon.SessionSpec{
 			{Title: "Payments", Cwd: "/w/pay", Messages: []fakedaemon.Message{{Role: "user", Text: "Move it."}}},
@@ -1397,6 +1424,7 @@ func TestAfterARestartTheOrchestratorHearsOnceOfAnIdleAgentItWaitedOn(t *testing
 }
 
 func TestListAgentsShowsStatusWorktreeAndLastReport(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	id := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1420,6 +1448,7 @@ func TestListAgentsShowsStatusWorktreeAndLastReport(t *testing.T) {
 }
 
 func TestAnOldRecordStillReads(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "w-1"), 0o777); err != nil {
 		t.Fatal(err)
@@ -1494,6 +1523,7 @@ func (f *fixture) writeTranscriptIn(dir, id, parent string, fork bool, tags []pr
 }
 
 func TestAnOrchestratorHandedOffGoesOnInItsNewSession(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1531,6 +1561,7 @@ func TestAnOrchestratorHandedOffGoesOnInItsNewSession(t *testing.T) {
 }
 
 func TestAReportAfterTheOrchestratorWasHandedOffGoesToItsNewSession(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1547,6 +1578,7 @@ func TestAReportAfterTheOrchestratorWasHandedOffGoesToItsNewSession(t *testing.T
 }
 
 func TestAnAgentHandedOffHearsAndReportsInItsNewSession(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	api := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1589,6 +1621,7 @@ func TestAnAgentHandedOffHearsAndReportsInItsNewSession(t *testing.T) {
 }
 
 func TestASessionWithACopiedTagButNoLinkToTheRecordIsRefused(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1638,6 +1671,7 @@ func (f *fixture) loadedHiding(id string) []string {
 }
 
 func TestAfterARestartHandedOffSessionsAreLoadedHidingTheirRolesTools(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1671,6 +1705,7 @@ func TestAfterARestartHandedOffSessionsAreLoadedHidingTheirRolesTools(t *testing
 }
 
 func TestAForkOfAWorkstreamSessionIsNoHandoff(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1693,6 +1728,7 @@ func TestAForkOfAWorkstreamSessionIsNoHandoff(t *testing.T) {
 }
 
 func TestAHandoffAfterTheSessionMovedFolderIsFollowed(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	// /cwd moved the orchestrator: droid writes the handoff's transcript in
@@ -1706,6 +1742,7 @@ func TestAHandoffAfterTheSessionMovedFolderIsFollowed(t *testing.T) {
 }
 
 func TestArchivingAWorkstreamArchivesTheSessionsItsSessionsWereHandedOffFrom(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1731,6 +1768,7 @@ func TestArchivingAWorkstreamArchivesTheSessionsItsSessionsWereHandedOffFrom(t *
 }
 
 func TestAnArchiveCutShortStillTellsOfTheAgentsItCouldNotStop(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: long(6)})
 	made := f.create("", "")
 	a := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1755,6 +1793,7 @@ func TestAnArchiveCutShortStillTellsOfTheAgentsItCouldNotStop(t *testing.T) {
 }
 
 func TestACreateThatFailsLeavesNoFolderAndNamesItsWorkstream(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	f.setRefuse(func(method, id string) *droid.RPCError {
 		if method == "daemon.initialize_session" {
@@ -1776,6 +1815,7 @@ func TestACreateThatFailsLeavesNoFolderAndNamesItsWorkstream(t *testing.T) {
 }
 
 func TestCloseEndsTheLinesOfWorkAndTakesNoMore(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	id := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -1806,6 +1846,7 @@ func TestCloseEndsTheLinesOfWorkAndTakesNoMore(t *testing.T) {
 // A Workstream may start with no goal: its orchestrator then waits for the
 // user's first message, and the symbol is on the record and the tag.
 func TestCreateWithoutAGoalSendsNoMessageAndKeepsTheSymbol(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made, err := f.c.Create(f.ctx, gateway.NewWorkstream{Title: strings.Repeat("é", gateway.MaxWorkstreamTitle), Workspace: f.repo, Symbol: "git-branch"})
 	if err != nil {
@@ -1860,6 +1901,7 @@ func listed(t *testing.T, f *fixture, wsID string) gateway.Workstream {
 // droid wrote to its settings file; whether its model may use Script is
 // read off the list, whatever its mode.
 func TestTheListTellsEachAgentsToolModeAndWhetherItsModelMayUseScript(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("On it.")})
 	made := f.create("glm-5.3-flash", "")
 	f.quietAgents(made.OrchestratorID)
@@ -1906,6 +1948,7 @@ func TestTheListTellsEachAgentsToolModeAndWhetherItsModelMayUseScript(t *testing
 }
 
 func TestAnAgentBeingStartedIsListedUntilItIsRecordedOrTooOld(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	done := f.c.startAgent(made.WorkstreamID, "Docs")
@@ -1928,6 +1971,7 @@ func TestAnAgentBeingStartedIsListedUntilItIsRecordedOrTooOld(t *testing.T) {
 }
 
 func TestSpawnAgentListsTheAgentAsStartingOnlyUntilItsSessionIsRecorded(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	f.quietAgents(made.OrchestratorID)
@@ -2003,6 +2047,7 @@ func TestAMemberSessionWorkingIsAChangeAndAnotherSessionIsNone(t *testing.T) {
 }
 
 func TestEditRenamesTheOrchestratorSessionAndKeepsTheSymbolOnItsTag(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("gpt-6", "high")
 	title, symbol := "  Payments v2 ", "rocket"
@@ -2055,6 +2100,7 @@ func TestEditRenamesTheOrchestratorSessionAndKeepsTheSymbolOnItsTag(t *testing.T
 }
 
 func TestEditRefusesWhatCannotBeAWorkstream(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	blank, long, bad := " ", strings.Repeat("a", gateway.MaxWorkstreamTitle+1), "No Good"
@@ -2217,6 +2263,7 @@ func TestRenameAgentRenamesAndRespectsUserRename(t *testing.T) {
 }
 
 func TestFailedTurnsAdviseRetryAndTrackConsecutiveFailures(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	f.quietAgents(made.OrchestratorID)
@@ -2299,6 +2346,7 @@ func TestFailedTurnsAdviseRetryAndTrackConsecutiveFailures(t *testing.T) {
 }
 
 func TestListAgentsIncludesTranscriptPathAndRollsUpChildTasks(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
 	made := f.create("", "")
 	id := f.spawn(made.OrchestratorID, "API", "Move /pay.")
@@ -2380,6 +2428,7 @@ func TestListAgentsIncludesTranscriptPathAndRollsUpChildTasks(t *testing.T) {
 }
 
 func TestFailureGuidanceCoversAllCompletionReasons(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []protocol.AgentTurnCompletionReason{
 		protocol.AgentTurnCompletionReasonCompleted,
 		protocol.AgentTurnCompletionReasonCancelled,

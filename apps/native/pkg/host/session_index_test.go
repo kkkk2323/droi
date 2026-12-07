@@ -23,6 +23,7 @@ func sessionIDs(list []ElsewhereSession) []string {
 // What an account's Daemon listed shows under the other accounts, kept on
 // disk, and goes with the account.
 func TestTheSessionsOfAnotherAccountsOrganizationAreKept(t *testing.T) {
+	t.Parallel()
 	h, _ := accountsHost(t)
 	h.addAccount(jwt(map[string]any{"sub": "ub", "email": "b@y.dev", "org_id": "org_b", "external_org_id": "org_b"}), "rb")
 	b := h.Accounts()[1].ID
@@ -88,6 +89,7 @@ func visibleOrgs(t *testing.T, shared string) (ids []string, raw map[string]json
 // droid's setting names every account's organization, keeps the user's
 // own ids and the rest of the file, and loses Droi's ids with the account.
 func TestDroidIsToldEveryAccountsOrganization(t *testing.T) {
+	t.Parallel()
 	h, shared := accountsHost(t)
 	os.WriteFile(filepath.Join(shared, "settings.json"), []byte(`{"zeta": 1, "sessionVisibleOrganizationIds": ["org_mine"], "alpha": {"x": "\u2019"}}`), 0o644)
 	os.Chmod(filepath.Join(shared, "settings.json"), 0o644)
@@ -127,6 +129,7 @@ func TestDroidIsToldEveryAccountsOrganization(t *testing.T) {
 }
 
 func TestSetJSONKeyKeepsTheOrderAndTakesAKeyOut(t *testing.T) {
+	t.Parallel()
 	out, err := setJSONKey([]byte(`{"b": [1, 2], "a": {"c": true}}`), "b", nil)
 	if err != nil || string(out) != "{\n  \"a\": {\n    \"c\": true\n  }\n}\n" {
 		t.Fatalf("%q %v", out, err)
@@ -141,6 +144,7 @@ func TestSetJSONKeyKeepsTheOrderAndTakesAKeyOut(t *testing.T) {
 // Sessions its compaction links to, to the account in use: droid then lists
 // and opens it there. Other Sessions stay where they are.
 func TestASessionIsTakenToTheAccountInUse(t *testing.T) {
+	t.Parallel()
 	h, shared := accountsHost(t)
 	h.addAccount(jwt(map[string]any{"sub": "ub", "email": "b@y.dev", "org_id": "org_b", "external_org_id": "org_b"}), "rb")
 	dir := filepath.Join(shared, "sessions", "-Users-dev-acme")

@@ -21,6 +21,7 @@ func resultOf(id string, content any) string {
 const started = "Background process started (PID: 97178)\nCommand: cd /repo && scripts/release.sh 1.57.1\nOutput: /tmp/droid-bg-1.out\nStatus: Running in background\n\nThe command's result will be delivered automatically when it finishes."
 
 func TestJobsReadABackgroundCommand(t *testing.T) {
+	t.Parallel()
 	msgs := []protocol.FactoryDroidMessage{
 		msg("assistant", `[{"type":"tool_use","id":"s1","name":"Script","input":{"script":"await tools.Execute({})"}}]`),
 		msg("assistant", `[{"type":"tool_use","id":"s1-1","name":"Execute","input":{"summary":"Release Droi 1.57.1","command":"cd /repo && scripts/release.sh 1.57.1","fireAndForget":true},"scriptExecution":{"runId":"s1","outerToolUseId":"s1"}}]`),
@@ -50,6 +51,7 @@ func TestJobsReadABackgroundCommand(t *testing.T) {
 }
 
 func TestJobsReadAScriptLeftRunning(t *testing.T) {
+	t.Parallel()
 	running := []map[string]any{{"type": "text", "text": "[Script running · 30.0 s elapsed · 1 pending call]"}, {"type": "text", "text": `{"toolCallId":"s2","status":"running"}`}}
 	msgs := []protocol.FactoryDroidMessage{
 		msg("assistant", `[{"type":"tool_use","id":"s2","name":"Script","input":{"script":"await tools.Execute({}); await tools.Read({})"}}]`),
@@ -76,6 +78,7 @@ func TestJobsReadAScriptLeftRunning(t *testing.T) {
 }
 
 func TestAScriptCanAskToStartInTheBackground(t *testing.T) {
+	t.Parallel()
 	for script, want := range map[string]bool{
 		"// @script: {\"startInBackground\": true}\nawait tools.Execute({})":                      true,
 		"// @input: x <<'EOF'\nhi\nEOF\n  //  @script: {\"startInBackground\":true}\nnotify('x')": true,
@@ -96,6 +99,7 @@ func TestAScriptCanAskToStartInTheBackground(t *testing.T) {
 }
 
 func TestJobsIgnoreOtherAnswers(t *testing.T) {
+	t.Parallel()
 	msgs := []protocol.FactoryDroidMessage{
 		msg("assistant", `[{"type":"tool_use","id":"s3","name":"Script","input":{"script":"x"}}]`),
 		msg("tool", resultOf("s3", []map[string]any{{"type": "text", "text": `{"toolCallId":"s3","status":"completed"}`}})),
@@ -109,6 +113,7 @@ func TestJobsIgnoreOtherAnswers(t *testing.T) {
 // messages come one by one, a record of an end comes later, and a message
 // changes under its id.
 func TestAJobReaderReadsWhatJobsReads(t *testing.T) {
+	t.Parallel()
 	running := []map[string]any{{"type": "text", "text": "[Script running · 30.0 s elapsed · 1 pending call]"}, {"type": "text", "text": `{"toolCallId":"s2","status":"running"}`}}
 	b, _ := json.Marshal([]map[string]any{{"type": "text", "text": `Script s2 reached its terminal state with result {"toolCallId":"s2","status":"completed","result":null}. This is a new asynchronous lifecycle event.`}})
 	msgs := []protocol.FactoryDroidMessage{

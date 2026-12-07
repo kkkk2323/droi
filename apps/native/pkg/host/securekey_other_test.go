@@ -14,6 +14,7 @@ import (
 )
 
 func TestSecretToolKeyAsksTheKeyringForDroidsKey(t *testing.T) {
+	t.Parallel()
 	var name string
 	var args []string
 	run := func(_ context.Context, n string, a ...string) ([]byte, error) {
@@ -30,6 +31,7 @@ func TestSecretToolKeyAsksTheKeyringForDroidsKey(t *testing.T) {
 }
 
 func TestSecretToolKeyIsEmptyWithoutSecretToolOrKey(t *testing.T) {
+	t.Parallel()
 	for name, err := range map[string]error{
 		"secret-tool is not installed": errors.New("executable file not found in $PATH"),
 		"no keyring or no such key":    errors.New("exit status 1"),
@@ -43,6 +45,7 @@ func TestSecretToolKeyIsEmptyWithoutSecretToolOrKey(t *testing.T) {
 }
 
 func TestCliLoginReadsTheKeyringKeyWhenThereIsNoKeyfile(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	key := make([]byte, 32)
 	for i := range key {

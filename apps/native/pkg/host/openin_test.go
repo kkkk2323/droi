@@ -17,6 +17,7 @@ func existsIn(present ...string) func(string) bool {
 }
 
 func TestLocateOpenInAppsInCatalogOrder(t *testing.T) {
+	t.Parallel()
 	found := LocateOpenInApps("darwin", "/Users/me", existsIn(
 		"/System/Library/CoreServices/Finder.app",
 		"/Users/me/Applications/Cursor.app",
@@ -39,6 +40,7 @@ func TestLocateOpenInAppsInCatalogOrder(t *testing.T) {
 }
 
 func TestLocateOpenInAppsFirstBundleFound(t *testing.T) {
+	t.Parallel()
 	found := LocateOpenInApps("darwin", "/Users/me", existsIn("/Applications/Zed Preview.app"))
 	want := []OpenInApp{{ID: "zed", Label: "Zed", AppPath: "/Applications/Zed Preview.app"}}
 	if !reflect.DeepEqual(found, want) {
@@ -47,6 +49,7 @@ func TestLocateOpenInAppsFirstBundleFound(t *testing.T) {
 }
 
 func TestLocateOpenInAppsOnWindows(t *testing.T) {
+	t.Parallel()
 	found := LocateOpenInApps("windows", `C:\Users\me`, existsIn(
 		`C:\Program Files\Microsoft VS Code\Code.exe`,
 		`C:\Windows\explorer.exe`,
@@ -63,6 +66,7 @@ func TestLocateOpenInAppsOnWindows(t *testing.T) {
 }
 
 func TestLocateOpenInAppsEmptyOffMac(t *testing.T) {
+	t.Parallel()
 	if found := LocateOpenInApps("linux", "/Users/me", func(string) bool { return true }); len(found) != 0 {
 		t.Fatalf("got %v", found)
 	}

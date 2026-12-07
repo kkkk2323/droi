@@ -11,6 +11,7 @@ import (
 
 // The Daemon runs a hook as `cmd.exe /d /s /c <command>`, verbatim.
 func TestTheHookCommandRunsInCmd(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "Droi & Co's", "memory")
 	cmdExe := filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
 	// A second cmd.exe prints the variable the command set for it.
@@ -27,6 +28,7 @@ func TestTheHookCommandRunsInCmd(t *testing.T) {
 }
 
 func TestTheDaemonGetsNoConsoleWindow(t *testing.T) {
+	t.Parallel()
 	c := exec.Command("cmd.exe")
 	hideConsole(c)
 	if c.SysProcAttr == nil || !c.SysProcAttr.HideWindow || c.SysProcAttr.CreationFlags&0x08000000 == 0 {

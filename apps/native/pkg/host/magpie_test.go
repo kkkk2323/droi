@@ -40,6 +40,7 @@ func magpieServerFunc(t *testing.T, answer func() string) *httptest.Server {
 }
 
 func TestReadMagpieModelsReadsTheGateway(t *testing.T) {
+	t.Parallel()
 	srv := magpieServer(t, `{"object":"list","data":[
 		{"id":"workbuddy/glm-5.3-flash","display_name":"GLM 5.3 Flash","max_output_tokens":32000,
 		 "modalities":{"input":["text"]}},
@@ -59,6 +60,7 @@ func TestReadMagpieModelsReadsTheGateway(t *testing.T) {
 }
 
 func TestReadMagpieModelsRejectsAnotherService(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{`{"hello":"world"}`, `not json`, ``} {
 		if _, err := ReadMagpieModels(magpieServer(t, body).URL); err == nil {
 			t.Errorf("%q was taken for a Magpie model list", body)
@@ -67,6 +69,7 @@ func TestReadMagpieModelsRejectsAnotherService(t *testing.T) {
 }
 
 func TestMagpieCustomModels(t *testing.T) {
+	t.Parallel()
 	cat := MagpieCatalog{BaseURL: "http://127.0.0.1:3425/", Models: []MagpieModel{
 		{ID: "workbuddy/glm-5.3", Name: "GLM 5.3", MaxOutputTokens: 32000},
 		{ID: "codex/gpt-6.1-sol", Name: "GPT-6.1-Sol", MaxOutputTokens: 128000,
@@ -115,6 +118,7 @@ func TestMagpieCustomModels(t *testing.T) {
 // entry without it is listed and then ignored, and the Session runs another
 // model without saying so.
 func TestMagpieModelIDsAreCustomIDsDroidResolves(t *testing.T) {
+	t.Parallel()
 	for _, model := range []string{"workbuddy/glm-5.3-flash", "plain-model", "a/b.c"} {
 		id := MagpieModelID(model)
 		if !strings.HasPrefix(id, "custom:") {
@@ -129,6 +133,7 @@ func TestMagpieModelIDsAreCustomIDsDroidResolves(t *testing.T) {
 // An id depends on its model alone: adding a model, reordering the list or
 // renaming a display name moves no Session to another model.
 func TestMagpieModelIDsDoNotMove(t *testing.T) {
+	t.Parallel()
 	one := MagpieCustomModels(MagpieCatalog{Models: []MagpieModel{{ID: "a/b.c", Name: "B"}}})
 	if len(one) != 1 {
 		t.Fatalf("entries %v", one)
@@ -155,6 +160,7 @@ func TestMagpieModelIDsDoNotMove(t *testing.T) {
 }
 
 func TestTheHostOffersMagpieModelsToTheDaemon(t *testing.T) {
+	t.Parallel()
 	srv := magpieServer(t, `{"data":[{"id":"workbuddy/glm-5.3","display_name":"GLM 5.3","max_output_tokens":32000}]}`)
 	h := testHost(t)
 	if err := h.Settings.Update(func(st *Settings) {
@@ -194,6 +200,7 @@ func TestTheHostOffersMagpieModelsToTheDaemon(t *testing.T) {
 }
 
 func TestTheHostKeepsTheLastModelsWhenMagpieIsGone(t *testing.T) {
+	t.Parallel()
 	srv := magpieServer(t, `{"data":[{"id":"workbuddy/glm-5.3"}]}`)
 	h := testHost(t)
 	if err := h.Settings.Update(func(st *Settings) { st.MagpieBaseURL = OptString(srv.URL) }); err != nil {
@@ -220,6 +227,7 @@ func TestTheHostKeepsTheLastModelsWhenMagpieIsGone(t *testing.T) {
 // A refresh that found the same models must not restart the Daemon under a
 // Session that is working.
 func TestMagpieCatalogComparison(t *testing.T) {
+	t.Parallel()
 	a := MagpieCatalog{BaseURL: "http://127.0.0.1:3425", Models: []MagpieModel{{ID: "a/b"}, {ID: "c/d"}}}
 	b := MagpieCatalog{BaseURL: "http://127.0.0.1:3425", Models: []MagpieModel{{ID: "c/d"}, {ID: "a/b"}}}
 	if !sameMagpieModels(a, b) {
@@ -269,6 +277,7 @@ func TestMagpieCatalogComparison(t *testing.T) {
 // A refresh tells its caller whether the Daemon has to start again, and it
 // compares with what the Daemon was given, not with the cache.
 func TestRefreshMagpieReportsAChange(t *testing.T) {
+	t.Parallel()
 	first := magpieServer(t, `{"data":[{"id":"a/b"}]}`)
 	other := magpieServer(t, `{"data":[{"id":"c/d"}]}`)
 	h := testHost(t)
@@ -291,6 +300,7 @@ func TestRefreshMagpieReportsAChange(t *testing.T) {
 // happens just as the user opens it to press Refresh: that read must not hide
 // the change the Daemon has not seen yet.
 func TestRefreshAfterABackgroundReadStillStartsTheDaemon(t *testing.T) {
+	t.Parallel()
 	var listed atomic.Value
 	listed.Store(`{"data":[{"id":"a/b"}]}`)
 	srv := magpieServerFunc(t, func() string { return listed.Load().(string) })
@@ -327,6 +337,7 @@ func enableMagpie(t *testing.T, h *Host, url string) {
 }
 
 func TestNormalizeMagpieBaseURL(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ in, want string }{
 		{"http://127.0.0.1:3425", "http://127.0.0.1:3425"},
 		{"http://127.0.0.1:3425/", "http://127.0.0.1:3425"},
@@ -344,6 +355,7 @@ func TestNormalizeMagpieBaseURL(t *testing.T) {
 // none — there is nothing to hand the Daemon, and a Refresh must not restart it
 // over and over for that.
 func TestRefreshWithNoModelsAndNoMemoryIsNoChange(t *testing.T) {
+	t.Parallel()
 	empty := magpieServer(t, `{"data":[]}`)
 	down := magpieServer(t, `{"data":[]}`)
 	down.Close()

@@ -11,6 +11,7 @@ import (
 )
 
 func TestOlderThanMinDroid(t *testing.T) {
+	t.Parallel()
 	for v, want := range map[string]bool{
 		"0.232.9": true, "0.199.0": true, MinDroid: false, "0.233.1": false, "0.240.0\n": false,
 		"1.0.0": false, "v0.100.0": true, "0.100.0-beta.1": true, "": false, "garbage": false,
@@ -22,6 +23,7 @@ func TestOlderThanMinDroid(t *testing.T) {
 }
 
 func TestClientsKeepTheHostsHiddenToolsFromDroid120On(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("needs a shell")
 	}
@@ -44,6 +46,7 @@ func TestClientsKeepTheHostsHiddenToolsFromDroid120On(t *testing.T) {
 }
 
 func TestTheAppsHiddenToolsLeaveEverySessionFromDroid120On(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("needs a shell")
 	}
@@ -111,6 +114,7 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 }
 
 func TestTheDaemonDoesNotStartFromAnOldDroid(t *testing.T) {
+	t.Parallel()
 	h := oldDroidHost(t, "")
 	h.Start()
 	waitFor(t, "refusal", func() bool { return h.Daemon.State().DroidTooOld() })
@@ -142,6 +146,7 @@ echo "Successfully updated to 0.240.0"`)
 }
 
 func TestUpdateDroidSaysWhyDroidIsStillOld(t *testing.T) {
+	t.Parallel()
 	h := oldDroidHost(t, `echo "Checking for updates"
 echo "Update to 0.240.0 skipped"`)
 	h.UpdateDroid()

@@ -23,6 +23,7 @@ func ownHomeHost(t *testing.T) (h *Host, root, cliHome string) {
 }
 
 func TestAHostWithAnOwnFactoryHomeIgnoresTheCLIsLogin(t *testing.T) {
+	t.Parallel()
 	h, root, cliHome := ownHomeHost(t)
 	if got, want := h.FactoryHome(), filepath.Join(root, ".factory"); got != want {
 		t.Fatalf("FactoryHome %q, want %q", got, want)
@@ -46,6 +47,7 @@ func TestAHostWithAnOwnFactoryHomeIgnoresTheCLIsLogin(t *testing.T) {
 }
 
 func TestTheDaemonOfAnOwnFactoryHomeRunsThere(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("needs a shell")
 	}
@@ -71,6 +73,7 @@ func TestTheDaemonOfAnOwnFactoryHomeRunsThere(t *testing.T) {
 }
 
 func TestScratchDefaultIsTheAppsOwn(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	h := New(Config{UserData: t.TempDir(), Home: home, Env: func(string) string { return "" }})
 	if got, want := h.ScratchFolder(), filepath.Join(home, ".droi", "chats"); got != want {

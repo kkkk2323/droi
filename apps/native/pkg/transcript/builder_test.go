@@ -307,6 +307,7 @@ func (s *randomSession) step() []protocol.FactoryDroidMessage {
 // before it kept anything; keeps each entry that came out the same; and
 // leaves what it returned before as it was.
 func TestABuilderMatchesAFreshBuildAsASessionChanges(t *testing.T) {
+	t.Parallel()
 	wakes := 0
 	defer func() {
 		if !t.Failed() && wakes == 0 {
@@ -394,6 +395,7 @@ func firstEntryDiff(prev, next []*Entry) (dirtyFrom int, changed bool) {
 // byte-for-byte equivalence against fresh full builds plus exact DirtyFrom and
 // immutability of prior outputs.
 func TestIncrementalWithNoticesAndReadersEquivalence(t *testing.T) {
+	t.Parallel()
 	noticeHits := 0
 	jobHits := 0
 	defer func() {
@@ -641,6 +643,7 @@ func TestIncrementalWithNoticesAndReadersEquivalence(t *testing.T) {
 }
 
 func TestBuildDeltaTargetedScenarios(t *testing.T) {
+	t.Parallel()
 	mk := func(id string, role protocol.MessageRole, raw string, ts float64) protocol.FactoryDroidMessage {
 		var blocks []protocol.ContentBlock
 		if err := json.Unmarshal([]byte(raw), &blocks); err != nil {
@@ -740,6 +743,7 @@ func TestBuildDeltaTargetedScenarios(t *testing.T) {
 }
 
 func TestBuilderResetAndEmptyReleaseMemory(t *testing.T) {
+	t.Parallel()
 	var bl Builder
 	msgs := makeWorkingTranscript(200)
 	entries := bl.Build(msgs)
@@ -767,6 +771,7 @@ func TestBuilderResetAndEmptyReleaseMemory(t *testing.T) {
 }
 
 func TestBuilderTailUndoCompactionAndTipCapImmutability(t *testing.T) {
+	t.Parallel()
 	mk := func(id string, role protocol.MessageRole, raw string, at float64) protocol.FactoryDroidMessage {
 		var blocks []protocol.ContentBlock
 		if err := json.Unmarshal([]byte(raw), &blocks); err != nil {
@@ -824,6 +829,7 @@ func TestBuilderTailUndoCompactionAndTipCapImmutability(t *testing.T) {
 }
 
 func TestNoticeReaderPrefixAndJobReaderReadFrom(t *testing.T) {
+	t.Parallel()
 	mk := func(id string, role protocol.MessageRole, raw string, at float64) protocol.FactoryDroidMessage {
 		var blocks []protocol.ContentBlock
 		if err := json.Unmarshal([]byte(raw), &blocks); err != nil {
