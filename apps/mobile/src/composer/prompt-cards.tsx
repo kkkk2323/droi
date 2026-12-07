@@ -11,7 +11,14 @@ import {
 import { usePromptActions, usePrompts } from '@droi/daemon-layer/use-prompts'
 import { Check, MessageCircleQuestion, Pencil, ShieldAlert, X } from 'lucide-react-native'
 import { useState } from 'react'
-import { Pressable, StyleSheet, TextInput, View } from 'react-native'
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  TextInput,
+  useWindowDimensions,
+  View,
+} from 'react-native'
 import { Button, Text } from '../ui/primitives'
 import { useTextScale } from '../ui/text-scale'
 import { fontSize, fonts, radius, space } from '../ui/theme'
@@ -20,6 +27,10 @@ import { SourceView } from '../transcript/script-run'
 
 export function hasPrompt(prompts: ReturnType<typeof usePrompts>): boolean {
   return prompts.permissions.length > 0 || prompts.askUser.length > 0
+}
+
+function promptDetailMaxHeight(windowHeight: number): number {
+  return Math.max(120, Math.min(240, Math.floor(windowHeight * 0.35)))
 }
 
 export function PromptArea({ sessionId }: { sessionId: string }) {
@@ -61,6 +72,8 @@ function PermissionCard({
   onAnswer: (selectedOption: string) => void
 }) {
   const colors = useColors()
+  const { height } = useWindowDimensions()
+  const detailMaxHeight = promptDetailMaxHeight(height)
   const title = permission.toolUses.map((t) => t.toolUse.name).join(', ')
   return (
     <View
@@ -77,26 +90,34 @@ function PermissionCard({
       <Text size="sm" weight="medium">
         Droid wants to run {title}
       </Text>
-      {permission.toolUses.map((use) => {
-        const script = scriptPermission(use.details)
-        return script ? (
-          <ScriptPermissionDetail
-            key={use.toolUse.id}
-            permission={script}
-            input={use.toolUse.input}
-          />
-        ) : (
-          <Text
-            key={use.toolUse.id}
-            selectable
-            size="xs"
-            mono
-            style={[styles.detail, { backgroundColor: colors.muted }]}
-          >
-            {permissionDetail(use.details, use.toolUse.input)}
-          </Text>
-        )
-      })}
+      {permission.toolUses.length > 0 ? (
+        <ScrollView
+          nestedScrollEnabled
+          style={[styles.detailScroll, { maxHeight: detailMaxHeight }]}
+          contentContainerStyle={styles.details}
+        >
+          {permission.toolUses.map((use) => {
+            const script = scriptPermission(use.details)
+            return script ? (
+              <ScriptPermissionDetail
+                key={use.toolUse.id}
+                permission={script}
+                input={use.toolUse.input}
+              />
+            ) : (
+              <Text
+                key={use.toolUse.id}
+                selectable
+                size="xs"
+                mono
+                style={[styles.detail, { backgroundColor: colors.muted }]}
+              >
+                {permissionDetail(use.details, use.toolUse.input)}
+              </Text>
+            )
+          })}
+        </ScrollView>
+      ) : null}
       <View style={styles.options}>
         {permission.options.map((option) => {
           const cancel = option.value === 'cancel'
@@ -215,6 +236,8 @@ function AskUserCard({
 }) {
   const colors = useColors()
   const scale = useTextScale()
+  const { height } = useWindowDimensions()
+  const detailMaxHeight = promptDetailMaxHeight(height)
   const [step, setStep] = useState(0)
   const [chosen, setChosen] = useState<Record<number, string[]>>({})
   const [custom, setCustom] = useState<Record<number, string>>({})
@@ -287,46 +310,51 @@ function AskUserCard({
         {question.question}
       </Text>
       {question.options.length > 0 ? (
-        <View
-          role={question.multiSelect ? 'group' : 'radiogroup'}
-          aria-label={question.question}
-          style={styles.options}
+        <ScrollView
+          nestedScrollEnabled
+          style={[styles.detailScroll, { maxHeight: detailMaxHeight }]}
         >
-          {question.options.map((option, i) => {
-            const checked = selected.includes(option)
-            const description = descriptions?.[i]
-            return (
-              <Pressable
-                key={option}
-                role={question.multiSelect ? 'checkbox' : 'radio'}
-                aria-checked={checked}
-                aria-label={option}
-                accessibilityHint={description}
-                onPress={() => select(option)}
-                style={[
-                  styles.option,
-                  description ? styles.described : null,
-                  {
-                    backgroundColor: checked ? colors.accent : colors.card,
-                    borderColor: checked ? colors.ring : 'transparent',
-                  },
-                ]}
-              >
-                <View style={styles.fill}>
-                  <Text size="sm" weight="medium">
-                    {option}
-                  </Text>
-                  {description ? (
-                    <Text size="xs" tone="muted">
-                      {description}
+          <View
+            role={question.multiSelect ? 'group' : 'radiogroup'}
+            aria-label={question.question}
+            style={styles.options}
+          >
+            {question.options.map((option, i) => {
+              const checked = selected.includes(option)
+              const description = descriptions?.[i]
+              return (
+                <Pressable
+                  key={option}
+                  role={question.multiSelect ? 'checkbox' : 'radio'}
+                  aria-checked={checked}
+                  aria-label={option}
+                  accessibilityHint={description}
+                  onPress={() => select(option)}
+                  style={[
+                    styles.option,
+                    description ? styles.described : null,
+                    {
+                      backgroundColor: checked ? colors.accent : colors.card,
+                      borderColor: checked ? colors.ring : 'transparent',
+                    },
+                  ]}
+                >
+                  <View style={styles.fill}>
+                    <Text size="sm" weight="medium">
+                      {option}
                     </Text>
-                  ) : null}
-                </View>
-                {checked ? <Check size={14} color={colors.foreground} /> : null}
-              </Pressable>
-            )
-          })}
-        </View>
+                    {description ? (
+                      <Text size="xs" tone="muted">
+                        {description}
+                      </Text>
+                    ) : null}
+                  </View>
+                  {checked ? <Check size={14} color={colors.foreground} /> : null}
+                </Pressable>
+              )
+            })}
+          </View>
+        </ScrollView>
       ) : null}
       <View style={[styles.own, { backgroundColor: colors.muted }]}>
         <Pencil size={12} color={colors.mutedForeground} />
@@ -365,6 +393,8 @@ const styles = StyleSheet.create({
   },
   kicker: { flexDirection: 'row', alignItems: 'center', gap: space.xs },
   progress: { paddingHorizontal: 6, borderRadius: 5, overflow: 'hidden' },
+  detailScroll: { flexGrow: 0 },
+  details: { gap: space.sm },
   detail: { borderRadius: radius.lg, paddingHorizontal: space.sm, paddingVertical: 6 },
   script: { borderRadius: radius.lg, overflow: 'hidden' },
   scriptCalls: { paddingVertical: space.xs },
