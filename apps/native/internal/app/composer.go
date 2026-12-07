@@ -50,6 +50,7 @@ type composerState struct {
 
 	budgetSig *ui.Signal[*protocol.GetContextBreakdownResult]
 	slashSig  *ui.Signal[[]slash.Item]
+	resolving map[string]bool
 
 	// Guarded by mu: coordinates background fetches.
 	mu      sync.Mutex
@@ -157,9 +158,39 @@ func (v *sessionView) composerArea() {
 // takePending sends the message typed on the New session page once the
 // Session can take it.
 func (v *sessionView) takePending(sess *session.Session) {
-	if p, ok := v.a.pending.Take(v.id); ok {
-		v.send(sess, p.Text, p.Images, "")
+	p, ok := v.a.pending.Take(v.id)
+	if !ok {
+		return
 	}
+	trimmed := strings.TrimSpace(p.Text)
+	if trimmed == "" && len(p.Images) == 0 {
+		return
+	}
+	restore := func() {
+		cs := &v.composer
+		cs.init("", nil, nil)
+		if strings.TrimSpace(cs.textSig.Peek()) == "" && len(cs.imagesSig.Peek()) == 0 {
+			text, texts := pasted.Split(p.Text)
+			cs.textSig.Set(text)
+			cs.fieldSig.Set(text)
+			cs.imagesSig.Set(p.Images)
+			cs.pastedSig.Set(pastedTexts(texts))
+			v.saveDraft()
+		}
+	}
+	if m := compactCommand.FindStringSubmatch(trimmed); m != nil && len(p.Images) == 0 {
+		if !v.send(sess, p.Text, p.Images, "") {
+			restore()
+		}
+		return
+	}
+	if m := loopCommand.FindStringSubmatch(trimmed); m != nil && len(p.Images) == 0 {
+		if !v.loop(sess, m[1]) {
+			restore()
+		}
+		return
+	}
+	v.SendWithFailure(p.Text, p.Images, "", restore)
 }
 
 // send sends a message, or queues it with placement while a turn runs;
@@ -171,7 +202,12 @@ func (v *sessionView) send(sess *session.Session, text string, images []attachme
 		return false
 	}
 	if m := compactCommand.FindStringSubmatch(trimmed); m != nil && len(images) == 0 {
-		go v.compact(m[1])
+		if placement != "" || v.Compacting() {
+			return false
+		}
+		v.SetCompacting(true)
+		runID := v.a.compactions.StartRun(v.id)
+		go v.compact(m[1], runID)
 		return true
 	}
 	if m := loopCommand.FindStringSubmatch(trimmed); m != nil && len(images) == 0 {
@@ -183,10 +219,8 @@ func (v *sessionView) send(sess *session.Session, text string, images []attachme
 
 // compact runs `/compact`: in place on a newer Daemon, else as a handoff
 // to a child Session, which this Client tags as the continuation and shows.
-func (v *sessionView) compact(instructions string) {
+func (v *sessionView) compact(instructions string, runID uint64) {
 	a := v.a
-	a.post(func() { v.SetCompacting(true) })
-	a.compactions.Start(v.id)
 	defer a.post(func() { v.SetCompacting(false) })
 	cl, err := a.ctl.Client()
 	var res *protocol.CompactSessionResult
@@ -194,7 +228,7 @@ func (v *sessionView) compact(instructions string) {
 		res, err = cl.CompactSession(a.ctx, protocol.CompactSessionParams{SessionID: v.id, CustomInstructions: strings.TrimSpace(instructions)})
 	}
 	if err != nil {
-		a.compactions.Fail(v.id)
+		a.compactions.FailRun(runID, v.id)
 		v.Fail(err)
 		return
 	}
@@ -216,7 +250,7 @@ func (v *sessionView) compact(instructions string) {
 		}
 		a.refreshList()
 	}
-	a.compactions.Finish(v.id, res.NewSessionID, int(res.RemovedCount), time.Now().UnixMilli())
+	a.compactions.FinishRun(runID, v.id, res.NewSessionID, int(res.RemovedCount), time.Now().UnixMilli())
 	if res.NewSessionID != v.id {
 		a.post(func() {
 			r := a.routeSig.Peek()
@@ -1051,13 +1085,30 @@ func (v *sessionView) contextMeter() {
 		go func() {
 			cl, err := a.ctl.Client()
 			if err != nil {
+				cs.mu.Lock()
+				if cs.budgetM == tr.model {
+					cs.budgetM = ""
+				}
+				cs.mu.Unlock()
 				return
 			}
 			res, err := cl.GetContextBreakdown(a.ctx, protocol.GetContextBreakdownParams{SessionID: v.id})
 			if err != nil {
+				cs.mu.Lock()
+				if cs.budgetM == tr.model {
+					cs.budgetM = ""
+				}
+				cs.mu.Unlock()
 				return
 			}
-			a.post(func() { cs.budgetSig.Set(res) })
+			a.post(func() {
+				cs.mu.Lock()
+				match := cs.budgetM == tr.model
+				cs.mu.Unlock()
+				if match {
+					cs.budgetSig.Set(res)
+				}
+			})
 		}()
 	})
 
@@ -1561,18 +1612,29 @@ func (v *sessionView) queuedList(queuedFn func() []session.QueuedMessage) {
 			sess.ClearQueuedMessage(q.RequestID)
 			return
 		}
+		cs := &v.composer
+		if cs.resolving == nil {
+			cs.resolving = map[string]bool{}
+		}
+		if cs.resolving[q.RequestID] {
+			return
+		}
+		cs.resolving[q.RequestID] = true
 		go func() {
 			cl, err := a.ctl.Client()
 			if err == nil {
 				raw, _ := json.Marshal(map[string]any{"sessionId": v.id, "requestId": q.RequestID, "action": "delete"})
 				_, err = cl.ResolveQueuedUserMessage(a.ctx, raw)
 			}
-			if err != nil {
-				v.Fail(err)
-				return
-			}
-			// The Daemon sends no notification for a delete; the Client drops it.
-			sess.ClearQueuedMessage(q.RequestID)
+			a.post(func() {
+				delete(cs.resolving, q.RequestID)
+				if err != nil {
+					v.Fail(err)
+					return
+				}
+				// The Daemon sends no notification for a delete; the Client drops it.
+				sess.ClearQueuedMessage(q.RequestID)
+			})
 		}()
 	}
 	// edit takes the message out of the queue and puts it back in the
@@ -1602,18 +1664,29 @@ func (v *sessionView) queuedList(queuedFn func() []session.QueuedMessage) {
 			restore()
 			return
 		}
+		cs := &v.composer
+		if cs.resolving == nil {
+			cs.resolving = map[string]bool{}
+		}
+		if cs.resolving[q.RequestID] {
+			return
+		}
+		cs.resolving[q.RequestID] = true
 		go func() {
 			cl, err := a.ctl.Client()
 			if err == nil {
 				raw, _ := json.Marshal(map[string]any{"sessionId": v.id, "requestId": q.RequestID, "action": "delete"})
 				_, err = cl.ResolveQueuedUserMessage(a.ctx, raw)
 			}
-			if err != nil {
-				v.Fail(err)
-				return
-			}
-			sess.ClearQueuedMessage(q.RequestID)
-			a.post(restore)
+			a.post(func() {
+				delete(cs.resolving, q.RequestID)
+				if err != nil {
+					v.Fail(err)
+					return
+				}
+				sess.ClearQueuedMessage(q.RequestID)
+				restore()
+			})
 		}()
 	}
 	list := func() {

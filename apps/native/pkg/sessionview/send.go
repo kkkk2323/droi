@@ -17,12 +17,22 @@ import (
 // message. It scrolls the transcript to its end, and a failure shows as
 // the composer's error.
 func (v *View) Send(text string, images []attachments.Image, placement protocol.QueuePlacement) {
+	v.SendWithFailure(text, images, placement, nil)
+}
+
+// SendWithFailure is Send with an optional callback invoked on the UI thread if
+// submitting the message fails.
+func (v *View) SendWithFailure(text string, images []attachments.Image, placement protocol.QueuePlacement, onFail func()) {
 	ctl := v.env.Controller
 	trimmed := strings.TrimSpace(text)
 	if ctl == nil || trimmed == "" && len(images) == 0 {
 		return
 	}
 	v.SetErr("")
+	v.mu.Lock()
+	v.sendGen++
+	gen := v.sendGen
+	v.mu.Unlock()
 	requestID, messageID := uuid.NewString(), uuid.NewString()
 	var content []protocol.ContentBlock
 	if trimmed != "" {
@@ -42,7 +52,7 @@ func (v *View) Send(text string, images []attachments.Image, placement protocol.
 			ExternalKey:       requestID,
 			UserMessage:       protocol.FactoryDroidMessage{ID: messageID, Role: protocol.MessageRoleUser, Content: content, CreatedAt: now, UpdatedAt: now},
 			AssistantBubbleID: uuid.NewString(),
-			OnError:           func(err error) { v.Fail(err) },
+			OnError:           func(err error) { v.failGen(gen, err) },
 		})
 	}
 	v.ScrollToLatest()
@@ -55,9 +65,35 @@ func (v *View) Send(text string, images []attachments.Image, placement protocol.
 			if placement == "" {
 				ctl.Store().CancelOptimisticSubmit(requestID)
 			}
-			v.Fail(err)
+			v.failGen(gen, err)
+			if onFail != nil {
+				v.postUI(onFail)
+			}
 		}
 	}()
+}
+
+func (v *View) failGen(gen uint64, err error) {
+	if err == nil {
+		return
+	}
+	v.mu.Lock()
+	stale := v.sendGen != gen
+	if !stale {
+		v.errMsg = err.Error()
+	}
+	v.mu.Unlock()
+	if stale {
+		return
+	}
+	v.postUI(func() {
+		v.mu.Lock()
+		ok := v.sendGen == gen
+		v.mu.Unlock()
+		if ok {
+			v.syncErr()
+		}
+	})
 }
 
 // Fail shows err as the composer's error. Any goroutine.

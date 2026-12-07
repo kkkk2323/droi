@@ -318,10 +318,14 @@ func (s *Scheduler) interruptLeftovers() {
 }
 
 // Run ticks at the start of every minute until ctx ends, and once at once.
-// A start that takes long does not hold up the next tick.
+// A start that takes long does not hold up the next tick; Run waits for
+// all started ticks before returning.
 func (s *Scheduler) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for {
-		s.tick(ctx)
+		w := s.tick(ctx)
+		wg.Go(w.Wait)
 		now := s.cfg.Now()
 		timer := time.NewTimer(now.Truncate(time.Minute).Add(time.Minute).Sub(now))
 		select {
@@ -756,6 +760,32 @@ func (s *Scheduler) Save(a automations.Automation) (automations.Automation, erro
 	}
 	saved, err := s.store.Save(a)
 	if err == nil && old.ID != "" && (old.Schedule != saved.Schedule || old.Timezone != saved.Timezone || old.Paused && !saved.Paused) {
+		if s.markHandled(saved.ID, now) {
+			s.saveState()
+		}
+	}
+	s.unlock(err == nil)
+	return saved, err
+}
+
+// Update reads, validates/edits, and saves an existing Automation atomically
+// under s.mu.
+func (s *Scheduler) Update(id string, edit func(old automations.Automation) (automations.Automation, error)) (automations.Automation, error) {
+	s.mu.Lock()
+	now := s.cfg.Now()
+	old, err := s.store.Get(id)
+	if err != nil {
+		s.unlock(false)
+		return automations.Automation{}, err
+	}
+	next, err := edit(old)
+	if err != nil {
+		s.unlock(false)
+		return automations.Automation{}, err
+	}
+	next.ID = old.ID
+	saved, err := s.store.Save(next)
+	if err == nil && (old.Schedule != saved.Schedule || old.Timezone != saved.Timezone || old.Paused && !saved.Paused) {
 		if s.markHandled(saved.ID, now) {
 			s.saveState()
 		}

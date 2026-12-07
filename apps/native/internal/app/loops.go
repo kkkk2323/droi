@@ -33,6 +33,12 @@ type loopsState struct {
 	// for their loops: a loop fires only while its Session has a worker,
 	// and the Daemon closes an idle one after 30 minutes.
 	kept map[string]bool
+	// gen increments across Daemon connections so stale readLoops / keepWorker
+	// callbacks never clobber a newer connection's state.
+	gen uint64
+	// inFlight and queued serialize DisableInactivityTimeout RPCs per session.
+	inFlight map[string]uint64
+	queued   map[string]bool
 
 	sigOnce sync.Once
 	sig     *ui.Signal[map[string]loops.Loop]
@@ -74,6 +80,12 @@ func sameLoop(a, b loops.Loop) bool {
 // was closed. A Session kept before whose loops ended while the window was
 // not connected gets the timeout back.
 func (a *App) readLoops() {
+	a.mu.Lock()
+	if a.loops.gen == 0 {
+		a.loops.gen = 1
+	}
+	gen := a.loops.gen
+	a.mu.Unlock()
 	cl, err := a.ctl.Client()
 	if err != nil {
 		return
@@ -89,6 +101,10 @@ func (a *App) readLoops() {
 		}
 	}
 	a.mu.Lock()
+	if gen != a.loops.gen {
+		a.mu.Unlock()
+		return
+	}
 	sessions := map[string]bool{}
 	for _, l := range a.loops.byID {
 		sessions[l.SessionID] = true
@@ -102,16 +118,16 @@ func (a *App) readLoops() {
 	a.loops.kept = nil
 	a.mu.Unlock()
 	a.keepWorkers(sessions)
-	a.mu.Lock()
-	var release []string
-	for id := range wasKept {
-		if !a.loops.kept[id] {
-			release = append(release, id)
+	if !a.following() {
+		a.mu.Lock()
+		if gen == a.loops.gen {
+			for id := range wasKept {
+				if !a.loops.kept[id] {
+					a.enqueueKeepWorkerLocked(id, false)
+				}
+			}
 		}
-	}
-	a.mu.Unlock()
-	for _, id := range release {
-		go a.keepWorker(id, false)
+		a.mu.Unlock()
 	}
 	a.publishLoops()
 }
@@ -183,9 +199,10 @@ func (a *App) takeRecords(records ...protocol.CronRecord) map[string]bool {
 // which resumes it, as droid keeps the timeout for a remote Session.
 func (a *App) keepWorkers(sessions map[string]bool) {
 	remote := a.following()
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	for id := range sessions {
 		live, held := false, false
-		a.mu.Lock()
 		for _, l := range a.loops.byID {
 			if l.SessionID == id {
 				live = live || l.Live()
@@ -204,21 +221,57 @@ func (a *App) keepWorkers(sessions map[string]bool) {
 			delete(a.loops.kept, id)
 		case remote && held:
 		default:
-			a.mu.Unlock()
 			continue
 		}
-		a.mu.Unlock()
-		go a.keepWorker(id, keep)
+		a.enqueueKeepWorkerLocked(id, keep)
 	}
 }
 
-func (a *App) keepWorker(id string, keep bool) {
-	limit := int64(LoadedMessageLimit)
-	_, err := a.ctl.LoadSession(a.ctx, protocol.LoadSessionParams{SessionID: id, MessageLimit: &limit, DisableInactivityTimeout: &keep})
-	if err != nil && keep {
+func (a *App) enqueueKeepWorkerLocked(id string, keep bool) {
+	if a.loops.gen == 0 {
+		a.loops.gen = 1
+	}
+	if a.loops.inFlight == nil {
+		a.loops.inFlight = map[string]uint64{}
+	}
+	if a.loops.queued == nil {
+		a.loops.queued = map[string]bool{}
+	}
+	gen := a.loops.gen
+	if a.loops.inFlight[id] == gen {
+		a.loops.queued[id] = keep
+		return
+	}
+	a.loops.inFlight[id] = gen
+	delete(a.loops.queued, id)
+	go a.runKeepWorker(id, keep, gen)
+}
+
+func (a *App) runKeepWorker(id string, keep bool, gen uint64) {
+	for {
+		limit := int64(LoadedMessageLimit)
+		_, err := a.ctl.LoadSession(a.ctx, protocol.LoadSessionParams{SessionID: id, MessageLimit: &limit, DisableInactivityTimeout: &keep})
 		a.mu.Lock()
-		delete(a.loops.kept, id)
+		if gen != a.loops.gen {
+			if a.loops.inFlight[id] == gen {
+				delete(a.loops.inFlight, id)
+			}
+			a.mu.Unlock()
+			return
+		}
+		next, hasNext := a.loops.queued[id]
+		if hasNext {
+			delete(a.loops.queued, id)
+			keep = next
+			a.mu.Unlock()
+			continue
+		}
+		if err != nil && keep {
+			delete(a.loops.kept, id)
+		}
+		delete(a.loops.inFlight, id)
 		a.mu.Unlock()
+		return
 	}
 }
 

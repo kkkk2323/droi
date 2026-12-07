@@ -45,6 +45,7 @@ type file struct {
 	// Backfilled: the transcripts were read for the messages sent before
 	// the Store kept them (Backfill).
 	Backfilled bool                      `json:"backfilled,omitempty"`
+	LastRev    uint64                    `json:"lastRev,omitempty"`
 	Sessions   map[string]sessions.Times `json:"sessions"`
 }
 
@@ -58,18 +59,21 @@ func Open(path string, now func() time.Time) *Store {
 	// A revision that grows across launches, so a Client holding the last
 	// launch's never takes the new one for the same.
 	s.base = uint64(now().UnixMilli())
-	s.rev = s.base
 	if path != "" {
 		if b, err := os.ReadFile(path); err == nil {
 			var f file
 			if json.Unmarshal(b, &f) == nil {
 				s.backfilled = f.Backfilled
+				if f.LastRev >= s.base {
+					s.base = f.LastRev + 1
+				}
 				for id, t := range f.Sessions {
 					s.times[id] = t
 				}
 			}
 		}
 	}
+	s.rev = s.base
 	return s
 }
 
@@ -157,7 +161,7 @@ func (s *Store) save() {
 			return
 		}
 		s.dirty = false
-		b, err := json.Marshal(file{Backfilled: s.backfilled, Sessions: s.times})
+		b, err := json.Marshal(file{Backfilled: s.backfilled, LastRev: s.rev, Sessions: s.times})
 		s.mu.Unlock()
 		if err == nil {
 			_ = writeAtomic(s.path, b)

@@ -9,6 +9,9 @@
  */
 export const DIRECT_WAIT_MS = 2_000
 
+/** How long a Relay pairing check or metadata fetch may take before timing out. */
+export const RELAY_WAIT_MS = 5_000
+
 export interface Pairing {
   token: string
   gateway: string | null

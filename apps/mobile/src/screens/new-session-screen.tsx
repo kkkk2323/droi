@@ -4,8 +4,12 @@
 // first send takes it over, and leaving without sending closes it.
 import { useDaemonConnection } from '@droi/daemon-layer/connection-context'
 import { setPendingPrompt } from '@droi/daemon-layer/pending-prompt'
-import type { SessionSummary } from '@droi/daemon-layer/sessions'
-import { closeDraftSession, useDraftSession } from '@droi/daemon-layer/use-draft-session'
+import { isScratch, type SessionSummary } from '@droi/daemon-layer/sessions'
+import {
+  closeDraftSession,
+  claimScratchFolder,
+  useDraftSession,
+} from '@droi/daemon-layer/use-draft-session'
 import {
   recentWorkspaces,
   useNewSession,
@@ -150,16 +154,20 @@ function NewSession({
   }
   const slashItems = useSlashItems(draft.sessionId, NO_BUILTINS)
 
-  // Leaving without sending closes the draft; a send has taken it over already.
+  // Leaving without sending closes the draft; a send that completes after unmount must
+  // close its newly opened Session instead of hijacking navigation.
   const taking = useRef(false)
-  useEffect(
-    () => () => {
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
       if (!taking.current) closeDraftSession(connection)
-    },
-    [connection],
-  )
+    }
+  }, [connection])
 
   const start = async (target: string, prompt?: Submission) => {
+    if (taking.current) return
     taking.current = true
     const inTree = inWorktree && target === workspace
     let made: SessionWorktree | null = null
@@ -175,10 +183,19 @@ function NewSession({
       made = created?.worktree ?? null
       if (created) closeDraftSession(connection)
     } else {
-      sessionId =
-        (await draft.take(target, settings)) ??
-        (await create(target, settings, choice.tags))?.sessionId ??
-        null
+      sessionId = await draft.take(target, settings)
+      if (!sessionId) {
+        const created = await create(target, settings, choice.tags)
+        sessionId = created?.sessionId ?? null
+        if (sessionId) claimScratchFolder(connection, target)
+      }
+    }
+    if (!mounted.current) {
+      if (sessionId) await connection.controller.closeSession(sessionId).catch(() => {})
+      if (isScratch(choice.tags)) await connection.scratch.trash(target).catch(() => {})
+      closeDraftSession(connection)
+      taking.current = false
+      return
     }
     if (!sessionId) {
       taking.current = false

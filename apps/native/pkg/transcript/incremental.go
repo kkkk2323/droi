@@ -238,12 +238,16 @@ type askTargetUndo struct {
 	loc    callLoc
 }
 
+type resolvedUndo struct {
+	callID  string
+	hadPrev bool
+	prev    QueuedState
+}
+
 type recordUndo struct {
-	msgID           string
-	callID          string
-	hadPrevResolved bool
-	prevResolved    QueuedState
-	addedAnswerID   bool
+	msgID         string
+	resolved      []resolvedUndo
+	addedAnswerID bool
 }
 
 // msgUndo holds LIFO rollback data for one live tail message (i >= undoFloor).
@@ -502,10 +506,13 @@ func (bl *Builder) popMessage() {
 		}
 	}
 	if ru := u.recordUndo; ru != nil {
-		if ru.hadPrevResolved {
-			bl.queuedResolved[ru.callID] = ru.prevResolved
-		} else {
-			delete(bl.queuedResolved, ru.callID)
+		for k := len(ru.resolved) - 1; k >= 0; k-- {
+			r := ru.resolved[k]
+			if r.hadPrev {
+				bl.queuedResolved[r.callID] = r.prev
+			} else {
+				delete(bl.queuedResolved, r.callID)
+			}
 		}
 		if ru.addedAnswerID {
 			delete(bl.answerIDSeen, ru.msgID)
@@ -937,19 +944,40 @@ func (bl *Builder) pushMessage(m *protocol.FactoryDroidMessage, i int) bool {
 			}
 			bl.answerIDSeen[m.ID] = true
 		}
-		prevResolved, hadPrevResolved := bl.queuedResolved[callID]
-		up.recordUndo = &recordUndo{
-			msgID:           m.ID,
-			callID:          callID,
-			hadPrevResolved: hadPrevResolved,
-			prevResolved:    prevResolved,
-			addedAnswerID:   qKind == queuedMsgRecord,
+		ru := &recordUndo{
+			msgID:         m.ID,
+			addedAnswerID: qKind == queuedMsgRecord,
 		}
-		bl.queuedResolved[callID] = state
-		if !hadPrevResolved || prevResolved != state {
-			if askLocs := bl.askByTarget[callID]; len(askLocs) > 0 {
-				bl.patchAskQueued(askLocs, up)
+		up.recordUndo = ru
+		setResolved := func(cid string, st QueuedState) {
+			prev, had := bl.queuedResolved[cid]
+			ru.resolved = append(ru.resolved, resolvedUndo{
+				callID:  cid,
+				hadPrev: had,
+				prev:    prev,
+			})
+			bl.queuedResolved[cid] = st
+			if !had || prev != st {
+				if askLocs := bl.askByTarget[cid]; len(askLocs) > 0 {
+					bl.patchAskQueued(askLocs, up)
+				}
 			}
+		}
+		if len(recs) > 0 {
+			for _, rec := range recs {
+				st := QueuedAnswered
+				if rec.Dismissed {
+					st = QueuedDismissed
+				}
+				if rec.ToolCallID != "" {
+					setResolved(rec.ToolCallID, st)
+				}
+			}
+			if _, ok := bl.queuedResolved[callID]; !ok {
+				setResolved(callID, state)
+			}
+		} else {
+			setResolved(callID, state)
 		}
 		if qKind == queuedMsgReceipt {
 			return true

@@ -193,8 +193,11 @@ func (l *lineage) successor(id, cwd string) string {
 }
 
 // newestLink follows the handoffs from the Session id, of the Workstream
-// wsID in role, as far as they go; id when there are none.
-func (c *Coordinator) newestLink(wsID, id, role string) string {
+// wsID in role, as far as they go; id when there are none, along with any
+// intermediate hops (newest-to-oldest).
+func (c *Coordinator) newestLink(wsID, id, role string) (string, []string) {
+	var intermediate []string
+	start := id
 	for range maxLinks {
 		cwd := ""
 		if s := c.cfg.Sessions.Session(id); s != nil {
@@ -207,9 +210,12 @@ func (c *Coordinator) newestLink(wsID, id, role string) string {
 		if md, ok := c.links.tag(next); !ok || md["workstreamId"] != wsID || md["role"] != role {
 			break
 		}
+		if id != start {
+			intermediate = append([]string{id}, intermediate...)
+		}
 		id = next
 	}
-	return id
+	return id, intermediate
 }
 
 // newest is the Session of w's agent a, or of its orchestrator when a is
@@ -222,8 +228,8 @@ func (c *Coordinator) newest(ctx context.Context, w *Workstream, a *Agent) strin
 	c.mu.Lock()
 	id := current()
 	c.mu.Unlock()
-	if next := c.newestLink(w.ID, id, role); next != id {
-		c.takeOver(ctx, w, id, next)
+	if next, mid := c.newestLink(w.ID, id, role); next != id {
+		c.takeOver(ctx, w, id, next, mid...)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -245,18 +251,20 @@ func (c *Coordinator) adopt(ctx context.Context, id, role string) bool {
 		return false
 	}
 	prev := id
+	var intermediate []string
 	for range maxLinks {
 		if prev = c.links.parent(prev); prev == "" {
 			return false
 		}
 		c.mu.Lock()
-		recorded := w.ArchivedAt == "" && (role == sessions.WorkstreamOrchestrator && w.OrchestratorID == prev ||
+		recorded := w.ArchivedAt == "" && !c.archiving[w.ID] && (role == sessions.WorkstreamOrchestrator && w.OrchestratorID == prev ||
 			role == sessions.WorkstreamAgent && activeAgent(w, prev) != nil)
 		c.mu.Unlock()
 		if recorded {
-			c.takeOver(ctx, w, prev, id)
+			c.takeOver(ctx, w, prev, id, intermediate...)
 			return true
 		}
+		intermediate = append(intermediate, prev)
 	}
 	return false
 }
@@ -268,21 +276,44 @@ func activeAgent(w *Workstream, id string) *Agent {
 	return nil
 }
 
-// takeOver records the Session next, which prev was handed off to, in
-// prev's place, and follows it instead, without the tools its role does
-// without: droid hands off with none hidden.
-func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next string) {
+// takeOver records the Session next, which prev was handed off to (along with
+// any intermediate hops), in prev's place, and follows it instead, without the
+// tools its role does without: droid hands off with none hidden.
+func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next string, intermediate ...string) {
 	var hidden []string
 	c.mu.Lock()
 	switch a := agentIn(w, prev); {
 	case w.OrchestratorID == prev:
-		w.PreviousOrchestratorIDs = append(w.PreviousOrchestratorIDs, prev)
-		w.OrchestratorID = next
 		hidden = orchestratorHidden()
 	case a != nil:
-		a.PreviousSessionIDs = append(a.PreviousSessionIDs, prev)
-		a.SessionID = next
 		hidden = agentHidden()
+	default:
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	c.cfg.Log("following " + prev + ", handed off to " + next)
+	loadErr := c.cfg.Sessions.Load(ctx, next, hidden...)
+	if loadErr != nil {
+		c.cfg.Log("following " + next + ": " + loadErr.Error())
+		if ctx.Err() != nil {
+			return
+		}
+	}
+	c.mu.Lock()
+	switch a := agentIn(w, prev); {
+	case w.OrchestratorID == prev:
+		w.PreviousOrchestratorIDs = append(w.PreviousOrchestratorIDs, prev)
+		for i := len(intermediate) - 1; i >= 0; i-- {
+			w.PreviousOrchestratorIDs = append(w.PreviousOrchestratorIDs, intermediate[i])
+		}
+		w.OrchestratorID = next
+	case a != nil:
+		a.PreviousSessionIDs = append(a.PreviousSessionIDs, prev)
+		for i := len(intermediate) - 1; i >= 0; i-- {
+			a.PreviousSessionIDs = append(a.PreviousSessionIDs, intermediate[i])
+		}
+		a.SessionID = next
 	default:
 		c.mu.Unlock()
 		return
@@ -290,9 +321,10 @@ func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next st
 	c.activity[next] = c.activity[prev]
 	c.save(w)
 	c.mu.Unlock()
-	c.cfg.Log("following " + prev + ", handed off to " + next)
-	if err := c.cfg.Sessions.Load(ctx, next, hidden...); err != nil {
-		c.cfg.Log("following " + next + ": " + err.Error())
+	if loadErr == nil {
+		c.cfg.Sessions.Unfollow(prev)
+		for _, mid := range intermediate {
+			c.cfg.Sessions.Unfollow(mid)
+		}
 	}
-	c.cfg.Sessions.Unfollow(prev)
 }

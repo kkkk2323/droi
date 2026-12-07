@@ -142,3 +142,17 @@ func TestAJobReaderReadsWhatJobsReads(t *testing.T) {
 	eq(t, r.Read(changed[2:]), Jobs(changed[2:]))
 	eq(t, len(r.seen), len(changed[2:]))
 }
+
+func TestScriptCompletionMatchesRunIDWhenDifferentFromToolUse(t *testing.T) {
+	running := []map[string]any{{"type": "text", "text": "[Script running · 1.0 s elapsed]"}, {"type": "text", "text": `{"toolCallId":"run-99","status":"running"}`}}
+	b, _ := json.Marshal([]map[string]any{{"type": "text", "text": `Script run-99 reached its terminal state with result {"toolCallId":"run-99","status":"completed","result":null}.`}})
+	msgs := []protocol.FactoryDroidMessage{
+		msg("assistant", `[{"type":"tool_use","id":"use-1","name":"Script","input":{"script":"x"}}]`, withID("a1")),
+		msg("tool", resultOf("use-1", running), at(1000), withID("t1")),
+		msg("user", string(b), withID("script-completion:sess:run-99:use-1"), at(2000)),
+	}
+	jobs := Jobs(msgs)
+	if len(jobs) != 1 || !jobs[0].Done || jobs[0].Status != "completed" {
+		t.Fatalf("expected Done completed script job, got %+v", jobs)
+	}
+}

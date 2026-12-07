@@ -70,14 +70,25 @@ type Supervisor struct {
 	// StopGrace is how long Stop waits before it kills the Daemon.
 	StopGrace time.Duration
 
-	mu      sync.Mutex
-	state   DaemonState
-	child   *child
-	running bool
-	attempt int
-	timer   *time.Timer
-	gen     int
-	events  chan DaemonState
+	mu           sync.Mutex
+	stopMu       sync.Mutex
+	spawnMu      sync.Mutex
+	state        DaemonState
+	child        *child
+	running      bool
+	attempt      int
+	timer        *time.Timer
+	gen          int
+	nextLaunch   uint64
+	launches     map[uint64]launchEntry
+	eventQ       []DaemonState
+	eventWake    chan struct{}
+	eventStarted bool
+}
+
+type launchEntry struct {
+	gen  int
+	done chan struct{}
 }
 
 type child struct {
@@ -118,15 +129,47 @@ func (s *Supervisor) setLocked(st DaemonState) {
 	if s.OnState == nil {
 		return
 	}
-	if s.events == nil {
-		s.events = make(chan DaemonState, 64)
-		go func(events chan DaemonState) {
-			for e := range events {
+	s.eventQ = append(s.eventQ, st)
+	if !s.eventStarted {
+		s.eventStarted = true
+		if s.eventWake == nil {
+			s.eventWake = make(chan struct{}, 1)
+		}
+		go s.drainEvents()
+	}
+	select {
+	case s.eventWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Supervisor) drainEvents() {
+	for range s.eventWake {
+		for {
+			s.mu.Lock()
+			if len(s.eventQ) == 0 {
+				s.mu.Unlock()
+				break
+			}
+			batch := s.eventQ
+			s.eventQ = nil
+			s.mu.Unlock()
+			for _, e := range batch {
 				s.OnState(e)
 			}
-		}(s.events)
+		}
 	}
-	s.events <- st
+}
+
+func (s *Supervisor) startLaunchLocked(gen int) {
+	if s.launches == nil {
+		s.launches = map[uint64]launchEntry{}
+	}
+	s.nextLaunch++
+	id := s.nextLaunch
+	done := make(chan struct{})
+	s.launches[id] = launchEntry{gen: gen, done: done}
+	go s.launch(gen, id, done)
 }
 
 // Start launches the Daemon; a running Supervisor ignores it.
@@ -139,20 +182,30 @@ func (s *Supervisor) Start() {
 	s.running = true
 	s.attempt = 0
 	s.gen++
-	go s.launch(s.gen)
+	s.startLaunchLocked(s.gen)
 }
 
 // Stop ends the child and disarms restarts.
 func (s *Supervisor) Stop() {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+
 	s.mu.Lock()
 	s.running = false
 	s.gen++
+	stopGen := s.gen
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
 	}
 	ch := s.child
 	s.child = nil
+	var waitLaunches []chan struct{}
+	for _, entry := range s.launches {
+		if entry.gen < stopGen {
+			waitLaunches = append(waitLaunches, entry.done)
+		}
+	}
 	s.mu.Unlock()
 	if ch != nil {
 		if s.Terminate != nil {
@@ -167,8 +220,13 @@ func (s *Supervisor) Stop() {
 			<-ch.done
 		}
 	}
+	for _, done := range waitLaunches {
+		<-done
+	}
 	s.mu.Lock()
-	s.setLocked(DaemonState{Status: DaemonStopped})
+	if !s.running && s.gen == stopGen {
+		s.setLocked(DaemonState{Status: DaemonStopped})
+	}
 	s.mu.Unlock()
 }
 
@@ -180,10 +238,19 @@ func (s *Supervisor) Restart() {
 
 func (s *Supervisor) current(gen int) bool { return s.running && gen == s.gen }
 
-func (s *Supervisor) launch(gen int) {
+func (s *Supervisor) launch(gen int, launchID uint64, launchDone chan struct{}) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.launches, launchID)
+		s.mu.Unlock()
+		close(launchDone)
+	}()
+
+	s.spawnMu.Lock()
 	s.mu.Lock()
 	if !s.current(gen) {
 		s.mu.Unlock()
+		s.spawnMu.Unlock()
 		return
 	}
 	s.attempt++
@@ -196,6 +263,7 @@ func (s *Supervisor) launch(gen int) {
 		s.mu.Lock()
 		if !s.current(gen) {
 			s.mu.Unlock()
+			s.spawnMu.Unlock()
 			return
 		}
 		// A retry keeps why the last attempt failed: the window shows it
@@ -209,6 +277,7 @@ func (s *Supervisor) launch(gen int) {
 		cmd, err = s.Spawn(port)
 	}
 	if err != nil {
+		s.spawnMu.Unlock()
 		// No port or no droid: retry with backoff like a crash.
 		s.scheduleRestart(gen, err.Error())
 		return
@@ -227,10 +296,13 @@ func (s *Supervisor) launch(gen int) {
 	if !s.current(gen) {
 		s.mu.Unlock()
 		_ = cmd.Process.Kill()
+		<-ch.done
+		s.spawnMu.Unlock()
 		return
 	}
 	s.child = ch
 	s.mu.Unlock()
+	s.spawnMu.Unlock()
 
 	ready := waitForHealth(port, orDefault(s.ReadyTimeout, 30*time.Second), ch.done)
 	failed := ""
@@ -240,7 +312,7 @@ func (s *Supervisor) launch(gen int) {
 		}
 	}
 	s.mu.Lock()
-	if s.child == ch {
+	if s.child == ch && s.current(gen) {
 		if ready {
 			s.setLocked(DaemonState{Status: DaemonRunning, Port: port, PID: cmd.Process.Pid})
 		} else {
@@ -280,7 +352,15 @@ func (s *Supervisor) scheduleRestart(gen int, reason string) {
 	steps := s.backoff()
 	delay := steps[min(max(s.attempt, 1), len(steps))-1]
 	s.setLocked(DaemonState{Status: DaemonRestarting, Delay: delay, Attempt: s.attempt, Reason: reason})
-	s.timer = time.AfterFunc(delay, func() { s.launch(gen) })
+	s.timer = time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		if !s.current(gen) {
+			s.mu.Unlock()
+			return
+		}
+		s.startLaunchLocked(gen)
+		s.mu.Unlock()
+	})
 }
 
 // PickFreePort asks the system for a free loopback port.

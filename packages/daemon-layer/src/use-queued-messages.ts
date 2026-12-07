@@ -6,7 +6,7 @@
 // messages on this Client as `local_paused_after_esc`, so nothing typed is
 // lost. A paused message exists only here: it is removed locally and goes out
 // again only when sent from the composer.
-import type { MultiSessionStateManager } from '@factory/droid-sdk'
+import type { DaemonSessionController, MultiSessionStateManager } from '@factory/droid-sdk'
 import { useCallback, useRef, useState, useSyncExternalStore } from 'react'
 import { isImageMediaType, type ImageAttachment } from './attachments'
 import { useDaemonConnection } from './connection-context'
@@ -75,42 +75,65 @@ export interface QueuedContent {
   images: ImageAttachment[]
 }
 
+export async function deleteQueuedMessage(
+  controller: Pick<DaemonSessionController, 'resolveQueuedUserMessage'>,
+  sessionState: Pick<MultiSessionStateManager, 'getSessionManager'>,
+  sessionId: string,
+  requestId: string,
+): Promise<void> {
+  const manager = sessionState.getSessionManager(sessionId)
+  const message = manager?.getQueuedMessages().find((m) => m.requestId === requestId)
+  if (message && !isHeldByDaemon(message)) {
+    manager!.clearQueuedMessage(requestId)
+    return
+  }
+  await controller.resolveQueuedUserMessage(sessionId, {
+    requestId,
+    action: 'delete' as never,
+  })
+}
+
+export async function takeQueuedMessage(
+  remove: (requestId: string) => Promise<boolean>,
+  sessionState: Pick<MultiSessionStateManager, 'getSessionManager'>,
+  sessionId: string,
+  requestId: string,
+): Promise<QueuedContent | null> {
+  const manager = sessionState.getSessionManager(sessionId)
+  const message = manager?.getQueuedMessages().find((m) => m.requestId === requestId)
+  if (!message) return null
+  const removed = await remove(requestId)
+  return removed ? queuedContent(message) : null
+}
+
 export function useQueuedMessageActions(sessionId: string): {
-  remove(requestId: string): Promise<void>
+  remove(requestId: string): Promise<boolean>
   /** Removes the message and hands back its content, for the composer to send again. */
   take(requestId: string): Promise<QueuedContent | null>
   error: string | null
 } {
   const { controller, sessionState } = useDaemonConnection()
   const [error, setError] = useState<string | null>(null)
+  const inFlight = useRef(new Set<string>())
   const remove = useCallback(
-    async (requestId: string) => {
+    async (requestId: string): Promise<boolean> => {
+      if (inFlight.current.has(requestId)) return false
+      inFlight.current.add(requestId)
       setError(null)
-      const manager = sessionState.getSessionManager(sessionId)
-      const message = manager?.getQueuedMessages().find((m) => m.requestId === requestId)
       try {
-        if (message && !isHeldByDaemon(message)) {
-          manager!.clearQueuedMessage(requestId)
-          return
-        }
-        await controller.resolveQueuedUserMessage(sessionId, {
-          requestId,
-          action: 'delete' as never,
-        })
+        await deleteQueuedMessage(controller, sessionState, sessionId, requestId)
+        return true
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : String(cause))
+        return false
+      } finally {
+        inFlight.current.delete(requestId)
       }
     },
     [controller, sessionState, sessionId],
   )
   const take = useCallback(
-    async (requestId: string): Promise<QueuedContent | null> => {
-      const manager = sessionState.getSessionManager(sessionId)
-      const message = manager?.getQueuedMessages().find((m) => m.requestId === requestId)
-      if (!message) return null
-      await remove(requestId)
-      return queuedContent(message)
-    },
+    (requestId: string) => takeQueuedMessage(remove, sessionState, sessionId, requestId),
     [sessionState, sessionId, remove],
   )
   return { remove, take, error }

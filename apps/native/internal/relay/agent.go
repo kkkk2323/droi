@@ -534,8 +534,18 @@ func (t *tunnel) openSocket(ctx context.Context, f frame) {
 	rctx, cancel := context.WithCancel(ctx)
 	s := &localSocket{cancel: cancel, out: make(chan wsMessage, 256)}
 	t.mu.Lock()
+	prev := t.socks[f.ID]
 	t.socks[f.ID] = s
 	t.mu.Unlock()
+	if prev != nil {
+		prev.mu.Lock()
+		pc := prev.conn
+		prev.mu.Unlock()
+		prev.cancel()
+		if pc != nil {
+			_ = pc.CloseNow()
+		}
+	}
 	go func() {
 		defer cancel()
 		path := f.Path
@@ -559,6 +569,7 @@ func (t *tunnel) openSocket(ctx context.Context, f frame) {
 			return
 		}
 		if t.send(frame{T: "wopened", ID: f.ID}) != nil {
+			t.removeSocket(f.ID)
 			_ = c.CloseNow()
 			return
 		}
@@ -609,7 +620,11 @@ func (t *tunnel) toLocal(id string, typ websocket.MessageType, data []byte) {
 	}
 	select {
 	case s.out <- wsMessage{typ, data}:
-	case <-t.ctx.Done():
+	default:
+		t.closeLocal(id, int(websocket.StatusTryAgainLater), "slow local socket")
+		go func() {
+			_ = t.send(frame{T: "wclose", ID: id, Code: int(websocket.StatusTryAgainLater), Reason: "slow local socket"})
+		}()
 	}
 }
 

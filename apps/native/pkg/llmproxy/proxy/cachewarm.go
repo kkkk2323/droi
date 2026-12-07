@@ -327,7 +327,7 @@ func (w *CacheWarmer) Observe(c warmCapture) {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.stopped {
+	if w.stopped || w.Mode() == CacheWarmingOff {
 		return
 	}
 	if old := w.entries[c.sessionID]; old != nil {
@@ -559,22 +559,19 @@ func (w *CacheWarmer) fire(e *warmEntry) {
 		locked, _ = w.lock.Locked()
 	}
 	now := w.now()
+
 	w.mu.Lock()
+	if w.stopped || w.entries[e.sessionID] != e || e.state == "refreshing" {
+		w.mu.Unlock()
+		return
+	}
 	switch {
 	case !locked:
 		e.lockedSince = time.Time{}
 	case e.lockedSince.IsZero():
 		e.lockedSince = now
 	}
-	lockedSince := e.lockedSince
-	w.mu.Unlock()
-	action, reason := w.decide(e, sessions, listErr, lockedSince, now)
-
-	w.mu.Lock()
-	if w.stopped || w.entries[e.sessionID] != e {
-		w.mu.Unlock()
-		return
-	}
+	action, reason := w.decide(e, sessions, listErr, e.lockedSince, now)
 	switch action {
 	case warmStop:
 		w.dropLocked(e.sessionID, e)
@@ -600,9 +597,11 @@ func (w *CacheWarmer) fire(e *warmEntry) {
 	reqCtx, reqCancel := context.WithTimeout(context.Background(), warmRequestTimeout)
 	e.cancel = reqCancel
 	e.state = "refreshing"
+	sendEntry := *e
+	sendEntry.header = e.header.Clone()
 	w.mu.Unlock()
 
-	res := w.send(reqCtx, e, w.cfg.MaxTokens)
+	res := w.send(reqCtx, &sendEntry, w.cfg.MaxTokens)
 	reqCancel()
 	w.finish(e, res)
 }
@@ -728,6 +727,59 @@ func (w *CacheWarmer) finish(e *warmEntry, res warmResult) {
 	w.scheduleLocked(e, res.start.Add(warmDelay(e.ttl)))
 	w.mu.Unlock()
 	w.event("cache_warm_sent", e, res.status, fmt.Sprintf("cacheRead=%d cacheWrite=%d refreshes=%d", res.usage.CacheRead, res.usage.CacheWrite, e.refreshes))
+}
+
+// ProbeResult is the answer of POST /debug/cache-warm/probe.
+type ProbeResult struct {
+	Status       int              `json:"status"`
+	PromptTokens int64            `json:"promptTokens"`
+	MaxTokens    int              `json:"maxTokens"`
+	Usage        *diag.TokenUsage `json:"usage,omitempty"`
+	Error        string           `json:"error,omitempty"`
+}
+
+var errNoWarmEntry = errors.New("no captured request for this session")
+
+var errWarmInProgress = errors.New("cache refresh already in progress")
+
+// Probe refreshes one captured session now, whatever the mode, to measure
+// what a refresh costs with the given max_tokens. A successful probe counts
+// as a refresh and restarts the session's timer.
+func (w *CacheWarmer) Probe(ctx context.Context, sessionID string, maxTokens int) (ProbeResult, error) {
+	w.mu.Lock()
+	e := w.entries[sessionID]
+	if e == nil || w.stopped || w.Mode() == CacheWarmingOff {
+		w.mu.Unlock()
+		return ProbeResult{}, errNoWarmEntry
+	}
+	if e.state == "refreshing" {
+		w.mu.Unlock()
+		return ProbeResult{}, errWarmInProgress
+	}
+	if e.timer != nil {
+		e.timer.Stop()
+		e.timer = nil
+	}
+	pctx, pcancel := context.WithCancel(ctx)
+	e.cancel = pcancel
+	e.state = "refreshing"
+	promptTokens := e.promptTokens
+	sendEntry := *e
+	sendEntry.header = e.header.Clone()
+	w.mu.Unlock()
+
+	res := w.send(pctx, &sendEntry, maxTokens)
+	pcancel()
+	out := ProbeResult{Status: res.status, PromptTokens: promptTokens, MaxTokens: maxTokens}
+	if res.found {
+		u := res.usage
+		out.Usage = &u
+	}
+	if res.err != nil {
+		out.Error = res.err.Error()
+	}
+	w.finish(e, res)
+	return out, nil
 }
 
 // Status reports the warmer for /debug/state.

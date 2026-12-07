@@ -11,7 +11,7 @@ import {
   MultiSessionStateManager,
 } from '@factory/droid-sdk'
 import { GATEWAY_API_KEY_PLACEHOLDER, gatewayDaemonUrl, gatewayPairingCheckUrl } from './gateway'
-import { DIRECT_WAIT_MS } from './pairing'
+import { DIRECT_WAIT_MS, RELAY_WAIT_MS } from './pairing'
 import { createScratchWorkspaces, type ScratchWorkspaces } from './scratch-workspaces'
 import { createSessionListOrder, type SessionListOrderSource } from './session-list-order'
 import { createSessionTimes, type SessionTimesSource } from './session-times'
@@ -57,6 +57,8 @@ export interface DaemonConnection {
   suspend(): void
   /** Back in the foreground: re-check the pairing and connect again at once. */
   resume(): void
+  /** Updates connection address, Relay or token in place without dropping a live Relay-discovery update. */
+  updateConfig(patch: Partial<Pick<ClientConfig, 'gatewayUrl' | 'relayUrl' | 'pairingToken'>>): void
   dispose(): void
 }
 
@@ -85,13 +87,16 @@ export function createDaemonConnection(
   fetchImpl: typeof fetch = (input, init) => fetch(input, init),
 ): DaemonConnection {
   const sessionState = createSessionState()
+  const currentConfig: ClientConfig = { ...config }
   // The address in use: the network's, or the Relay's once the network's did not answer.
-  let route = config.gatewayUrl
+  let route = currentConfig.gatewayUrl
   const live = {
     get gatewayUrl() {
       return route
     },
-    pairingToken: config.pairingToken,
+    get pairingToken() {
+      return currentConfig.pairingToken
+    },
   }
   const makeController = () =>
     new DaemonSessionController({
@@ -99,8 +104,8 @@ export function createDaemonConnection(
       config: {
         machineId: LOCAL_MACHINE_ID,
         machineType: MachineType.Local,
-        url: gatewayDaemonUrl(route, config.pairingToken ?? ''),
-        clientType: config.kind === 'local' ? 'desktop' : 'web',
+        url: gatewayDaemonUrl(route, currentConfig.pairingToken ?? ''),
+        clientType: currentConfig.kind === 'local' ? 'desktop' : 'web',
         getCredential: async () => ({ apiKey: GATEWAY_API_KEY_PLACEHOLDER }),
         connectionTimeoutMs: 5_000,
         requestTimeout: 30_000,
@@ -119,21 +124,39 @@ export function createDaemonConnection(
   // on the same Session state. Everyone holds this stand-in instead; it
   // forwards to the current controller and moves every listener across.
   let current = makeController()
-  const subscriptions: Array<[string, (...args: never[]) => void]> = []
+  let disposed = false
+  let controllerExhausted = false
+  interface Subscription {
+    event: string
+    listener: (...args: never[]) => void
+    bound: WeakMap<DaemonSessionController, (...args: never[]) => void>
+  }
+  const subscriptions: Subscription[] = []
+  const bindTo = (target: DaemonSessionController, entry: Subscription) => {
+    const wrapped = (...args: never[]) => {
+      if (target === current && !disposed) entry.listener(...args)
+    }
+    entry.bound.set(target, wrapped)
+    target.on(entry.event as never, wrapped as never)
+  }
   const controller = new Proxy({} as DaemonSessionController, {
     get(_, prop) {
       if (prop === 'on') {
         return (event: string, listener: (...args: never[]) => void) => {
-          subscriptions.push([event, listener])
-          current.on(event as never, listener as never)
+          const entry: Subscription = { event, listener, bound: new WeakMap() }
+          subscriptions.push(entry)
+          bindTo(current, entry)
           return controller
         }
       }
       if (prop === 'off') {
         return (event: string, listener: (...args: never[]) => void) => {
-          const index = subscriptions.findIndex(([e, l]) => e === event && l === listener)
-          if (index >= 0) subscriptions.splice(index, 1)
-          current.off(event as never, listener as never)
+          const index = subscriptions.findIndex((s) => s.event === event && s.listener === listener)
+          if (index >= 0) {
+            const [entry] = subscriptions.splice(index, 1)
+            const wrapped = entry?.bound.get(current)
+            if (wrapped) current.off(event as never, wrapped as never)
+          }
           return controller
         }
       }
@@ -144,17 +167,29 @@ export function createDaemonConnection(
 
   const replaceController = () => {
     const previous = current
+    for (const entry of subscriptions) {
+      const wrapped = entry.bound.get(previous)
+      if (wrapped) previous.off(entry.event as never, wrapped as never)
+    }
     current = makeController()
-    for (const [event, listener] of subscriptions) current.on(event as never, listener as never)
+    controllerExhausted = false
+    for (const entry of subscriptions) bindTo(current, entry)
     previous.destroy()
   }
 
   let state: ConnectionState = { status: 'connecting' }
   const listeners = new Set<() => void>()
-  let disposed = false
   let suspended = false
   let everConnected = false
+  let connectEpoch = 0
   let recoveryTimer: ReturnType<typeof setTimeout> | null = null
+
+  const clearRecovery = () => {
+    if (recoveryTimer) {
+      clearTimeout(recoveryTimer)
+      recoveryTimer = null
+    }
+  }
 
   const setState = (next: ConnectionState) => {
     // The Daemon only pushes notifications for Sessions loaded on the current
@@ -175,7 +210,7 @@ export function createDaemonConnection(
     const timer = abort ? setTimeout(() => abort.abort(), waitMs) : null
     try {
       const response = await fetchImpl(
-        gatewayPairingCheckUrl(gatewayUrl, config.pairingToken ?? ''),
+        gatewayPairingCheckUrl(gatewayUrl, currentConfig.pairingToken ?? ''),
         { cache: 'no-store', ...(abort ? { signal: abort.signal } : {}) },
       )
       if (response.status === 204) return 'ok'
@@ -190,26 +225,34 @@ export function createDaemonConnection(
 
   /**
    * The network address first, then the Relay: the Relay when the network's does not answer,
-   * or answers as another computer would, by refusing the token. The Relay's answer then
-   * stands, except that it cannot reach a computer whose network address refused the token.
+   * or answers as another computer would, by refusing the token. When a Relay is configured,
+   * an unreachable Relay remains recoverable (`unreachable`) even if the network address rejected.
    */
   const choose = async (): Promise<{ via: string; pairing: 'ok' | 'rejected' | 'unreachable' }> => {
-    const relay = config.relayUrl
-    if (!relay) return { via: config.gatewayUrl, pairing: await checkPairing(config.gatewayUrl) }
-    const direct = await checkPairing(config.gatewayUrl, DIRECT_WAIT_MS)
-    if (direct === 'ok') return { via: config.gatewayUrl, pairing: direct }
-    const viaRelay = await checkPairing(relay)
-    if (viaRelay === 'unreachable' && direct === 'rejected') {
-      return { via: config.gatewayUrl, pairing: direct }
+    const relay = currentConfig.relayUrl
+    if (!relay) {
+      return {
+        via: currentConfig.gatewayUrl,
+        pairing: await checkPairing(currentConfig.gatewayUrl, RELAY_WAIT_MS),
+      }
     }
+    const direct = await checkPairing(currentConfig.gatewayUrl, DIRECT_WAIT_MS)
+    if (direct === 'ok') return { via: currentConfig.gatewayUrl, pairing: direct }
+    const viaRelay = await checkPairing(relay, RELAY_WAIT_MS)
     return { via: relay, pairing: viaRelay }
   }
 
   const connect = async () => {
+    const myEpoch = ++connectEpoch
+    clearRecovery()
     if (disposed || suspended) return
+    if (!currentConfig.pairingToken) {
+      setState({ status: 'unpaired', reason: 'missing-token' })
+      return
+    }
     const { via, pairing } = await choose()
-    if (disposed || suspended) return
-    if (via !== route) {
+    if (disposed || suspended || myEpoch !== connectEpoch) return
+    if (via !== route || controllerExhausted) {
       route = via
       replaceController()
     }
@@ -225,7 +268,8 @@ export function createDaemonConnection(
     try {
       await controller.attemptInitialConnection()
     } catch (error) {
-      if (disposed || suspended) return
+      if (disposed || suspended || myEpoch !== connectEpoch) return
+      controllerExhausted = true
       setState({ status: 'unreachable', detail: describe(error), initial: !everConnected })
       scheduleRecovery()
     }
@@ -243,6 +287,8 @@ export function createDaemonConnection(
     if (disposed) return
     if (status.transport === 'connected' && status.isAuthenticated) {
       everConnected = true
+      controllerExhausted = false
+      clearRecovery()
       setState({ status: 'connected' })
       return
     }
@@ -252,6 +298,7 @@ export function createDaemonConnection(
     }
     if (state.status === 'connected' || state.status === 'reconnecting') {
       // The SDK gave up; keep the banner up and poll the Gateway ourselves.
+      controllerExhausted = true
       setState({ status: 'reconnecting' })
       scheduleRecovery()
     }
@@ -270,17 +317,13 @@ export function createDaemonConnection(
       return () => void listeners.delete(listener)
     },
     start() {
-      if (!config.pairingToken) {
-        setState({ status: 'unpaired', reason: 'missing-token' })
-        return
-      }
       void connect()
     },
     suspend() {
       if (disposed || suspended) return
       suspended = true
-      if (recoveryTimer) clearTimeout(recoveryTimer)
-      recoveryTimer = null
+      connectEpoch += 1
+      clearRecovery()
       if (state.status === 'unpaired') return
       // What is on screen stays; its Sessions load again on the next socket.
       if (state.status === 'connected') setState({ status: 'reconnecting' })
@@ -294,10 +337,46 @@ export function createDaemonConnection(
       // reset while the phone was away.
       void connect()
     },
+    updateConfig(patch) {
+      if (disposed) return
+      const nextGateway = patch.gatewayUrl ?? currentConfig.gatewayUrl
+      const nextRelay = patch.relayUrl !== undefined ? patch.relayUrl : currentConfig.relayUrl
+      const nextToken =
+        patch.pairingToken !== undefined ? patch.pairingToken : currentConfig.pairingToken
+      const endpointChanged =
+        nextGateway !== currentConfig.gatewayUrl || nextToken !== currentConfig.pairingToken
+      const relayChanged = nextRelay !== currentConfig.relayUrl
+      currentConfig.gatewayUrl = nextGateway
+      currentConfig.relayUrl = nextRelay
+      currentConfig.pairingToken = nextToken
+      if (!endpointChanged) {
+        if (relayChanged && state.status === 'unreachable' && !suspended) {
+          void connect()
+        }
+        return
+      }
+      connectEpoch += 1
+      clearRecovery()
+      route = currentConfig.gatewayUrl
+      replaceController()
+      if (!currentConfig.pairingToken) {
+        setState({ status: 'unpaired', reason: 'missing-token' })
+        return
+      }
+      if (!suspended) {
+        setState({ status: 'connecting' })
+        void connect()
+      }
+    },
     dispose() {
       disposed = true
-      if (recoveryTimer) clearTimeout(recoveryTimer)
-      controller.destroy()
+      connectEpoch += 1
+      clearRecovery()
+      for (const entry of subscriptions) {
+        const wrapped = entry.bound.get(current)
+        if (wrapped) current.off(entry.event as never, wrapped as never)
+      }
+      current.destroy()
     },
   }
 }

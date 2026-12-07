@@ -243,11 +243,15 @@ func (v *View) specReview(p controller.Permission) {
 		_, ok := offered[specChoice{st.level.Get(), true}]
 		return ok
 	})
+	busy := func() bool { return v.isAnswering(p.RequestID) }
 	answer := func(a controller.PermissionAnswer, after func()) {
+		if !v.beginAnswer(p.RequestID) {
+			return
+		}
 		id := p.RequestID
 		go func() {
 			err := v.env.Controller.RespondToPermission(v.env.Ctx, id, a)
-			v.answerFailed(err)
+			v.endAnswer(id, err)
 			if err == nil && after != nil {
 				v.postUI(after)
 			}
@@ -280,7 +284,7 @@ func (v *View) specReview(p controller.Permission) {
 				answer(controller.PermissionAnswer{SelectedOption: opt.Value, Comment: strings.TrimSpace(st.comment.Peek())}, nil)
 			}, func() {
 				k.Icon("check", 12, t.Primary)
-			}).Style(s.MarginTop(k.Px(4)))
+			}).Disabled(busy).Style(s.MarginTop(k.Px(4)))
 		}
 		ui.Row().Style(s.Wrap(true), s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(8))).Children(func() {
 			optsFn := func() []kit.Option {
@@ -318,7 +322,7 @@ func (v *View) specReview(p controller.Permission) {
 				return b
 			}
 			if cancel != "" {
-				small(kit.Outline, func() string { return l10n.L("Keep planning") }).OnClick(func() {
+				small(kit.Outline, func() string { return l10n.L("Keep planning") }).Disabled(busy).OnClick(func() {
 					note := strings.TrimSpace(st.comment.Peek())
 					// The Daemon does not hand a declined plan's comment to the
 					// model; it goes as the next message instead.
@@ -339,7 +343,7 @@ func (v *View) specReview(p controller.Permission) {
 				_, ok := offered[specChoice{st.level.Get(), st.newSession.Get()}]
 				return ok
 			})
-			small(kit.Primary, proceedLabel).Disabled(func() bool { return !canProceed.Get() }).AutoFocus().OnClick(func() {
+			small(kit.Primary, proceedLabel).Disabled(func() bool { return !canProceed.Get() || busy() }).AutoFocus().OnClick(func() {
 				ns := st.newSession.Peek()
 				if choice, ok := offered[specChoice{st.level.Peek(), ns}]; ok {
 					answer(controller.PermissionAnswer{

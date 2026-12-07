@@ -262,6 +262,7 @@ type App struct {
 	droiUpdateDismissedSig  *ui.Signal[string]
 	updateDismissedSig      *ui.Signal[string]
 	clockSig                *ui.Signal[time.Time]
+	connGenSig              *ui.Signal[uint64]
 
 	// Core derived reactive memos (initialized in New).
 	knownSubagentsMemo   *ui.Memo[[]sessions.Summary]
@@ -371,6 +372,7 @@ func New(cfg Config) *App {
 		droiUpdateDismissedSig:  ui.NewSignal(""),
 		updateDismissedSig:      ui.NewSignal(""),
 		clockSig:                ui.NewSignal(cfg.Now()),
+		connGenSig:              ui.NewSignal[uint64](0),
 
 		drafts:      drafts.New(cfg.Prefs),
 		notesMD:     sessionview.Markdown{Own: true},
@@ -554,6 +556,7 @@ func (a *App) syncBackground() {
 		busy = maps.Clone(a.busy)
 		a.syncedBusyVer = a.busyVer
 	}
+	connGen := a.loops.gen
 	timesChanged := a.timesVer != a.syncedTimesVer
 	var timesSnap timesSnapshot
 	if timesChanged {
@@ -570,6 +573,9 @@ func (a *App) syncBackground() {
 	a.everConnectedSig.Set(ever)
 	a.listErrSig.Set(listErr)
 	a.listDoneSig.Set(listDone)
+	if connGen != a.connGenSig.Peek() {
+		a.connGenSig.Set(connGen)
+	}
 	if listChanged {
 		a.listedSig.Set(listed)
 	}
@@ -651,6 +657,12 @@ func (a *App) now() time.Time {
 // syncClock pushes cfg.Now() into clockSig so relative times refresh. Main thread only.
 func (a *App) syncClock() {
 	a.clockSig.Set(a.cfg.Now())
+	a.mu.Lock()
+	connGen := a.loops.gen
+	a.mu.Unlock()
+	if connGen != a.connGenSig.Peek() {
+		a.connGenSig.Set(connGen)
+	}
 }
 
 // allListed returns the merged session list (Daemon + Store subagents + elsewhere) reactively.
@@ -870,6 +882,7 @@ func (a *App) Start() {
 // Controller no more and the calls it makes end. The Controller is the
 // caller's to close, after this. Main thread only.
 func (a *App) Close() {
+	a.dropDraft()
 	a.cancel()
 	for _, fn := range a.unsubscribe {
 		fn()
@@ -884,11 +897,21 @@ func (a *App) onEvent(e controller.Event) {
 	switch ev := e.(type) {
 	case controller.StatusChanged:
 		a.mu.Lock()
+		wasConnected := a.status.Connected
 		a.status = ev.Status
 		a.everConnected = a.everConnected || ev.Status.Connected
+		if ev.Status.Connected != wasConnected {
+			a.loops.gen++
+			a.loops.queued = nil
+		}
 		a.mu.Unlock()
 		a.scheduleSync()
 		if ev.Status.Connected {
+			a.post(func() {
+				for _, v := range a.views {
+					v.ClearLoadErr()
+				}
+			})
 			go a.reloadList()
 			go a.readLoops()
 			go a.applyPresets()
@@ -1262,6 +1285,12 @@ func (a *App) Go(r Route) {
 	if r.Name == "new" {
 		a.newPage.reset(r)
 	} else {
+		a.newPage.init()
+		a.newPage.mu.Lock()
+		a.newPage.creating = false
+		a.newPage.visitGen++
+		a.newPage.mu.Unlock()
+		a.newPage.creatingSig.Set(false)
 		a.dropDraft()
 	}
 	if r.Name == "automations" {

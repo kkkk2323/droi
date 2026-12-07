@@ -281,7 +281,7 @@ func (a *App) forget(id string, keep map[string]bool) {
 		}
 	}
 	for _, x := range ids {
-		if idle(x) {
+		if idle(x) && (a.views[x] == nil || !a.views[x].Busy()) {
 			a.ctl.Forget(x)
 		}
 	}

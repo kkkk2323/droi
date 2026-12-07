@@ -67,10 +67,13 @@ export function createActivityStore(connection: DaemonConnection): ActivityStore
   }
   // One read of the opened Sessions at a time. A rest (or a reconnect) that
   // comes while one is in flight reads once more after it, since the answer
-  // in flight may predate it.
+  // in flight may predate it. Updates received during an in-flight read are
+  // buffered and replayed on top of a reset so live events are never wiped out.
   let reading = false
   let again = false
   let fresh = false
+  const updatedDuringRead = new Map<string, string>()
+  const followedDuringRead = new Set<string>()
   const read = () => {
     if (reading) {
       again = true
@@ -79,24 +82,36 @@ export function createActivityStore(connection: DaemonConnection): ActivityStore
     reading = true
     const reset = fresh
     fresh = false
+    updatedDuringRead.clear()
+    followedDuringRead.clear()
     void controller
       .listOpenedSessions()
-      .then((opened) => {
-        if (reset) {
-          reported.clear()
-          followed.clear()
-          for (const session of opened) reported.set(session.sessionId, session.workingState)
-        }
-        listedAskUser.clear()
-        for (const session of opened) {
-          if (session.pendingAskUserRequestCount && !followed.has(session.sessionId)) {
-            listedAskUser.set(session.sessionId, session.pendingAskUserRequestCount)
+      .then(
+        (opened) => {
+          if (reset) {
+            reported.clear()
+            followed.clear()
+            for (const session of opened) reported.set(session.sessionId, session.workingState)
+            for (const [id, st] of updatedDuringRead) reported.set(id, st)
+            for (const id of followedDuringRead) followed.add(id)
           }
-        }
-        changed()
-      }, console.error)
+          listedAskUser.clear()
+          for (const session of opened) {
+            if (session.pendingAskUserRequestCount && !followed.has(session.sessionId)) {
+              listedAskUser.set(session.sessionId, session.pendingAskUserRequestCount)
+            }
+          }
+          changed()
+        },
+        (error) => {
+          if (reset) fresh = true
+          console.error(error)
+        },
+      )
       .finally(() => {
         reading = false
+        updatedDuringRead.clear()
+        followedDuringRead.clear()
         if (again) {
           again = false
           read()
@@ -109,6 +124,7 @@ export function createActivityStore(connection: DaemonConnection): ActivityStore
   // Question counts only once the agent rests, so each rest asks again.
   const onWorkingState = ({ sessionId, newState }: { sessionId: string; newState: string }) => {
     reported.set(sessionId, newState)
+    if (reading) updatedDuringRead.set(sessionId, newState)
     if (!followed.has(sessionId)) {
       listedAskUser.delete(sessionId)
       if (newState === 'idle') read()
@@ -122,6 +138,7 @@ export function createActivityStore(connection: DaemonConnection): ActivityStore
   }
   const onAskUserRequested = ({ sessionId }: { sessionId: string }) => {
     followed.add(sessionId)
+    if (reading) followedDuringRead.add(sessionId)
     changed()
   }
 

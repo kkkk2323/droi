@@ -355,6 +355,7 @@ type KeyRotator struct {
 	client      *http.Client
 	clock       func() time.Time
 	stopCh      chan struct{}
+	stopOnce    sync.Once
 	usageLog    UsageLineWriter
 	onRefresh   func()
 	// clientVersion and clientUA are droid's X-Client-Version and User-Agent
@@ -523,7 +524,7 @@ func (r *KeyRotator) probeKeys(ctx context.Context, keyList []string) []*KeyUsag
 // gets a round at once, and a key that hits a capacity error is re-read on its
 // own (see NoteLLMActivity and RecheckKey).
 func (r *KeyRotator) StartRefreshLoop(ctx context.Context) {
-	if r.usageRefreshDisabled.Load() {
+	if r.usageRefreshDisabled.Load() || ctx.Err() != nil {
 		return
 	}
 	interval := time.Duration(config.UsageRefreshIntervalSec) * time.Second
@@ -604,7 +605,7 @@ func (r *KeyRotator) RefreshKeyUsage(ctx context.Context, key string) {
 }
 
 func (r *KeyRotator) Stop() {
-	close(r.stopCh)
+	r.stopOnce.Do(func() { close(r.stopCh) })
 }
 
 func (r *KeyRotator) UsageRefreshDisabled() bool {
@@ -967,8 +968,10 @@ func (r *KeyRotator) MarkKeyHTTPError(key string, statusCode int) {
 	now := r.nowTime()
 	r.mu.Lock()
 	if usage, ok := r.usages[key]; ok {
-		usage.LLMHTTPError = label
-		usage.LLMErrorAt = now
+		u := *usage
+		u.LLMHTTPError = label
+		u.LLMErrorAt = now
+		r.usages[key] = &u
 	} else if key != "" {
 		r.usages[key] = &KeyUsage{Key: key, LLMHTTPError: label, LLMErrorAt: now, LastCheckedAt: now}
 	}
@@ -989,18 +992,20 @@ func (r *KeyRotator) MarkKeyPoolError(key, pool string, statusCode int) {
 	until := now.Add(r.llmCooldown())
 
 	r.mu.Lock()
-	usage, ok := r.usages[key]
-	if !ok {
-		usage = &KeyUsage{Key: key, LastCheckedAt: now}
-		r.usages[key] = usage
+	var u KeyUsage
+	if usage, ok := r.usages[key]; ok {
+		u = *usage
+	} else {
+		u = KeyUsage{Key: key}
 	}
-	if reset := usage.poolResetMs(pool); reset > 0 {
+	if reset := u.poolResetMs(pool); reset > 0 {
 		if t := time.UnixMilli(int64(reset)); t.After(until) {
 			until = t
 		}
 	}
-	usage.setPoolCooldown(pool, until)
-	usage.LastCheckedAt = now
+	u.setPoolCooldown(pool, until)
+	u.LastCheckedAt = now
+	r.usages[key] = &u
 	r.mu.Unlock()
 	r.reselectActiveKey()
 	r.RecheckKey(key)

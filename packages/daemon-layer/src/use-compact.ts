@@ -8,7 +8,7 @@
 // mark and the finished alert come from.
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { compactions, useCompactions } from './compaction'
+import { compactionsFor, useCompactions } from './compaction'
 import { useDaemonConnection } from './connection-context'
 import { SESSIONS_QUERY_KEY, continuationTags, type SessionTag } from './sessions'
 
@@ -26,9 +26,11 @@ export interface CompactActions {
 }
 
 export function useCompact(sessionId: string, tags: readonly SessionTag[]): CompactActions {
-  const { controller } = useDaemonConnection()
+  const connection = useDaemonConnection()
+  const { controller } = connection
+  const log = compactionsFor(connection)
   const queryClient = useQueryClient()
-  const isCompacting = useCompactions().pending.has(sessionId)
+  const isCompacting = useCompactions(log).pending.has(sessionId)
   const [error, setError] = useState<string | null>(null)
   // A `/compact` can take minutes; by then the user may be reading another Session.
   const shown = useRef(false)
@@ -41,31 +43,36 @@ export function useCompact(sessionId: string, tags: readonly SessionTag[]): Comp
 
   const compact = useCallback(
     async (instructions?: string) => {
-      compactions.start(sessionId)
+      if (log.snapshot().pending.has(sessionId)) return null
+      const runId = log.start(sessionId)
       setError(null)
       try {
         const result = await controller.compactSession(sessionId, instructions?.trim() || undefined)
         if (result.newSessionId !== sessionId) {
           // The handoff creates the child inactive; settings only apply to a loaded Session.
-          await controller.loadSession({
-            sessionId: result.newSessionId,
-            sessionOriginHint: undefined,
-            sessionSource: undefined,
-          })
-          await controller.updateSessionSettings(result.newSessionId, {
-            tags: continuationTags(sessionId, tags),
-          })
-          await queryClient.invalidateQueries({ queryKey: SESSIONS_QUERY_KEY })
+          try {
+            await controller.loadSession({
+              sessionId: result.newSessionId,
+              sessionOriginHint: undefined,
+              sessionSource: undefined,
+            })
+            await controller.updateSessionSettings(result.newSessionId, {
+              tags: continuationTags(sessionId, tags),
+            })
+            await queryClient.invalidateQueries({ queryKey: SESSIONS_QUERY_KEY })
+          } catch (cause) {
+            setError(cause instanceof Error ? cause.message : String(cause))
+          }
         }
-        compactions.finish(sessionId, result.newSessionId, result.removedCount)
+        log.finish(sessionId, result.newSessionId, result.removedCount, undefined, runId)
         return result.newSessionId !== sessionId && shown.current ? result.newSessionId : null
       } catch (cause) {
-        compactions.fail(sessionId)
+        log.fail(sessionId, runId)
         setError(cause instanceof Error ? cause.message : String(cause))
         return null
       }
     },
-    [controller, queryClient, sessionId, tags],
+    [controller, log, queryClient, sessionId, tags],
   )
 
   return { compact, isCompacting, error }

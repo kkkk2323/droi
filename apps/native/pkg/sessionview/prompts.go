@@ -63,27 +63,67 @@ func (v *View) Prompts(perms func() []controller.Permission, asks func() []contr
 			})
 		}
 		if asks != nil {
+			firstEscID := ui.NewMemo(func() string {
+				for _, q := range asks() {
+					if !q.Queued {
+						return q.RequestID
+					}
+				}
+				return ""
+			})
+			ui.Watch(func() bool {
+				pEmpty := perms == nil || len(perms()) == 0
+				return pEmpty && len(asks()) == 0
+			}, func(empty, _ bool) {
+				if empty && v.promptErrSig.Peek() != "" {
+					v.mu.Lock()
+					v.promptErrMsg = ""
+					v.mu.Unlock()
+					v.promptErrSig.Set("")
+				}
+			})
 			ui.For(asks, func(q controller.AskUser) string { return q.RequestID }, func(q controller.AskUser) {
-				v.askUserCard(q)
+				v.askUserCard(q, firstEscID)
 			})
 		}
 	})
 }
 
-func (v *View) answerFailed(err error) {
-	if err == nil {
-		return
+func (v *View) isAnswering(requestID string) bool {
+	return v.answering != nil && v.answering.Has(requestID)
+}
+
+func (v *View) beginAnswer(requestID string) bool {
+	if v.answering == nil {
+		v.answering = ui.NewSet[string]()
 	}
-	msg := err.Error()
-	lower := strings.ToLower(msg)
-	// Another Client got there first; the card is already gone.
-	if strings.Contains(lower, "no pending") || strings.Contains(lower, "not found") {
-		return
+	if v.answering.Has(requestID) {
+		return false
 	}
+	v.answering.Add(requestID)
 	v.mu.Lock()
-	v.promptErrMsg = msg
+	v.promptErrMsg = ""
 	v.mu.Unlock()
-	v.postUI(func() { v.syncErr() })
+	v.promptErrSig.Set("")
+	return true
+}
+
+func (v *View) endAnswer(requestID string, err error) {
+	v.postUI(func() {
+		if v.answering != nil {
+			v.answering.Delete(requestID)
+		}
+		if err != nil {
+			msg := err.Error()
+			lower := strings.ToLower(msg)
+			if !strings.Contains(lower, "no pending") && !strings.Contains(lower, "not found") {
+				v.mu.Lock()
+				v.promptErrMsg = msg
+				v.mu.Unlock()
+				v.syncErr()
+			}
+		}
+	})
 }
 
 // promptCard is the frame both cards share: rounded-xl, a hairline, and the
@@ -238,11 +278,15 @@ func (v *View) permissionCard(p controller.Permission) {
 					allows = append(allows, opt)
 				}
 			}
+			busy := func() bool { return v.isAnswering(p.RequestID) }
 			answer := func(b ui.Element, opt protocol.ToolConfirmationListItem) {
 				id, value := p.RequestID, opt.Value
-				b.OnClick(func() {
+				b.Disabled(busy).OnClick(func() {
+					if !v.beginAnswer(id) {
+						return
+					}
 					go func() {
-						v.answerFailed(v.env.Controller.RespondToPermission(v.env.Ctx, id, controller.PermissionAnswer{SelectedOption: value}))
+						v.endAnswer(id, v.env.Controller.RespondToPermission(v.env.Ctx, id, controller.PermissionAnswer{SelectedOption: value}))
 					}()
 				})
 			}
@@ -337,7 +381,7 @@ func (v *View) scriptPermission(u protocol.ToolConfirmationInfo, sp *transcript.
 	})
 }
 
-func (v *View) askUserCard(q controller.AskUser) {
+func (v *View) askUserCard(q controller.AskUser, firstEscID *ui.Memo[string]) {
 	k, t := v.look()
 	if len(q.Questions) == 0 {
 		return
@@ -355,11 +399,15 @@ func (v *View) askUserCard(q controller.AskUser) {
 		}
 		v.asks[q.RequestID] = st
 	}
+	busy := func() bool { return v.isAnswering(q.RequestID) }
 	cancel := func() {
+		if !v.beginAnswer(q.RequestID) {
+			return
+		}
 		id := q.RequestID
 		yes := true
 		go func() {
-			v.answerFailed(v.env.Controller.RespondToAskUser(v.env.Ctx, id, protocol.AskUserResult{
+			v.endAnswer(id, v.env.Controller.RespondToAskUser(v.env.Ctx, id, protocol.AskUserResult{
 				Cancelled: &yes,
 				Answers:   []protocol.AskUserCollectedAnswer{},
 			}))
@@ -373,7 +421,11 @@ func (v *View) askUserCard(q controller.AskUser) {
 	v.promptCard(q.RequestID, label, func() {
 		// Escape stops the turn past a queued set, as without it.
 		if !q.Queued {
-			ui.Shortcut(0, ui.KeyEscape, cancel)
+			ui.Shortcut(0, ui.KeyEscape, func() {
+				if firstEscID.Peek() == q.RequestID {
+					cancel()
+				}
+			})
 		}
 		ui.DynamicOn(st.step.Get, func(step int) {
 			if step < 0 || step >= len(q.Questions) {
@@ -389,11 +441,14 @@ func (v *View) askUserCard(q controller.AskUser) {
 				return len(st.chosen.Get()[idx]) > 0 || strings.TrimSpace(customSig.Get()) != ""
 			})
 			advance := func() {
-				if !canContinue.Peek() {
+				if !canContinue.Peek() || busy() {
 					return
 				}
 				if !last {
 					st.step.Set(step + 1)
+					return
+				}
+				if !v.beginAnswer(q.RequestID) {
 					return
 				}
 				chosenMap := st.chosen.Peek()
@@ -407,7 +462,7 @@ func (v *View) askUserCard(q controller.AskUser) {
 				}
 				id := q.RequestID
 				go func() {
-					v.answerFailed(v.env.Controller.RespondToAskUser(v.env.Ctx, id, protocol.AskUserResult{Answers: answers}))
+					v.endAnswer(id, v.env.Controller.RespondToAskUser(v.env.Ctx, id, protocol.AskUserResult{Answers: answers}))
 				}()
 			}
 
@@ -536,15 +591,15 @@ func (v *View) askUserCard(q controller.AskUser) {
 				})
 				ui.Row().Style(s.Gap(k.Px(8)), s.MarginTop(k.Px(8))).Children(func() {
 					if step > 0 {
-						v.smallButton(kit.Ghost, l10n.L("Back")).OnClick(func() { st.step.Set(step - 1) })
+						v.smallButton(kit.Ghost, l10n.L("Back")).Disabled(busy).OnClick(func() { st.step.Set(step - 1) })
 					}
 					ui.Spacer()
-					v.smallButton(kit.Ghost, dismiss).OnClick(cancel)
+					v.smallButton(kit.Ghost, dismiss).Disabled(busy).OnClick(cancel)
 					next := l10n.L("Next")
 					if last {
 						next = l10n.L("Answer")
 					}
-					v.smallButton(kit.Primary, next).Disabled(func() bool { return !canContinue.Get() }).OnClick(advance)
+					v.smallButton(kit.Primary, next).Disabled(func() bool { return !canContinue.Get() || busy() }).OnClick(advance)
 				})
 			})
 		})

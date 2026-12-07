@@ -480,7 +480,7 @@ func (p *Pool) Route(sessionID, presentedKey, model string) (wantKey, pool strin
 	b, hasBinding := p.sessions[sessionID]
 	active := hasBinding && now.Sub(b.lastSeen) <= sessionIdleTTL && p.keyByIDLocked(keyID(b.key)) != ""
 	if active {
-		wantKey, pool = r.SelectKeyForModel(presentedKey, model, nil)
+		wantKey, pool = r.SelectKeyForModel(b.key, model, nil)
 	} else if p.userPreferred && presentedKey == cur {
 		wantKey, pool = r.SelectKeyForModel(presentedKey, model, nil)
 		if wantKey != "" && wantKey != presentedKey {
@@ -567,12 +567,15 @@ func (p *Pool) closeSinksLocked() {
 // Stop ends the proxy; the key file stays for a Daemon still running.
 func (p *Pool) Stop() {
 	p.mu.Lock()
-	px, warmer, rotator, cancel := p.px, p.warmer, p.rotator, p.cancel
-	p.px, p.warmer, p.rotator, p.cancel = nil, nil, nil, nil
+	px, warmer, rotator, cancel, sinks := p.px, p.warmer, p.rotator, p.cancel, p.sinks
+	p.px, p.warmer, p.rotator, p.cancel, p.sinks = nil, nil, nil, nil, nil
 	p.sessions = nil
 	p.lastWritten = ""
 	p.mu.Unlock()
 	if px == nil {
+		for _, s := range sinks {
+			_ = s.Close()
+		}
 		return
 	}
 	cancel()
@@ -584,12 +587,9 @@ func (p *Pool) Stop() {
 	// The recorder closes the request and event logs; the usage log is the
 	// pool's.
 	_ = px.Recorder().Close()
-	p.mu.Lock()
-	if len(p.sinks) > 0 {
-		_ = p.sinks[0].Close()
+	if len(sinks) > 0 {
+		_ = sinks[0].Close()
 	}
-	p.sinks = nil
-	p.mu.Unlock()
 	p.changed()
 }
 

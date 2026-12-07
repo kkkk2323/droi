@@ -193,7 +193,17 @@ func (p *pass) fold(now time.Time) {
 	}
 	for id, rec := range p.st.Sessions {
 		info, err := os.Stat(rec.Transcript)
-		if err != nil || now.Sub(info.ModTime()) > MaxSessionAge {
+		if err != nil {
+			// A SessionStart hook writes started/<id>.json before the Daemon
+			// flushes the transcript; keep brand-new records briefly.
+			if started := parseTime(rec.StartedAt); !started.IsZero() && now.Sub(started) < 5*time.Minute {
+				continue
+			}
+			delete(p.st.Sessions, id)
+			memory.ForgetStarted(p.w.Dir, id)
+			continue
+		}
+		if now.Sub(info.ModTime()) > MaxSessionAge {
 			delete(p.st.Sessions, id)
 			memory.ForgetStarted(p.w.Dir, id)
 		}
@@ -417,6 +427,10 @@ func (p *pass) summarizeSession(ctx context.Context, c candidate) {
 				// learned of this one.
 				rec.RetryAt = iso(now.Add(RetryAfter))
 				return
+			}
+			if rec.Failures >= MaxFailures {
+				// A resumed session gets a fresh retry budget after a prior lockout.
+				rec.Failures = 0
 			}
 			rec.Failures++
 			if rec.Failures >= MaxFailures {

@@ -75,7 +75,10 @@ type automationsState struct {
 
 	runsAt    map[string]time.Time
 	runsBusy  map[string]bool
+	runsGen   map[string]uint64
 	runsAgain map[string]bool
+	loadGen   uint64
+	formGen   uint64
 
 	// Live runs / daemon runs indexing.
 	liveKey       string
@@ -186,7 +189,6 @@ func (a *App) noteLiveRuns(listed []sessions.Summary, busy map[string]activity.A
 		}
 		if id, _ := sessions.AutomationRun(x.Tags); id != "" && x.ArchivedAt == "" {
 			live = append(live, x)
-			ids = append(ids, x.SessionID)
 			if busy[x.SessionID] == activity.NeedsInput {
 				if waiting == nil {
 					waiting = map[string]bool{}
@@ -196,6 +198,9 @@ func (a *App) noteLiveRuns(listed []sessions.Summary, busy map[string]activity.A
 		}
 	}
 	slices.SortStableFunc(live, newestFirst)
+	for _, x := range live {
+		ids = append(ids, x.SessionID)
+	}
 	st.busySig.Set(busy)
 	st.liveSig.Set(live)
 	st.waitingSig.Set(waiting)
@@ -384,7 +389,9 @@ func (a *App) enterAutomations(r Route) {
 	st.menuOpenSig.Set(false)
 	st.promptOpenSig.Set(false)
 	st.noticeSig.Set(automationNoticeState{})
-	_ = r
+	if r.Tab != "" {
+		st.formGen++
+	}
 }
 
 // loadAutomations reads the Automations and the Factory automations from
@@ -401,6 +408,8 @@ func (a *App) loadAutomations(force bool) {
 		return
 	}
 	st.loading = true
+	st.loadGen++
+	gen := st.loadGen
 	needZone := st.zoneSig.Peek() == ""
 	go func() {
 		list, err := gw.Automations(a.ctx)
@@ -415,6 +424,9 @@ func (a *App) loadAutomations(force bool) {
 			}
 		}
 		a.post(func() {
+			if gw != a.cfg.Gateway || gen != st.loadGen {
+				return
+			}
 			st.loading = false
 			st.listAt = a.cfg.Now()
 			trouble := troubleOf(err)
@@ -471,7 +483,7 @@ func (a *App) loadRuns(id string, force bool) {
 	st := &a.automations
 	st.init()
 	if st.runsAt == nil {
-		st.runsAt, st.runsBusy, st.runsAgain = map[string]time.Time{}, map[string]bool{}, map[string]bool{}
+		st.runsAt, st.runsBusy, st.runsAgain, st.runsGen = map[string]time.Time{}, map[string]bool{}, map[string]bool{}, map[string]uint64{}
 	}
 	every := a.runsEvery(id)
 	if st.runsBusy[id] {
@@ -483,9 +495,14 @@ func (a *App) loadRuns(id string, force bool) {
 		return
 	}
 	st.runsBusy[id] = true
+	st.runsGen[id]++
+	gen := st.runsGen[id]
 	go func() {
 		runs, err := gw.AutomationRuns(a.ctx, id)
 		a.post(func() {
+			if gw != a.cfg.Gateway || gen != st.runsGen[id] {
+				return
+			}
 			st.runsBusy[id] = false
 			st.runsAt[id] = a.cfg.Now()
 			if err != nil {
@@ -2250,6 +2267,7 @@ func permissionOptions() []kit.Option {
 func (a *App) automationEditor(id string) {
 	k, t := a.kit, a.kit.T
 	st := &a.automations
+	st.formGen++
 	var initial *gateway.Automation
 	if id != "" {
 		if found := a.findAutomationNow(id); found != nil {
@@ -2404,9 +2422,14 @@ func (a *App) automationEditor(id string) {
 				k.Field(f.workdirSig, L("Automation workspace"), "/Users/you/project", true, false)
 				if !a.following() {
 					k.SmallButton(kit.Outline, L("Choose…"), "folder-open").Label(L("Choose a workspace")).OnClick(func() {
+						formGen := st.formGen
 						go func() {
 							if dir := a.pickFolder(L("Choose a workspace")); dir != "" {
-								a.post(func() { f.workdirSig.Set(dir) })
+								a.post(func() {
+									if st.formGen == formGen {
+										f.workdirSig.Set(dir)
+									}
+								})
 							}
 						}()
 					}).Style(s.Height(k.Px(36)))
@@ -2463,6 +2486,9 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 		WorkingDirectory: workdir,
 	}
 	gw := a.cfg.Gateway
+	st := &a.automations
+	formGen := st.formGen
+	wasRoute := a.Route()
 	var saved gateway.Automation
 	save := func() (err error) {
 		saved, err = gw.SaveAutomation(a.ctx, in)
@@ -2470,7 +2496,9 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	}
 	opened := func() {
 		a.putAutomation(saved)
-		a.Go(Route{Name: "automations", Automation: saved.ID})
+		if a.Route() == wasRoute && st.formGen == formGen {
+			a.Go(Route{Name: "automations", Automation: saved.ID})
+		}
 	}
 	if e != nil {
 		in.ID, in.Paused = e.ID, e.Paused

@@ -54,6 +54,7 @@ type prCache struct {
 	byAgent map[string][]workstreamPR
 	have    bool
 	reading bool
+	gen     uint64
 }
 
 var prURLRe = regexp.MustCompile(`https?://[^\s"<>)\]\\]+/(?:pull|merge_requests)/(\d+)`)
@@ -594,13 +595,15 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 	if !force && !stale {
 		return
 	}
+	if pc.reading && pc.wsID == wsID && !force {
+		return
+	}
 	if len(plan.subjects) == 0 {
+		pc.gen++
+		pc.reading = false
 		pc.have, pc.wsID, pc.sig, pc.at = true, wsID, plan.sig, now
 		pc.list, pc.byAgent = nil, nil
 		ws.prsSig.Set(prSnapshot{wsID: wsID, have: true})
-		return
-	}
-	if pc.reading {
 		return
 	}
 	resolve := ws.resolvePRs
@@ -612,7 +615,10 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 		return
 	}
 	shouldInvalidate := force || sigChanged
+	pc.gen++
+	gen := pc.gen
 	pc.reading = true
+	pc.wsID = wsID
 	ws.prsSig.Set(prSnapshot{wsID: pc.wsID, list: pc.list, byAgent: pc.byAgent, have: pc.have, reading: true})
 	go func() {
 		lookups := make([]protocol.DaemonPullRequestLookup, 0, len(plan.subjects))
@@ -673,6 +679,9 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 		list, byAgent := mergeWorkstreamPRs(resolved, plan.fallback, plan.agents, false, failedURLs)
 		a.post(func() {
 			ws.ensure()
+			if pc.gen != gen {
+				return
+			}
 			pc.reading, pc.have = false, true
 			pc.wsID, pc.sig, pc.at = wsID, plan.sig, a.cfg.Now()
 			pc.list, pc.byAgent = list, byAgent

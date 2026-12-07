@@ -79,6 +79,7 @@ type newSessionState struct {
 	mu          sync.Mutex
 	creating    bool
 	creatingSig *ui.Signal[bool]
+	visitGen    uint64
 	draft       *draftSession
 	draftRevSig *ui.Signal[uint64]
 	// repos are the Workspaces' repositories, read again on each visit.
@@ -163,10 +164,13 @@ func (np *newSessionState) init() {
 func (np *newSessionState) reset(r Route) {
 	np.init()
 	np.mu.Lock()
+	np.creating = false
+	np.visitGen++
 	np.worktreeSet, np.worktree, np.lifecycle, np.base, np.profile = false, false, "", "", ""
 	np.repos = nil
 	np.mu.Unlock()
 
+	np.creatingSig.Set(false)
 	np.pickSig.Set("")
 	np.pickedSig.Set(false)
 	np.menuOpenSig.Set(false)
@@ -880,6 +884,14 @@ func (a *App) newSessionComposer(
 			}
 		}
 		ws := ui.Untrack(workspace)
+		np.mu.Lock()
+		if np.creating {
+			np.mu.Unlock()
+			return
+		}
+		np.creating = true
+		visitGen := np.visitGen
+		np.mu.Unlock()
 		p := protocol.InitializeSessionParams{
 			ModelID:           ui.Untrack(modelID),
 			ReasoningEffort:   protocol.ReasoningEffort(ui.Untrack(effort)),
@@ -888,11 +900,8 @@ func (a *App) newSessionComposer(
 			ToolExecutionMode: protocol.ToolExecutionMode(ui.Untrack(requestedMode)),
 		}
 		ui.Untrack(worktree).apply(&p, text)
-		np.mu.Lock()
-		np.creating = true
-		np.mu.Unlock()
 		np.creatingSig.Set(true)
-		go a.startSession(ws, p, text, imgs)
+		go a.startSession(visitGen, ws, p, text, imgs)
 	}
 
 	paste := func() bool {
@@ -1042,7 +1051,6 @@ func (a *App) newSessionComposer(
 					el.AutoFocus()
 				}
 			})
-
 			np.menu.view(a, card, shownMemo.Get, accept)
 
 			ui.Row().Style(
@@ -1052,12 +1060,21 @@ func (a *App) newSessionComposer(
 				k.Button(kit.Ghost, 32, true, L("Add image")).
 					Disabled(func() bool { return !enabled() }).
 					OnClick(func() {
+						np.mu.Lock()
+						visitGen := np.visitGen
+						np.mu.Unlock()
 						go func() {
 							paths, err := a.pickImages()
 							if err != nil {
 								return
 							}
 							a.post(func() {
+								np.mu.Lock()
+								sameVisit := np.visitGen == visitGen
+								np.mu.Unlock()
+								if !sameVisit {
+									return
+								}
 								imgs := slices.Clone(np.imagesSig.Peek())
 								for _, p := range paths {
 									if img, ok, _ := attachments.ReadFile(p, p); ok {
@@ -1133,25 +1150,26 @@ func (a *App) newSessionComposer(
 // startSession validates the Workspace (or makes a Scratch one), asks the
 // Daemon for a Session there and opens it, the first message waiting for
 // it to load.
-func (a *App) startSession(workspace string, p protocol.InitializeSessionParams, text string, images []attachments.Image) {
+func (a *App) startSession(visitGen uint64, workspace string, p protocol.InitializeSessionParams, text string, images []attachments.Image) {
 	np := &a.newPage
 	fail := func(msg string) {
 		np.mu.Lock()
-		np.creating = false
+		sameVisit := np.visitGen == visitGen
+		if sameVisit {
+			np.creating = false
+		}
 		np.mu.Unlock()
 		a.post(func() {
 			np.init()
-			np.creatingSig.Set(false)
-			np.errSig.Set(msg)
+			np.mu.Lock()
+			ok := np.visitGen == visitGen
+			np.mu.Unlock()
+			if ok {
+				np.creatingSig.Set(false)
+				np.errSig.Set(msg)
+			}
 		})
 	}
-	np.mu.Lock()
-	np.creating = true
-	np.mu.Unlock()
-	a.post(func() {
-		np.init()
-		np.creatingSig.Set(true)
-	})
 	cl, err := a.ctl.Client()
 	if err != nil {
 		fail(err.Error())
@@ -1189,6 +1207,13 @@ func (a *App) startSession(workspace string, p protocol.InitializeSessionParams,
 		}
 		id = res.SessionID
 	}
+	np.mu.Lock()
+	stillHere := np.visitGen == visitGen
+	np.mu.Unlock()
+	if !stillHere {
+		a.closeDraft(id, "")
+		return
+	}
 	if strings.TrimSpace(text) != "" || len(images) > 0 {
 		a.pending.Set(id, drafts.PendingPrompt{Text: text, Images: images})
 	}
@@ -1198,8 +1223,14 @@ func (a *App) startSession(workspace string, p protocol.InitializeSessionParams,
 	a.post(func() {
 		np.init()
 		np.mu.Lock()
-		np.creating = false
+		sameVisit := np.visitGen == visitGen
+		if sameVisit {
+			np.creating = false
+		}
 		np.mu.Unlock()
+		if !sameVisit {
+			return
+		}
 		np.creatingSig.Set(false)
 		np.textSig.Set("")
 		np.fieldSig.Set("")

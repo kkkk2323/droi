@@ -99,16 +99,55 @@ func (a *App) pruneWsStates() {
 			a.setWsState(id, func(u *workstreamUI) { *u = workstreamUI{} })
 			continue
 		}
-		kept := slices.DeleteFunc(slices.Clone(u.Tabs), func(tab string) bool {
-			for _, ag := range w.Agents {
-				if ag.SessionID == tab {
-					return ag.ArchivedAt != "" && tab != u.Active
+		var updated []string
+		changed := false
+		for _, tab := range u.Tabs {
+			var matched *gateway.WorkstreamAgent
+			nextTab := tab
+			for i := range w.Agents {
+				ag := &w.Agents[i]
+				resolvedAg := a.resolve(ag.SessionID)
+				if ag.SessionID == tab || resolvedAg == tab {
+					matched = ag
+					nextTab = resolvedAg
+					break
+				}
+				if a.resolve(tab) == ag.SessionID {
+					matched = ag
+					nextTab = ag.SessionID
+					break
 				}
 			}
-			return true
-		})
-		if len(kept) != len(u.Tabs) {
-			a.setWsState(id, func(u *workstreamUI) { u.Tabs = kept })
+			if matched == nil {
+				changed = true
+				continue
+			}
+			if nextTab != tab {
+				changed = true
+			}
+			if matched.ArchivedAt != "" && nextTab != u.Active && tab != u.Active {
+				changed = true
+				continue
+			}
+			if !slices.Contains(updated, nextTab) {
+				updated = append(updated, nextTab)
+			} else {
+				changed = true
+			}
+		}
+		active := u.Active
+		if active != "" {
+			resolvedActive := a.resolve(active)
+			if resolvedActive != active {
+				active = resolvedActive
+				changed = true
+			}
+		}
+		if changed {
+			a.setWsState(id, func(u *workstreamUI) {
+				u.Tabs = updated
+				u.Active = active
+			})
 		}
 	}
 }

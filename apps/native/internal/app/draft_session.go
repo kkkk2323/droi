@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"time"
 
 	"github.com/kkkk2323/droid-sdk-go/protocol"
@@ -24,6 +25,9 @@ type draftSession struct {
 	// Session that takes the draft keeps it, and it is trashed with the
 	// draft otherwise.
 	dir string
+	// connGen is the Daemon connection generation when this draft was opened,
+	// so a disconnect before first Loaded still marks it lost on reconnect.
+	connGen uint64
 	// loaded is set once the store has the draft loaded, which it may
 	// record a moment after the Daemon answered.
 	loaded  bool
@@ -41,10 +45,14 @@ func (a *App) draftItems(workspace string, mode defaults.ToolMode) []slash.Item 
 	_ = a.statusSig.Get()
 	_ = a.storeMetaRevSig.Get()
 	_ = np.draftRevSig.Get()
+	_ = a.connGenSig.Get()
 	creating := np.creatingSig.Get()
 	if workspace == "" || a.ctl == nil || !a.ctl.Status().Connected || creating {
 		return nil
 	}
+	a.mu.Lock()
+	connGen := a.loops.gen
+	a.mu.Unlock()
 	np.mu.Lock()
 	defer np.mu.Unlock()
 	// A send under way has taken the draft, or is about to create a Session.
@@ -53,18 +61,18 @@ func (a *App) draftItems(workspace string, mode defaults.ToolMode) []slash.Item 
 	}
 	d := np.draft
 	// A dropped connection leaves every Session not loaded; the Daemon may
-	// have restarted without the draft.
+	// have restarted without the draft, even before the UI ever observed Loaded.
 	lost := false
 	if d != nil && d.id != "" {
 		now := a.ctl.Store().LoadState(d.id) == session.Loaded
-		lost = d.loaded && !now
+		lost = (d.loaded && !now) || (connGen != 0 && d.connGen != connGen)
 		d.loaded = d.loaded || now
 	}
 	if d == nil || d.path != workspace || d.mode != mode || lost {
 		if d != nil {
 			a.closeDraft(d.id, d.dir)
 		}
-		d = &draftSession{path: workspace, mode: mode, slashAt: time.Now()}
+		d = &draftSession{path: workspace, mode: mode, connGen: connGen, slashAt: time.Now()}
 		np.draft = d
 		go a.openDraft(d)
 		return nil
@@ -170,11 +178,13 @@ func (a *App) closeDraft(id, dir string) {
 		return
 	}
 	go func() {
-		if id != "" {
-			_ = a.ctl.CloseSession(a.ctx, protocol.CloseSessionParams{SessionID: id})
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(a.ctx), 5*time.Second)
+		defer cancel()
+		if id != "" && a.ctl != nil {
+			_ = a.ctl.CloseSession(ctx, protocol.CloseSessionParams{SessionID: id})
 		}
 		if dir != "" && a.cfg.Gateway != nil {
-			_ = a.cfg.Gateway.TrashScratch(a.ctx, dir)
+			_ = a.cfg.Gateway.TrashScratch(ctx, dir)
 		}
 	}()
 }

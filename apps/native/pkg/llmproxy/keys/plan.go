@@ -206,8 +206,10 @@ func (r *KeyRotator) refreshMissingPlans(ctx context.Context) {
 			continue
 		}
 		r.mu.Lock()
-		if u := r.usages[key]; u != nil && u.Error == "" && u.Plan != tier {
+		if cur := r.usages[key]; cur != nil && cur.Error == "" && cur.Plan != tier {
+			u := *cur
 			u.Plan = tier
+			r.usages[key] = &u
 			updated = true
 			if r.usageLog != nil && (u.StandardLimits != nil || u.CoreLimits != nil) {
 				logTo = r.usageLog

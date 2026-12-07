@@ -241,10 +241,13 @@ type View struct {
 	subagentMu   sync.Mutex
 	subagentSigs map[string]*ui.Signal[int64]
 
-	jobs  jobsState
-	asks  map[string]*askState
-	specs map[string]*specAnswer
-	plain plainComposer
+	jobs      jobsState
+	railBusy  bool
+	sendGen   uint64
+	answering *ui.Set[string]
+	asks      map[string]*askState
+	specs     map[string]*specAnswer
+	plain     plainComposer
 }
 
 // New makes the view of Session id; Open loads it.
@@ -259,6 +262,7 @@ func New(id string, env Env) *View {
 	activity := &rowSlot{key: "activity", kind: rowActivity}
 	initialSlots := []*rowSlot{lead, activity}
 	v := &View{
+		answering:       ui.NewSet[string](),
 		env:             env,
 		id:              id,
 		leadSlot:        lead,
@@ -1091,7 +1095,25 @@ func (v *View) Busy() bool {
 	v.mu.Unlock()
 	ctl := v.env.Controller
 	asking := len(v.asks) > 0 && ctl != nil && len(ctl.PendingAskUsers(v.id)) > 0
-	return loading || v.compactingSig.Peek() || asking
+	v.mu.Lock()
+	railBusy := v.railBusy
+	v.mu.Unlock()
+	return loading || v.compactingSig.Peek() || railBusy || asking
+}
+
+// SetRailBusy marks an in-flight TurnRail jump/load so eviction/trimming holds off.
+func (v *View) SetRailBusy(on bool) {
+	v.mu.Lock()
+	v.railBusy = on
+	v.mu.Unlock()
+}
+
+// ClearLoadErr clears a transient load error so reconnect can retry Open.
+func (v *View) ClearLoadErr() {
+	v.mu.Lock()
+	v.loadErr = ""
+	v.mu.Unlock()
+	v.postUI(func() { v.syncLoad() })
 }
 
 // SetCompacting tells the view that its app compacts the Session, which the

@@ -4,6 +4,8 @@
 // and the alert when it is done come from here, and only on the Client that
 // asked. The log is one per Client; Session ids are unique across Daemons.
 import { useEffect, useState, useSyncExternalStore } from 'react'
+import type { DaemonConnection } from './connection'
+import { useDaemonConnection } from './connection-context'
 
 export interface CompactionDone {
   removedCount: number
@@ -22,18 +24,30 @@ type Listener = (done: { sessionId: string; shownIn: string } & CompactionDone) 
 
 export class CompactionLog {
   #pending = new Set<string>()
+  #runIds = new Map<string, number>()
+  #nextRunId = 0
   #finished = new Map<string, CompactionDone>()
   #snapshot: Compactions = { pending: this.#pending, finished: this.#finished }
   #changed = new Set<() => void>()
   #done = new Set<Listener>()
 
-  start(sessionId: string): void {
+  start(sessionId: string): number {
+    const runId = ++this.#nextRunId
+    this.#runIds.set(sessionId, runId)
     this.#pending = new Set(this.#pending).add(sessionId)
     this.#publish()
+    return runId
   }
 
   /** `shownIn` is where the user lands: the Session itself, or the child of a handoff. */
-  finish(sessionId: string, shownIn: string, removedCount: number, now = Date.now()): void {
+  finish(
+    sessionId: string,
+    shownIn: string,
+    removedCount: number,
+    now = Date.now(),
+    runId?: number,
+  ): void {
+    if (runId !== undefined && this.#runIds.get(sessionId) !== runId) return
     this.#forget(sessionId)
     const done = { removedCount, finishedAt: now }
     this.#finished = new Map(this.#finished).set(shownIn, done)
@@ -41,12 +55,14 @@ export class CompactionLog {
     for (const listener of this.#done) listener({ sessionId, shownIn, ...done })
   }
 
-  fail(sessionId: string): void {
+  fail(sessionId: string, runId?: number): void {
+    if (runId !== undefined && this.#runIds.get(sessionId) !== runId) return
     this.#forget(sessionId)
     this.#publish()
   }
 
   #forget(sessionId: string): void {
+    this.#runIds.delete(sessionId)
     const pending = new Set(this.#pending)
     pending.delete(sessionId)
     this.#pending = pending
@@ -74,12 +90,24 @@ export class CompactionLog {
 }
 
 export const compactions = new CompactionLog()
+const logsByConnection = new WeakMap<DaemonConnection, CompactionLog>()
 
-export function useCompactions(log: CompactionLog = compactions): Compactions {
+export function compactionsFor(connection: DaemonConnection): CompactionLog {
+  let log = logsByConnection.get(connection)
+  if (!log) {
+    log = new CompactionLog()
+    logsByConnection.set(connection, log)
+  }
+  return log
+}
+
+export function useCompactions(log?: CompactionLog): Compactions {
+  const connection = useDaemonConnection()
+  const target = log ?? compactionsFor(connection)
   return useSyncExternalStore(
-    (listener) => log.subscribe(listener),
-    () => log.snapshot(),
-    () => log.snapshot(),
+    (listener) => target.subscribe(listener),
+    () => target.snapshot(),
+    () => target.snapshot(),
   )
 }
 

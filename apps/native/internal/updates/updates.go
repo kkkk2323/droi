@@ -85,14 +85,22 @@ func (u *Updater) OnChange(fn func(State)) {
 	u.listeners = append(u.listeners, fn)
 }
 
-func (u *Updater) set(s State) {
-	u.mu.Lock()
+func (u *Updater) setLocked(s State) []func(State) {
 	u.state = s
-	ls := append([]func(State){}, u.listeners...)
-	u.mu.Unlock()
+	return append([]func(State){}, u.listeners...)
+}
+
+func notify(ls []func(State), s State) {
 	for _, fn := range ls {
 		fn(s)
 	}
+}
+
+func (u *Updater) set(s State) {
+	u.mu.Lock()
+	ls := u.setLocked(s)
+	u.mu.Unlock()
+	notify(ls, s)
 }
 
 // Check looks for a release, unless one is downloading or installed.
@@ -103,21 +111,31 @@ func (u *Updater) Check(ctx context.Context) State {
 		u.mu.Unlock()
 		return s
 	}
+	ls := u.setLocked(State{Status: Checking})
 	u.mu.Unlock()
-	u.set(State{Status: Checking})
+	notify(ls, State{Status: Checking})
+
 	rel, err := u.src.Check(ctx)
+	u.mu.Lock()
+	if u.state.Status != Checking {
+		s := u.state
+		u.mu.Unlock()
+		return s
+	}
+	var next State
 	switch {
 	case err != nil:
-		u.set(State{Status: Failed, Message: l10n.L("Could not check for updates: %s", err.Error())})
+		next = State{Status: Failed, Message: l10n.L("Could not check for updates: %s", err.Error())}
 	case rel == nil:
-		u.set(State{Status: UpToDate})
+		next = State{Status: UpToDate}
 	default:
-		u.mu.Lock()
 		u.release = rel
-		u.mu.Unlock()
-		u.set(State{Status: Available, Version: rel.Version(), Notes: rel.Notes()})
+		next = State{Status: Available, Version: rel.Version(), Notes: rel.Notes()}
 	}
-	return u.State()
+	ls = u.setLocked(next)
+	u.mu.Unlock()
+	notify(ls, next)
+	return next
 }
 
 // Install downloads the release Check found and puts it in place; the app
@@ -125,13 +143,17 @@ func (u *Updater) Check(ctx context.Context) State {
 func (u *Updater) Install(ctx context.Context) State {
 	u.mu.Lock()
 	rel := u.release
-	busy := u.state.Status == Downloading || u.state.Status == Ready
-	u.mu.Unlock()
-	if rel == nil || busy {
-		return u.State()
+	if rel == nil || u.state.Status == Checking || u.state.Status == Downloading || u.state.Status == Ready {
+		s := u.state
+		u.mu.Unlock()
+		return s
 	}
 	v, notes := rel.Version(), rel.Notes()
-	u.set(State{Status: Downloading, Version: v, Notes: notes})
+	downloading := State{Status: Downloading, Version: v, Notes: notes}
+	ls := u.setLocked(downloading)
+	u.mu.Unlock()
+	notify(ls, downloading)
+
 	last := -1
 	err := rel.Install(ctx, func(done, total int64) {
 		if total <= 0 {
@@ -139,7 +161,15 @@ func (u *Updater) Install(ctx context.Context) State {
 		}
 		if p := int(done * 100 / total); p != last {
 			last = p
-			u.set(State{Status: Downloading, Version: v, Notes: notes, Percent: p})
+			u.mu.Lock()
+			if u.state.Status != Downloading {
+				u.mu.Unlock()
+				return
+			}
+			st := State{Status: Downloading, Version: v, Notes: notes, Percent: p}
+			ls := u.setLocked(st)
+			u.mu.Unlock()
+			notify(ls, st)
 		}
 	})
 	if err != nil {
@@ -174,12 +204,17 @@ func (u *Updater) BackgroundCheck(ctx context.Context) State {
 	}
 	u.mu.Lock()
 	skipped, automatic := s.Version == u.skipped, u.automatic
-	u.mu.Unlock()
 	if skipped {
-		// Idle, so that the next check can find a newer release.
-		u.set(State{Status: Idle})
+		if u.state.Status == Available && u.state.Version == s.Version {
+			ls := u.setLocked(State{Status: Idle})
+			u.mu.Unlock()
+			notify(ls, State{Status: Idle})
+			return u.State()
+		}
+		u.mu.Unlock()
 		return u.State()
 	}
+	u.mu.Unlock()
 	if !automatic {
 		return s
 	}
@@ -191,11 +226,13 @@ func (u *Updater) BackgroundCheck(ctx context.Context) State {
 func (u *Updater) Skip(version string) {
 	u.mu.Lock()
 	u.skipped = version
-	s := u.state
-	u.mu.Unlock()
-	if version != "" && s.Status == Available && s.Version == version {
-		u.set(State{Status: Idle})
+	if version != "" && u.state.Status == Available && u.state.Version == version {
+		ls := u.setLocked(State{Status: Idle})
+		u.mu.Unlock()
+		notify(ls, State{Status: Idle})
+		return
 	}
+	u.mu.Unlock()
 }
 
 // ShouldRecheck is whether the hourly check may run: not while a release

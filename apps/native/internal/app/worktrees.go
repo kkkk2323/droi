@@ -368,7 +368,7 @@ func (a *App) choiceRow(key, icon, label, note string, checked func() bool, onCl
 type worktreeDialog struct {
 	openSig *ui.Signal[bool]
 	revSig  *ui.Signal[uint64]
-
+	gen     uint64
 	// session is the Session to archive; nil when deleting the worktree.
 	session      *sessions.Summary
 	path, branch string
@@ -397,8 +397,9 @@ func (d *worktreeDialog) bump() {
 	d.revSig.Update(func(v uint64) uint64 { return v + 1 })
 }
 
-func (d *worktreeDialog) reset(sess *sessions.Summary, path, branch string, count int) {
+func (d *worktreeDialog) reset(sess *sessions.Summary, path, branch string, count int) uint64 {
 	d.init()
+	d.gen++
 	d.session = sess
 	d.path, d.branch, d.sessions = path, branch, count
 	d.checked, d.inspect, d.inspectErr = false, nil, ""
@@ -406,22 +407,23 @@ func (d *worktreeDialog) reset(sess *sessions.Summary, path, branch string, coun
 	d.busy, d.err = false, ""
 	d.openSig.Set(true)
 	d.bump()
+	return d.gen
 }
 
 // askArchive opens the dialog for archiving a Session in an ephemeral worktree.
 func (a *App) askArchive(sum sessions.Summary) {
 	cp := sum
-	a.worktreeAsk.reset(&cp, sum.Worktree.Path, sum.Worktree.Branch, 0)
-	a.inspectWorktree(sum.Worktree.Path)
+	gen := a.worktreeAsk.reset(&cp, sum.Worktree.Path, sum.Worktree.Branch, 0)
+	a.inspectWorktree(sum.Worktree.Path, gen)
 }
 
 // askDeleteWorktree opens the dialog for deleting a managed worktree.
 func (a *App) askDeleteWorktree(w protocol.DaemonManagedWorktree) {
-	a.worktreeAsk.reset(nil, w.Path, w.Branch, len(w.Sessions))
-	a.inspectWorktree(w.Path)
+	gen := a.worktreeAsk.reset(nil, w.Path, w.Branch, len(w.Sessions))
+	a.inspectWorktree(w.Path, gen)
 }
 
-func (a *App) inspectWorktree(path string) {
+func (a *App) inspectWorktree(path string, gen uint64) {
 	go func() {
 		var res *protocol.InspectWorktreeDeletionResult
 		cl, err := a.ctl.Client()
@@ -430,7 +432,7 @@ func (a *App) inspectWorktree(path string) {
 		}
 		a.post(func() {
 			d := &a.worktreeAsk
-			if d.path != path {
+			if d.openSig == nil || !d.openSig.Peek() || d.gen != gen || d.path != path {
 				return
 			}
 			d.checked = true
@@ -628,9 +630,13 @@ func (a *App) checkRow(label string, on bool, onClick func()) {
 }
 
 func (a *App) archiveConfirmed(sum sessions.Summary) {
+	gen := a.worktreeAsk.gen
 	err := a.archive(sum)
 	a.post(func() {
 		d := &a.worktreeAsk
+		if d.openSig == nil || !d.openSig.Peek() || d.gen != gen {
+			return
+		}
 		d.busy = false
 		if err != nil {
 			d.err = err.Error()
@@ -645,6 +651,7 @@ func (a *App) archiveConfirmed(sum sessions.Summary) {
 // deleteWorktree has the Daemon delete a worktree it manages, forcing it
 // when the user saw what it holds and confirmed.
 func (a *App) deleteWorktree(path string, local, remote, force bool) {
+	gen := a.worktreeAsk.gen
 	var res *protocol.CleanupWorktreeResult
 	cl, err := a.ctl.Client()
 	if err == nil {
@@ -666,20 +673,22 @@ func (a *App) deleteWorktree(path string, local, remote, force bool) {
 	go a.reloadList()
 	a.post(func() {
 		d := &a.worktreeAsk
-		d.busy = false
 		mw := &a.settings.worktrees
 		mw.init()
 		mw.readAt = time.Time{}
 		mw.noticeSig.Set(notice)
 		a.loadManagedWorktrees(true)
-		if msg != "" {
-			d.err = msg
+		if d.openSig != nil && d.openSig.Peek() && d.gen == gen {
+			d.busy = false
+			if msg != "" {
+				d.err = msg
+				d.bump()
+				return
+			}
+			d.openSig.Set(false)
 			d.bump()
-			return
 		}
-		d.openSig.Set(false)
-		d.bump()
-		if r := a.Route(); res != nil && r.Name == "session" {
+		if r := a.Route(); msg == "" && res != nil && r.Name == "session" {
 			for _, id := range res.ArchivedSessionIDs {
 				if id == r.SessionID {
 					a.Go(Route{Name: "home"})
@@ -730,6 +739,7 @@ func (a *App) loadManagedWorktrees(force bool) {
 		a.post(func() {
 			m.loadingSig.Set(false)
 			if err != nil {
+				m.readAt = time.Time{}
 				m.errSig.Set(l10n.N("Failed to load managed worktrees."))
 				return
 			}
