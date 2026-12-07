@@ -171,8 +171,17 @@ func (np *newSessionState) reset(r Route) {
 	np.mu.Unlock()
 
 	np.creatingSig.Set(false)
-	np.pickSig.Set("")
-	np.pickedSig.Set(false)
+	switch {
+	case r.Scratch:
+		np.pickSig.Set(scratchPick)
+		np.pickedSig.Set(true)
+	case r.Workspace != "":
+		np.pickSig.Set(r.Workspace)
+		np.pickedSig.Set(true)
+	default:
+		np.pickSig.Set("")
+		np.pickedSig.Set(false)
+	}
 	np.menuOpenSig.Set(false)
 	np.modelIDSig.Set("")
 	np.effortSig.Set("")
@@ -183,14 +192,6 @@ func (np *newSessionState) reset(r Route) {
 	np.worktreeOpenSig.Set(false)
 	np.worktreeRevSig.Update(func(n uint64) uint64 { return n + 1 })
 	np.reposRevSig.Update(func(n uint64) uint64 { return n + 1 })
-	switch {
-	case r.Scratch:
-		np.pickSig.Set(scratchPick)
-		np.pickedSig.Set(true)
-	case r.Workspace != "":
-		np.pickSig.Set(r.Workspace)
-		np.pickedSig.Set(true)
-	}
 }
 
 // sessionDefaults are the Daemon's defaults for a new Session, read again

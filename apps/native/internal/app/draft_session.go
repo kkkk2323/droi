@@ -47,12 +47,16 @@ func (a *App) draftItems(workspace string, mode defaults.ToolMode) []slash.Item 
 	_ = np.draftRevSig.Get()
 	_ = a.connGenSig.Get()
 	creating := np.creatingSig.Get()
-	if workspace == "" || a.ctl == nil || !a.ctl.Status().Connected || creating {
+	if workspace == "" || a.ctl == nil || creating {
 		return nil
 	}
 	a.mu.Lock()
+	connected := a.status.Connected
 	connGen := a.loops.gen
 	a.mu.Unlock()
+	if !connected {
+		return nil
+	}
 	np.mu.Lock()
 	defer np.mu.Unlock()
 	// A send under way has taken the draft, or is about to create a Session.

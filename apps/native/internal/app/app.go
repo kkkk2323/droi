@@ -347,6 +347,7 @@ func New(cfg Config) *App {
 		cancel: cancel,
 		busy:   map[string]string{},
 		views:  map[string]*sessionView{},
+		loops:  loopsState{gen: 1},
 
 		routeSig:                ui.NewSignal(Route{Name: "home"}),
 		statusSig:               ui.NewSignalFunc(controller.Status{}, sameStatus),
@@ -372,7 +373,7 @@ func New(cfg Config) *App {
 		droiUpdateDismissedSig:  ui.NewSignal(""),
 		updateDismissedSig:      ui.NewSignal(""),
 		clockSig:                ui.NewSignal(cfg.Now()),
-		connGenSig:              ui.NewSignal[uint64](0),
+		connGenSig:              ui.NewSignal[uint64](1),
 
 		drafts:      drafts.New(cfg.Prefs),
 		notesMD:     sessionview.Markdown{Own: true},
@@ -571,14 +572,14 @@ func (a *App) syncBackground() {
 
 	a.statusSig.Set(status)
 	a.everConnectedSig.Set(ever)
-	a.listErrSig.Set(listErr)
-	a.listDoneSig.Set(listDone)
 	if connGen != a.connGenSig.Peek() {
 		a.connGenSig.Set(connGen)
 	}
 	if listChanged {
 		a.listedSig.Set(listed)
 	}
+	a.listErrSig.Set(listErr)
+	a.listDoneSig.Set(listDone)
 	if busyChanged {
 		a.busySig.Set(busy)
 	}
@@ -855,8 +856,13 @@ func (a *App) Start() {
 	a.mu.Lock()
 	a.status = st
 	a.everConnected = a.everConnected || st.Connected
+	if a.loops.gen == 0 {
+		a.loops.gen = 1
+	}
+	connGen := a.loops.gen
 	a.mu.Unlock()
 	a.statusSig.Set(st)
+	a.connGenSig.Set(connGen)
 	if st.Connected {
 		a.everConnectedSig.Set(true)
 		go a.refreshList()
