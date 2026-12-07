@@ -300,7 +300,7 @@ func (v *sessionView) creditsMeter() {
 				s.Padding(k.Px(10), k.Px(12)),
 				theme.Surface(t.Popover, t.Border, k.Px(8)),
 				s.TextColor(t.PopoverForeground),
-				s.Shadow(s.BoxShadow{Y: k.Px(10), Blur: k.Px(15), Spread: -k.Px(3), Color: s.RGBA(0, 0, 0, 0.1)}),
+				s.Shadow(s.BoxShadow{Y: k.Px(10), Blur: k.Px(15), Spread: -k.Px(3), Color: t.Shadow}),
 			)
 			ui.Dynamic(func() {
 				cs := snap.Get()

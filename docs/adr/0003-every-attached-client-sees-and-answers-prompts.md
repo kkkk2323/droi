@@ -4,7 +4,7 @@ status: accepted
 
 # Every attached Client sees the turn and may answer prompts; first answer wins
 
-When a Session is open in the Desktop Shell window and on a phone at the same time, both Clients are attached to the same Daemon Session over two connections. We needed to know what the Daemon actually does before designing the Client's prompt UI. The spike in [`0003-spike/`](./0003-spike/) ran a real `droid daemon` (0.223.0, protocol 1.217.0) behind a logging WebSocket proxy with three `connectToDaemon()` connections from `@factory/droid-sdk@0.9.1` on one Session: A created it, B resumed it before the turn, C resumed it mid-turn. A streamed a prompt that ran a shell command (autonomy off, so it asked permission) and then used `ask_user`. Handlers on every connection logged and answered with staggered delays. [`events.log`](./0003-spike/events.txt) is the summarised timeline; [`raw.log`](./0003-spike/raw.txt) is every frame (API key redacted).
+When a Session is open in the Desktop Shell window and on a phone at the same time, both Clients are attached to the same Daemon Session over two connections. We needed to know what the Daemon actually does before designing the Client's prompt UI. Measured against `droid` 0.223.0 (protocol 1.217.0) and `@factory/droid-sdk@0.9.1`: three `connectToDaemon()` connections attached to one Session behind a logging WebSocket proxy (A created it, B resumed it before the turn, C resumed it mid-turn), A streamed a prompt that ran a shell command (autonomy off, so it asked permission) and then used `ask_user`, and handlers on every connection logged and answered with staggered delays.
 
 What the Daemon does:
 

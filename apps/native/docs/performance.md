@@ -39,7 +39,9 @@ frames; the numbers are not otherwise comparable.
 
 - **Launch**: from `open -n` to the first frame that lists the Sessions, and
   to the first frame with the Session's transcript after the app is asked to
-  open it. The native app logs both under `DROI_BENCH=1`; the Electron one is
+  open it. The 1.33.5 native app logged both under `DROI_BENCH=1` (one-off
+  benchmark instrumentation, since removed; see `MYGO_FRAME_STATS` and
+  `DROI_PPROF` below for profiling current builds); the Electron one was
   read through the DevTools protocol (`--remote-debugging-port`), waiting two
   animation frames after the DOM has them.
 - **Memory**: the summed physical footprint (`footprint`) of the app's
@@ -52,17 +54,23 @@ frames; the numbers are not otherwise comparable.
 
 ## Why the native app scrolls smoothly
 
-Two changes made a long transcript scroll without dropped frames (before
-them, frames took 10 to 16 ms):
+On MyGo 1.0, Droi mounts a **retained element tree** once (`View()`) and keeps
+transcript updates **O(1)** in history length:
 
-- The transcript's list builds only the rows in view, and a reply is cut
-  into rows of its own: one per block, per tool call and per call a Script
-  made. A turn of dozens of tool calls was one row before, built and laid out
-  whole on every frame it showed.
-- A tool call's result is decoded from its JSON once, not on every frame.
+- `View()` builds the retained tree once on mount rather than re-running on
+  every frame. Only reactive bindings (`*ui.Signal`, `*ui.Memo`, `ui.Show`,
+  `ui.For`, `ui.DynamicOn`) whose inputs changed re-run.
+- `pkg/transcript.IncrementalBuilder` updates only the active tail message on
+  streaming deltas and tool-call updates (`BenchmarkIncrementalAppend8000`
+  takes ~54 µs per streaming chunk on an 8,000-message Session;
+  `TestIncrementalBudget8000Messages` in `pkg/sessionview/perf_test.go` enforces
+  the O(1) budget).
+- The virtualized transcript list lays out only visible rows, splits each reply
+  into rows per block, tool call and Script sub-call, and decodes a tool call's
+  JSON result once rather than per frame.
 
 To look at frames yourself, run the app with `MYGO_FRAME_STATS=all`, which
-logs how long each frame's build, layout, paint and present took.
+logs how long each frame's reactive update, layout, paint and present took.
 
 ## The Phone App
 
@@ -100,31 +108,39 @@ brings the connection back, and keep Xcode builds off the iPhone meanwhile.
 
 ## Finding what costs CPU
 
-A frame should cost what is on screen, not what the history holds. Work done in `View`
-runs on every frame it builds. Animations move in `Draw`, so their frames only paint: the
-pulses (`kit.Pulse`) and the spinners (`kit.Spinner`) 30 times a second
-(`Painter.AnimationFrameRate`; on macOS and iPhones the display then refreshes as often
-while nothing else moves), and MyGo's loading indicators (the transcript's activity row,
-the waits for the Daemon, a followed computer and the browser) once each display refresh. In October 2026 such a
-frame of a Session at work painted in about 0.16 ms in a `ui.Tester`, about 1% of a core
-at 60 Hz. Anything built from the
-Session list is read once per change of the list (`listRev`, `listMemo`), not decoded or
-copied per frame.
+A frame should cost what is on screen and what changed, not what the history holds.
+In MyGo 1.0, `View()` mounts the retained UI tree once (`ui.Current()`): frames do
+not re-run `View()`. Only `*ui.Signal`, `*ui.Memo`, `ui.Show`, `ui.For` and
+`ui.DynamicOn` closures subscribed to a changed signal re-run. `CGO_ENABLED=0 go tool mygo vet apps/native`
+(`uivet`) statically flags untracked signal reads or owned writes inside views, and
+`h.assertClean()` in `ui.NewTester` verifies zero reactive leaks at runtime. Animations
+move in `Draw`, so their frames only paint: the pulses (`kit.Pulse`) and spinners
+(`kit.Spinner`) at 30 Hz (`Painter.AnimationFrameRate`), and MyGo's loading indicators
+once per display refresh while visible. Derivations over the Session list subscribe to
+`a.listedSig` through `wsGroupsMemo` and `timeGroupsMemo` (`internal/app/sidebar.go`),
+recomputing only when `a.listedSig` changes.
 
+- **Retained frame & O(1) transcript benchmarks**: `BenchmarkRetainedFrames` (in
+  `internal/app/retained_bench_test.go`) measures retained-frame cost (~3.77 µs for a
+  Session switch over 4,379 Sessions + 372 subagents, ~17.6 µs idle frame on an
+  8,000-message Session) and reports `made/op`, `measured/op`, `bindings/op` and
+  `painted/op`. `BenchmarkIncrementalAppend8000` (in `pkg/transcript`) and
+  `TestIncrementalBudget8000Messages` (in `pkg/sessionview`) guard O(1) streaming append
+  (~54 µs/chunk at 8,000 messages).
 - **Frame cost in a test**: `TestAFrameOverALongHistoryStaysCheap` (in
-  `internal/app`, with `-v`) draws the window over 4379 Sessions and 372 subagents
+  `internal/app`, with `-v`) draws the window over 4,379 Sessions and 372 subagents
   and logs each frame's time and allocations; it fails over `frameBudget`. Add
   `-cpuprofile` or `-memprofile` (with `-memprofilerate 4096`) and read them with
-  `go tool pprof`. The Fake Daemon does not start with more than about 5000 Sessions.
+  `go tool pprof`. The Fake Daemon does not start with more than about 5,000 Sessions.
 - **A long Session in a test**: `TestALongTranscriptStaysCheap` (in `internal/app`, with
-  `-v`) loads all 8000 messages of a synthetic working Session and logs a frame's and a
+  `-v`) loads all 8,000 messages of a synthetic working Session and logs a frame's and a
   new tool call's time and allocations; it fails over `transcriptFrameBudget` or
   `liveCallBudget`. `TestALongSessionLetsGoOfWhatItRead` checks that what was read back
   goes once the transcript follows its end again or the Session is left. To measure a
   real Session, replay its `.jsonl` through the Fake Daemon in a local test of the same
   shape (the Fake Daemon takes a scenario of more than about 1 MB from a file, as
   `longTranscriptHarness` does).
-- **The running app**: `MYGO_FRAME_STATS=all` logs each frame's build, layout, paint and
+- **The running app**: `MYGO_FRAME_STATS=all` logs each frame's reactive update, layout, paint and
   present; `DROI_PPROF=127.0.0.1:6061` serves Go's profiles
   (`/debug/pprof/profile?seconds=30`). Both need a restart, which ends the Sessions an
   agent runs through that Droi: try a build on another computer instead, with a throwaway

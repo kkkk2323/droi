@@ -31,7 +31,21 @@
         ],
         "no-restricted-imports": [
           "error",
-          { "paths": ["electron", "react-dom", "react-dom/client"] }
+          {
+            "paths": ["electron", "react-dom", "react-dom/client", "@droi/daemon-layer"],
+            "patterns": ["@droi/daemon-layer/*"]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["apps/**", "tests/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": ["../**/daemon-layer/**", "../**/daemon-layer", "./**/daemon-layer/**"]
+          }
         ]
       }
     }

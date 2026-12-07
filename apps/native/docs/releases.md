@@ -3,12 +3,16 @@
 Droi is the native app. A tag `v<version>` runs `.github/workflows/release.yml`,
 which puts in one GitHub Release:
 
-- `droi-<version>.dmg`, one app for both Apple chips (`darwin/universal`), for new installs;
+- `droi-<version>.dmg`, one app for both Apple chips (`darwin/universal`), for new macOS installs;
+- `droi-<version>-darwin-universal.tar.gz`, the signed macOS update, a delta update from the
+  previous version (`updates.deltas` in `mygo.json`), and `update-darwin-universal.json`,
+  the manifest the macOS app checks;
+- `droi-setup-<version>-amd64.exe`, the Windows x64 NSIS installer, along with its signed
+  update archive, delta update and `update-windows-amd64.json` manifest;
 - `droi-<version>-linux-amd64.tar.gz` and `-linux-arm64.tar.gz` (with a `.deb` and the
   `install.sh` each), the program for `droi host` on Linux and its signed update;
-- `droi-<version>-darwin-universal.tar.gz`, the signed update, a delta update from the
-  previous version (`updates.deltas` in `mygo.json`), and `update-darwin-universal.json`,
-  the manifest the app checks.
+- `droi-relay-linux-amd64.gz`, `droi-relay-linux-arm64.gz` and `install-relay.sh`, the
+  standalone Relay server binaries and installer (ADR 0034).
 
 The workflow builds into a draft and publishes it once every build is in, as the latest
 Release: apps read the manifest from `releases/latest/download/`.
@@ -68,18 +72,6 @@ hoc unless `-sign` names the certificate: running that `Droi.app` turns Full Dis
 for the installed one, and it has to be granted again. `mygo dev` builds `com.droi.app.dev`,
 and `go run` no bundle, so neither touches it.
 
-## From the Electron app
-
-The Electron Shell checks for `update-darwin-universal.json` in the latest Release before its
-own `latest.json`. Once it is there, its update state is `native`: the About row and the
-corner card say Droi is now a native app and link to the Release to download it. It installs
-no more code updates of its own. The native app has the same bundle identifier and data
-folder, so dropping it into `/Applications` over the old one keeps the Sessions, settings and
-Pairing Token.
-
-The first Release with the native app has no delta updates (no version is published before
-it); the Electron users install it from the disk image, which the card links to.
-
 ## A release
 
 1. Add the version's `## <version> - <date>` section at the top of `CHANGELOG.md` (Added,
@@ -100,5 +92,5 @@ To try a signed build locally:
 
 ```sh
 MYGO_UPDATER_PRIVATE_KEY="$(cat ~/Library/Application\ Support/mygo/update-keys/mygo-update.key)" \
-  go tool -modfile=apps/native/go.mod mygo build apps/native
+  go tool mygo build apps/native
 ```

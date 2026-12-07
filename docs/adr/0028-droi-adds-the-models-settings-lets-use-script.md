@@ -21,7 +21,7 @@ We decided:
   it is idempotent; a reply it cannot read, a non-200, or a body over 4 MiB passes through untouched.
   `droid` picks the list up when the Daemon starts, so the settings row says to restart it.
 - **The Key Pool must be on.** Only then does the Daemon send its Factory traffic through Droi's
-  proxy (ADR 0027). With the Key Pool off the Daemon talks to Factory directly and the list has no
+  proxy (ADR 0027, 0033). With the Key Pool off the Daemon talks to Factory directly and the list has no
   effect.
 
 The consequence is that Droi, not Factory, decides that a model may use Script, for the models the

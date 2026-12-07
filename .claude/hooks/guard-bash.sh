@@ -17,6 +17,7 @@ has() { grep -Eq "(^|[;&|(]|\\\$\\()[[:space:]]*git[[:space:]]+$1([[:space:]]|\$
 case "$cmd" in
   *.config/dp/keys.txt*) deny "~/.config/dp/keys.txt is the user's key pool: agents never read it. Ask the user for FACTORY_API_KEY." ;;
   *mygo/update-keys*) deny "The updater's signing key stays in its file; release.yml reads it from secrets." ;;
+  *mygo/signing*) deny "MyGo's signing credentials stay in their folder; agents never read or change them." ;;
 esac
 
 if has push; then
@@ -37,6 +38,9 @@ if has commit; then
   [ "$(g branch --show-current)" = main ] && deny "Never commit to main: commit on a branch in a worktree."
   g diff --cached -U0 -- go.work | grep -E '^\+[^+]' | grep -vqE '^\+[[:space:]]*(go [0-9.]+|use \./apps/native)?[[:space:]]*$' &&
     deny "go.work uses a local checkout: unstage it (AGENTS.md, droid-sdk-go)."
+  g diff --cached -U0 -- apps/native/go.mod | grep -E '^\+[^+]' | sed 's/^+//; s,//.*,,' | grep '=>' |
+    grep -Eq '(=>[[:space:]]*(\.\.?(/|$)|/|~|[A-Za-z]:[/\\]|[^[:space:]]+[[:space:]]*$)|github\.com/kkkk2323/droid-sdk-go([[:space:]@/]|=>))' &&
+    deny "apps/native/go.mod replaces droid-sdk-go or uses a local path: unstage it (AGENTS.md, droid-sdk-go)."
   g diff --cached -U0 -- tests/package.json | grep -q '^+.*"link:' &&
     deny "tests/package.json links a local Fake Daemon: unstage it (AGENTS.md, droid-sdk-go)."
   g diff --cached -U0 | grep '^+' | grep -vF -- "$fixture" | grep -Eq "$secrets" &&

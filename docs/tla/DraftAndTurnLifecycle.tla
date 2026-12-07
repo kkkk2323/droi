@@ -5,8 +5,8 @@
   Compaction/View Busy guards, and SessionTimes Unread clock skew.
 
   Source files modeled:
-    - apps/native/internal/app/new_session.go, draft_session.go, session_times.go
-    - apps/native/pkg/sessionview/composer.go, view.go, send.go
+    - apps/native/internal/app/new_session.go, draft_session.go, composer.go, session_times.go, turn_rail.go
+    - apps/native/pkg/sessionview/view.go, composer.go, send.go, prompts.go
     - packages/daemon-layer/src/use-draft-session.ts, use-new-session.ts,
       pending-prompt.ts, use-queued-messages.ts, session-times.ts
 

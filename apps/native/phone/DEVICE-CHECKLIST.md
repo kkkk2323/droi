@@ -8,7 +8,7 @@ to this Mac and Droi running here with Remote Access on.
 ## Installing
 
 - [ ] Developer Mode is on (Settings → Privacy & Security → Developer Mode).
-- [ ] `pnpm install:phone` builds, signs and installs without opening Xcode (Xcode is signed in
+- [ ] `pnpm install:phone:mygo` builds, signs and installs without opening Xcode (Xcode is signed in
       to the Apple account, and `xcodegen` is installed).
 - [ ] First install only: the app opens after trusting the developer in
       Settings → General → VPN & Device Management.
@@ -19,7 +19,7 @@ to this Mac and Droi running here with Remote Access on.
       the Paired Computers: it connects without pairing again (they and their Pairing Tokens are
       in the app's `preferences.json`).
 - [ ] Deleting the app and installing it again forgets them: it opens on the pairing page.
-- [ ] An install over the old Expo Phone App opens on the pairing page once, with no Paired
+- [ ] An install over the Expo Phone App (ADR 0041) opens on the pairing page once, with no Paired
       Computer to read.
 
 ## Pairing and connecting
@@ -73,14 +73,6 @@ release, or `go run ./apps/native` from this repository).
 - [ ] The composer does not take the focus when a Session opens, so its keyboard stays down until
       the field is tapped.
 
-## Worktrees
-
-- [ ] New session in a Git repository offers Worktree under the Workspace; a Session started
-      with "New worktree" shows in the list under the repository with its branch, and
-      `git worktree list` on the computer shows the checkout.
-- [ ] Archiving a Session in an ephemeral worktree asks first, and the checkout is gone from the
-      computer afterwards; a persistent one archives without asking.
-
 ## Workstreams
 
 - [ ] With a Workstream started in Droi on the computer, the list shows its orchestrator with how
@@ -89,28 +81,7 @@ release, or `go run ./apps/native` from this repository).
 - [ ] Opening the orchestrator shows its agents; tapping one pushes its Session, and going back
       returns to the orchestrator.
 
-## Skills and MCP servers
+## Shared device checks
 
-- [ ] The wrench in a Session's header opens the sheet; switching a skill off shows in the droid
-      CLI's `/skills` on the computer, and the "/" menu here.
-- [ ] Adding a server: the keyboard does not cover the form's fields, and the new server shows in
-      `~/.factory/mcp.json` on the computer.
-- [ ] Sign in on a server that needs it: Copy sign-in link puts the page's URL on the clipboard;
-      opened in the computer's browser it connects the server.
-
-## Alerts
-
-- [ ] With another Session open, a Session finishing plays the finished sound and a success
-      haptic; one starting to wait for an answer plays the needs-input sound and a warning
-      haptic.
-- [ ] With the silent switch on, the haptic is still felt but no sound plays.
-- [ ] Music from another app keeps playing under the alert sound.
-- [ ] A Session that finished while the iPhone was locked shows its unread dot after unlocking;
-      opening it in Droi on the computer clears the dot here within a few seconds, and opening it
-      here clears it on the computer.
-
-## Appearance
-
-- [ ] With Theme on System, switching the iPhone between light and dark (Control Center)
-      switches the app at once.
-- [ ] With Theme on Dark while the iPhone is light, the keyboard is dark too.
+Walk **Worktrees**, **Skills and MCP servers**, **Alerts** and **Appearance** in
+[apps/mobile/DEVICE-CHECKLIST.md](../../mobile/DEVICE-CHECKLIST.md).

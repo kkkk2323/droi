@@ -1,7 +1,9 @@
 package l10n
 
 import (
+	"bytes"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -206,5 +208,19 @@ func TestSetAppName(t *testing.T) {
 	SetAppName("")
 	if got := T("Quit Droi"); got != "退出 Droi" || AppName() != "Droi" {
 		t.Errorf("back to Droi: %q, %q", got, AppName())
+	}
+}
+
+func TestZhIsFormattedByThisGo(t *testing.T) {
+	src, err := os.ReadFile("zh.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := format.Source(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out, src) {
+		t.Errorf("zh.go is not formatted by this Go: run \"$(go env GOROOT)/bin/gofmt\" -w apps/native/pkg/l10n/zh.go")
 	}
 }

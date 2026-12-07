@@ -1,6 +1,6 @@
 # Droi
 
-Droi is a desktop, iPhone and mobile-web front end for the Factory Droid coding agent. It does not run the agent itself; it presents and controls agent conversations that live in the Droid Daemon.
+Droi is a desktop and iPhone front end for the Factory Droid coding agent. It does not run the agent itself; it presents and controls agent conversations that live in the Droid Daemon.
 
 ## Language
 
@@ -22,10 +22,6 @@ _Avoid_: profile, key, provider instance
 The oldest `droid` build a Droi release starts its Daemon from. The Host reads `droid --version` before every start; an older droid does not start, and the window offers to update it with `droid update`.
 _Avoid_: required droid, droid version (on its own)
 
-**Pinned Droid**:
-The one `droid` build a Droi release would be made for (ADR 0013); not built yet, deferred in favour of the Minimum Droid (ADR 0018). The Host would fetch it and start the Daemon from it, so the Daemon, the Host and every Client of that release speak the same protocol; the droid CLI the user runs from a terminal is a separate install and may be newer. When the Pinned Droid could not be fetched the Host would fall back to the computer's own `droid` and say so.
-_Avoid_: bundled droid, vendored CLI, droid version (on its own)
-
 **Droi's droid**:
 Factory's own `droid` build, downloaded unchanged by the Host into its data folder, which the Daemon runs with the Key Hook while the Key Pool is on (ADR 0033). Opt-in; the official droid stays the default. It does not update itself; Droi offers Factory's newest one, after checking that the Key Hook runs in it. It replaced the Patched Droid (ADR 0027), which changed the build by a Recipe.
 _Avoid_: Patched Droid, modified droid, custom droid, Pinned Droid
@@ -42,6 +38,14 @@ _Avoid_: key list, key rotation, accounts (a Factory Account is a login, not a k
 The Key Pool's local proxy Droi's droid sends its Factory traffic through. It forwards requests unchanged, except that the reply at `/api/feature-flags` also names the models Settings lets use Script (ADR 0028), and it refuses an LLM request whose key is not in the Key Pool (ADR 0033). It records requests, their events and each key's quota for Settings → Usage; it also keeps prompt caches warm. Not the Gateway, and not droid-proxy.
 _Avoid_: dp, gateway, MITM
 
+**Billing Pool**:
+The quota pool a Factory model draws from on a key: Standard or Core, read from Droi's droid's own model registry (ADR 0038). In Automatic mode the Key Pool picks a key with quota left in that request's pool.
+_Avoid_: tier (that is a key's plan: Pro, Plus, Max, Ultra), bucket
+
+**Request Log**:
+The append-only log of LLM calls and quota snapshots the LLM Proxy writes on a computer. Settings → Usage (Observe) charts it, and a Session's Credits in the footer come from it whenever it holds all of that Session's calls, priced at droid's own model weights (ADR 0038, 0039).
+_Avoid_: proxy log, audit log, usage log
+
 **Desktop Shell**:
 The installed desktop application. It embeds a Host and opens a window for the Local Client. It holds no conversation state.
 _Avoid_: main process, backend, app
@@ -53,8 +57,9 @@ _Avoid_: white label, skin, theme
 **Extension**:
 What an app built on Droi adds to it through `droiapp.Run`: MCP servers and hooks for the Runtime Overlay, words for the System Prompt Addition, subcommands, pages, Settings sections, a sign-in page of its own, and how tool calls and json-render elements show (ADR 0029). It plugs into seams Droi has; it does not patch Droi.
 _Avoid_: plugin, add-on, module
+
 **Gateway**:
-The part of the Host that lets a Client reach the Daemon. It checks the Pairing Token and supplies the Factory credential (the Host's Factory login token, or an API key as fallback) so it never leaves the computer. It also adds the Host's System Prompt Addition to every Session a Client starts, creates and trashes Scratch Workspaces, and answers a Client's requests to restart the Daemon or update the Host.
+The part of the Host that lets a Client reach the Daemon. It checks the Pairing Token and supplies the Factory credential (the Host's Factory login token, or an API key as fallback) so it never leaves the computer. It also adds the Host's System Prompt Addition to every Session a Client starts, and creates and trashes Scratch Workspaces.
 _Avoid_: proxy, API server, Hono server, web server
 
 ### Clients

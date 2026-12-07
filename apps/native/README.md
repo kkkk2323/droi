@@ -257,61 +257,28 @@ replaces the other; `pnpm install:phone` puts the Expo app back.
 | `pkg/mermaid/`                                                                            | Mermaid flowcharts and sequence diagrams laid out for the Painter (after Ondine and Pele)             |
 | `pkg/settingsview/`                                                                       | Settings sections: General's Appearance, Session defaults, the model picker (no `*App`)               |
 | `internal/app/`                                                                           | the views: shell, sidebar, the Session's header, turn rail and composer, New session, settings        |
-| `testdata/reference/`                                                                     | the web Client's screens at 2x with computed styles, recorded before that Client was removed          |
+| `testdata/reference/`                                                                     | the 14 recorded 2x `.png` reference screens diffed on demand when `DROI_NATIVE_SHOTS=<dir>` is set    |
 
 ## Commands (from the repository root)
 
 ```sh
-go run ./apps/native                 # run it (needs droid on PATH)
-go test ./apps/native/...            # unit tests, view tests, Fake Daemon tests
-go tool -modfile=apps/native/go.mod mygo build apps/native   # .app and .dmg
+go run ./apps/native                        # run it (needs droid on PATH)
+CGO_ENABLED=0 go tool mygo vet apps/native  # MyGo 1.0 uivet reactive signal/ownership checks
+go test ./apps/native/...                   # unit tests, view tests, Fake Daemon tests
+go tool mygo build apps/native              # .app and .dmg (-platform windows/amd64 for Windows)
 node apps/native/scripts/gen-icons.mjs [icon-name ...]   # add Lucide icons, or rewrite those in pkg/icons/svg
 ```
 
-## Status
-
-Tracked in this file while the port is under way.
-
-- [x] Phase 0: SDK in the repo (`packages/droid-sdk-go`), module, tokens, fonts, icons
-- [x] Phase 1: reference screens recorded
-- [x] Phase 2: Host (settings, supervisor, sign-in, CLI login, Scratch)
-- [x] Phase 3: shell, sidebar, search, routes, connection, `main.go`
-- [x] Phase 4: Session view: transcript, Markdown, code, tools, thinking, subagent cards, todos, Scripts
-- [x] Phase 5: composer, model picker, attachments, slash, queue, prompts, New session
-- [x] Phase 6: Settings, Skills/MCP, git changes, Open in, copy Session, alerts (sound, desktop
-      notification, unread mark), the subagent menu and trail
-- [x] Phase 7: view tests against the Fake Daemon (`internal/app/app_test.go`) with a pixel
-      comparison per reference screen
-- [x] Phase 8: replaces the Electron app: identity and data folder; zoom, pasted images, the
-      turn rail, custom alert sounds, the sign-in banner, "droid was updated", the start-up screen
-- [x] Phase 9: in-app update (signed delta updates, restart when idle); the Electron app's last
-      update points at the native one
-- [x] Phase 10: Memory (store, Memory Server, hook, Memory Sessions, Settings → Memory), on the
-      Electron app's data; the app's own binary is the Memory Server (`Droi memory-server`) and
-      the hook (`Droi memory-hook`)
-- [x] Phase 11: Remote Access and pairing for the Phone App (Gateway, Settings → Remote Access);
-      no web Client in the Gateway
-
-### How close it is
-
-The reference screens are the removed web Client's, and Droi no longer looks like it on purpose:
-the window wears another design (ADR 0025), so what these numbers measure is now how far the app
-has moved from that Client, not how faithful the port is.
-
 `DROI_NATIVE_SHOTS=/tmp/shots go test ./apps/native/internal/app -v` writes each screen and a
-diff (red: a channel off by more than 24 of 255) next to the share of pixels that differ.
-
-[PR #164](https://github.com/kkkk2323/droi/pull/164) shows the current Light, Dark and
-Solarized Light+ surfaces, including Settings with its switch on and off. Those images are review
-evidence; the removed Client's reference images remain unchanged.
-
-Settings leaves out Account, Memory, Remote Access and Advanced when there is no Host (the
-tests); the app has them all.
+pixel diff against the 14 `.png` reference screens in `testdata/reference/`. Concurrency and
+state-machine invariants across Host supervision, Key Pool routing, background pipelines,
+draft/turn lifecycles, Workstreams and Relay tunnels are formally specified in
+[docs/tla/README.md](../../docs/tla/README.md) (`bash docs/tla/run-tlc.sh`).
 
 Live tests against a real Daemon, through droid-proxy, skip without a key. The key comes from
 you; an agent never reads droid-proxy's key file.
 
 ```sh
 FACTORY_API_KEY=<key> FACTORY_API_BASE_URL=$(dp status | awk '/baseURL/ {print $2}') \
-  go test ./apps/native/pkg/host ./apps/native/pkg/gateway -run Live -v
+  go test ./apps/native/pkg/host ./apps/native/pkg/gateway ./apps/native/internal/hostrun ./apps/native/internal/llmusage -run Live -v
 ```

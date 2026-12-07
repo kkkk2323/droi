@@ -16,5 +16,5 @@ We decided that a sign-in done in Droi is handed to the droid CLI, as Factory's 
 ## Consequences
 
 - Droi and the droid CLI share one login per computer; signing in or out in either changes both.
-- Droi writes droid's credential format, which is not a published contract. The writer sits next to the reader in `apps/native/internal/host/cli_login.go`, with tests that read back what it writes.
+- Droi writes droid's credential format, which is not a published contract. The writer sits next to the reader in `apps/native/pkg/host/cli_login.go` (moved from `internal/host/` in ADR 0022), with tests that read back what it writes.
 - The Daemon restarts after a sign-in, and the window reconnects whenever a credential appears, so no relaunch is needed.
