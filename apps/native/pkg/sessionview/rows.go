@@ -86,13 +86,51 @@ type transcriptRow struct {
 	turn []*transcript.Entry
 }
 
+func entryIsError(e *transcript.Entry) bool { return e != nil && e.IsError }
+
+func sameBlockData(a, b transcript.Block) bool {
+	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Streaming != b.Streaming ||
+		a.DurationMs != b.DurationMs || a.Call != b.Call || a.Image != b.Image {
+		return false
+	}
+	if !slices.Equal(a.Calls, b.Calls) {
+		return false
+	}
+	if len(a.Records) != len(b.Records) || len(a.Notices) != len(b.Notices) {
+		return false
+	}
+	return len(a.Records) == 0 && len(a.Notices) == 0
+}
+
 func sameTranscriptRow(a, b transcriptRow) bool {
-	if a.kind != b.kind || a.key != b.key || a.e != b.e || a.block != b.block || a.call != b.call ||
+	if a.kind != b.kind || a.key != b.key || a.block != b.block || a.call != b.call ||
 		a.top != b.top || a.bottom != b.bottom || a.first != b.first || a.grouped != b.grouped ||
 		a.lifted != b.lifted || a.inSegment != b.inSegment || a.label != b.label || a.groupKey != b.groupKey ||
 		a.segEvents != b.segEvents || a.segFailed != b.segFailed || a.segWorking != b.segWorking ||
 		a.streaming != b.streaming || a.end != b.end {
 		return false
+	}
+	if a.e != b.e {
+		switch a.kind {
+		case rowCall, rowNested, rowGroup:
+			// Call/nested/group rows render from r.call / r.label and only read
+			// r.e.IsError for text color.
+			if entryIsError(a.e) != entryIsError(b.e) {
+				return false
+			}
+		case rowBlock:
+			if a.e == nil || b.e == nil || a.e.ID != b.e.ID || a.e.IsError != b.e.IsError {
+				return false
+			}
+			if a.block >= 0 {
+				if a.block >= len(a.e.Blocks) || a.block >= len(b.e.Blocks) ||
+					!sameBlockData(a.e.Blocks[a.block], b.e.Blocks[b.block]) {
+					return false
+				}
+			}
+		default:
+			return false
+		}
 	}
 	if len(a.turn) != len(b.turn) {
 		return false
@@ -190,6 +228,7 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 	}
 	var st turnState
 	rowDirtyFrom := 0
+	prevRows := rc.rows
 	if from < len(rc.starts) {
 		st = rc.turns[from]
 		rowDirtyFrom = rc.starts[from]
@@ -205,6 +244,9 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		rc.streamingAt = -1
 	}
 	rows := rc.rows
+	if cap(rows) == len(rows) && len(entries) > from {
+		rows = slices.Grow(rows, 64)
+	}
 	turnRowStart := len(rows)
 	for i := from; i < len(entries); i++ {
 		e := entries[i]
@@ -237,7 +279,7 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 			end = transcript.TurnEnd{EndedAt: e.CreatedAt, StartedAt: st.startedAt, HasStart: st.hasStart}
 			st.hasStart = false
 		}
-		rows = v.cutEntry(rows, entries, i, st.first, streamingID, end, closes)
+		rows = v.cutEntry(rows, prevRows, entries, i, st.first, streamingID, end, closes)
 	}
 	if v.env.FoldActivity && turnRowStart < len(rows) {
 		rows = v.foldActivityTurn(rows, turnRowStart, streamingID)
@@ -248,7 +290,9 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 
 // cutEntry appends the rows of the assistant's entries[i] to rows; turnStart
 // is the index of its turn's user entry, end its turn's end if it closes one.
-func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, turnStart int, streamingID string, end transcript.TurnEnd, closes bool) []transcriptRow {
+// prevRows holds the previous cut's rows (possibly aliasing rows' backing array
+// at indices >= len(rows)) so unchanged row keys are reused without allocating.
+func (v *View) cutEntry(rows, prevRows []transcriptRow, entries []*transcript.Entry, i, turnStart int, streamingID string, end transcript.TurnEnd, closes bool) []transcriptRow {
 	e := entries[i]
 	start := len(rows)
 	pending, started := float32(0), false
@@ -262,17 +306,40 @@ func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, tu
 		rows = append(rows, r)
 		started, pending = true, bottom
 	}
+	var splitScratch [1]toolBlockPart
 	for bi, b := range e.Blocks {
-		key := e.ID + "/" + strconv.Itoa(bi)
+		var key string
+		blockKey := func() string {
+			if key == "" {
+				key = e.ID + "/" + strconv.Itoa(bi)
+			}
+			return key
+		}
+		if pos := len(rows); pos < len(prevRows) {
+			old := &prevRows[pos]
+			if old.block == bi && old.subBlock == nil && old.e != nil && old.e.ID == e.ID {
+				switch b.Kind {
+				case transcript.Tools:
+					if old.kind == rowCluster {
+						key = old.key
+					}
+				default:
+					if old.kind == rowBlock {
+						key = old.key
+					}
+				}
+			}
+		}
 		switch b.Kind {
 		case transcript.Text:
 			last := e.ID == streamingID && bi == len(e.Blocks)-1
-			add(transcriptRow{kind: rowBlock, key: key, block: bi, streaming: last}, 8, 8)
+			add(transcriptRow{kind: rowBlock, key: blockKey(), block: bi, streaming: last}, 8, 8)
 		case transcript.Tools:
-			for _, part := range v.splitToolsBlock(b) {
+			for _, part := range v.splitToolsBlock(b, &splitScratch) {
 				if part.lifted {
 					// Only the Workstream's own calls: their rows stand at the
 					// top, without a "Used N tools" over them.
+					bk := blockKey()
 					first := true
 					for _, run := range transcript.WorkstreamRuns(transcript.LeafCalls(part.block.Calls)) {
 						label, grouped := transcript.WorkstreamGroup(run)
@@ -280,8 +347,8 @@ func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, tu
 						groupOpen := true
 						if grouped {
 							groupKey = part.block.ID + "/" + run[0].Use.ID
-							groupOpen = v.flag("wsgroup:"+groupKey, true).Peek()
-							r := transcriptRow{kind: rowGroup, lifted: true, key: key + "/" + run[0].Use.ID + "/group", block: bi, call: run[0], label: label, groupKey: groupKey, first: first}
+							groupOpen = v.flagPeek("wsgroup:", groupKey, true)
+							r := transcriptRow{kind: rowGroup, lifted: true, key: bk + "/" + run[0].Use.ID + "/group", block: bi, call: run[0], label: label, groupKey: groupKey, first: first}
 							if first {
 								add(r, 8, 8)
 							} else {
@@ -294,7 +361,17 @@ func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, tu
 							continue
 						}
 						for _, call := range run {
-							r := transcriptRow{kind: rowCall, lifted: true, key: key + "/" + call.Use.ID, block: bi, call: call, first: first, grouped: grouped}
+							callKey := ""
+							if pos := len(rows); pos < len(prevRows) {
+								old := &prevRows[pos]
+								if old.kind == rowCall && old.lifted && old.block == bi && old.e != nil && old.e.ID == e.ID && old.call != nil && old.call.Use.ID == call.Use.ID {
+									callKey = old.key
+								}
+							}
+							if callKey == "" {
+								callKey = bk + "/" + call.Use.ID
+							}
+							r := transcriptRow{kind: rowCall, lifted: true, key: callKey, block: bi, call: call, first: first, grouped: grouped}
 							if first {
 								add(r, 8, 8)
 							} else {
@@ -312,29 +389,62 @@ func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, tu
 					subCopy := sub
 					subPtr = &subCopy
 				}
-				rowKey := key
+				rowKey := ""
 				if part.split {
-					rowKey = key + "/" + sub.Calls[0].Use.ID + "/cluster"
+					rowKey = blockKey() + "/" + sub.Calls[0].Use.ID + "/cluster"
+				} else {
+					rowKey = blockKey()
 				}
 				add(transcriptRow{kind: rowCluster, key: rowKey, block: bi, subBlock: subPtr}, 8, 8)
-				if !v.flag("cluster:"+sub.ID, true).Peek() {
+				if !v.flagPeek("cluster:", sub.ID, true) {
 					continue
 				}
 				j := 0
 				for _, call := range sub.Calls {
-					rows = append(rows, transcriptRow{kind: rowCall, key: key + "/" + call.Use.ID, e: e, block: bi, call: call, first: j == 0})
+					callKey := ""
+					if pos := len(rows); pos < len(prevRows) {
+						old := &prevRows[pos]
+						if old.kind == rowCall && !old.lifted && old.block == bi && old.e != nil && old.e.ID == e.ID && old.call != nil && old.call.Use.ID == call.Use.ID {
+							callKey = old.key
+						}
+					}
+					if callKey == "" {
+						callKey = blockKey() + "/" + call.Use.ID
+					}
+					rows = append(rows, transcriptRow{kind: rowCall, key: callKey, e: e, block: bi, call: call, first: j == 0})
 					j++
 					for ci, inner := range call.Nested {
-						rows = append(rows, transcriptRow{kind: rowNested, key: key + "/" + call.Use.ID + "/" + inner.Use.ID, e: e, block: bi, call: inner, first: ci == 0})
+						nestedKey := ""
+						if pos := len(rows); pos < len(prevRows) {
+							old := &prevRows[pos]
+							if old.kind == rowNested && old.block == bi && old.e != nil && old.e.ID == e.ID && old.call != nil && old.call.Use.ID == inner.Use.ID &&
+								len(old.key) == len(callKey)+1+len(inner.Use.ID) && strings.HasPrefix(old.key, callKey) {
+								nestedKey = old.key
+							}
+						}
+						if nestedKey == "" {
+							nestedKey = callKey + "/" + inner.Use.ID
+						}
+						rows = append(rows, transcriptRow{kind: rowNested, key: nestedKey, e: e, block: bi, call: inner, first: ci == 0})
 					}
 				}
 			}
 		default:
-			add(transcriptRow{kind: rowBlock, key: key, block: bi}, 8, 8)
+			add(transcriptRow{kind: rowBlock, key: blockKey(), block: bi}, 8, 8)
 		}
 	}
 	if closes && end.EndedAt > 0 {
-		add(transcriptRow{kind: rowTurnEnd, key: e.ID + "/end", end: end, turn: entries[turnStart : i+1]}, 8, 0)
+		endKey := ""
+		if pos := len(rows); pos < len(prevRows) {
+			old := &prevRows[pos]
+			if old.kind == rowTurnEnd && old.e != nil && old.e.ID == e.ID {
+				endKey = old.key
+			}
+		}
+		if endKey == "" {
+			endKey = e.ID + "/end"
+		}
+		add(transcriptRow{kind: rowTurnEnd, key: endKey, end: end, turn: entries[turnStart : i+1]}, 8, 0)
 	}
 	if len(rows) == start {
 		rows = append(rows, transcriptRow{kind: rowBlock, key: e.ID, e: e, block: -1})
@@ -572,7 +682,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 			out = append(out, seg...)
 		} else {
 			segKey := "actseg:" + seg[0].key
-			open := v.flag(segKey, false).Peek()
+			open := v.flagPeek("", segKey, false)
 			hdr := transcriptRow{
 				kind:       rowActivitySegment,
 				key:        segKey,
@@ -647,12 +757,14 @@ type toolBlockPart struct {
 // splitToolsBlock separates top-level liftable Workstream tool calls from
 // regular tool calls when activity folding is active, so that a Read followed
 // by spawn_agent in consecutive turns never swallows spawn_agent into Activity.
-func (v *View) splitToolsBlock(b transcript.Block) []toolBlockPart {
+func (v *View) splitToolsBlock(b transcript.Block, scratch *[1]toolBlockPart) []toolBlockPart {
 	if !v.env.FoldActivity || len(b.Calls) <= 1 {
-		return []toolBlockPart{{block: b, lifted: v.lifted(b)}}
+		scratch[0] = toolBlockPart{block: b, lifted: v.lifted(b)}
+		return scratch[:1]
 	}
 	isCallLifted := func(call *transcript.ToolCall) bool {
-		return v.lifted(transcript.Block{Kind: transcript.Tools, Calls: []*transcript.ToolCall{call}})
+		ok, leaf := v.liftedCall(call)
+		return ok && leaf
 	}
 	firstLifted := isCallLifted(b.Calls[0])
 	mixed := false
@@ -663,7 +775,8 @@ func (v *View) splitToolsBlock(b transcript.Block) []toolBlockPart {
 		}
 	}
 	if !mixed {
-		return []toolBlockPart{{block: b, lifted: firstLifted}}
+		scratch[0] = toolBlockPart{block: b, lifted: firstLifted}
+		return scratch[:1]
 	}
 	var parts []toolBlockPart
 	for i := 0; i < len(b.Calls); {

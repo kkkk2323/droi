@@ -182,8 +182,36 @@ type creditsSnapshot struct {
 	visible            bool
 }
 
+func sameOptFloat(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func sameCreditsSnapshot(a, b creditsSnapshot) bool {
+	if !a.visible && !b.visible {
+		return true
+	}
+	return a.visible == b.visible &&
+		sameOptFloat(a.own, b.own) &&
+		sameOptFloat(a.inclusive, b.inclusive) &&
+		sameOptFloat(a.total, b.total) &&
+		sameOptFloat(a.daemonTotal, b.daemonTotal) &&
+		a.turn.at.Equal(b.turn.at) &&
+		a.turn.took == b.turn.took &&
+		sameOptFloat(a.turn.own, b.turn.own) &&
+		sameOptFloat(a.turn.children, b.turn.children) &&
+		a.logged.at.Equal(b.logged.at) &&
+		a.logged.turnAt.Equal(b.logged.turnAt) &&
+		sameOptFloat(a.logged.own, b.logged.own) &&
+		sameOptFloat(a.logged.inclusive, b.logged.inclusive) &&
+		sameOptFloat(a.logged.turn, b.logged.turn) &&
+		sameOptFloat(a.logged.children, b.logged.children)
+}
+
 func (v *sessionView) creditsSnapshot() creditsSnapshot {
-	_ = v.metaRevSig.Get()
+	_ = v.statsRevSig.Get()
 	sess := v.Session()
 	if sess == nil {
 		return creditsSnapshot{}
@@ -224,7 +252,7 @@ func (v *sessionView) creditsMeter() {
 	}
 	ui.Watch(func() logTrigger {
 		return logTrigger{
-			meta: v.metaRevSig.Get(),
+			meta: v.statsRevSig.Get(),
 			turn: v.turnCreditsSig.Get().at,
 			tick: tick.Get(),
 		}
@@ -240,7 +268,7 @@ func (v *sessionView) creditsMeter() {
 		}
 	})
 
-	snap := ui.NewMemoFunc(v.creditsSnapshot, nil)
+	snap := ui.NewMemoFunc(v.creditsSnapshot, sameCreditsSnapshot)
 
 	ui.Show(func() bool { return snap.Get().visible }, func() {
 		label := func() string {

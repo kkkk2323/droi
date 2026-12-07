@@ -206,6 +206,7 @@ type View struct {
 	linksMemo       *ui.Memo[*subagents.Links]
 	jobsSig         *ui.Signal[[]transcript.Job]
 	jobsStopping    *ui.Set[string]
+	bgWorkSig       *ui.Signal[bgWorkState]
 
 	// Currently mounted virtual list element (nil while unmounted).
 	listEl          *ui.ListElement[*rowSlot, string]
@@ -264,7 +265,7 @@ func New(id string, env Env) *View {
 		activitySlot:    activity,
 		rowSlots:        initialSlots,
 		slotMap:         map[string]*rowSlot{},
-		sessionSig:      ui.NewSignal[*session.Session](nil),
+		sessionSig:      ui.NewSignalFunc[*session.Session](nil, sameSessionHandle),
 		loadedSig:       ui.NewSignal(false),
 		hasLoadedSig:    ui.NewSignal(false),
 		loadSig:         ui.NewSignal(loadStatus{}),
@@ -275,7 +276,7 @@ func New(id string, env Env) *View {
 		msgCountSig:     ui.NewSignal(0),
 		hasEntriesSig:   ui.NewSignal(false),
 		entriesSig:      ui.NewSignalFunc[[]*transcript.Entry](nil, nil),
-		noticesSig:      ui.NewSignalFunc[[]transcript.Notice](nil, nil),
+		noticesSig:      ui.NewSignalFunc[[]transcript.Notice](nil, sameNoticesSlice),
 		listItems:       ui.NewSignalFunc[[]*rowSlot](initialSlots, nil),
 		listWidthSig:    ui.NewSignal[float32](0),
 		permsSig:        ui.NewSignalFunc[[]controller.Permission](nil, nil),
@@ -289,16 +290,21 @@ func New(id string, env Env) *View {
 		listedSig:       ui.NewSignalFunc[[]sessions.Summary](nil, sameSummarySlice),
 		jobsSig:         ui.NewSignalFunc[[]transcript.Job](nil, nil),
 		jobsStopping:    ui.NewSet[string](),
+		bgWorkSig:       ui.NewSignal(bgWorkState{}),
 		flags:           map[string]*ui.Signal[bool]{},
 		calls:           map[*transcript.ToolCall]*callView{},
 		images:          map[string]*ui.Bitmap{},
 		subagentSigs:    map[string]*ui.Signal[int64]{},
 		plain:           plainComposer{text: ui.NewSignal("")},
 	}
+	emptyLinks := &subagents.Links{RunOf: v.subagentRun}
 	v.linksMemo = ui.NewMemoFunc(func() *subagents.Links {
-		entries := v.entriesSig.Get()
 		listed := v.listedSig.Get()
 		by := subagents.ByToolUse(listed)
+		if len(by) == 0 {
+			return emptyLinks
+		}
+		entries := v.entriesSig.Get()
 		return &subagents.Links{ByToolUse: by, RunOf: v.subagentRun, Latest: subagents.LatestCalls(entries, by)}
 	}, func(a, b *subagents.Links) bool { return a == b })
 	v.md.Load = v.loadImage
@@ -308,6 +314,30 @@ func New(id string, env Env) *View {
 	}
 	v.syncAll()
 	return v
+}
+
+func sameSessionHandle(a, b *session.Session) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.ID() == b.ID()
+}
+
+func sameNoticesSlice(a, b []transcript.Notice) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.ID != y.ID || x.Kind != y.Kind || x.Run != y.Run || x.Text != y.Text ||
+			x.Status != y.Status || x.CreatedAt != y.CreatedAt || x.Summary != y.Summary {
+			return false
+		}
+		if (x.ExitCode == nil) != (y.ExitCode == nil) || (x.ExitCode != nil && *x.ExitCode != *y.ExitCode) {
+			return false
+		}
+	}
+	return true
 }
 
 func sameSummarySlice(a, b []sessions.Summary) bool {
@@ -624,8 +654,24 @@ func (v *View) syncSession(msgsChanged bool) {
 	entriesChanged := false
 	if msgsChanged && sess != nil {
 		var delta transcript.BuildDelta
+		js := &v.jobs
+		now := v.env.Now()
+		wantJobs := js.byID == nil || msgCount != js.count || now.Sub(js.at) >= jobsRead
 		sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) {
-			v.notices = v.noticeReader.Read(msgs)
+			var prefix int
+			v.notices, prefix = v.noticeReader.ReadPrefix(msgs)
+			if wantJobs {
+				known := 0
+				if js.syncedWithNotice {
+					known = prefix
+				}
+				js.count, js.at = len(msgs), now
+				js.list = js.reader.ReadFrom(msgs, known)
+				js.rebuildIndex()
+				js.syncedWithNotice = true
+			} else {
+				js.syncedWithNotice = false
+			}
 		})
 		sess.ReadDisplayMessages(func(msgs []protocol.FactoryDroidMessage) {
 			delta = v.builder.BuildWithNoticesDelta(msgs, v.notices)
@@ -667,8 +713,9 @@ func (v *View) syncRows(dirtyFrom int, entriesChanged bool) {
 }
 
 // applyRowDelta updates v.rowSlots and row signals from rowDirtyFrom onward.
-// When row keys did not change (the common streaming / tool-result path), it
-// updates only the dirty slot signals in place without touching listItems!
+// Unchanged/same-key prefixes are updated in place without touching listItems;
+// structural tail changes mutate v.rowSlots in place to avoid O(N) full-slice
+// copies on every live tool call or streaming append.
 func (v *View) applyRowDelta(rows []transcriptRow, rowDirtyFrom int) {
 	if rowDirtyFrom < 0 {
 		rowDirtyFrom = 0
@@ -677,32 +724,24 @@ func (v *View) applyRowDelta(rows []transcriptRow, rowDirtyFrom int) {
 	if rowDirtyFrom > oldRowsLen {
 		rowDirtyFrom = oldRowsLen
 	}
-	// Fast path: same row count & identical keys/kinds in the dirty suffix.
-	if len(rows) == oldRowsLen {
-		sameKeys := true
-		for i := rowDirtyFrom; i < len(rows); i++ {
-			sl := v.rowSlots[1+i]
-			r := rows[i]
-			if sl.key != r.key || sl.kind != r.kind || sl.blockKind != rowBlockKind(r) {
-				sameKeys = false
-				break
-			}
+
+	// Advance past any dirty-suffix prefix whose row keys/kinds match in place.
+	for rowDirtyFrom < oldRowsLen && rowDirtyFrom < len(rows) {
+		sl := v.rowSlots[1+rowDirtyFrom]
+		r := rows[rowDirtyFrom]
+		if sl.key != r.key || sl.kind != r.kind || sl.blockKind != rowBlockKind(r) {
+			break
 		}
-		if sameKeys {
-			for i := rowDirtyFrom; i < len(rows); i++ {
-				v.rowSlots[1+i].data.Set(rows[i])
-			}
-			return
-		}
+		sl.data.Set(r)
+		rowDirtyFrom++
 	}
 
-	// Structural path: rebuild only the tail [1+rowDirtyFrom ..] of rowSlots.
-	oldTail := v.rowSlots[1+rowDirtyFrom : len(v.rowSlots)-1]
-	newTailLen := len(rows) - rowDirtyFrom
-	newTail := make([]*rowSlot, newTailLen)
-	kept := make(map[string]struct{}, newTailLen)
-	for j := range newTailLen {
-		r := rows[rowDirtyFrom+j]
+	// Fast path: identical row count & keys/kinds across the entire dirty suffix.
+	if rowDirtyFrom == len(rows) && len(rows) == oldRowsLen {
+		return
+	}
+
+	slotFor := func(r transcriptRow) *rowSlot {
 		bk := rowBlockKind(r)
 		sl := v.slotMap[r.key]
 		if sl == nil || sl.kind != r.kind || sl.blockKind != bk {
@@ -716,22 +755,85 @@ func (v *View) applyRowDelta(rows []transcriptRow, rowDirtyFrom int) {
 		} else {
 			sl.data.Set(r)
 		}
+		return sl
+	}
+
+	// Pure tail append: nothing removed from oldTail; append directly in place.
+	if rowDirtyFrom == oldRowsLen && len(rows) > oldRowsLen {
+		need := len(rows) + 2
+		if cap(v.rowSlots) < need {
+			grow := need - len(v.rowSlots) + 64
+			v.rowSlots = slices.Grow(v.rowSlots, grow)
+		}
+		v.rowSlots = v.rowSlots[:1+oldRowsLen]
+		for i := oldRowsLen; i < len(rows); i++ {
+			v.rowSlots = append(v.rowSlots, slotFor(rows[i]))
+		}
+		v.rowSlots = append(v.rowSlots, v.activitySlot)
+		v.listItems.Set(v.rowSlots)
+		return
+	}
+
+	// Pure tail truncation: nothing added; evict removed tail slots in place.
+	if rowDirtyFrom == len(rows) && len(rows) < oldRowsLen {
+		for i := rowDirtyFrom; i < oldRowsLen; i++ {
+			old := v.rowSlots[1+i]
+			if cur, exists := v.slotMap[old.key]; exists && cur == old {
+				delete(v.slotMap, old.key)
+			}
+		}
+		v.rowSlots[1+len(rows)] = v.activitySlot
+		clear(v.rowSlots[len(rows)+2:])
+		v.rowSlots = v.rowSlots[:len(rows)+2]
+		v.listItems.Set(v.rowSlots)
+		return
+	}
+
+	// General structural change: rebuild only the dirty tail [1+rowDirtyFrom ..].
+	oldTail := v.rowSlots[1+rowDirtyFrom : len(v.rowSlots)-1]
+	newTailLen := len(rows) - rowDirtyFrom
+	newTail := make([]*rowSlot, newTailLen)
+	var kept map[string]struct{}
+	if len(oldTail) > 0 && newTailLen > 8 {
+		kept = make(map[string]struct{}, newTailLen)
+	}
+	for j := range newTailLen {
+		r := rows[rowDirtyFrom+j]
+		sl := slotFor(r)
 		newTail[j] = sl
-		kept[r.key] = struct{}{}
+		if kept != nil {
+			kept[r.key] = struct{}{}
+		}
 	}
 	for _, old := range oldTail {
-		if _, ok := kept[old.key]; !ok {
+		keep := false
+		if kept != nil {
+			_, keep = kept[old.key]
+		} else {
+			for _, sl := range newTail {
+				if sl.key == old.key {
+					keep = true
+					break
+				}
+			}
+		}
+		if !keep {
 			if cur, exists := v.slotMap[old.key]; exists && cur == old {
 				delete(v.slotMap, old.key)
 			}
 		}
 	}
-	prefix := v.rowSlots[:1+rowDirtyFrom]
-	updated := make([]*rowSlot, 0, len(rows)+2)
-	updated = append(updated, prefix...)
-	updated = append(updated, newTail...)
-	updated = append(updated, v.activitySlot)
-	v.rowSlots = updated
+	need := len(rows) + 2
+	if cap(v.rowSlots) < need {
+		v.rowSlots = slices.Grow(v.rowSlots, need-len(v.rowSlots)+64)
+	}
+	oldLen := len(v.rowSlots)
+	v.rowSlots = v.rowSlots[:need]
+	copy(v.rowSlots[1+rowDirtyFrom:], newTail)
+	v.rowSlots[need-1] = v.activitySlot
+	if need < oldLen {
+		clear(v.rowSlots[need:oldLen])
+	}
 	v.listItems.Set(v.rowSlots)
 }
 
@@ -914,6 +1016,18 @@ func (v *View) Flag(key string, def bool) *ui.Signal[bool] {
 
 func (v *View) flag(key string, def bool) *ui.Signal[bool] { return v.Flag(key, def) }
 
+// flagPeek reads a fold flag without allocating a Signal or string when no
+// flag has been stored under prefix+id.
+func (v *View) flagPeek(prefix, id string, def bool) bool {
+	if len(v.flags) == 0 {
+		return def
+	}
+	if sig := v.flags[prefix+id]; sig != nil {
+		return sig.Peek()
+	}
+	return def
+}
+
 // SetFoldActivity switches activity segment folding for this View,
 // recutting rows when the setting changes.
 func (v *View) SetFoldActivity(on bool) {
@@ -949,8 +1063,9 @@ func (v *View) Release() {
 	v.noticesSig.Set(nil)
 	clear(v.calls)
 	clear(v.images)
-	v.jobs.reader, v.jobs.byID, v.jobs.list = transcript.JobReader{}, nil, nil
+	v.jobs.reader, v.jobs.byID, v.jobs.list, v.jobs.syncedWithNotice = transcript.JobReader{}, nil, nil, false
 	v.jobsSig.Set(nil)
+	v.bgWorkSig.Set(bgWorkState{})
 }
 
 // trimAtEnd lets go of the older messages the user read back to once the

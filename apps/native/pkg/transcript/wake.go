@@ -163,6 +163,13 @@ func (nr *NoticeReader) stampMatchesSlow(idx int, st *msgStamp, m *protocol.Fact
 // Session's stored ones, unfiltered (Session.ReadMessages): a transcript's
 // own leave the Notices out. What it returns is good until the next Read.
 func (nr *NoticeReader) Read(messages []protocol.FactoryDroidMessage) []Notice {
+	out, _ := nr.ReadPrefix(messages)
+	return out
+}
+
+// ReadPrefix is Read and also returns the length of the unchanged message
+// prefix verified against the previous call.
+func (nr *NoticeReader) ReadPrefix(messages []protocol.FactoryDroidMessage) ([]Notice, int) {
 	if len(messages) == 0 {
 		clear(nr.seen)
 		nr.out = nr.out[:0]
@@ -170,7 +177,7 @@ func (nr *NoticeReader) Read(messages []protocol.FactoryDroidMessage) []Notice {
 		nr.stamps = nr.stamps[:0]
 		clear(nr.extraRaws)
 		nr.noticeAt = nr.noticeAt[:0]
-		return nil
+		return nil, 0
 	}
 
 	// Find unchanged prefix (matching ID, visibility/role flags, and block refs)
@@ -189,9 +196,9 @@ func (nr *NoticeReader) Read(messages []protocol.FactoryDroidMessage) []Notice {
 	// Fast no-op path: prefix covers all messages and nothing was truncated.
 	if p == len(messages) && p == len(nr.stamps) {
 		if len(nr.out) == 0 {
-			return nil
+			return nil, p
 		}
-		return nr.out
+		return nr.out, p
 	}
 
 	// Roll back any cached suffix from p onward.
@@ -265,9 +272,9 @@ func (nr *NoticeReader) Read(messages []protocol.FactoryDroidMessage) []Notice {
 		}
 	}
 	if len(nr.out) == 0 {
-		return nil
+		return nil, p
 	}
-	return nr.out
+	return nr.out, p
 }
 
 // shownBefore is the id of the last message before messages[i] that a

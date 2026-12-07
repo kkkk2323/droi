@@ -765,3 +765,110 @@ func TestBuilderResetAndEmptyReleaseMemory(t *testing.T) {
 		t.Fatal("Builder still retained Entry after Reset()")
 	}
 }
+
+func TestBuilderTailUndoCompactionAndTipCapImmutability(t *testing.T) {
+	mk := func(id string, role protocol.MessageRole, raw string, at float64) protocol.FactoryDroidMessage {
+		var blocks []protocol.ContentBlock
+		if err := json.Unmarshal([]byte(raw), &blocks); err != nil {
+			t.Fatal(err)
+		}
+		return protocol.FactoryDroidMessage{ID: id, Role: role, Content: blocks, CreatedAt: at}
+	}
+
+	var bl Builder
+	msgs := []protocol.FactoryDroidMessage{
+		mk("u0", protocol.MessageRoleUser, `[{"type":"text","text":"work"}]`, 1),
+	}
+	bl.BuildDelta(msgs)
+
+	// Push 300 live tool-use messages into the same assistant entry so both
+	// tipCallsCapEntry reuse and tailUndos window compaction (>256) trigger.
+	var snapBefore []*Entry
+	var snapCallID string
+	for i := range 300 {
+		useID := fmt.Sprintf("call_%03d", i)
+		msgs = append(msgs, mk(fmt.Sprintf("a_%03d", i), protocol.MessageRoleAssistant,
+			fmt.Sprintf(`[{"type":"tool_use","id":%q,"name":"Read","input":{"file_path":"/repo/f%d.go"}}]`, useID, i), float64(10+i)))
+		d := bl.BuildDelta(msgs)
+		if i == 298 {
+			snapBefore = d.Entries
+			lastCalls := snapBefore[1].Blocks[0].Calls
+			snapCallID = lastCalls[len(lastCalls)-1].Use.ID
+		}
+	}
+	if len(bl.tailUndos) >= 256 {
+		t.Fatalf("tailUndos did not compact: len=%d", len(bl.tailUndos))
+	}
+
+	// Roll back the last message and replace with a different tool call: the
+	// snapshot captured before rollback must stay immutable.
+	msgs[len(msgs)-1] = mk("a_alt", protocol.MessageRoleAssistant,
+		`[{"type":"tool_use","id":"call_alt","name":"Read","input":{"file_path":"/repo/alt.go"}}]`, 999)
+	dAlt := bl.BuildDelta(msgs)
+	if got := snapBefore[1].Blocks[0].Calls[len(snapBefore[1].Blocks[0].Calls)-1].Use.ID; got != snapCallID {
+		t.Fatalf("snapshot mutated after rollback: got %q, want %q", got, snapCallID)
+	}
+	var fresh Builder
+	if want := fresh.Build(msgs); !reflect.DeepEqual(dAlt.Entries, want) {
+		t.Fatalf("tail rollback mismatch vs fresh Build")
+	}
+
+	// Edit a message before undoFloor to exercise batch fallback after compaction.
+	msgs[5] = mk("a_005_edit", protocol.MessageRoleAssistant,
+		`[{"type":"tool_use","id":"call_005_edit","name":"Read","input":{"file_path":"/repo/edited.go"}}]`, 15)
+	dEdit := bl.BuildDelta(msgs)
+	fresh.Reset()
+	if want := fresh.Build(msgs); !reflect.DeepEqual(dEdit.Entries, want) {
+		t.Fatalf("pre-undoFloor edit mismatch vs fresh Build")
+	}
+}
+
+func TestNoticeReaderPrefixAndJobReaderReadFrom(t *testing.T) {
+	mk := func(id string, role protocol.MessageRole, raw string, at float64) protocol.FactoryDroidMessage {
+		var blocks []protocol.ContentBlock
+		if err := json.Unmarshal([]byte(raw), &blocks); err != nil {
+			t.Fatal(err)
+		}
+		return protocol.FactoryDroidMessage{ID: id, Role: role, Content: blocks, CreatedAt: at}
+	}
+
+	var nr NoticeReader
+	var jr JobReader
+	msgs := []protocol.FactoryDroidMessage{
+		mk("u1", protocol.MessageRoleUser, `[{"type":"text","text":"run server"}]`, 1),
+		mk("a1", protocol.MessageRoleAssistant, `[{"type":"tool_use","id":"read1","name":"Read","input":{"file_path":"/a.go"}}]`, 2),
+		mk("t1", protocol.MessageRoleTool, `[{"type":"tool_result","toolUseId":"read1","content":"ok"}]`, 3),
+		mk("a2", protocol.MessageRoleAssistant, `[{"type":"tool_use","id":"exec1","name":"Execute","input":{"command":"npm run dev","summary":"Run dev server"}}]`, 4),
+		mk("t2", protocol.MessageRoleTool, `[{"type":"tool_result","toolUseId":"exec1","content":"Background process started (PID: 4242)\nCommand: npm run dev\nOutput: /tmp/dev.log"}]`, 5),
+	}
+
+	_, p0 := nr.ReadPrefix(msgs)
+	got0 := jr.ReadFrom(msgs, p0)
+	if want := Jobs(msgs); !reflect.DeepEqual(got0, want) {
+		t.Fatalf("initial ReadFrom mismatch:\ngot:  %#v\nwant: %#v", got0, want)
+	}
+
+	// Append non-job Read tool call: ReadPrefix verifies unchanged prefix == 5.
+	msgs = append(msgs,
+		mk("a3", protocol.MessageRoleAssistant, `[{"type":"tool_use","id":"read2","name":"Read","input":{"file_path":"/b.go"}}]`, 6),
+		mk("t3", protocol.MessageRoleTool, `[{"type":"tool_result","toolUseId":"read2","content":"ok"}]`, 7),
+	)
+	_, p1 := nr.ReadPrefix(msgs)
+	eq(t, p1, 5)
+	got1 := jr.ReadFrom(msgs, p1)
+	if want := Jobs(msgs); !reflect.DeepEqual(got1, want) {
+		t.Fatalf("append ReadFrom mismatch:\ngot:  %#v\nwant: %#v", got1, want)
+	}
+
+	// Append execute completion notice.
+	msgs = append(msgs, mk("execute-completion:exec1", protocol.MessageRoleUser, `[{"type":"text","text":"exit_status: code 0"}]`, 8))
+	_, p2 := nr.ReadPrefix(msgs)
+	eq(t, p2, 7)
+	got2 := jr.ReadFrom(msgs, p2)
+	if want := Jobs(msgs); !reflect.DeepEqual(got2, want) {
+		t.Fatalf("completion ReadFrom mismatch:\ngot:  %#v\nwant: %#v", got2, want)
+	}
+	if len(got2) != 1 || !got2[0].Done || got2[0].ExitCode == nil || *got2[0].ExitCode != 0 {
+		t.Fatalf("unexpected completed job: %#v", got2)
+	}
+}

@@ -35,6 +35,10 @@ type sessionView struct {
 	attached map[string]*ui.Bitmap
 
 	metaRevSig     *ui.Signal[uint64]
+	settingsRevSig *ui.Signal[uint64]
+	statsRevSig    *ui.Signal[uint64]
+	todosRevSig    *ui.Signal[uint64]
+	queuedRevSig   *ui.Signal[uint64]
 	renamingSig    *ui.Signal[bool]
 	renameSig      *ui.Signal[string]
 	openInSig      *ui.Signal[bool]
@@ -48,7 +52,6 @@ type sessionView struct {
 	trailOpenSig   *ui.Signal[bool]
 	speedOpenSig   *ui.Signal[bool]
 	creditsOpenSig *ui.Signal[bool]
-	jobsOpenSig    *ui.Signal[bool]
 
 	// turnCreditsSig holds the last completed turn observed while this view was
 	// kept, not a sum or a difference of Session counters.
@@ -77,6 +80,10 @@ func (a *App) view(id string) *sessionView {
 			id:             id,
 			attached:       map[string]*ui.Bitmap{},
 			metaRevSig:     ui.NewSignal[uint64](0),
+			settingsRevSig: ui.NewSignal[uint64](0),
+			statsRevSig:    ui.NewSignal[uint64](0),
+			todosRevSig:    ui.NewSignal[uint64](0),
+			queuedRevSig:   ui.NewSignal[uint64](0),
 			renamingSig:    ui.NewSignal(false),
 			renameSig:      ui.NewSignal(""),
 			openInSig:      ui.NewSignal(false),
@@ -85,7 +92,6 @@ func (a *App) view(id string) *sessionView {
 			trailOpenSig:   ui.NewSignal(false),
 			speedOpenSig:   ui.NewSignal(false),
 			creditsOpenSig: ui.NewSignal(false),
-			jobsOpenSig:    ui.NewSignal(false),
 			turnCreditsSig: ui.NewSignalFunc(observedTurnCredits{}, nil),
 			loggedSig:      ui.NewSignalFunc(loggedCredits{}, nil),
 			focusReqSig:    ui.NewSignal[uint64](0),
@@ -132,8 +138,23 @@ func (a *App) view(id string) *sessionView {
 	return v
 }
 
-func (v *sessionView) bumpMeta() {
-	v.metaRevSig.Update(func(n uint64) uint64 { return n + 1 })
+func (v *sessionView) bumpDirty(mask uint32) {
+	inc := func(n uint64) uint64 { return n + 1 }
+	if mask&sessionDirtyMeta != 0 {
+		v.metaRevSig.Update(inc)
+	}
+	if mask&sessionDirtySettings != 0 {
+		v.settingsRevSig.Update(inc)
+	}
+	if mask&sessionDirtyStats != 0 {
+		v.statsRevSig.Update(inc)
+	}
+	if mask&sessionDirtyTodos != 0 {
+		v.todosRevSig.Update(inc)
+	}
+	if mask&sessionDirtyQueued != 0 {
+		v.queuedRevSig.Update(inc)
+	}
 }
 
 func (v *sessionView) setTurnCredits(turn observedTurnCredits) {

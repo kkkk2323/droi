@@ -857,8 +857,6 @@ func (a *App) newSessionsGroup() {
 	)
 }
 
-type defaultsPatch = defaults.Patch
-
 // saveDefaults shows the patched defaults at once and has the Daemon save them.
 func (a *App) saveDefaults(dv defaults.View, p defaults.Patch) { a.settings.SaveDefaults(dv, p) }
 

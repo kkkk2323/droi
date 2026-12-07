@@ -27,19 +27,20 @@ func (v *sessionView) settingsBar(narrowBar func() bool) {
 	a := v.a
 	cs := &v.composer
 	settings := func() session.Settings {
-		_ = v.metaRevSig.Get()
+		_ = v.settingsRevSig.Get()
 		if sess := v.Session(); sess != nil {
 			return sess.Settings()
 		}
 		return session.Settings{}
 	}
-	choices := func() []models.Choice {
-		_ = v.metaRevSig.Get()
+	choicesMemo := ui.NewMemoFunc(func() []models.Choice {
+		_ = v.settingsRevSig.Get()
 		if sess := v.Session(); sess != nil {
 			return models.ToChoices(sess.AvailableModels())
 		}
 		return nil
-	}
+	}, nil)
+	choices := choicesMemo.Get
 	update := func(p protocol.UpdateSessionSettingsParams) {
 		p.SessionID = v.id
 		go func() {

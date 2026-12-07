@@ -1457,7 +1457,6 @@ type filesSnapshot struct {
 type filesCache struct {
 	dir, query string
 	at         time.Time
-	list       []sharedFile
 	have       bool
 	reading    bool
 	// reads counts the folder's reads, for a test of how often they are.
@@ -1479,7 +1478,7 @@ func (a *App) loadSharedFiles(dir, query string, force bool) {
 		a.post(func() {
 			a.workstreams.ensure()
 			fc.reading, fc.have = false, true
-			fc.dir, fc.query, fc.list, fc.at = dir, query, found, a.cfg.Now()
+			fc.dir, fc.query, fc.at = dir, query, a.cfg.Now()
 			a.workstreams.filesSig.Set(filesSnapshot{dir: dir, query: query, have: true, list: found})
 		})
 	}()

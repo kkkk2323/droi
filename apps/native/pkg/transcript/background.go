@@ -136,7 +136,7 @@ func makeJobStamp(m *protocol.FactoryDroidMessage) jobStamp {
 }
 
 func jobStampMatchesFast(st *jobStamp, m *protocol.FactoryDroidMessage) bool {
-	if m.ID != st.id || m.CreatedAt != st.createdAt || int32(len(m.Content)) != st.nBlocks {
+	if !sameStrFast(m.ID, st.id) || m.CreatedAt != st.createdAt || int32(len(m.Content)) != st.nBlocks {
 		return false
 	}
 	switch st.nBlocks {
@@ -144,13 +144,14 @@ func jobStampMatchesFast(st *jobStamp, m *protocol.FactoryDroidMessage) bool {
 		return true
 	case 1:
 		b0 := &m.Content[0]
-		return st.typ0 != 0 && blockTypeCode(b0.Type) == st.typ0 &&
-			int32(len(b0.Raw)) == st.len0 && unsafe.SliceData(b0.Raw) == st.data0
+		return unsafe.SliceData(b0.Raw) == st.data0 && int32(len(b0.Raw)) == st.len0 &&
+			st.typ0 != 0 && blockTypeCode(b0.Type) == st.typ0
 	case 2:
 		b0, b1 := &m.Content[0], &m.Content[1]
-		return st.typ0 != 0 && st.typ1 != 0 &&
-			blockTypeCode(b0.Type) == st.typ0 && int32(len(b0.Raw)) == st.len0 && unsafe.SliceData(b0.Raw) == st.data0 &&
-			blockTypeCode(b1.Type) == st.typ1 && int32(len(b1.Raw)) == st.len1 && unsafe.SliceData(b1.Raw) == st.data1
+		return unsafe.SliceData(b0.Raw) == st.data0 && int32(len(b0.Raw)) == st.len0 &&
+			unsafe.SliceData(b1.Raw) == st.data1 && int32(len(b1.Raw)) == st.len1 &&
+			st.typ0 != 0 && st.typ1 != 0 &&
+			blockTypeCode(b0.Type) == st.typ0 && blockTypeCode(b1.Type) == st.typ1
 	default:
 		return false
 	}
@@ -300,6 +301,12 @@ func readJobMessage(m protocol.FactoryDroidMessage) *jobMessage {
 	for _, b := range m.Content {
 		switch b.Type {
 		case protocol.ContentBlockTypeToolUse:
+			if !bytes.Contains(b.Raw, []byte(`"command"`)) &&
+				!bytes.Contains(b.Raw, []byte(`"summary"`)) &&
+				!bytes.Contains(b.Raw, []byte(ScriptTool)) &&
+				!bytes.Contains(b.Raw, []byte(WaitForScriptTool)) {
+				continue
+			}
 			if use, ok := decode[protocol.ToolUse](b); ok {
 				use = sharedUse(b, use)
 				jm.steps = append(jm.steps, jobStep{use: &use})
@@ -383,6 +390,12 @@ func (jr *JobReader) popJobMessage() {
 // Read is Jobs(messages), verifying unchanged prefixes without allocation and
 // processing only the messages that changed or were appended since the last Read.
 func (jr *JobReader) Read(messages []protocol.FactoryDroidMessage) []Job {
+	return jr.ReadFrom(messages, 0)
+}
+
+// ReadFrom is Read when the caller has already verified that messages[:knownPrefix]
+// is unchanged since the previous ReadFrom/Read call on the same snapshot.
+func (jr *JobReader) ReadFrom(messages []protocol.FactoryDroidMessage, knownPrefix int) []Job {
 	if len(messages) == 0 {
 		clear(jr.seen)
 		clear(jr.maybeEvict)
@@ -405,6 +418,9 @@ func (jr *JobReader) Read(messages []protocol.FactoryDroidMessage) []Job {
 	// Find unchanged prefix without copying FactoryDroidMessage values.
 	n := min(len(messages), len(jr.stamps))
 	p := 0
+	if knownPrefix > 0 && knownPrefix <= n {
+		p = knownPrefix
+	}
 	for p < n {
 		m := &messages[p]
 		st := &jr.stamps[p]

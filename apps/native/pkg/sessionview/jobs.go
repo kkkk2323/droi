@@ -25,19 +25,38 @@ const JobOutputLines = 20
 // local command output files.
 const jobsRead = 2 * time.Second
 
+type bgWorkState struct {
+	n         int
+	known     bool
+	procCount int
+}
+
 // jobsState is what a View knows of its Session's background jobs.
 type jobsState struct {
 	reader transcript.JobReader
 	list   []transcript.Job
 	byID   map[string]int
 	// count and at track when list was last read while messages stream into
-	// the last message.
-	count int
-	at    time.Time
+	// the last message; syncedWithNotice is true when reader was last fed the
+	// exact same ReadMessages snapshot as View.noticeReader.
+	count            int
+	at               time.Time
+	syncedWithNotice bool
 	// gone are the commands whose process is no longer on this computer:
 	// the Daemon's record of the end may never come when it stopped first.
 	gone    map[string]bool
 	checked time.Time
+}
+
+func (js *jobsState) rebuildIndex() {
+	if js.byID == nil {
+		js.byID = make(map[string]int, len(js.list))
+	} else if len(js.byID) > 0 {
+		clear(js.byID)
+	}
+	for i, j := range js.list {
+		js.byID[j.ID] = i
+	}
 }
 
 func (v *View) local() bool { return v.env.Local != nil && v.env.Local() }
@@ -47,11 +66,13 @@ func (v *View) syncJobs(msgsChanged bool) {
 	ctl := v.env.Controller
 	if ctl == nil {
 		v.jobsSig.Set(nil)
+		v.bgWorkSig.Set(bgWorkState{})
 		return
 	}
 	sess := ctl.Store().Session(v.id)
 	if sess == nil {
 		v.jobsSig.Set(nil)
+		v.bgWorkSig.Set(bgWorkState{})
 		return
 	}
 	js := &v.jobs
@@ -59,11 +80,9 @@ func (v *View) syncJobs(msgsChanged bool) {
 	count := sess.MessageCount()
 	if js.byID == nil || (msgsChanged && (count != js.count || now.Sub(js.at) >= jobsRead)) {
 		js.count, js.at = count, now
+		js.syncedWithNotice = false
 		sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) { js.list = js.reader.Read(msgs) })
-		js.byID = make(map[string]int, len(js.list))
-		for i, j := range js.list {
-			js.byID[j.ID] = i
-		}
+		js.rebuildIndex()
 	}
 	if v.local() && transcript.RunningJobs(js.list) > 0 && now.Sub(js.checked) >= jobsRead {
 		js.checked = now
@@ -81,7 +100,10 @@ func (v *View) syncJobs(msgsChanged bool) {
 			js.list[i].Done = true
 		}
 	}
-	combined := withProcesses(js.list, js.byID, js.gone, sess.BackgroundProcesses())
+	procs := sess.BackgroundProcesses()
+	bgN, bgKnown := sess.BackgroundWork()
+	v.bgWorkSig.Set(bgWorkState{n: bgN, known: bgKnown, procCount: len(procs)})
+	combined := withProcesses(js.list, js.byID, js.gone, procs)
 	if !slices.EqualFunc(v.jobsSig.Peek(), combined, sameJob) {
 		v.jobsSig.Set(combined)
 	}
@@ -181,22 +203,21 @@ func (v *View) BackgroundTasks() []transcript.Job {
 	if len(scripts) == 0 {
 		return out
 	}
-	sess := v.sessionSig.Get()
-	if sess == nil {
+	if v.sessionSig.Get() == nil {
 		return out
 	}
-	n, known := sess.BackgroundWork()
+	bg := v.bgWorkSig.Get()
 	idle := v.workingSig.Get() == string(protocol.DroidWorkingStateIdle)
 	room := 0
-	if known {
-		room = n - len(sess.BackgroundProcesses())
+	if bg.known {
+		room = bg.n - bg.procCount
 	}
 	for i := len(scripts) - 1; i >= 0; i-- {
 		j := scripts[i]
 		switch {
 		case room > 0:
 			room--
-		case j.Background && (!known || !idle):
+		case j.Background && (!bg.known || !idle):
 		default:
 			continue
 		}

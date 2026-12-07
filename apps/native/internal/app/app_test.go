@@ -33,7 +33,7 @@ const refW, refH = 1024, 640
 // harness is the window against a Fake Daemon: Update queues work for the
 // test goroutine, which runs it before every frame, as the main thread would.
 type harness struct {
-	t     *testing.T
+	t     testing.TB
 	d     *fakedaemon.Daemon
 	gw    *gateway.Gateway
 	ctl   *controller.Controller
@@ -64,27 +64,27 @@ type harness struct {
 // harnessCredential is the Factory credential the harness's Gateway holds.
 const harnessCredential = "fk-test"
 
-func newHarness(t *testing.T, sc fakedaemon.Scenario, themeName string) *harness {
+func newHarness(t testing.TB, sc fakedaemon.Scenario, themeName string) *harness {
 	t.Helper()
 	return newHarnessWith(t, sc, themeName, nil)
 }
 
 // newHarnessWith is newHarness with the app's Config changed by with.
-func newHarnessWith(t *testing.T, sc fakedaemon.Scenario, themeName string, with func(*Config)) *harness {
+func newHarnessWith(t testing.TB, sc fakedaemon.Scenario, themeName string, with func(*Config)) *harness {
 	t.Helper()
 	return startHarness(t, sc, themeName, "", with)
 }
 
 // startHarness is newHarnessWith with the System Prompt Addition the
 // harness's Gateway holds, which the window's first draft already needs.
-func startHarness(t *testing.T, sc fakedaemon.Scenario, themeName, addition string, with func(*Config)) *harness {
+func startHarness(t testing.TB, sc fakedaemon.Scenario, themeName, addition string, with func(*Config)) *harness {
 	t.Helper()
 	return startHarnessGateway(t, sc, themeName, addition, nil, with)
 }
 
 // startHarnessGateway is startHarness with the Gateway's Options changed by
 // withGateway.
-func startHarnessGateway(t *testing.T, sc fakedaemon.Scenario, themeName, addition string, withGateway func(*gateway.Options), with func(*Config)) *harness {
+func startHarnessGateway(t testing.TB, sc fakedaemon.Scenario, themeName, addition string, withGateway func(*gateway.Options), with func(*Config)) *harness {
 	t.Helper()
 	theme.RegisterFonts()
 	d := fakedaemon.Start(t, sc)
@@ -190,7 +190,7 @@ func startHarnessGateway(t *testing.T, sc fakedaemon.Scenario, themeName, additi
 // windowController is a Controller of the window to socketURL, as main
 // makes one: an address that cannot be used gives no Gateway Client and a
 // Controller that fails to resolve its URL.
-func windowController(t *testing.T, socketURL string) (*controller.Controller, *gateway.Client) {
+func windowController(t testing.TB, socketURL string) (*controller.Controller, *gateway.Client) {
 	t.Helper()
 	cc := controller.Config{
 		URL:                  socketURL,

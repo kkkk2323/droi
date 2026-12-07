@@ -425,7 +425,7 @@ func (v *sessionView) inputBar(running func() bool) {
 					case pt.ok && pt.item.ArgumentHint != "":
 						return l10n.T(pt.item.ArgumentHint)
 					}
-					_ = v.metaRevSig.Get()
+					_ = v.settingsRevSig.Get()
 					if sess := v.Session(); sess != nil && sess.Settings().InteractionMode == protocol.DroidInteractionModeSpec {
 						return L("Describe what to build; Droid plans it with you first")
 					}
@@ -1028,7 +1028,7 @@ func (v *sessionView) contextMeter() {
 		model  string
 	}
 	ui.Watch(func() budgetTrigger {
-		_ = v.metaRevSig.Get()
+		_ = v.settingsRevSig.Get()
 		sess := v.Session()
 		model := ""
 		if sess != nil {
@@ -1069,7 +1069,7 @@ func (v *sessionView) contextMeter() {
 		percent int
 	}
 	statsMemo := ui.NewMemo(func() ctxStats {
-		_ = v.metaRevSig.Get()
+		_ = v.statsRevSig.Get()
 		b := cs.budgetSig.Get()
 		if b == nil {
 			return ctxStats{}
@@ -1144,8 +1144,22 @@ func (v *sessionView) speedMeter() {
 		rate     float64
 		sections []speedSection
 	}
+	sameSpeedView := func(a, b speedView) bool {
+		if !a.visible && !b.visible {
+			return true
+		}
+		if a.visible != b.visible || a.measured != b.measured || a.rate != b.rate || len(a.sections) != len(b.sections) {
+			return false
+		}
+		for i := range a.sections {
+			if a.sections[i].title != b.sections[i].title || !slices.Equal(a.sections[i].rows, b.sections[i].rows) {
+				return false
+			}
+		}
+		return true
+	}
 	speedMemo := ui.NewMemoFunc(func() speedView {
-		_ = v.metaRevSig.Get()
+		_ = v.statsRevSig.Get()
 		sess := v.Session()
 		if sess == nil {
 			return speedView{}
@@ -1188,7 +1202,7 @@ func (v *sessionView) speedMeter() {
 			}
 		}
 		return speedView{visible: true, measured: measured, rate: rate, sections: sections}
-	}, nil)
+	}, sameSpeedView)
 
 	ui.Show(func() bool { return speedMemo.Get().visible }, func() {
 		b := ui.ButtonBase().Label(L("Model speed")).Expanded(v.speedOpenSig).
@@ -1305,7 +1319,7 @@ func (v *sessionView) shelf() {
 	k, t := a.kit, a.kit.T
 
 	todosFn := func() []session.TodoItem {
-		_ = v.metaRevSig.Get()
+		_ = v.todosRevSig.Get()
 		if sess := v.Session(); sess != nil {
 			return sess.Todos()
 		}
@@ -1324,7 +1338,7 @@ func (v *sessionView) shelf() {
 		return false
 	}
 	queuedFn := func() []session.QueuedMessage {
-		_ = v.metaRevSig.Get()
+		_ = v.queuedRevSig.Get()
 		if sess := v.Session(); sess != nil {
 			return sess.QueuedMessages()
 		}

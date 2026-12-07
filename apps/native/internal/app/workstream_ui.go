@@ -383,8 +383,6 @@ func (a *App) workstreamPage(wsID, orchID string) {
 					id:         wsID,
 					orchID:     orchID,
 					orch:       a.orchestratorSummaryNow(orchID),
-					w:          a.findWorkstream(wsID),
-					st:         a.wsState(wsID),
 					agentShown: tk.agentShown,
 				}
 				v := a.view(tk.activeID)
@@ -454,27 +452,9 @@ type wsContext struct {
 	id     string
 	orchID string
 	orch   sessions.Summary
-	// w are the Host's records of it, nil until they are read.
-	w  *gateway.Workstream
-	st workstreamUI
 	// agentShown: the page shows an agent's Session, not the orchestrator's.
 	agentShown bool
 }
-
-// title is the Workstream's name: its orchestrator's Session title, which
-// the sidebar shows, renamed from either.
-func (x *wsContext) title() string {
-	if x.orch.Title != "" {
-		return x.orch.Title
-	}
-	if x.w != nil && x.w.Title != "" {
-		return x.w.Title
-	}
-	return x.id
-}
-
-// symbol is the Workstream's icon: its orchestrator's tag names it.
-func (x *wsContext) symbol() string { return sessions.WorkstreamSymbol(x.orch.Tags) }
 
 func (a *App) workstreamTitleReactive(ctx *wsContext) string {
 	orch := a.orchestratorSummaryReactive(ctx.orchID, ctx.orch)

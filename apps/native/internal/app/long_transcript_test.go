@@ -171,7 +171,7 @@ func lastMessageID(ms []protocol.FactoryDroidMessage) string {
 // long one, and returns that Session's id. The Fake Daemon reads its
 // scenario from an environment variable, which exec limits to about 1 MB, so
 // Node gets this one from a file.
-func longTranscriptHarness(t *testing.T, sc fakedaemon.Scenario) (*harness, string) {
+func longTranscriptHarness(t testing.TB, sc fakedaemon.Scenario) (*harness, string) {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {

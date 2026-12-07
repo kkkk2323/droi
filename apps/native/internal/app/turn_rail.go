@@ -1,6 +1,7 @@
 package app
 
 import (
+	"slices"
 	"strings"
 	"sync"
 
@@ -61,33 +62,8 @@ func entryText(e *transcript.Entry) string {
 // loaded ones (unloaded, oldest first), then the loaded ones, each with the
 // start of the reply that follows it.
 func railItems(entries []*transcript.Entry, unloaded []*transcript.Entry) []railItem {
-	prompt := func(e *transcript.Entry) string {
-		if t := entryText(e); t != "" {
-			return t
-		}
-		return L("Attached image")
-	}
-	var items []railItem
-	for _, e := range unloaded {
-		items = append(items, railItem{id: e.ID, entry: -1, prompt: prompt(e)})
-	}
-	for i, e := range entries {
-		// What woke the Session is no one's message.
-		if transcript.IsWake(e) {
-			continue
-		}
-		if e.User {
-			items = append(items, railItem{id: e.ID, entry: i, prompt: prompt(e)})
-			continue
-		}
-		// After the unloaded messages the first rows can be the middle of
-		// a reply, which is no message's.
-		if n := len(items); n > 0 && items[n-1].entry >= 0 && items[n-1].response == "" {
-			r := []rune(entryText(e))
-			items[n-1].response = string(r[:min(len(r), railResponseChars)])
-		}
-	}
-	return items
+	var r railState
+	return r.itemsIncremental(entries, unloaded)
 }
 
 // activeRailItem is the message whose turn holds entry; the last one when
@@ -109,12 +85,22 @@ func activeRailItem(items []railItem, entry int) int {
 // the transcript holds; all of them when it holds none, since a Session
 // loads its latest messages.
 func unloadedUserMessages(all, entries []*transcript.Entry) []*transcript.Entry {
-	loaded := map[string]bool{}
+	if len(all) == 0 {
+		return nil
+	}
+	if len(entries) == 0 {
+		return all
+	}
+	// Find the first user entry in entries; all holds only user messages in
+	// chronological order, so anything before that ID is unloaded.
+	loaded := make(map[string]struct{})
 	for _, e := range entries {
-		loaded[e.ID] = true
+		if e.User {
+			loaded[e.ID] = struct{}{}
+		}
 	}
 	for i, e := range all {
-		if loaded[e.ID] {
+		if _, ok := loaded[e.ID]; ok {
 			return all[:i]
 		}
 	}
@@ -131,6 +117,129 @@ type railState struct {
 	allSig       *ui.Signal[[]*transcript.Entry]
 	previewSig   *ui.Signal[int]
 	jumpingToSig *ui.Signal[string]
+
+	// Incremental cache for railItems: avoids O(N) entryText parsing across
+	// thousands of entries on every live assistant tool call or streaming chunk.
+	cachedEntries  []*transcript.Entry
+	cachedUnloaded []*transcript.Entry
+	cachedItems    []railItem
+	cachedRespAt   []int
+}
+
+func (r *railState) itemsIncremental(entries, unloaded []*transcript.Entry) []railItem {
+	sameUnloaded := len(unloaded) == len(r.cachedUnloaded)
+	if sameUnloaded && len(unloaded) > 0 {
+		sameUnloaded = unloaded[0] == r.cachedUnloaded[0] && unloaded[len(unloaded)-1] == r.cachedUnloaded[len(unloaded)-1]
+	}
+	if sameUnloaded && len(r.cachedEntries) > 0 {
+		prefix := min(len(entries), len(r.cachedEntries))
+		p := 0
+		for p < prefix && entries[p] == r.cachedEntries[p] {
+			p++
+		}
+		if p > 0 {
+			// Roll back cached items produced or given a response at index >= p.
+			keep := len(r.cachedItems)
+			for keep > len(unloaded) && r.cachedItems[keep-1].entry >= p {
+				keep--
+			}
+			clearLastResp := keep > len(unloaded) && r.cachedRespAt[keep-1] >= p
+			// Fast path: appended/modified suffix contains no user message and
+			// does not affect the last turn's response snippet.
+			if keep == len(r.cachedItems) && !clearLastResp {
+				needUpdate := false
+				hasLast := len(r.cachedItems) > 0 && r.cachedItems[len(r.cachedItems)-1].entry >= 0
+				needResp := hasLast && r.cachedItems[len(r.cachedItems)-1].response == ""
+				for i := p; i < len(entries); i++ {
+					e := entries[i]
+					if transcript.IsWake(e) {
+						continue
+					}
+					if e.User || needResp {
+						needUpdate = true
+						break
+					}
+				}
+				if !needUpdate {
+					r.cachedEntries = entries
+					return r.cachedItems
+				}
+			}
+			items := make([]railItem, keep)
+			copy(items, r.cachedItems[:keep])
+			respAt := make([]int, keep)
+			copy(respAt, r.cachedRespAt[:keep])
+			if clearLastResp {
+				items[keep-1].response = ""
+				respAt[keep-1] = -1
+			}
+			prompt := func(e *transcript.Entry) string {
+				if t := entryText(e); t != "" {
+					return t
+				}
+				return L("Attached image")
+			}
+			for i := p; i < len(entries); i++ {
+				e := entries[i]
+				if transcript.IsWake(e) {
+					continue
+				}
+				if e.User {
+					items = append(items, railItem{id: e.ID, entry: i, prompt: prompt(e)})
+					respAt = append(respAt, -1)
+					continue
+				}
+				if n := len(items); n > 0 && items[n-1].entry >= 0 && items[n-1].response == "" {
+					if txt := entryText(e); txt != "" {
+						rn := []rune(txt)
+						items[n-1].response = string(rn[:min(len(rn), railResponseChars)])
+						respAt[n-1] = i
+					}
+				}
+			}
+			r.cachedEntries = entries
+			r.cachedUnloaded = unloaded
+			r.cachedItems = items
+			r.cachedRespAt = respAt
+			return items
+		}
+	}
+
+	// Cold / full build.
+	prompt := func(e *transcript.Entry) string {
+		if t := entryText(e); t != "" {
+			return t
+		}
+		return L("Attached image")
+	}
+	items := make([]railItem, 0, len(unloaded)+8)
+	respAt := make([]int, 0, len(unloaded)+8)
+	for _, e := range unloaded {
+		items = append(items, railItem{id: e.ID, entry: -1, prompt: prompt(e)})
+		respAt = append(respAt, -1)
+	}
+	for i, e := range entries {
+		if transcript.IsWake(e) {
+			continue
+		}
+		if e.User {
+			items = append(items, railItem{id: e.ID, entry: i, prompt: prompt(e)})
+			respAt = append(respAt, -1)
+			continue
+		}
+		if n := len(items); n > 0 && items[n-1].entry >= 0 && items[n-1].response == "" {
+			if txt := entryText(e); txt != "" {
+				rn := []rune(txt)
+				items[n-1].response = string(rn[:min(len(rn), railResponseChars)])
+				respAt[n-1] = i
+			}
+		}
+	}
+	r.cachedEntries = entries
+	r.cachedUnloaded = unloaded
+	r.cachedItems = items
+	r.cachedRespAt = respAt
+	return items
 }
 
 func (r *railState) init() {
@@ -264,7 +373,16 @@ func (v *sessionView) turnRail(sessR ui.Reader[*session.Session], widthR ui.Read
 
 	itemsMemo := ui.NewMemoFunc(func() []railItem {
 		entries := v.Entries()
-		return railItems(entries, unloadedUserMessages(r.allSig.Get(), entries))
+		return r.itemsIncremental(entries, unloadedUserMessages(r.allSig.Get(), entries))
+	}, slices.Equal)
+
+	indexByIDMemo := ui.NewMemoFunc(func() map[string]int {
+		items := itemsMemo.Get()
+		m := make(map[string]int, len(items))
+		for i, it := range items {
+			m[it.id] = i
+		}
+		return m
 	}, nil)
 
 	activeMemo := ui.NewMemo(func() int {
@@ -342,10 +460,8 @@ func (v *sessionView) turnRail(sessR ui.Reader[*session.Session], widthR ui.Read
 							ui.For(indexedMemo.Get, func(x indexedItem) string { return x.item.id }, func(x indexedItem) {
 								id := x.item.id
 								curIndex := func() int {
-									for i, it := range itemsMemo.Get() {
-										if it.id == id {
-											return i
-										}
+									if idx, ok := indexByIDMemo.Get()[id]; ok {
+										return idx
 									}
 									return x.index
 								}

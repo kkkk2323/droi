@@ -2,8 +2,8 @@ package transcript
 
 import (
 	"bytes"
-	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -110,8 +110,15 @@ func makeMsgStamp(m *protocol.FactoryDroidMessage) msgStamp {
 	return st
 }
 
+func sameStrFast(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return unsafe.StringData(a) == unsafe.StringData(b) || a == b
+}
+
 func stampMatchesFast(st *msgStamp, m *protocol.FactoryDroidMessage) bool {
-	if m.ID != st.id || m.CreatedAt != st.createdAt || int32(len(m.Content)) != st.nBlocks || msgFlags(m) != (st.flags&flagMsgMask) {
+	if !sameStrFast(m.ID, st.id) || m.CreatedAt != st.createdAt || int32(len(m.Content)) != st.nBlocks || msgFlags(m) != (st.flags&flagMsgMask) {
 		return false
 	}
 	switch st.nBlocks {
@@ -119,13 +126,14 @@ func stampMatchesFast(st *msgStamp, m *protocol.FactoryDroidMessage) bool {
 		return true
 	case 1:
 		b0 := &m.Content[0]
-		return st.typ0 != 0 && blockTypeCode(b0.Type) == st.typ0 &&
-			int32(len(b0.Raw)) == st.len0 && unsafe.SliceData(b0.Raw) == st.data0
+		return unsafe.SliceData(b0.Raw) == st.data0 && int32(len(b0.Raw)) == st.len0 &&
+			st.typ0 != 0 && blockTypeCode(b0.Type) == st.typ0
 	case 2:
 		b0, b1 := &m.Content[0], &m.Content[1]
-		return st.typ0 != 0 && st.typ1 != 0 &&
-			blockTypeCode(b0.Type) == st.typ0 && int32(len(b0.Raw)) == st.len0 && unsafe.SliceData(b0.Raw) == st.data0 &&
-			blockTypeCode(b1.Type) == st.typ1 && int32(len(b1.Raw)) == st.len1 && unsafe.SliceData(b1.Raw) == st.data1
+		return unsafe.SliceData(b0.Raw) == st.data0 && int32(len(b0.Raw)) == st.len0 &&
+			unsafe.SliceData(b1.Raw) == st.data1 && int32(len(b1.Raw)) == st.len1 &&
+			st.typ0 != 0 && st.typ1 != 0 &&
+			blockTypeCode(b0.Type) == st.typ0 && blockTypeCode(b1.Type) == st.typ1
 	default:
 		return false
 	}
@@ -272,14 +280,16 @@ type Builder struct {
 	// (tailUndos[i-undoFloor]). Messages [0:undoFloor] were built in batch mode
 	// without per-message undo overhead, so rolling back below undoFloor
 	// rebuilds via batch mode while keeping seenMsgs and last caches warm.
-	undoFloor    int
-	stamps       []msgStamp
-	msgBlocks    [][]*decodedBlock
-	extraRaws    map[int][]protocol.ContentBlock // only undecoded messages with content
-	tailUndos    []msgUndo
-	entries      []*Entry
-	sharedPrefix int // prefix of entries aliased by a previously returned slice
-	spoke        bool
+	undoFloor         int
+	stamps            []msgStamp
+	msgBlocks         [][]*decodedBlock
+	extraRaws         map[int][]protocol.ContentBlock // only undecoded messages with content
+	tailUndos         []msgUndo
+	entries           []*Entry
+	sharedPrefix      int // prefix of entries aliased by a previously returned slice
+	tipCallsCapEntry  *Entry
+	tipBlocksCapEntry *Entry
+	spoke             bool
 
 	results        map[string]resultRecord
 	watching       map[string]watchLoc
@@ -346,6 +356,8 @@ func (bl *Builder) setEntry(idx int, e *Entry, u *msgUndo) {
 	if old == e {
 		return
 	}
+	bl.tipCallsCapEntry = nil
+	bl.tipBlocksCapEntry = nil
 	bl.detachEntries(idx)
 	if u != nil {
 		u.entryPatches = append(u.entryPatches, entryUndo{idx: idx, prevEntry: old})
@@ -355,6 +367,8 @@ func (bl *Builder) setEntry(idx int, e *Entry, u *msgUndo) {
 }
 
 func (bl *Builder) appendEntry(e *Entry) int {
+	bl.tipCallsCapEntry = nil
+	bl.tipBlocksCapEntry = nil
 	idx := len(bl.entries)
 	bl.entries = append(bl.entries, e)
 	bl.dirtyEntries = append(bl.dirtyEntries, idx)
@@ -411,6 +425,8 @@ func (bl *Builder) setExtraRaw(idx int, content []protocol.ContentBlock) {
 
 // popMessage rolls back the last committed tail message in strict LIFO order.
 func (bl *Builder) popMessage() {
+	bl.tipCallsCapEntry = nil
+	bl.tipBlocksCapEntry = nil
 	last := len(bl.stamps) - 1
 	uIdx := len(bl.tailUndos) - 1
 	u := &bl.tailUndos[uIdx]
@@ -541,6 +557,8 @@ func (bl *Builder) clearCommitted() {
 	bl.detachEntries(0)
 	clear(bl.entries)
 	bl.entries = bl.entries[:0]
+	bl.tipCallsCapEntry = nil
+	bl.tipBlocksCapEntry = nil
 	bl.spoke = false
 	bl.undoFloor = 0
 	clear(bl.results)
@@ -574,7 +592,7 @@ func (bl *Builder) decodeMessage(m *protocol.FactoryDroidMessage, msgIdx int) ([
 	if m.ID == "" {
 		out := make([]*decodedBlock, len(m.Content))
 		for i := range m.Content {
-			out[i] = decodeBlock(m.Content[i], fmt.Sprintf("%s:%d", m.ID, i))
+			out[i] = decodeBlock(m.Content[i], ":"+strconv.Itoa(i))
 		}
 		return out, false
 	}
@@ -582,7 +600,7 @@ func (bl *Builder) decodeMessage(m *protocol.FactoryDroidMessage, msgIdx int) ([
 	if seen != nil && seen.refCount > 0 {
 		out := make([]*decodedBlock, len(m.Content))
 		for i := range m.Content {
-			out[i] = decodeBlock(m.Content[i], fmt.Sprintf("%s:%d", m.ID, i))
+			out[i] = decodeBlock(m.Content[i], m.ID+":"+strconv.Itoa(i))
 		}
 		return out, false
 	}
@@ -604,7 +622,7 @@ func (bl *Builder) decodeMessage(m *protocol.FactoryDroidMessage, msgIdx int) ([
 		d := seen.blocks[i]
 		if d == nil || d.typ != b.Type || len(d.raw) != len(b.Raw) ||
 			(unsafe.SliceData(d.raw) != unsafe.SliceData(b.Raw) && !bytes.Equal(d.raw, b.Raw)) {
-			seen.blocks[i] = decodeBlock(*b, fmt.Sprintf("%s:%d", m.ID, i))
+			seen.blocks[i] = decodeBlock(*b, m.ID+":"+strconv.Itoa(i))
 		}
 	}
 	return seen.blocks, true
@@ -862,6 +880,14 @@ func (bl *Builder) pushMessage(m *protocol.FactoryDroidMessage, i int) bool {
 	u := msgUndo{
 		prevEntriesLen: len(bl.entries),
 		prevSpoke:      bl.spoke,
+	}
+	const maxTailUndos = 128
+	if len(bl.tailUndos) >= 2*maxTailUndos {
+		drop := len(bl.tailUndos) - maxTailUndos
+		copy(bl.tailUndos, bl.tailUndos[drop:])
+		clear(bl.tailUndos[maxTailUndos:])
+		bl.tailUndos = bl.tailUndos[:maxTailUndos]
+		bl.undoFloor += drop
 	}
 	bl.stamps = append(bl.stamps, makeMsgStamp(m))
 	bl.msgBlocks = append(bl.msgBlocks, nil)
@@ -1240,15 +1266,38 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 				e := *old
 				e.CreatedAt = m.CreatedAt
 				e.IsError = e.IsError || isError
-				mergedBlocks := make([]Block, len(old.Blocks)+len(newBlocks)-1)
-				copy(mergedBlocks, old.Blocks)
-				mergedCalls := make([]*ToolCall, firstToolsCallOffset+len(newBlocks[0].Calls))
-				copy(mergedCalls, old.Blocks[lastOld].Calls)
-				copy(mergedCalls[firstToolsCallOffset:], newBlocks[0].Calls)
+				needCalls := firstToolsCallOffset + len(newBlocks[0].Calls)
+				var mergedCalls []*ToolCall
+				if old == bl.tipCallsCapEntry && cap(old.Blocks[lastOld].Calls) >= needCalls {
+					mergedCalls = append(old.Blocks[lastOld].Calls, newBlocks[0].Calls...)
+				} else {
+					newCap := max(needCalls, firstToolsCallOffset*2, 8)
+					mergedCalls = make([]*ToolCall, needCalls, newCap)
+					copy(mergedCalls, old.Blocks[lastOld].Calls)
+					copy(mergedCalls[firstToolsCallOffset:], newBlocks[0].Calls)
+				}
+				needBlocks := len(old.Blocks) + len(newBlocks) - 1
+				var mergedBlocks []Block
+				if len(newBlocks) == 1 && len(old.Blocks) == 1 {
+					mergedBlocks = []Block{old.Blocks[0]}
+				} else {
+					newCap := needBlocks
+					if newCap > len(old.Blocks) {
+						newCap = max(needBlocks, len(old.Blocks)*2, 4)
+					}
+					mergedBlocks = make([]Block, needBlocks, newCap)
+					copy(mergedBlocks, old.Blocks)
+					copy(mergedBlocks[len(old.Blocks):], newBlocks[1:])
+				}
 				mergedBlocks[lastOld].Calls = mergedCalls
-				copy(mergedBlocks[len(old.Blocks):], newBlocks[1:])
 				e.Blocks = mergedBlocks
 				bl.setEntry(entryIdx, &e, u)
+				if entryIdx == len(bl.entries)-1 {
+					bl.tipCallsCapEntry = &e
+					if len(newBlocks) > 1 {
+						bl.tipBlocksCapEntry = &e
+					}
+				}
 			} else {
 				old.Blocks[lastOld].Calls = append(old.Blocks[lastOld].Calls, newBlocks[0].Calls...)
 				old.Blocks = append(old.Blocks, newBlocks[1:]...)
@@ -1261,11 +1310,21 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 				e := *old
 				e.CreatedAt = m.CreatedAt
 				e.IsError = e.IsError || isError
-				mergedBlocks := make([]Block, len(old.Blocks)+len(newBlocks))
-				copy(mergedBlocks, old.Blocks)
-				copy(mergedBlocks[len(old.Blocks):], newBlocks)
+				needBlocks := len(old.Blocks) + len(newBlocks)
+				var mergedBlocks []Block
+				if old == bl.tipBlocksCapEntry && cap(old.Blocks) >= needBlocks {
+					mergedBlocks = append(old.Blocks, newBlocks...)
+				} else {
+					newCap := max(needBlocks, len(old.Blocks)*2, 4)
+					mergedBlocks = make([]Block, needBlocks, newCap)
+					copy(mergedBlocks, old.Blocks)
+					copy(mergedBlocks[len(old.Blocks):], newBlocks)
+				}
 				e.Blocks = mergedBlocks
 				bl.setEntry(entryIdx, &e, u)
+				if entryIdx == len(bl.entries)-1 {
+					bl.tipBlocksCapEntry = &e
+				}
 			} else {
 				old.Blocks = append(old.Blocks, newBlocks...)
 				old.CreatedAt = m.CreatedAt
@@ -1717,7 +1776,7 @@ func (bl *Builder) buildBatchAndCommit(messages []protocol.FactoryDroidMessage, 
 		if m.ID == "" || seen != nil && seen.gen == bl.gen {
 			blocks = make([]*decodedBlock, len(m.Content))
 			for j := range m.Content {
-				blocks[j] = decodeBlock(m.Content[j], fmt.Sprintf("%s:%d", m.ID, j))
+				blocks[j] = decodeBlock(m.Content[j], m.ID+":"+strconv.Itoa(j))
 			}
 		} else {
 			if seen == nil {
@@ -1737,7 +1796,7 @@ func (bl *Builder) buildBatchAndCommit(messages []protocol.FactoryDroidMessage, 
 				d := seen.blocks[j]
 				if d == nil || d.typ != b.Type || len(d.raw) != len(b.Raw) ||
 					(unsafe.SliceData(d.raw) != unsafe.SliceData(b.Raw) && !bytes.Equal(d.raw, b.Raw)) {
-					seen.blocks[j] = decodeBlock(*b, fmt.Sprintf("%s:%d", m.ID, j))
+					seen.blocks[j] = decodeBlock(*b, m.ID+":"+strconv.Itoa(j))
 				}
 			}
 			blocks = seen.blocks

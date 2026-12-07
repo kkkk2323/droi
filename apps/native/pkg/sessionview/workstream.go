@@ -282,33 +282,46 @@ func (v *View) wsRow(key string, r wsRow) {
 	})
 }
 
+// liftedCall reports whether one call is eligible for workstream lifting (ok)
+// and whether it contributes at least one leaf workstream call (hasLeaf).
+func (v *View) liftedCall(call *transcript.ToolCall) (ok bool, hasLeaf bool) {
+	if call.Lifecycle {
+		run := v.scriptRun(call)
+		if st := run.Status; st == "failed" || st == "cancelled" || st == "stalled" {
+			return false, false
+		}
+		// What the program printed or returned is shown by its row.
+		if strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" {
+			return false, false
+		}
+		for _, inner := range call.Nested {
+			if _, ws := transcript.WorkstreamTool(inner); !ws {
+				return false, false
+			}
+			hasLeaf = true
+		}
+		return true, hasLeaf
+	}
+	_, ws := transcript.WorkstreamTool(call)
+	return ws, ws
+}
+
 // lifted is whether a cluster holds only calls of the Workstream's tools, made
 // directly or by Scripts that ran well and said nothing, which then show as
 // rows of their own with no cluster or Script row over them: a Script that
 // failed, or was cancelled, or has output, keeps its row.
 func (v *View) lifted(b transcript.Block) bool {
-	leaves := transcript.LeafCalls(b.Calls)
-	if len(leaves) == 0 {
-		return false
-	}
+	hasLeaf := false
 	for _, call := range b.Calls {
-		if call.Lifecycle {
-			run := v.scriptRun(call)
-			if st := run.Status; st == "failed" || st == "cancelled" || st == "stalled" {
-				return false
-			}
-			// What the program printed or returned is shown by its row.
-			if strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" {
-				return false
-			}
-		}
-	}
-	for _, call := range leaves {
-		if _, ok := transcript.WorkstreamTool(call); !ok {
+		ok, leaf := v.liftedCall(call)
+		if !ok {
 			return false
 		}
+		if leaf {
+			hasLeaf = true
+		}
 	}
-	return true
+	return hasLeaf
 }
 
 // groupHeader is the line over a run of calls done to several agents: what

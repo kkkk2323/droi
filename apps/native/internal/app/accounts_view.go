@@ -184,15 +184,13 @@ func accountName(acc host.AccountInfo, accounts []host.AccountInfo) (name, detai
 }
 
 type accountRowData struct {
-	acc      host.AccountInfo
-	accounts []host.AccountInfo
-	login    host.LoginState
-	usage    host.UsageState
-	name     string
-	detail   string
-	pending  bool
-	others   bool
-	found    bool
+	acc     host.AccountInfo
+	login   host.LoginState
+	usage   host.UsageState
+	name    string
+	detail  string
+	pending bool
+	others  bool
 }
 
 func (a *App) readAccountRow(id string) accountRowData {
@@ -209,15 +207,13 @@ func (a *App) readAccountRow(id string) accountRowData {
 			usage = a.cfg.Host.AccountUsage(acc.ID)
 		}
 		return accountRowData{
-			acc:      acc,
-			accounts: accounts,
-			login:    login,
-			usage:    usage,
-			name:     name,
-			detail:   detail,
-			pending:  pending,
-			others:   signedIn > 1,
-			found:    true,
+			acc:     acc,
+			login:   login,
+			usage:   usage,
+			name:    name,
+			detail:  detail,
+			pending: pending,
+			others:  signedIn > 1,
 		}
 	}
 	return accountRowData{}
@@ -409,37 +405,25 @@ func (a *App) activeAccountControls(read func() accountRowData) {
 	})
 }
 
-// usageWindowView is a window of a pool with its name.
-type usageWindowView struct {
-	key, label string
-	w          host.UsageWindow
-}
-
-// usageWindows are a pool's windows, shortest first.
-func usageWindows(p host.UsagePool) []usageWindowView {
-	return []usageWindowView{{"5h", L("5h"), p.FiveHour}, {"week", L("Week"), p.Weekly}, {"month", L("Month"), p.Monthly}}
-}
-
 // usagePoolView is a billing pool as the Account tab shows it.
 type usagePoolView struct {
 	key, name string
-	pool      host.UsagePool
 }
 
 // windowName is what a window is called on its own: Core's carry the
 // pool's name, Standard's are the account's usage as droid shows it.
-func (p usagePoolView) windowName(w usageWindowView) string {
+func (p usagePoolView) windowName(label string) string {
 	if p.key == "core" {
-		return p.name + " " + w.label
+		return p.name + " " + label
 	}
-	return w.label
+	return label
 }
 
 // drawsOn reports that a pool is in use: one of its windows runs with some
 // of it used.
 func drawsOn(p host.UsagePool, now time.Time) bool {
-	for _, w := range usageWindows(p) {
-		if w.w.Active(now) && w.w.Percent > 0 {
+	for _, w := range [3]host.UsageWindow{p.FiveHour, p.Weekly, p.Monthly} {
+		if w.Active(now) && w.Percent > 0 {
 			return true
 		}
 	}
@@ -542,7 +526,7 @@ func (a *App) usageMeters(id string, read func() accountRowData) {
 						}
 						for _, ws := range windowSpecs {
 							wKey, wLabel := ws.key, ws.label
-							wName := p.windowName(usageWindowView{key: wKey, label: wLabel})
+							wName := p.windowName(wLabel)
 							a.usageRing(wKey, wLabel, wName, func() host.UsageWindow { return windowOf(p.key, wKey) })
 						}
 					})
@@ -586,7 +570,7 @@ func (a *App) usageMeters(id string, read func() accountRowData) {
 						}
 						for _, ws := range windowSpecs {
 							wKey, wLabel := ws.key, ws.label
-							wName := p.windowName(usageWindowView{key: wKey, label: wLabel})
+							wName := p.windowName(wLabel)
 							a.usageMeter(wKey, wLabel, wName, func() host.UsageWindow { return windowOf(p.key, wKey) })
 						}
 					})

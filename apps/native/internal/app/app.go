@@ -428,18 +428,6 @@ func (a *App) initMemos() {
 	})
 }
 
-// Host returns the window's Host, or nil when following another computer or in tests without one.
-func (a *App) Host() *host.Host { return a.cfg.Host }
-
-// Client returns the window's Gateway Client, or nil without one.
-func (a *App) Client() *gateway.Client { return a.cfg.Gateway }
-
-// Kit returns the window's reactive Kit.
-func (a *App) Kit() *kit.Kit { return a.kit }
-
-// ExtEnv returns the extension.Env for extension Pages, SettingsTabs and SignIn views.
-func (a *App) ExtEnv() extension.Env { return a.extensionEnv() }
-
 // autoUpdate is About's "Install updates automatically": the user's own
 // choice, else the app's Presets.
 func autoUpdate(cfg Config) bool {
@@ -598,19 +586,28 @@ func (a *App) bumpStoreMeta() {
 	a.scheduleSync()
 }
 
-func (a *App) notifySessionView(id string) {
-	if id == "" {
+const (
+	sessionDirtyMeta uint32 = 1 << iota
+	sessionDirtySettings
+	sessionDirtyStats
+	sessionDirtyTodos
+	sessionDirtyQueued
+	sessionDirtyAll = sessionDirtyMeta | sessionDirtySettings | sessionDirtyStats | sessionDirtyTodos | sessionDirtyQueued
+)
+
+func (a *App) notifySessionView(id string, mask uint32) {
+	if id == "" || mask == 0 {
 		return
 	}
-	v, _ := a.sessionDirty.LoadOrStore(id, new(atomic.Bool))
-	flag := v.(*atomic.Bool)
-	if !flag.CompareAndSwap(false, true) {
+	v, _ := a.sessionDirty.LoadOrStore(id, new(atomic.Uint32))
+	bits := v.(*atomic.Uint32)
+	if bits.Or(mask) != 0 {
 		return
 	}
 	a.post(func() {
-		flag.Store(false)
+		dirty := bits.Swap(0)
 		if sv := a.views[id]; sv != nil {
-			sv.bumpMeta()
+			sv.bumpDirty(dirty)
 		}
 	})
 }
@@ -824,13 +821,22 @@ func (a *App) Start() {
 			if st := a.ctl.Store().Session(e.SessionID); st != nil {
 				stats.put(e.SessionID, st.Stats())
 			}
-			a.notifySessionView(e.SessionID)
-		case session.EventSettingsUpdated, session.EventTodosUpdated, session.EventQueuedMessagesUpdated:
-			a.notifySessionView(e.SessionID)
-		case session.EventRegistered, session.EventRemoved, session.EventLoadStateChanged,
-			session.EventWorkingStateChanged, session.EventMetadataUpdated, session.EventSubagentSummaryUpdated:
+			a.notifySessionView(e.SessionID, sessionDirtyStats)
+		case session.EventSettingsUpdated:
+			a.notifySessionView(e.SessionID, sessionDirtySettings)
+		case session.EventTodosUpdated:
+			a.notifySessionView(e.SessionID, sessionDirtyTodos)
+		case session.EventQueuedMessagesUpdated:
+			a.notifySessionView(e.SessionID, sessionDirtyQueued)
+		case session.EventRegistered, session.EventRemoved, session.EventLoadStateChanged:
 			a.bumpStoreMeta()
-			a.notifySessionView(e.SessionID)
+			a.notifySessionView(e.SessionID, sessionDirtyAll)
+		case session.EventMetadataUpdated:
+			a.bumpStoreMeta()
+			a.notifySessionView(e.SessionID, sessionDirtyMeta|sessionDirtyStats)
+		case session.EventWorkingStateChanged, session.EventSubagentSummaryUpdated:
+			a.bumpStoreMeta()
+			a.notifySessionView(e.SessionID, sessionDirtyMeta)
 		}
 	}))
 	st := a.ctl.Status()
