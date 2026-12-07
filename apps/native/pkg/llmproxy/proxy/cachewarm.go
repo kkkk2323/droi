@@ -30,8 +30,7 @@ import (
 // gaps by replaying the session's last real request, unchanged except for a
 // minimal max_tokens, shortly before the cache entry expires. A refresh is a
 // cache read (0.05x input for claude-opus-5-5 in Factory billing); letting the
-// entry expire costs a 1.25x rewrite of the whole prefix. See
-// docs/plans/2026-10-02-cache-warming-design.md.
+// entry expire costs a 1.25x rewrite of the whole prefix (ADR 0033).
 
 const (
 	CacheWarmingOff       = "off"

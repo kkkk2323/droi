@@ -1,6 +1,6 @@
 # Droi 隐式状态机清单与 TLA+2 形式化验证报告
 
-本目录包含 Droi 全代码库（`apps/native`、`packages/daemon-layer`、`apps/mobile`）隐式有限状态机（Implicit FSM）的 TLA+2 形式化规约、TLC 模型检验配置与自动化验证脚本。所有专业术语均遵循仓库根目录下 [CONTEXT.md](../CONTEXT.md) 的统一词汇表。
+本目录包含 Droi 全代码库（`apps/native`、`packages/daemon-layer`、`apps/mobile`）隐式有限状态机（Implicit FSM）的 TLA+2 形式化规约、TLC 模型检验配置与自动化验证脚本。所有专业术语均遵循仓库根目录下 [CONTEXT.md](../../CONTEXT.md) 的统一词汇表。
 
 ---
 

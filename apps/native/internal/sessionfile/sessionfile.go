@@ -1,8 +1,7 @@
-// Package sessionfile is what a Client copies to point another Session at
+// Package sessionfile formats what a Client copies to point another Session at
 // this one: the Session's id, or a few lines with its title, Workspace and
-// transcript file. Only the Gateway knows where that file is on the computer
-// (a port of sessionDetails in session-file.ts; asking the Gateway is the
-// Client's own I/O).
+// transcript file. Only the Gateway knows where that file is on the computer,
+// so asking the Gateway is the Client's own I/O.
 package sessionfile
 
 import "strings"

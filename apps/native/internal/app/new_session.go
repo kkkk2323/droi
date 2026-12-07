@@ -1283,6 +1283,6 @@ var droiLogo = sync.OnceValue(func() *ui.SVG {
 	return img
 })
 
-// droiMarkSVG is resources/icon.svg's "D" with its green dot, without the
+// droiMarkSVG is docs/icon.svg's "D" with its green dot, without the
 // tile; the D takes the text color.
 const droiMarkSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="302 292 440 440"><rect x="346" y="292" width="112" height="440" rx="36" fill="currentColor"/><path d="M478 328Q478 292 514 294.97A220 220 0 0 1 514 729.03Q478 732 478 696Z" fill="currentColor"/><circle cx="571" cy="512" r="54" fill="#34c77b"/></svg>`
