@@ -14,7 +14,6 @@
     "noEmit": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
-    "noImplicitAny": false,
     "noImplicitReturns": true,
     "noUncheckedIndexedAccess": true,
     "verbatimModuleSyntax": true

@@ -26,10 +26,21 @@ jobs:
     outputs:
       js: ${{ steps.filter.outputs.js }}
       native: ${{ steps.filter.outputs.native }}
+      hygiene: ${{ steps.filter.outputs.hygiene }}
       windows_keypool: ${{ steps.filter.outputs.windows_keypool }}
       phone_e2e: ${{ steps.filter.outputs.phone_e2e }}
       phone_mygo: ${{ steps.filter.outputs.phone_mygo }}
     steps:
+      - name: Conventional PR title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          printf '%s\n' "$PR_TITLE" | grep -Eq '^(feat|fix|chore|docs|refactor|perf|test|build|ci|revert)(\([a-z0-9._/-]+\))?!?: .+' || {
+            echo "::error::PR title must follow Conventional Commits (e.g. feat(mobile): ...): $PR_TITLE"
+            exit 1
+          }
+
       - name: Classify changed paths
         id: filter
         env:
@@ -54,6 +65,7 @@ jobs:
           all_true = {
               "js": True,
               "native": True,
+              "hygiene": True,
               "windows_keypool": True,
               "phone_e2e": True,
               "phone_mygo": True,
@@ -155,6 +167,23 @@ jobs:
                   ".github/workflows/pr.yml",
                   ".github/actions/setup-go-fast/**",
               ],
+              "hygiene": [
+                  "AGENTS.md",
+                  "CLAUDE.md",
+                  "CONTEXT.md",
+                  "README.md",
+                  "docs/**",
+                  ".agents/**",
+                  "skills-lock.json",
+                  ".claude/**",
+                  "apps/mobile/*.md",
+                  "apps/native/*.md",
+                  "apps/native/docs/**",
+                  "apps/native/phone/*.md",
+                  "apps/native/hygiene_test.go",
+                  ".github/workflows/pr.yml",
+                  ".github/actions/setup-go-fast/**",
+              ],
           }
 
           flags = {
@@ -163,6 +192,34 @@ jobs:
           }
           emit(flags)
           PY
+
+  repo-hygiene:
+    needs: changes
+    if: needs.changes.outputs.hygiene == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-go-fast
+        with:
+          cache-scope: hygiene
+          save-gocache: 'true'
+
+      - name: Agent hook tests and repository hygiene
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          main="$tmp/main"
+          tree="$tmp/tree"
+          git init -q -b main "$main"
+          git -C "$main" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m init
+          git -C "$main" worktree add -q -b work "$tree"
+          .claude/hooks/test.sh "$main" "$tree"
+          rm -rf "$tmp"
+          CGO_ENABLED=0 go test ./apps/native -run 'TestDesktopAppDoesNotImportCgo|TestViewsUseThemeTokensForColors|TestGoWorkspaceAndModHaveNoLocalPins|TestNativeReadmeKeepsProdLinkedAnchors|TestMarkdownLinksAndSkillsAreConsistent'
 
   check:
     needs: changes
@@ -230,7 +287,7 @@ jobs:
           cache-scope: gochecks
           save-gocache: 'true'
 
-      - name: Format, 3-OS vet, and Linux builds (parallel)
+      - name: Format, 3-OS vet, mygo vet, and Linux builds (parallel)
         run: |
           set -u
           tmp="$(mktemp -d)"
@@ -250,6 +307,7 @@ jobs:
           run_bg vet-darwin env GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet ./apps/native/...
           run_bg vet-windows env GOOS=windows CGO_ENABLED=0 go vet ./apps/native/...
           run_bg vet-linux env GOOS=linux CGO_ENABLED=0 go vet ./apps/native/...
+          run_bg mygo-vet env CGO_ENABLED=0 go tool mygo vet apps/native
           run_bg build-linux-amd64 env GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /dev/null ./apps/native
           run_bg build-linux-arm64 env GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./apps/native
 

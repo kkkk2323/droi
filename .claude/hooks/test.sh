@@ -20,6 +20,7 @@ bash() { check "$1" guard-bash.sh "$2" "$(jq -n --arg c "$3" '{command:$c}')"; }
 
 bash deny "$tree" 'cat ~/.config/dp/keys.txt'
 bash deny "$tree" 'FACTORY_API_KEY=$(grep -m1 fk- ~/.config/dp/keys.txt) go test ./...'
+bash deny "$tree" 'ls ~/Library/Application\ Support/mygo/signing'
 bash deny "$tree" 'git push --force origin x'
 bash deny "$tree" 'git push origin +x'
 bash deny "$tree" 'git push origin main'
@@ -49,6 +50,16 @@ git -C "$repo" add go.work
 bash deny "$repo" 'git commit -m x'
 printf 'go 1.27.3\n\nuse ./apps/native\n' >"$repo/go.work"
 git -C "$repo" add go.work
+bash allow "$repo" 'git commit -m x'
+mkdir -p "$repo/apps/native"
+printf 'module github.com/kkkk2323/droi/apps/native\n\nreplace github.com/kkkk2323/droid-sdk-go => ../droid-sdk-go\n' >"$repo/apps/native/go.mod"
+git -C "$repo" add apps/native/go.mod
+bash deny "$repo" 'git commit -m x'
+printf 'module github.com/kkkk2323/droi/apps/native\n\nreplace github.com/egoist/mygo => /tmp/mygo\n' >"$repo/apps/native/go.mod"
+git -C "$repo" add apps/native/go.mod
+bash deny "$repo" 'git commit -m x'
+printf 'module github.com/kkkk2323/droi/apps/native\n\nreplace github.com/egoist/mygo => github.com/kkkk2323/mygo v0.10.1\n' >"$repo/apps/native/go.mod"
+git -C "$repo" add apps/native/go.mod
 bash allow "$repo" 'git commit -m x'
 printf 'f("fk-abcdefghijklmnopqrstuvwxyz")\n' >"$repo/b_test.go"
 git -C "$repo" add b_test.go
