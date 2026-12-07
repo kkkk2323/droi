@@ -73,7 +73,11 @@ func (v *View) Prompts(c *ui.Context, perms []controller.Permission, asks []cont
 		v.promptErr = ""
 	}
 	k, t := v.look()
-	ui.Column(c).Gap(k.Px(8)).Shrink(0).Children(func() {
+	container := ui.Column(c).Gap(k.Px(8)).Shrink(0)
+	if maxH := promptsMaxHeight(c, k); maxH > 0 {
+		container = ui.Scroll(c).MaxHeight(maxH).Gap(k.Px(8)).Shrink(0)
+	}
+	container.Children(func() {
 		if v.promptErr != "" {
 			k.Text(c, v.promptErr, 12, 16).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
 		}
@@ -117,6 +121,28 @@ func (v *View) endAnswer(requestID string, err error) {
 			}
 		}
 	})
+}
+
+// promptDetailMaxHeight caps a prompt card's scrollable body so its action
+// buttons stay inside the window, even when the window is short or text is
+// zoomed.
+func promptDetailMaxHeight(c *ui.Context, k *kit.Kit) float32 {
+	cap := k.Px(240)
+	if _, h := c.Size(); h > 0 {
+		if avail := h - k.Px(260); avail < cap {
+			cap = max(k.Px(96), avail)
+		}
+	}
+	return cap
+}
+
+// promptsMaxHeight bounds the Prompts stack as a safety net when multiple
+// cards stack or the window is very short.
+func promptsMaxHeight(c *ui.Context, k *kit.Kit) float32 {
+	if _, h := c.Size(); h > 0 {
+		return max(k.Px(160), h-k.Px(140))
+	}
+	return 0
 }
 
 // promptCard is the frame both cards share: rounded-xl, a hairline, and the
@@ -239,20 +265,25 @@ func (v *View) permissionCard(c *ui.Context, p controller.Permission) {
 			heading.SingleLine()
 			return
 		}
-		ui.Column(c).Gap(k.Px(4)).Margin(k.Px(8), 0, 0, 0).Children(func() {
-			for _, u := range p.ToolUses {
-				details := u.Details.Raw
-				if sp := transcript.ParseScriptPermission(details); sp != nil {
-					v.scriptPermission(c, u, sp)
-					continue
-				}
-				input, _ := json.Marshal(u.ToolUse.Input)
-				// A long command would push the options below the window.
-				ui.Scroll(c).MaxHeight(k.Px(240)).Radius(k.Px(8)).Background(t.Muted).Clip().Children(func() {
-					k.Text(c, transcript.PermissionDetail(details, input), 12, 20).Font(k.Mono).Selectable().Padding(k.Px(6), k.Px(10))
+		if len(p.ToolUses) > 0 {
+			// A long command, a Script with multi-line or many calls, open source,
+			// or several tool uses together would push the options below the window.
+			ui.Scroll(c).MaxHeight(promptDetailMaxHeight(c, k)).Margin(k.Px(8), 0, 0, 0).Radius(k.Px(8)).Clip().Children(func() {
+				ui.Column(c).Gap(k.Px(4)).Children(func() {
+					for _, u := range p.ToolUses {
+						details := u.Details.Raw
+						if sp := transcript.ParseScriptPermission(details); sp != nil {
+							v.scriptPermission(c, u, sp)
+							continue
+						}
+						input, _ := json.Marshal(u.ToolUse.Input)
+						ui.Box(c).Radius(k.Px(8)).Background(t.Muted).Clip().Children(func() {
+							k.Text(c, transcript.PermissionDetail(details, input), 12, 20).Font(k.Mono).Selectable().Padding(k.Px(6), k.Px(10))
+						})
+					}
 				})
-			}
-		})
+			})
+		}
 		var cancels, allows []protocol.ToolConfirmationListItem
 		for _, opt := range p.Options {
 			if opt.Value == "cancel" {
@@ -316,7 +347,7 @@ func (v *View) scriptPermission(c *ui.Context, u protocol.ToolConfirmationInfo, 
 					ui.Row(c).AlignItems(ui.Start).Gap(k.Px(8)).Padding(k.Px(2), k.Px(10)).Children(func() {
 						k.Text(c, "L"+strconv.Itoa(call.Line), 11, 20).Font(k.Mono).TextColor(t.MutedForeground.Alpha(0.7)).Width(k.Px(32)).FontFeatures("tnum").Shrink(0)
 						k.Text(c, call.Tool, 12, 20).FontWeight(500).Shrink(0)
-						k.Text(c, call.Detail, 12, 20).Font(k.Mono).Grow(1).MinWidth(0)
+						k.Text(c, call.Detail, 12, 20).Font(k.Mono).Selectable().Grow(1).MinWidth(0)
 						if call.Impact != "" {
 							color := t.MutedForeground
 							if f := impactTone[call.Impact]; f != nil {
@@ -353,7 +384,7 @@ func (v *View) scriptPermission(c *ui.Context, u protocol.ToolConfirmationInfo, 
 			*open = !*open
 		}
 		if *open {
-			ui.Box(c).MaxHeight(k.Px(240)).Children(func() { sourceView(c, k, input.Script, marked) })
+			sourceView(c, k, input.Script, marked, 0)
 		}
 	})
 }
@@ -474,32 +505,34 @@ func (v *View) askUserCard(c *ui.Context, q controller.AskUser, allowEsc bool) {
 			if multi {
 				role, group = ui.RoleCheckBox, ui.RoleGroup
 			}
-			ui.Column(c).Role(group).Label(question.Question).Gap(k.Px(4)).Margin(k.Px(10), 0, 0, 0).Children(func() {
-				for i, opt := range question.Options {
-					checked := slices.Contains(selected, opt)
-					detail := ""
-					if i < len(question.OptionDescriptions) {
-						detail = question.OptionDescriptions[i]
-					}
-					row := v.optionRow(c, opt, opt, detail, checked, role, func() {})
-					if row.Clicked() {
-						*st.customAnswer(idx) = ""
-						switch {
-						case !multi:
-							st.chosen[idx] = []string{opt}
-						case checked:
-							next := []string{}
-							for _, s := range selected {
-								if s != opt {
-									next = append(next, s)
+			ui.Scroll(c).MaxHeight(promptDetailMaxHeight(c, k)).Margin(k.Px(10), 0, 0, 0).Children(func() {
+				ui.Column(c).Role(group).Label(question.Question).Gap(k.Px(4)).Children(func() {
+					for i, opt := range question.Options {
+						checked := slices.Contains(selected, opt)
+						detail := ""
+						if i < len(question.OptionDescriptions) {
+							detail = question.OptionDescriptions[i]
+						}
+						row := v.optionRow(c, opt, opt, detail, checked, role, func() {})
+						if row.Clicked() {
+							*st.customAnswer(idx) = ""
+							switch {
+							case !multi:
+								st.chosen[idx] = []string{opt}
+							case checked:
+								next := []string{}
+								for _, s := range selected {
+									if s != opt {
+										next = append(next, s)
+									}
 								}
+								st.chosen[idx] = next
+							default:
+								st.chosen[idx] = append(append([]string{}, selected...), opt)
 							}
-							st.chosen[idx] = next
-						default:
-							st.chosen[idx] = append(append([]string{}, selected...), opt)
 						}
 					}
-				}
+				})
 			})
 		}
 		filled := strings.TrimSpace(typed) != ""

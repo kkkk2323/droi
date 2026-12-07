@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -397,5 +398,224 @@ func TestAnArchivedSessionOpensAndStaysArchived(t *testing.T) {
 				t.Errorf("calls %q, want %q", a.calls, tc.want)
 			}
 		})
+	}
+}
+
+func promptWindowTester(t *testing.T, w, h int, zoom float64, perms []controller.Permission, asks []controller.AskUser) (*View, *ui.Tester) {
+	t.Helper()
+	theme.RegisterFonts()
+	k := kit.New(theme.Parse("light"), theme.FontChoice(""), theme.TextSize(""), zoom)
+	v := New("s-test", Env{Kit: func() *kit.Kit { return k }})
+	tt := ui.NewTester(func(c *ui.Context) {
+		c.SetTheme(k.UITheme(c.Theme()))
+		ui.Column(c).Fill().Children(func() {
+			ui.Box(c).Grow(1).MinHeight(0)
+			Column(c, k).Shrink(0).Padding(0, k.Px(20), k.Px(8), k.Px(20)).Children(func() {
+				v.Prompts(c, perms, asks)
+			})
+		})
+	}, w, h)
+	tt.Frame()
+	return v, tt
+}
+
+func scriptPermFixture(calls []map[string]any, script string) controller.Permission {
+	details, _ := json.Marshal(map[string]any{
+		"type":        "script",
+		"impactLevel": "medium",
+		"calls":       calls,
+	})
+	rawScript, _ := json.Marshal(script)
+	return controller.Permission{
+		RequestID: "perm-script",
+		SessionID: "s-test",
+		ToolUses: []protocol.ToolConfirmationInfo{{
+			ToolUse: protocol.ToolUse{
+				ID:    "tool-script",
+				Name:  "Script",
+				Input: map[string]json.RawMessage{"script": rawScript},
+			},
+			Details: protocol.ToolConfirmationDetails{Raw: details},
+		}},
+		Options: []protocol.ToolConfirmationListItem{
+			{Label: "Yes, allow", Value: protocol.ToolConfirmationOutcomeProceedOnce},
+			{Label: "No, cancel", Value: protocol.ToolConfirmationOutcomeCancel},
+		},
+	}
+}
+
+func TestScriptPermissionKeepsOptionsInTheWindow(t *testing.T) {
+	longLines := make([]string, 80)
+	for i := range longLines {
+		longLines[i] = fmt.Sprintf("python_step_%d = %d", i+1, i+1)
+	}
+	longCmd := strings.Join(longLines, "\n")
+
+	assertButtonInWindow := func(t *testing.T, tt *ui.Tester, winH float32, label string) {
+		t.Helper()
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("no %q in %q", label, tt.Texts())
+		}
+		if r.Y+r.H > winH {
+			t.Fatalf("%q is at %+v, below the %.0f high window", label, r, winH)
+		}
+	}
+
+	t.Run("long multiline call detail", func(t *testing.T) {
+		perm := scriptPermFixture([]map[string]any{{
+			"toolName":     "Execute",
+			"line":         2,
+			"toolInput":    map[string]any{"command": longCmd},
+			"confirmation": map[string]any{"type": "exec", "fullCommand": longCmd, "impactLevel": "medium"},
+		}}, "import os\nos.execute('...')")
+		_, tt := promptWindowTester(t, 900, 640, 1, []controller.Permission{perm}, nil)
+		assertButtonInWindow(t, tt, 640, "No, cancel")
+		assertButtonInWindow(t, tt, 640, "Yes, allow")
+	})
+
+	t.Run("expanded long script source", func(t *testing.T) {
+		perm := scriptPermFixture([]map[string]any{{
+			"toolName":     "Execute",
+			"line":         1,
+			"toolInput":    map[string]any{"command": "echo hi"},
+			"confirmation": map[string]any{"type": "exec", "fullCommand": "echo hi", "impactLevel": "low"},
+		}}, longCmd)
+		_, tt := promptWindowTester(t, 900, 640, 1, []controller.Permission{perm}, nil)
+		if err := tt.Click("Show source"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if _, ok := tt.Find("python_step_1 = 1"); !ok {
+			t.Fatalf("expanded source missing first line in %q", tt.Texts())
+		}
+		assertButtonInWindow(t, tt, 640, "Yes, allow")
+	})
+
+	t.Run("many calls in script", func(t *testing.T) {
+		calls := make([]map[string]any, 20)
+		for i := range calls {
+			cmd := fmt.Sprintf("echo call %d", i+1)
+			calls[i] = map[string]any{
+				"toolName":     "Execute",
+				"line":         i + 1,
+				"toolInput":    map[string]any{"command": cmd},
+				"confirmation": map[string]any{"type": "exec", "fullCommand": cmd, "impactLevel": "low"},
+			}
+		}
+		perm := scriptPermFixture(calls, "run()")
+		_, tt := promptWindowTester(t, 900, 640, 1, []controller.Permission{perm}, nil)
+		assertButtonInWindow(t, tt, 640, "Yes, allow")
+	})
+
+	t.Run("multiple long tool uses in one permission", func(t *testing.T) {
+		rawCmd, _ := json.Marshal(longCmd)
+		rawDetail, _ := json.Marshal(map[string]any{"type": "exec", "fullCommand": longCmd})
+		uses := make([]protocol.ToolConfirmationInfo, 4)
+		for i := range uses {
+			uses[i] = protocol.ToolConfirmationInfo{
+				ToolUse: protocol.ToolUse{
+					ID:    fmt.Sprintf("u-%d", i),
+					Name:  "Execute",
+					Input: map[string]json.RawMessage{"command": rawCmd},
+				},
+				Details: protocol.ToolConfirmationDetails{Raw: rawDetail},
+			}
+		}
+		perm := controller.Permission{
+			RequestID: "perm-multi",
+			SessionID: "s-test",
+			ToolUses:  uses,
+			Options: []protocol.ToolConfirmationListItem{
+				{Label: "Yes, allow", Value: protocol.ToolConfirmationOutcomeProceedOnce},
+				{Label: "No, cancel", Value: protocol.ToolConfirmationOutcomeCancel},
+			},
+		}
+		_, tt := promptWindowTester(t, 900, 640, 1, []controller.Permission{perm}, nil)
+		assertButtonInWindow(t, tt, 640, "Yes, allow")
+	})
+
+	t.Run("short window and zoomed text", func(t *testing.T) {
+		perm := scriptPermFixture([]map[string]any{{
+			"toolName":     "Execute",
+			"line":         2,
+			"toolInput":    map[string]any{"command": longCmd},
+			"confirmation": map[string]any{"type": "exec", "fullCommand": longCmd, "impactLevel": "medium"},
+		}}, longCmd)
+		_, shortTT := promptWindowTester(t, 900, 420, 1, []controller.Permission{perm}, nil)
+		assertButtonInWindow(t, shortTT, 420, "Yes, allow")
+
+		_, zoomedTT := promptWindowTester(t, 900, 640, 1.5, []controller.Permission{perm}, nil)
+		assertButtonInWindow(t, zoomedTT, 640, "Yes, allow")
+	})
+}
+
+func TestLongAskUserOptionsKeepActionsInTheWindow(t *testing.T) {
+	opts := make([]string, 15)
+	descs := make([]string, 15)
+	for i := range opts {
+		opts[i] = fmt.Sprintf("Option %d", i+1)
+		descs[i] = fmt.Sprintf("Detailed description for option %d", i+1)
+	}
+	ask := controller.AskUser{
+		RequestID: "ask-long",
+		SessionID: "s-test",
+		Questions: []protocol.AskUserQuestion{{
+			Index:              0,
+			Topic:              "Scope",
+			Question:           "Pick one option",
+			Options:            opts,
+			OptionDescriptions: descs,
+		}},
+	}
+	_, tt := promptWindowTester(t, 900, 640, 1, nil, []controller.AskUser{ask})
+	for _, label := range []string{"Cancel", "Answer"} {
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("no %q in %q", label, tt.Texts())
+		}
+		if r.Y+r.H > 640 {
+			t.Fatalf("%q is at %+v, below the 640 high window", label, r)
+		}
+	}
+}
+
+func TestMultipleStackedPromptsStayInTheWindow(t *testing.T) {
+	lines := make([]string, 80)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("echo step %d", i+1)
+	}
+	longCmd := strings.Join(lines, "\n")
+	rawCmd, _ := json.Marshal(longCmd)
+	rawDetail, _ := json.Marshal(map[string]any{"type": "exec", "fullCommand": longCmd})
+	makePerm := func(id string) controller.Permission {
+		return controller.Permission{
+			RequestID: id,
+			SessionID: "s-test",
+			ToolUses: []protocol.ToolConfirmationInfo{{
+				ToolUse: protocol.ToolUse{ID: id + "-u", Name: "Execute", Input: map[string]json.RawMessage{"command": rawCmd}},
+				Details: protocol.ToolConfirmationDetails{Raw: rawDetail},
+			}},
+			Options: []protocol.ToolConfirmationListItem{
+				{Label: "Yes, allow", Value: protocol.ToolConfirmationOutcomeProceedOnce},
+				{Label: "No, cancel", Value: protocol.ToolConfirmationOutcomeCancel},
+			},
+		}
+	}
+	_, tt := promptWindowTester(t, 900, 640, 1, []controller.Permission{makePerm("p1"), makePerm("p2")}, nil)
+	r1, ok1 := tt.Find("Permission request: Execute")
+	if !ok1 {
+		t.Fatalf("first permission card missing in %q", tt.Texts())
+	}
+	if r1.Y < 0 {
+		t.Fatalf("permission card starts above the window: %+v", r1)
+	}
+	// The first card's options must fit inside the viewport.
+	rBtn, okBtn := tt.Find("Yes, allow")
+	if !okBtn {
+		t.Fatalf("no Yes, allow in %q", tt.Texts())
+	}
+	if rBtn.Y+rBtn.H > 640 {
+		t.Fatalf("Yes, allow is at %+v, below the 640 high window", rBtn)
 	}
 }

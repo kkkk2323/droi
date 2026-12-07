@@ -150,3 +150,35 @@ test.describe('ask-user questions with option descriptions', () => {
     )
   })
 })
+
+test.describe('long permission requests', () => {
+  const longCommand = Array.from({ length: 80 }, (_, i) => `echo step ${i + 1}`).join('\n')
+
+  test.use({
+    scenario: {
+      sessions: [deploy],
+      handlers: {
+        'daemon.add_user_message': permissionTurn({
+          command: longCommand,
+          reply: 'Done.',
+          toolOutput: '[Process exited with code 0]',
+        }),
+      },
+    },
+  })
+
+  test('keep action buttons inside the viewport', async ({ page, fakeDaemon }) => {
+    await pairPhone(page, fakeDaemon)
+    await openAndSend(page, 'Run the steps')
+    const card = page.getByRole('group', { name: 'Permission request: Execute' })
+    await expect(card).toContainText('echo step 1')
+    const allow = card.getByRole('button', { name: 'Yes, allow' })
+    await expect(allow).toBeVisible()
+    const box = await allow.boundingBox()
+    expect(box).not.toBeNull()
+    expect(box!.y + box!.height).toBeLessThanOrEqual(844)
+    await allow.click()
+    await expect(card).toHaveCount(0)
+    await expect(page.getByRole('log', { name: 'Transcript' })).toContainText('Done.')
+  })
+})
