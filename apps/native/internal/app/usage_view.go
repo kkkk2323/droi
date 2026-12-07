@@ -348,6 +348,10 @@ func (a *App) keysPage(c *ui.Context, u usageLook, st keypool.State, m *usageMod
 		u.SectionHead(c, L("Quota"), m.checked, nil)
 		u.poolCards(c, m.pools)
 		u.cycleCard(c, m.cycle)
+		if len(m.expiring.Urgent) > 0 {
+			ui.Box(c).Height(u.Px(6))
+			u.urgentExpiring(c, m.expiring)
+		}
 		ui.Box(c).Height(u.Px(6))
 		u.expiring(c, m.expiring)
 		ui.Box(c).Height(u.Px(6))
@@ -477,12 +481,75 @@ func (u usageLook) poolCards(c *ui.Context, pools []llmusage.PoolSummaryView) {
 	})
 }
 
+// urgentExpiring is the dedicated section for keys that already have
+// guaranteed monthly loss or must start soon before weekly/5-hour caps cause
+// loss: real start-by countdown, required spend before the next cutoff, and
+// each remaining weekly/tail window's cap.
+func (u usageLook) urgentExpiring(c *ui.Context, v llmusage.ExpiringView) {
+	u.SectionHead(c, L("Start soon"), v.UrgentSummary, func() { u.Info(c, L("About early-use keys"), v.UrgentHelp, 12) })
+	u.Card(c).Children(func() {
+		for i, k := range v.Urgent {
+			if i > 0 {
+				u.Hairline(c)
+			}
+			u.urgentExpiringRow(c, k)
+		}
+	})
+}
+
+func (u usageLook) urgentExpiringRow(c *ui.Context, k llmusage.ExpiringUrgentView) {
+	p := u.P
+	ui.Column(c.Key(k.Index)).Role(ui.RoleGroup).Label("#"+itoa(k.Index)).Padding(u.Px(12), u.Px(16)).Gap(u.Px(8)).Tooltip(k.Help).Children(func() {
+		ui.Row(c).Gap(u.Px(6)).Children(func() {
+			u.Text(c, "#"+itoa(k.Index), 12).FontWeight(600).FontFeatures("tnum")
+			if k.Active {
+				ui.Row(c).Gap(u.Px(3)).Tooltip(L("Model requests use this key")).Children(func() {
+					u.Icon(c, dashkit.IconStar, 10, p.Warning)
+					u.Text(c, L("Current"), 11).FontWeight(500).TextColor(p.Warning)
+				})
+			}
+			u.Text(c, k.Key, 11).Font(u.K.Mono).TextColor(p.Secondary).SingleLine().Shrink(1)
+			if k.Plan != "" {
+				u.Badge(c, llmusage.Badge{Label: k.Plan, Tone: llmusage.ToneSecondary}, true)
+			}
+			ui.Spacer(c)
+			u.Text(c, k.Percent, 11).TextColor(p.Secondary).FontFeatures("tnum").NoWrap()
+			u.Text(c, k.Credits, 12).FontWeight(600).FontFeatures("tnum").NoWrap()
+			u.tokensInfo(c, k.Tokens)
+			u.Text(c, k.MonthEnd, 11).TextColor(p.Tertiary).FontFeatures("tnum").NoWrap()
+		})
+		u.Meter(c, k.Bar.Value, k.Bar.Tone, 3, -1).Label(k.Percent)
+		ui.Column(c).Gap(u.Px(3)).Children(func() {
+			ui.Row(c).Gap(u.Px(7)).Children(func() {
+				ui.Box(c).Size(u.Px(6), u.Px(6)).Radius(999).Background(u.Tone(k.Tone))
+				u.Text(c, k.Headline, 12).FontWeight(600).TextColor(u.Tone(k.Tone)).FontFeatures("tnum")
+			})
+			if k.Reason != "" {
+				u.Text(c, k.Reason, 12).TextColor(p.Secondary).FontFeatures("tnum").Padding(0, 0, 0, u.Px(13))
+			}
+		})
+		if len(k.Breakdown) > 0 {
+			ui.Row(c).Padding(0, 0, 0, u.Px(13)).Gap(u.Px(6)).AlignItems(ui.Stretch).Children(func() {
+				for i, seg := range k.Breakdown {
+					if i > 0 {
+						u.Text(c, "→", 11).TextColor(p.Faint).AlignSelf(ui.Center)
+					}
+					ui.Column(c.Key(i)).Grow(1).Basis(0).MinWidth(0).Gap(2).Padding(u.Px(6), u.Px(9)).Radius(u.Px(6)).Background(p.Bg).Children(func() {
+						u.Text(c, seg.Label, 10).TextColor(p.Secondary).FontFeatures("tnum").SingleLine()
+						u.Text(c, seg.Value, 11).FontWeight(600).TextColor(u.Tone(seg.Tone)).FontFeatures("tnum").SingleLine()
+					})
+				}
+			})
+		}
+	})
+}
+
 // expiring is the monthly quota each key has left before its month ends:
 // key counts by urgency first, then one group per deadline with its keys
 // as chips, the most left first.
 func (u usageLook) expiring(c *ui.Context, v llmusage.ExpiringView) {
 	p := u.P
-	u.SectionHead(c, L("Expiring"), v.Summary, func() { u.Info(c, L("About expiring quota"), v.Help, 12) })
+	u.SectionHead(c, L("Expiring"), v.MonthlySummary, func() { u.Info(c, L("About expiring quota"), v.Help, 12) })
 	u.Card(c).Padding(u.Px(14), u.Px(16)).Gap(u.Px(14)).Children(func() {
 		if len(v.Pools) == 0 {
 			ui.Row(c).Gap(u.Px(6)).Children(func() {

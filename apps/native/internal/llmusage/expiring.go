@@ -32,20 +32,58 @@ const (
 // month ends. Spending a key shrinks its number; a key leaves the list once
 // used up or past its month.
 type ExpiringView struct {
+	// Urgent lists keys that already have guaranteed monthly loss or must
+	// start being used soon before weekly/5-hour caps cause loss.
+	Urgent        []ExpiringUrgentView
+	UrgentSummary string
+	UrgentTone    Tone
+	UrgentHelp    string
+
 	Pools []ExpiringPoolView
-	// Summary is the one-line version; empty when nothing expires.
+	// Summary is the one-line version for the menu bar; empty when nothing expires.
 	Summary     string
 	SummaryTone Tone
+	// MonthlySummary is the subtitle for the monthly Expiring section.
+	MonthlySummary string
 	// Credits is the monthly credits left on the listed keys; Loss is what
 	// is lost even if use starts now, empty when all of it can be used.
 	Credits string
 	Loss    string
+	// RiskLoss is the idle loss shown in the menu bar when Loss is empty
+	// but urgent keys will lose quota if not started in time.
+	RiskLoss string
 	// Alert: some key must start being used within alertRest, or part of
 	// its month is lost.
 	Alert bool
 	Help  string
 	// Empty explains an empty list.
 	Empty string
+}
+
+// ExpiringUrgentView is one key that needs early use or already has
+// guaranteed monthly loss, shown as a full-width detail row.
+type ExpiringUrgentView struct {
+	Index     int
+	Key       string
+	Plan      string
+	Active    bool
+	Bar       Bar
+	Percent   string
+	Credits   string
+	Tokens    string
+	MonthEnd  string
+	Headline  string
+	Tone      Tone
+	Reason    string
+	Breakdown []ExpiringSegmentView
+	Help      string
+}
+
+// ExpiringSegmentView is one weekly or tail window in a key's breakdown.
+type ExpiringSegmentView struct {
+	Label string
+	Value string
+	Tone  Tone
 }
 
 // ExpiringPoolView is one pool: the daily pace the deadlines need, key
@@ -90,8 +128,8 @@ type ExpiringChipView struct {
 	// Credits is "≈ 38.5M"; Tokens spells it out per model.
 	Credits string
 	Tokens  string
-	// Note is what is lost, or that the key must start soon; empty when the
-	// month can be used up.
+	// Note is what is lost, or when the key must start; empty when the
+	// month can be used up without urgency.
 	Note     string
 	NoteTone Tone
 	Help     string
@@ -134,20 +172,50 @@ func (it expiringItem) restLoss() float64 { return (it.o.Left - it.o.UsableAfter
 // atRisk: resting the key for alertRest loses at least minLossPercent of
 // this key's own usable monthly quota. A key already within alertRest of
 // its month end whose quota is already capped shows its loss and countdown
-// directly rather than the 3-day idle warning.
+// directly rather than the early-start warning.
 func (it expiringItem) atRisk(now time.Time) bool {
 	return it.o.Usable-it.o.UsableAfterRest >= minLossPercent && (!it.hasLoss() || it.o.End.Sub(now) > alertRest)
+}
+
+// liveWeekMustSpend returns the current weekly reset and the minimum monthly
+// percent (in Pro-key units) that must be spent before that reset so the
+// remaining weeks can still carry the rest of the month. ok is false when no
+// live weekly window ends before the monthly expiry or nothing is forced.
+func (it expiringItem) liveWeekMustSpend() (wReset time.Time, need float64, ok bool) {
+	if len(it.o.Segments) < 2 || !it.o.Segments[0].LiveWeekly || !it.o.Segments[0].End.Before(it.o.End) {
+		return time.Time{}, 0, false
+	}
+	laterCap := 0.0
+	for _, seg := range it.o.Segments[1:] {
+		laterCap += seg.Cap
+	}
+	needOwn := it.o.Left - laterCap
+	if needOwn < minLossPercent {
+		return time.Time{}, 0, false
+	}
+	return it.o.Segments[0].End, math.Min(needOwn, it.o.Segments[0].Cap) * it.scale, true
+}
+
+// idleRiskAmount is the quota at risk if this key is not started in time:
+// the required spend before a live weekly reset when applicable, else restLoss.
+func (it expiringItem) idleRiskAmount() float64 {
+	if _, need, ok := it.liveWeekMustSpend(); ok {
+		return need
+	}
+	return it.restLoss()
 }
 
 // BuildExpiring lists the keys whose month ends soon. spend, when known,
 // gives the recent spend per day to compare the pace with.
 func BuildExpiring(pool []keys.KeyState, now time.Time, spend *Spend) ExpiringView {
 	v := ExpiringView{
-		Help:  l10n.L("What each key's monthly quota still holds before it is lost. Spending a key lowers it; a key leaves the list once it is used up or its month is over.\nThe weekly quota caps what a key can spend each week, so a key with much left has to start early. A key that loses part of its month unless it is used within 3 days is marked.\nOnly the Standard pool is counted."),
-		Empty: l10n.L("No monthly quota is lost in the next 7 days."),
+		UrgentHelp: l10n.L("Keys whose monthly quota cannot wait: either some quota is already unspendable before expiry, or weekly and 5-hour caps require starting use before a cutoff.\nEach row shows the real start-by countdown, what must be used before the next cutoff, and the cap of each remaining weekly or tail window.\nOnly the Standard pool is counted."),
+		Help:       l10n.L("What each key's monthly quota still holds before it is lost. Spending a key lowers it; a key leaves the list once it is used up or its month is over.\nThe weekly quota caps what a key can spend each week, so a key with much left has to start early. Keys that already have loss or must start soon are listed separately above.\nOnly the Standard pool is counted."),
+		Empty:      l10n.L("No monthly quota is lost in the next 7 days."),
 	}
 	var items []expiringItem
-	alerts := 0
+	var urgentItems []expiringItem
+	var alertItems []expiringItem
 	for _, key := range pool {
 		if key.Status != "ok" {
 			continue
@@ -157,10 +225,15 @@ func BuildExpiring(pool []keys.KeyState, now time.Time, spend *Spend) ExpiringVi
 			continue
 		}
 		it := expiringItem{key, o, Scale(key)}
-		if it.atRisk(now) {
-			alerts++
+		risk := it.atRisk(now)
+		loss := it.hasLoss()
+		if risk {
+			alertItems = append(alertItems, it)
 		}
-		if o.End.Sub(now) <= expiringHorizon || it.atRisk(now) || it.hasLoss() {
+		if risk || loss {
+			urgentItems = append(urgentItems, it)
+		}
+		if o.End.Sub(now) <= expiringHorizon || risk || loss {
 			items = append(items, it)
 		}
 	}
@@ -197,14 +270,217 @@ func BuildExpiring(pool []keys.KeyState, now time.Time, spend *Spend) ExpiringVi
 	if loss > 0 {
 		v.Loss = l10n.L("%s will be lost", monthCredits(loss))
 	}
-	v.Summary = l10n.L("%s · first %s", KeyCount(len(items)), whenLost(first, now))
+	v.MonthlySummary = l10n.L("%s · first %s", KeyCount(len(items)), whenLost(first, now))
+	v.Summary = v.MonthlySummary
 	v.SummaryTone = expiringTone(first, now)
-	if alerts > 0 {
+
+	if len(urgentItems) > 0 {
+		sortUrgent(urgentItems, now)
+		for _, it := range urgentItems {
+			v.Urgent = append(v.Urgent, expiringUrgent(it, now))
+		}
+		v.UrgentTone = ToneWarning
+		for _, u := range v.Urgent {
+			if u.Tone == ToneDanger {
+				v.UrgentTone = ToneDanger
+				break
+			}
+		}
+		v.UrgentSummary = urgentSummary(urgentItems, alertItems, loss, now)
+	}
+
+	if len(alertItems) > 0 {
 		v.Alert = true
-		v.Summary = l10n.L("%s must start within 3 days", KeyCount(alerts))
+		sortUrgent(alertItems, now)
+		earliest := alertItems[0]
 		v.SummaryTone = ToneDanger
+		v.Summary = alertMenuSummary(alertItems, earliest, now)
+		if loss == 0 {
+			riskSum := 0.0
+			for _, it := range alertItems {
+				riskSum += it.idleRiskAmount()
+			}
+			if riskSum > 0 {
+				v.RiskLoss = l10n.L("or lose %s", monthCredits(riskSum))
+			}
+		}
 	}
 	return v
+}
+
+func sortUrgent(items []expiringItem, now time.Time) {
+	deadline := func(it expiringItem) time.Time {
+		if it.o.HasStartBy {
+			return it.o.StartBy
+		}
+		return it.o.End
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		da, db := deadline(a), deadline(b)
+		if !da.Equal(db) {
+			return da.Before(db)
+		}
+		if a.hasLoss() != b.hasLoss() {
+			return a.hasLoss()
+		}
+		if la, lb := a.loss(), b.loss(); la != lb {
+			return la > lb
+		}
+		if ra, rb := a.idleRiskAmount(), b.idleRiskAmount(); ra != rb {
+			return ra > rb
+		}
+		return a.o.End.Before(b.o.End)
+	})
+}
+
+func urgentSummary(urgent, alerts []expiringItem, totalLoss float64, now time.Time) string {
+	count := KeyCount(len(urgent))
+	var earliestStart time.Time
+	hasStart := false
+	for _, it := range alerts {
+		if it.o.HasStartBy && (!hasStart || it.o.StartBy.Before(earliestStart)) {
+			earliestStart = it.o.StartBy
+			hasStart = true
+		}
+	}
+	switch {
+	case totalLoss > 0 && hasStart:
+		if !earliestStart.After(now) {
+			return l10n.L("%s · %s will be lost · start now", count, monthCredits(totalLoss))
+		}
+		return l10n.L("%s · %s will be lost · start earliest within %s", count, monthCredits(totalLoss), FormatSpan(earliestStart.Sub(now)))
+	case totalLoss > 0:
+		return l10n.L("%s · %s will be lost", count, monthCredits(totalLoss))
+	case hasStart && !earliestStart.After(now):
+		return l10n.L("%s · start now", count)
+	case hasStart:
+		return l10n.L("%s · start earliest within %s", count, FormatSpan(earliestStart.Sub(now)))
+	default:
+		return count
+	}
+}
+
+func alertMenuSummary(alerts []expiringItem, earliest expiringItem, now time.Time) string {
+	if len(alerts) == 1 {
+		if !earliest.o.HasStartBy || !earliest.o.StartBy.After(now) {
+			return l10n.L("#%d start now", earliest.key.Index)
+		}
+		return l10n.L("#%d start within %s", earliest.key.Index, FormatSpan(earliest.o.StartBy.Sub(now)))
+	}
+	if !earliest.o.HasStartBy || !earliest.o.StartBy.After(now) {
+		return l10n.L("%s start soon · start now", KeyCount(len(alerts)))
+	}
+	return l10n.L("%s start soon · earliest %s", KeyCount(len(alerts)), FormatSpan(earliest.o.StartBy.Sub(now)))
+}
+
+func expiringUrgent(it expiringItem, now time.Time) ExpiringUrgentView {
+	o := it.o
+	credits, tokens := standardCredits(Standard, Monthly, it.left())
+	u := ExpiringUrgentView{
+		Index:    it.key.Index,
+		Key:      it.key.Key,
+		Plan:     keys.PlanName(it.key.Plan),
+		Active:   it.key.Active,
+		Bar:      Bar{Value: o.Left, Tone: ToneWarning},
+		Percent:  l10n.L("%s monthly left", FormatPercent(o.Left)),
+		Credits:  credits,
+		Tokens:   tokens,
+		MonthEnd: whenLost(o.End, now),
+	}
+	wReset, mustThisWeek, hasWeekTarget := it.liveWeekMustSpend()
+
+	if it.hasLoss() {
+		u.Tone = ToneDanger
+		u.Bar.Tone = ToneDanger
+		u.Headline = l10n.L("%s will be lost (%s usable at most)", monthCredits(it.loss()), monthCredits(it.usable()))
+		switch {
+		case !o.HasStartBy:
+			u.Reason = l10n.L("No usable window left before expiry")
+		case !o.StartBy.After(now):
+			u.Reason = l10n.L("Start now to keep the remaining %s", monthCredits(it.usable()))
+		case it.atRisk(now) && o.End.After(now.Add(alertRest)):
+			u.Reason = l10n.L("Start within %s (by %s), or 3 days idle loses %s in total", FormatSpan(o.StartBy.Sub(now)), FormatShortDate(o.StartBy), monthCredits(it.restLoss()))
+		default:
+			u.Reason = l10n.L("Start within %s (by %s), or the remaining %s also starts expiring", FormatSpan(o.StartBy.Sub(now)), FormatShortDate(o.StartBy), monthCredits(it.usable()))
+		}
+	} else {
+		if !o.HasStartBy || !o.StartBy.After(now) {
+			u.Tone = ToneDanger
+			u.Headline = l10n.L("Start using now")
+		} else {
+			u.Tone = expiringTone(o.StartBy, now)
+			if u.Tone == ToneSecondary {
+				u.Tone = ToneWarning
+			}
+			u.Headline = l10n.L("Start within %s (by %s)", FormatSpan(o.StartBy.Sub(now)), FormatShortDate(o.StartBy))
+		}
+		u.Bar.Tone = u.Tone
+		switch {
+		case hasWeekTarget:
+			u.Reason = l10n.L("Before weekly reset (%s), use at least %s or lose %s", FormatShortDate(wReset), monthCredits(mustThisWeek), monthCredits(mustThisWeek))
+		case o.End.After(now.Add(alertRest)):
+			minSpan := o.End.Sub(o.StartBy)
+			u.Reason = l10n.L("Spending %s takes at least %s; 3 days idle loses %s", monthCredits(it.left()), FormatSpan(minSpan), monthCredits(it.restLoss()))
+		default:
+			minSpan := o.End.Sub(o.StartBy)
+			u.Reason = l10n.L("Spending %s takes at least %s before expiry (%s)", monthCredits(it.left()), FormatSpan(minSpan), FormatShortDate(o.End))
+		}
+	}
+
+	u.Breakdown = urgentBreakdown(it, hasWeekTarget, mustThisWeek, u.Tone)
+	help := []string{
+		it.key.Key,
+		l10n.L("%s of the monthly quota left (about %s credits), expires %s", FormatPercent(o.Left), monthCredits(it.left()), o.End.Local().Format("1/2 15:04")),
+		l10n.L("The weekly and 5-hour quotas let at most %s through before then", monthCredits(it.usable())),
+		u.Headline,
+		u.Reason,
+	}
+	u.Help = strings.Join(help, "\n")
+	return u
+}
+
+func urgentBreakdown(it expiringItem, hasWeekTarget bool, mustThisWeek float64, alertTone Tone) []ExpiringSegmentView {
+	segs := it.o.Segments
+	if len(segs) == 0 {
+		return nil
+	}
+	hasLiveWeekly := segs[0].LiveWeekly
+	out := make([]ExpiringSegmentView, 0, len(segs))
+	weekNum := 0
+	for i, seg := range segs {
+		capCredits := monthCredits(seg.Cap * it.scale)
+		dur := seg.End.Sub(seg.Start)
+		isFullWeek := dur >= Weekly.Length()-time.Minute
+		var label, value string
+		tone := TonePrimary
+		switch {
+		case seg.LiveWeekly && seg.End.Before(it.o.End):
+			label = l10n.L("This week to %s", FormatShortDate(seg.End))
+			if !it.hasLoss() && hasWeekTarget {
+				value = l10n.L("Need %s / cap %s", monthCredits(mustThisWeek), capCredits)
+				tone = alertTone
+			} else {
+				value = l10n.L("Cap %s", capCredits)
+			}
+		case len(segs) == 1:
+			label = l10n.L("Before expiry (%s)", FormatSpan(dur))
+			value = l10n.L("Cap %s", capCredits)
+		case hasLiveWeekly && isFullWeek:
+			label = seg.Start.Local().Format("1/2") + "–" + seg.End.Local().Format("1/2")
+			value = l10n.L("Cap %s", capCredits)
+		case !hasLiveWeekly && isFullWeek:
+			weekNum++
+			label = l10n.L("Week %d", weekNum)
+			value = l10n.L("Cap %s", capCredits)
+		default:
+			label = l10n.L("Tail %s", FormatSpan(dur))
+			value = l10n.L("Cap %s", capCredits)
+			_ = i
+		}
+		out = append(out, ExpiringSegmentView{Label: label, Value: value, Tone: tone})
+	}
+	return out
 }
 
 // requiredPace is the least spend per day that uses every listed key's usable
@@ -333,13 +609,26 @@ func expiringChip(it expiringItem, now time.Time) ExpiringChipView {
 	case it.hasLoss():
 		chip.Note, chip.NoteTone = l10n.L("%s will be lost", monthCredits(it.loss())), ToneDanger
 		chip.Bar.Tone = ToneDanger
-		if it.atRisk(now) {
-			help = append(help, l10n.L("Unless used within 3 days, %s will be lost", monthCredits(it.restLoss())))
+		if it.atRisk(now) && o.HasStartBy {
+			if !o.StartBy.After(now) {
+				help = append(help, l10n.L("Start now to keep the remaining %s", monthCredits(it.usable())))
+			} else {
+				help = append(help, l10n.L("Start within %s (by %s), or 3 days idle loses %s in total", FormatSpan(o.StartBy.Sub(now)), FormatShortDate(o.StartBy), monthCredits(it.restLoss())))
+			}
 		}
 	case it.atRisk(now):
-		chip.Note, chip.NoteTone = l10n.L("3d idle loses %s", monthCredits(it.restLoss())), ToneWarning
-		chip.Bar.Tone = ToneWarning
-		help = append(help, l10n.L("Unless used within 3 days, %s will be lost", monthCredits(it.restLoss())))
+		if !o.HasStartBy || !o.StartBy.After(now) {
+			chip.Note, chip.NoteTone = l10n.L("Start now"), ToneDanger
+			help = append(help, l10n.L("Start using now"))
+		} else {
+			tone := expiringTone(o.StartBy, now)
+			if tone == ToneSecondary {
+				tone = ToneWarning
+			}
+			chip.Note, chip.NoteTone = l10n.L("Start within %s", FormatSpan(o.StartBy.Sub(now))), tone
+			help = append(help, l10n.L("Start within %s (by %s)", FormatSpan(o.StartBy.Sub(now)), FormatShortDate(o.StartBy)))
+		}
+		chip.Bar.Tone = chip.NoteTone
 	}
 	chip.Help = strings.Join(help, "\n")
 	return chip
