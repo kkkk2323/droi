@@ -1,3 +1,20 @@
+## 1.100.0 - 2026-12-08
+
+### Added
+
+- Added structured Workstream tasks (`tasks/TASK-<n>/task.json`), guarded shared file writes with symlink/hardlink checks and SHA-256 conflict detection, a deterministic orchestrator wake gate, and remote Workstream task/goal/file browsing across desktop and mobile (#360, #365).
+- Added a Desktop Tasks tab, agent row context actions (interrupt, rename, force-archive), orchestrator-to-agent collapsible message cards, PR panel GitHub metadata badges with query caching, and multi-process Workstream data-dir locking returning HTTP 503 when another instance holds the directory (#360, #365).
+- Added a local multi-process sharded runner (`pnpm test:native:app` / `scripts/test-native-app.sh`) for `apps/native/internal/app` view tests in both default and `-cpu 1` modes (#360).
+
+### Changed
+
+- Upgraded the native desktop app (`apps/native`) and MyGo Phone App example (`apps/native/phone`) to MyGo 1.0 (`v1.0.0-beta.6`) with retained UI, reactive signals, and an O(1) incremental transcript builder for long sessions (#360).
+- Hardened Workstream lineage, runner, and git worktree recovery with ModTime-cached transcript scanning, atomic `takeOver()` rollback, persisted `AutonomyLevel`, `LastTurnID` recovery, 300k compaction threshold, `git cherry` squash detection, and 409 busy/unmerged archive guards (#360, #365).
+
+### Fixed
+
+- Fixed upstream MyGo 1.0 layer dismissal panics, macOS 30fps frame locking, and mouse-wheel glide regressions via `v1.0.0-beta.6`, and stabilized reactive session-list and permission-card focus/scrolling behavior (#360).
+
 ## 1.99.13 - 2026-12-07
 
 ### Fixed
