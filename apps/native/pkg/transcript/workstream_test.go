@@ -140,3 +140,25 @@ func TestReadingAnAgentsMessage(t *testing.T) {
 		}
 	}
 }
+
+func TestNewWorkstreamToolsAndOrchestratorMessage(t *testing.T) {
+	for _, name := range []string{ToolCreateTask, ToolReadTask, ToolListTasks, ToolUpdateTask, ToolDeleteTask, ToolWriteSharedFile} {
+		call := wsCall(name, nil, "ok", false)
+		if got, ok := WorkstreamTool(call); !ok || got != name {
+			t.Fatalf("WorkstreamTool(%s) = %q, %v", name, got, ok)
+		}
+	}
+	if got := WorkstreamLine(wsCall(ToolCreateTask, nil, "ok", false), ToolCreateTask, ""); got != "Created task" {
+		t.Fatalf("create_task line: %q", got)
+	}
+	if got := WorkstreamLine(wsCall(ToolWriteSharedFile, nil, "ok", false), ToolWriteSharedFile, ""); got != "Wrote shared file" {
+		t.Fatalf("write_shared_file line: %q", got)
+	}
+	body, ok := ReadOrchestratorMessage("[From orchestrator]\nBuild /pay.\nKeep tests green.")
+	if !ok || body != "Build /pay.\nKeep tests green." {
+		t.Fatalf("ReadOrchestratorMessage: %q, %v", body, ok)
+	}
+	if _, ok := ReadOrchestratorMessage("[From orchestrator] nope"); ok {
+		t.Fatal("expected rejection without newline")
+	}
+}

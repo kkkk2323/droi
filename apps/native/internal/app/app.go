@@ -889,6 +889,10 @@ func (a *App) Start() {
 // caller's to close, after this. Main thread only.
 func (a *App) Close() {
 	a.dropDraft()
+	if a.workstreams.watchCancel != nil {
+		a.workstreams.watchCancel()
+		a.workstreams.watchCancel = nil
+	}
 	a.cancel()
 	for _, fn := range a.unsubscribe {
 		fn()
@@ -1576,10 +1580,12 @@ func (a *App) mountMainShell() {
 			a.sidebarEdge()
 		})
 	})
-
 	a.newWorkstreamDialog()
 	a.workstreamSettingsDialog()
 	a.archiveWorkstreamDialog()
+	a.renameAgentDialog()
+	a.archiveAgentForceDialog()
+	a.remoteFilePreviewDialog()
 	if a.cfg.Phone {
 		a.phoneEdgeBack()
 	}

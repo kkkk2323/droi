@@ -83,6 +83,7 @@ export function OpenSessionScreen({ sessionId }: { sessionId: string }) {
           trail={callerTrail(all, session)}
           siblings={subagentSiblings(all, session)}
           subagents={subagentsOf(all, [session.sessionId, ...chain.map((s) => s.sessionId)])}
+          workstreamId={workstream?.workstreamId ?? null}
           agents={workstream?.role === 'orchestrator' ? agentsOf(all, session) : null}
           orchestrator={lead ? { sessionId: lead.sessionId, title: lead.title } : null}
           onContinued={(next) => {
@@ -121,6 +122,7 @@ export function SessionScreen({
   trail,
   siblings,
   subagents,
+  workstreamId,
   agents,
   orchestrator,
   onContinued,
@@ -136,6 +138,8 @@ export function SessionScreen({
   siblings: readonly SessionSummary[]
   /** The subagents this Session (or an earlier link of its chain) called. */
   subagents: readonly SessionSummary[]
+  /** The Workstream ID if this Session belongs to a Workstream. */
+  workstreamId?: string | null
   /** For a Workstream's orchestrator: its agents; null for any other Session. */
   agents: readonly SessionSummary[] | null
   /** For a Workstream agent: the orchestrator it reports to, when the list has it. */
@@ -262,7 +266,7 @@ export function SessionScreen({
     ) : null
   const actions = (
     <View style={styles.actions}>
-      {agents ? <AgentsButton agents={agents} /> : null}
+      {agents ? <AgentsButton workstreamId={workstreamId ?? null} agents={agents} /> : null}
       <SubagentsButton subagents={subagents} />
       <GitChangesButton changes={gitChanges} />
       <ToolsButton sessionId={session.sessionId} />

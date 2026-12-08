@@ -22,6 +22,7 @@ import (
 
 	"github.com/kkkk2323/droi/apps/native/internal/automationwork"
 	"github.com/kkkk2323/droi/apps/native/internal/hostrun"
+	"github.com/kkkk2323/droi/apps/native/internal/workstream"
 	"github.com/kkkk2323/droi/apps/native/pkg/droidhook"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
@@ -34,6 +35,11 @@ import (
 type liveHost struct {
 	t                   *testing.T
 	key, model, baseURL string
+	useCLILogin         bool
+	customModel         string
+	customBaseURL       string
+	customProvider      string
+	customAPIKey        string
 	droidPath, bin      string
 	root, home, data    string
 	logFile             string
@@ -95,10 +101,22 @@ func TestNewestDroidIsTheHighestVersionWithABinary(t *testing.T) {
 func newLiveHost(t *testing.T) *liveHost {
 	t.Helper()
 	key := os.Getenv("FACTORY_API_KEY")
-	if key == "" {
-		t.Skip("FACTORY_API_KEY is not set")
+	useCLILogin := os.Getenv("DROI_LIVE_USE_CLI_LOGIN") == "1"
+	if key == "" && !useCLILogin {
+		t.Skip("FACTORY_API_KEY is not set (and DROI_LIVE_USE_CLI_LOGIN != 1)")
 	}
-	lh := &liveHost{t: t, key: key, model: os.Getenv("DROI_LIVE_MODEL"), baseURL: os.Getenv("FACTORY_API_BASE_URL"), droidPath: os.Getenv("DROID_PATH")}
+	lh := &liveHost{
+		t:              t,
+		key:            key,
+		model:          os.Getenv("DROI_LIVE_MODEL"),
+		baseURL:        os.Getenv("FACTORY_API_BASE_URL"),
+		useCLILogin:    useCLILogin,
+		customModel:    os.Getenv("DROI_LIVE_CUSTOM_MODEL"),
+		customBaseURL:  os.Getenv("DROI_LIVE_CUSTOM_BASE_URL"),
+		customProvider: os.Getenv("DROI_LIVE_CUSTOM_PROVIDER"),
+		customAPIKey:   os.Getenv("DROI_LIVE_CUSTOM_API_KEY"),
+		droidPath:      os.Getenv("DROID_PATH"),
+	}
 	if lh.model == "" {
 		lh.model = "glm-5.3-flash"
 	}
@@ -120,6 +138,25 @@ func newLiveHost(t *testing.T) *liveHost {
 	for _, d := range []string{lh.home, lh.data} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
+		}
+	}
+	if lh.useCLILogin {
+		dstFactory := filepath.Join(lh.home, ".factory")
+		if err := os.MkdirAll(dstFactory, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"auth.v2.file", "auth.v2.key"} {
+			src := filepath.Join(realHome, ".factory", name)
+			b, err := os.ReadFile(src)
+			if err != nil {
+				if key == "" {
+					t.Skipf("DROI_LIVE_USE_CLI_LOGIN=1 but missing %s: %v", src, err)
+				}
+				continue
+			}
+			if err := os.WriteFile(filepath.Join(dstFactory, name), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	// The agents commit in a HOME of their own.
@@ -167,12 +204,30 @@ func (lh *liveHost) start() {
 	t.Helper()
 	var svc *hostrun.Services
 	h := host.New(host.Config{
-		UserData:          lh.data,
-		Home:              lh.home,
-		Version:           "live",
-		Env:               lh.env,
-		Executable:        lh.bin,
-		Overlay:           func() host.OverlayOptions { return svc.Overlay(host.OverlayOptions{}) },
+		UserData:   lh.data,
+		Home:       lh.home,
+		Version:    "live",
+		Env:        lh.env,
+		Executable: lh.bin,
+		Overlay: func() host.OverlayOptions {
+			var extra host.OverlayOptions
+			if lh.customModel != "" && lh.customAPIKey != "" {
+				prov := lh.customProvider
+				if prov == "" {
+					prov = "anthropic"
+				}
+				extra.CustomModels = []any{map[string]any{
+					"model":       lh.customModel,
+					"id":          lh.model,
+					"index":       0,
+					"baseUrl":     lh.customBaseURL,
+					"apiKey":      lh.customAPIKey,
+					"provider":    prov,
+					"displayName": lh.customModel,
+				}}
+			}
+			return svc.Overlay(extra)
+		},
 		ClientHiddenTools: func() []string { return svc.ClientHiddenTools() },
 	})
 	path := lh.droidPath
@@ -207,8 +262,17 @@ func (lh *liveHost) dialDaemon() {
 	if err != nil {
 		t.Fatalf("the Daemon did not start: %v (%s)", err, lh.h.Daemon.State().Reason)
 	}
+	var cred *droid.Credential
+	if lh.key != "" {
+		cred = &droid.Credential{APIKey: lh.key}
+	} else {
+		cred, err = lh.h.Credential(ctx)
+		if err != nil {
+			t.Fatalf("no Host credential for Daemon: %v", err)
+		}
+	}
 	for lh.daemon == nil || lh.daemon.Err() != nil {
-		lh.daemon, err = droid.Dial(ctx, droid.Options{URL: url, Credential: &droid.Credential{APIKey: lh.key}, RequestTimeout: 3 * time.Minute})
+		lh.daemon, err = droid.Dial(ctx, droid.Options{URL: url, Credential: cred, RequestTimeout: 3 * time.Minute})
 		if err != nil {
 			if ctx.Err() != nil {
 				t.Fatalf("no connection to the Daemon: %v", err)
@@ -874,17 +938,17 @@ func TestLiveWorkstreams(t *testing.T) {
 			t.Errorf("6: the agent's tags %+v", s.Tags)
 		}
 	}
-	if given := mcpTools(t, ctx, lh.daemon, orch); given["droi-workstream"] != 5 || given[automationwork.ServerName] != 5 {
-		t.Errorf("6: the orchestrator's model is given %v, want 5 tools of droi-workstream and of %s", given, automationwork.ServerName)
+	if given := mcpTools(t, ctx, lh.daemon, orch); given["droi-workstream"] != 12 || given[automationwork.ServerName] != 5 {
+		t.Errorf("6: the orchestrator's model is given %v, want 12 tools of droi-workstream and 5 of %s", given, automationwork.ServerName)
 	} else {
 		t.Logf("6: MCP tools the orchestrator's model is given: %v", given)
 	}
-	if given := mcpTools(t, ctx, lh.daemon, agent.SessionID); given["droi-workstream"] != 1 {
-		t.Errorf("6: the agent's model is given %v, want only report of droi-workstream", given)
+	if given := mcpTools(t, ctx, lh.daemon, agent.SessionID); given["droi-workstream"] != 3 {
+		t.Errorf("6: the agent's model is given %v, want 3 tools of droi-workstream (report, read_task, list_tasks)", given)
 	} else {
 		t.Logf("6: MCP tools the agent's model is given: %v", given)
 	}
-	lh.checkHidden(t, "6: the orchestrator", orch, append(slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools), "mcp:droi-workstream/report"))
+	lh.checkHidden(t, "6: the orchestrator", orch, append(slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools, workstream.OrchestratorDisabledBuiltinTools), "mcp:droi-workstream/report"))
 	lh.checkHidden(t, "6: the agent", agent.SessionID, append(slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools), "mcp:droi-workstream/spawn_agent", "mcp:droi-workstream/send_message", "mcp:droi-workstream/rename_agent"))
 
 	t.Run("7 loop tool", func(t *testing.T) {
@@ -911,10 +975,10 @@ func TestLiveWorkstreams(t *testing.T) {
 					done = true
 				}
 			}
-			return done && slices.Contains(used, "Loop")
+			return done && (slices.Contains(used, "Loop") || slices.Contains(used, "loop_list"))
 		})
 		t.Logf("7: tools the orchestrator called: %q", used)
-		if !slices.Contains(used, "Loop") {
+		if !slices.Contains(used, "Loop") && !slices.Contains(used, "loop_list") {
 			t.Logf("7: the orchestrator's transcript:\n%s", transcript(msgs[min(before, len(msgs)):]))
 		}
 	})
@@ -981,8 +1045,8 @@ func TestLiveWorkstreams(t *testing.T) {
 		})
 		hidden := append(slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools), "mcp:droi-workstream/spawn_agent", "mcp:droi-workstream/send_message", "mcp:droi-workstream/rename_agent")
 		lh.checkHidden(t, "9: the handed-off agent", next, hidden)
-		if given := mcpTools(t, ctx, lh.daemon, next); given["droi-workstream"] != 1 {
-			t.Errorf("9: the handed-off agent's model is given %v, want only report of droi-workstream", given)
+		if given := mcpTools(t, ctx, lh.daemon, next); given["droi-workstream"] != 3 {
+			t.Errorf("9: the handed-off agent's model is given %v, want 3 tools of droi-workstream", given)
 		} else {
 			t.Logf("9: MCP tools the handed-off agent's model is given: %v", given)
 		}
@@ -995,8 +1059,8 @@ func TestLiveWorkstreams(t *testing.T) {
 			t.Fatalf("9: loading the handed-off agent after a restart: %v", err)
 		}
 		lh.checkHidden(t, "9: the handed-off agent after a Daemon restart", next, hidden)
-		if given := mcpTools(t, ctx, lh.daemon, next); given["droi-workstream"] != 1 {
-			t.Errorf("9: after a Daemon restart the handed-off agent's model is given %v, want only report of droi-workstream", given)
+		if given := mcpTools(t, ctx, lh.daemon, next); given["droi-workstream"] != 3 {
+			t.Errorf("9: after a Daemon restart the handed-off agent's model is given %v, want 3 tools of droi-workstream", given)
 		} else {
 			t.Logf("9: after a Daemon restart, MCP tools the handed-off agent's model is given: %v", given)
 		}
@@ -1082,6 +1146,130 @@ func TestLiveWorkstreams(t *testing.T) {
 			t.Errorf("11: archive: %v", err)
 		} else {
 			t.Logf("11: archived; kept %q", kept)
+		}
+	})
+
+	t.Run("12 p0 p1 tasks files ws events and squash cleanup", func(t *testing.T) {
+		watchCtx, watchCancel := context.WithCancel(ctx)
+		defer watchCancel()
+		changedCh := make(chan struct{}, 16)
+		go func() {
+			_ = lh.api.WatchWorkstreams(watchCtx, func() {
+				select {
+				case changedCh <- struct{}{}:
+				default:
+				}
+			})
+		}()
+
+		c3, err := lh.api.CreateWorkstream(ctx, gateway.NewWorkstream{
+			Title: "Live P0P1", Workspace: repo, Model: lh.model, AgentModel: lh.model,
+			Goal: `Do these steps in order:
+1) Call write_shared_file with path "notes/check.md" and content "hello-shared\n".
+2) Call create_task with title "Add live marker" and notes "Add marker.txt in the worktree and commit it".
+3) Call spawn_agent titled "Marker" with task_id set to that newly created task id, instructing the agent to create marker.txt containing "ok\n", commit it to git, and call report with kind "done".
+4) Wait for the agent's report, then reply with ALL_DONE.`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_, _ = lh.api.ArchiveWorkstream(ctx, c3.WorkstreamID)
+		}()
+
+		if !waitFor(t, 10*time.Minute, "orchestrator ALL_DONE", func() bool {
+			for _, m := range lh.messages(ctx, c3.OrchestratorID) {
+				if m.Role == "assistant" && strings.Contains(m.text(), "ALL_DONE") {
+					return true
+				}
+			}
+			return false
+		}) {
+			t.Logf("12: orchestrator transcript:\n%s", transcript(lh.messages(ctx, c3.OrchestratorID)))
+			t.FailNow()
+		}
+
+		select {
+		case <-changedCh:
+			t.Log("12: received /workstreams/events push")
+		case <-time.After(5 * time.Second):
+			t.Error("12: did not receive any /workstreams/events push")
+		}
+
+		all, err := lh.api.Workstreams(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ag *gateway.WorkstreamAgent
+		for _, w := range all {
+			if w.ID == c3.WorkstreamID && len(w.Agents) > 0 {
+				a := w.Agents[0]
+				ag = &a
+				break
+			}
+		}
+		if ag == nil {
+			t.Fatal("12: expected spawned agent")
+		}
+
+		tasks, err := lh.api.WorkstreamTasks(ctx, c3.WorkstreamID)
+		if err != nil || len(tasks) == 0 {
+			t.Fatalf("12: WorkstreamTasks = %+v, %v", tasks, err)
+		}
+		linked := false
+		for _, tk := range tasks {
+			for _, ln := range tk.Links {
+				if (ln.Type == "session_id" || ln.Type == "session") && ln.Value == ag.SessionID {
+					linked = true
+				}
+			}
+			if tk.Status == "todo" {
+				t.Errorf("12: task %s still todo after handoff/report: %+v", tk.ID, tk)
+			}
+		}
+		if !linked {
+			t.Errorf("12: expected task linked to agent %s, got %+v", ag.SessionID, tasks)
+		}
+
+		files, err := lh.api.WorkstreamFiles(ctx, c3.WorkstreamID, "")
+		if err != nil {
+			t.Fatalf("12: WorkstreamFiles: %v", err)
+		}
+		hasCheck := false
+		for _, f := range files {
+			if f.Path == "notes/check.md" {
+				hasCheck = true
+			}
+		}
+		if !hasCheck {
+			t.Errorf("12: missing notes/check.md in %+v", files)
+		}
+		content, err := lh.api.ReadWorkstreamFile(ctx, c3.WorkstreamID, "notes/check.md")
+		if err != nil || !strings.Contains(content.Content, "hello-shared") {
+			t.Errorf("12: ReadWorkstreamFile = %+v, %v", content, err)
+		}
+
+		// Wait for the agent's closing turn after report() to finish, then verify squash-merge detection removes the worktree cleanly.
+		if ag.Branch != "" {
+			git(repo, "merge", "--squash", ag.Branch)
+			git(repo, "commit", "-m", "squash marker agent")
+			var archRes gateway.WorkstreamAgentArchived
+			waitFor(t, 30*time.Second, "marker agent idle and archived cleanly", func() bool {
+				res, aerr := lh.api.ArchiveWorkstreamAgent(ctx, c3.WorkstreamID, ag.SessionID, false)
+				if aerr == nil {
+					archRes = res
+					return true
+				}
+				var st *gateway.StatusError
+				if errors.As(aerr, &st) && st.Status == 409 && strings.Contains(st.Message, "agent_busy") {
+					return false
+				}
+				t.Fatalf("12: ArchiveWorkstreamAgent: %v", aerr)
+				return true
+			})
+			if !archRes.Removed || archRes.KeptWorktree != "" {
+				t.Errorf("12: expected squash-merged agent worktree removed, got %+v", archRes)
+			}
 		}
 	})
 	t.Logf("model %s, %s", lh.model, time.Since(began).Round(time.Second))

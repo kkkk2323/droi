@@ -15,6 +15,7 @@ import { DIRECT_WAIT_MS, RELAY_WAIT_MS } from './pairing'
 import { createScratchWorkspaces, type ScratchWorkspaces } from './scratch-workspaces'
 import { createSessionListOrder, type SessionListOrderSource } from './session-list-order'
 import { createSessionTimes, type SessionTimesSource } from './session-times'
+import { createWorkstreamsGatewayClient, type WorkstreamsGatewayClient } from './workstreams-client'
 
 /** Where a Client reaches the Gateway, and whether it is the Desktop Shell's own window. */
 export interface ClientConfig {
@@ -45,6 +46,8 @@ export interface DaemonConnection {
   readonly sessionListOrder: SessionListOrderSource
   /** The computer's Session Times (see session-times.ts). */
   readonly sessionTimes: SessionTimesSource
+  /** The computer's Workstreams endpoints on the Gateway. */
+  readonly workstreams: WorkstreamsGatewayClient
   getState(): ConnectionState
   /** The address the connection goes through now: the network's, or the Relay's. */
   gatewayUrl(): string
@@ -310,6 +313,7 @@ export function createDaemonConnection(
     scratch: createScratchWorkspaces(live, fetchImpl),
     sessionListOrder: createSessionListOrder(live, fetchImpl),
     sessionTimes: createSessionTimes(live, fetchImpl),
+    workstreams: createWorkstreamsGatewayClient(live, fetchImpl),
     getState: () => state,
     gatewayUrl: () => route,
     subscribe(listener) {

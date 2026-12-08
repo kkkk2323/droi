@@ -153,6 +153,26 @@ func (v *View) workstreamRow(call *transcript.ToolCall, tool string) {
 		if strings.TrimSpace(message) != "" || failure != "" {
 			r.panel = prose(message)
 		}
+	case transcript.ToolCreateTask, transcript.ToolReadTask, transcript.ToolListTasks, transcript.ToolUpdateTask, transcript.ToolDeleteTask:
+		r.icon, r.agent = "list-todo", ""
+		if taskID, _ := call.Input["task_id"].(string); strings.TrimSpace(taskID) != "" {
+			r.title = strings.TrimSpace(taskID)
+		} else if taskTitle, _ := call.Input["title"].(string); strings.TrimSpace(taskTitle) != "" {
+			r.title = strings.TrimSpace(taskTitle)
+		}
+		if text := transcript.ResultText(call.Result); text != "" {
+			r.panel = plain(text)
+		} else if failure != "" {
+			r.panel = plain(failure)
+		}
+	case transcript.ToolWriteSharedFile:
+		r.icon, r.agent = "file-text", ""
+		if p, _ := call.Input["path"].(string); strings.TrimSpace(p) != "" {
+			r.title = strings.TrimSpace(p)
+		}
+		if content, _ := call.Input["content"].(string); strings.TrimSpace(content) != "" || failure != "" {
+			r.panel = prose(content)
+		}
 	}
 	v.wsRow(call.Use.ID, r)
 }
@@ -496,6 +516,45 @@ func (v *View) agentMessageCard(id string, m transcript.AgentMessage) {
 					s.Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)),
 				).Children(func() {
 					v.reply(m.Body, mdReply)
+				})
+			})
+		})
+	})
+}
+
+// orchestratorMessageCard renders an instruction sent by the orchestrator to an agent.
+func (v *View) orchestratorMessageCard(id, body string) {
+	k, t := v.look()
+	open := v.flag("orchmsg:"+id, true)
+	heading := l10n.L("From orchestrator")
+	v.column().Role(ui.RoleGroup).Label(l10n.L("Orchestrator message")).Style(s.PaddingY(k.Px(12))).Children(func() {
+		ui.Column().Style(
+			s.Width(s.Fill), theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(12)), s.Overflow(s.Clip),
+		).Children(func() {
+			p := ui.CollapsibleBase(open)
+			p.Trigger.Label(heading).OnChange(func() { v.hold() }).Style(
+				s.Width(s.Fill), s.Gap(k.Px(10)),
+				s.Padding(k.Px(8), k.Px(10)), s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(t.Muted.Alpha(0.6))),
+			).Children(func() {
+				ui.Box().Style(
+					s.Width(k.Px(28)), s.Height(k.Px(28)), s.Radius(k.Px(8)),
+					s.Background(t.Muted), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				).Children(func() {
+					k.Icon("bot", 14, t.MutedForeground)
+				})
+				k.Text(heading, 13, 19.5).Style(
+					s.FontWeight(s.Medium), s.TextColor(t.Foreground),
+					s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+				)
+				v.chevron(open, 14, t.MutedForeground)
+			})
+			p.Panel(func(ui.Element) {
+				ui.Column().Selectable().Style(
+					s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border),
+					s.Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)),
+				).Children(func() {
+					v.reply(body, mdReply)
 				})
 			})
 		})

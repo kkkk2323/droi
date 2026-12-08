@@ -223,3 +223,91 @@ test.describe('an orchestrator last used long ago', () => {
     await expect(row.getByRole('status', { name: '1 waiting' })).toBeVisible()
   })
 })
+
+test('the workstream sheet loads tasks and shared files and handles unsupported hosts', async ({
+  page,
+  fakeDaemon,
+}) => {
+  await page.route(
+    (url) => url.pathname === '/workstreams/tasks',
+    (route) =>
+      route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: [
+          {
+            id: 'TASK-1',
+            title: 'Implement charge handler',
+            status: 'in_progress',
+            stage: 'implement',
+            links: [{ type: 'session_id', value: api.sessionId, label: api.title }],
+            version: 1,
+            createdAt: '2026-12-01T00:00:00Z',
+            updatedAt: '2026-12-01T00:00:00Z',
+          },
+        ],
+      }),
+  )
+  await page.route(
+    (url) => url.pathname === '/workstreams/files',
+    (route) =>
+      route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: [{ path: 'plan.md', isDir: false, size: 12, modifiedAtMs: 1700000000000 }],
+      }),
+  )
+  await page.route(
+    (url) => url.pathname === '/workstreams/file',
+    (route) =>
+      route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: {
+          path: 'plan.md',
+          content: '# Payment Migration Plan\n',
+          encoding: 'utf-8',
+          size: 25,
+          fingerprint: 'abc',
+          modifiedAtMs: 1700000000000,
+        },
+      }),
+  )
+
+  await pairPhone(page, fakeDaemon)
+  await pickSession(page, /Payments migration/)
+  await page.getByRole('button', { name: /3 agents/ }).click()
+  const dialog = page.getByRole('dialog', { name: 'Agents' })
+  await expect(dialog).toBeVisible()
+
+  await dialog.getByRole('tab', { name: 'Tasks' }).click()
+  const tasksDialog = page.getByRole('dialog', { name: 'Tasks' })
+  await expect(tasksDialog).toContainText('TASK-1')
+  await expect(tasksDialog).toContainText('Implement charge handler')
+
+  await tasksDialog.getByRole('tab', { name: 'Files' }).click()
+  const filesDialog = page.getByRole('dialog', { name: 'Files' })
+  await expect(filesDialog.getByRole('button', { name: 'plan.md' })).toBeVisible()
+  await filesDialog.getByRole('button', { name: 'plan.md' }).click()
+  await expect(filesDialog).toContainText('# Payment Migration Plan')
+})
+
+test('older gateways without /workstreams/tasks answer cleanly on mobile', async ({
+  page,
+  fakeDaemon,
+}) => {
+  await page.route(
+    (url) => url.pathname === '/workstreams/tasks',
+    (route) =>
+      route.fulfill({
+        status: 404,
+        headers: { 'access-control-allow-origin': '*' },
+        json: {},
+      }),
+  )
+  await pairPhone(page, fakeDaemon)
+  await pickSession(page, /Payments migration/)
+  await page.getByRole('button', { name: /3 agents/ }).click()
+  const dialog = page.getByRole('dialog', { name: 'Agents' })
+  await dialog.getByRole('tab', { name: 'Tasks' }).click()
+  await expect(page.getByRole('dialog', { name: 'Tasks' })).toContainText(
+    'Not supported by this host.',
+  )
+})

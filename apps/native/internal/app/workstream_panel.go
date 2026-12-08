@@ -2,6 +2,7 @@ package app
 
 import (
 	"cmp"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -225,6 +226,7 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 			ui.Row().Role(ui.RoleTabList).Label(L("Panel tabs")).Style(s.Grow(1), s.MinWidth(0), s.Gap(k.Px(2))).Children(func() {
 				for _, tab := range [][3]string{
 					{panelAgents, "bot", L("Agents")},
+					{panelTasks, "list-checks", L("Tasks")},
 					{panelGoal, "target", L("Goal")},
 					{panelPRs, "git-pull-request", L("PRs")},
 					{panelFiles, "file", L("Files")},
@@ -233,15 +235,15 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 					on := func() bool { return panelMemo.Get() == name }
 					ui.ButtonBase().Role(ui.RoleTab).Label(title).AccessSelected(on).Style(
 						s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
-						s.Height(k.Px(30)), s.PaddingX(k.Px(7)), s.Gap(k.Px(5)), s.Radius(k.Px(8)),
+						s.Height(k.Px(30)), s.PaddingX(k.Px(5)), s.Gap(k.Px(4)), s.Radius(k.Px(8)),
 						s.Cursor(s.CursorPointer), s.TextColor(t.MutedForeground),
 						s.Hover(s.Background(t.SidebarAccent.Alpha(0.5)), s.TextColor(t.Foreground)),
 						s.When(on, s.Background(t.SidebarAccent), s.TextColor(t.Foreground)),
 					).OnClick(func() {
 						a.setWsState(wsID, func(u *workstreamUI) { u.Panel = name })
 					}).Children(func() {
-						k.Icon(icon, 13, s.Color{})
-						k.Text(title, k.Dense(12, 13), k.Dense(18, 19.5)).Style(s.SingleLine(true))
+						k.Icon(icon, 12, s.Color{})
+						k.Text(title, k.Dense(11, 12), k.Dense(16, 18)).Style(s.SingleLine(true))
 					})
 				}
 			})
@@ -256,6 +258,8 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 
 		ui.DynamicOn(panelMemo.Get, func(panel string) {
 			switch panel {
+			case panelTasks:
+				a.tasksPanel(wsID)
 			case panelGoal:
 				a.goalPanel(wsID)
 			case panelPRs:
@@ -616,6 +620,48 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 						}
 					}
 				})
+				b.ContextMenu(func(m *ui.Menu) {
+					r := rowMemo.Peek()
+					if r.starting || r.tab == "" {
+						return
+					}
+					var worktreePath string
+					if w := a.findWorkstream(wsID); w != nil {
+						for _, ag := range w.Agents {
+							if ag.SessionID == r.tab {
+								worktreePath = ag.WorktreePath
+								break
+							}
+						}
+					}
+					m.Item(L("Open tab")).OnClick(func() {
+						a.openAgent(wsID, r.tab)
+					})
+					if r.group == "working" && a.cfg.Gateway != nil {
+						m.Item(L("Interrupt")).OnClick(func() {
+							a.interruptAgent(wsID, r.tab)
+						})
+					}
+					if a.cfg.Gateway != nil {
+						m.Item(L("Rename…")).OnClick(func() {
+							a.openRenameAgent(wsID, r.tab, r.title)
+						})
+					}
+					if r.group != "archived" && a.cfg.Gateway != nil {
+						m.Item(L("Archive")).OnClick(func() {
+							a.archiveAgent(wsID, r.tab, r.title, false)
+						})
+					}
+					if !a.following() && a.cfg.OpenPath != nil && worktreePath != "" {
+						p := worktreePath
+						m.Item(L("Open worktree")).OnClick(func() {
+							go func() { _ = a.cfg.OpenPath(p) }()
+						})
+					}
+					m.Item(L("Copy session ID")).OnClick(func() {
+						c.WriteClipboard(r.tab)
+					})
+				})
 			}
 
 			b.Children(func() {
@@ -910,9 +956,22 @@ func (a *App) subagentItemRow(subID string, subsMemo *ui.Memo[[]subagentTreeRow]
 		})
 }
 
-func (a *App) workstreamSubagents(parentID string, listed []sessions.Summary, times map[string]sessions.Times) []subagentTreeRow {
-	if parentID == "" || len(listed) == 0 {
-		return nil
+func sameListedSlice(a, b []sessions.Summary) bool {
+	if len(a) != len(b) || cap(a) != cap(b) {
+		return false
+	}
+	return len(a) == 0 || &a[0] == &b[0]
+}
+
+func (a *App) cachedSubagentSummaries(parentID string, listed []sessions.Summary) []sessions.Summary {
+	ws := &a.workstreams
+	if !ws.subagentBFSSet || !sameListedSlice(listed, ws.subagentBFSSrc) {
+		ws.subagentBFS = map[string][]sessions.Summary{}
+		ws.subagentBFSSrc = listed
+		ws.subagentBFSSet = true
+	}
+	if found, ok := ws.subagentBFS[parentID]; ok {
+		return found
 	}
 	resolved := a.resolve(parentID)
 	callers := []string{parentID}
@@ -951,6 +1010,15 @@ func (a *App) workstreamSubagents(parentID string, listed []sessions.Summary, ti
 		}
 		frontier = next
 	}
+	ws.subagentBFS[parentID] = found
+	return found
+}
+
+func (a *App) workstreamSubagents(parentID string, listed []sessions.Summary, times map[string]sessions.Times) []subagentTreeRow {
+	if parentID == "" || len(listed) == 0 {
+		return nil
+	}
+	found := a.cachedSubagentSummaries(parentID, listed)
 	if len(found) == 0 {
 		return nil
 	}
@@ -976,9 +1044,529 @@ func (a *App) workstreamSubagents(parentID string, listed []sessions.Summary, ti
 	return out
 }
 
+const panelPollInterval = 3 * time.Second
+
+type tasksSnapshot struct {
+	wsID    string
+	have    bool
+	reading bool
+	unavail bool
+	err     string
+	list    []gateway.WorkstreamTask
+}
+
+func sameTasksSnapshot(a, b tasksSnapshot) bool {
+	return a.wsID == b.wsID && a.have == b.have && a.reading == b.reading &&
+		a.unavail == b.unavail && a.err == b.err && slices.EqualFunc(a.list, b.list, sameWorkstreamTask)
+}
+
+func sameWorkstreamTask(a, b gateway.WorkstreamTask) bool {
+	return a.ID == b.ID && a.Title == b.Title && a.Status == b.Status && a.Stage == b.Stage &&
+		slices.Equal(a.Links, b.Links)
+}
+
+type tasksCache struct {
+	wsID    string
+	at      time.Time
+	list    []gateway.WorkstreamTask
+	have    bool
+	reading bool
+	unavail bool
+	err     string
+	gen     uint64
+}
+
+func (a *App) loadTasks(wsID string, force bool) {
+	ws := &a.workstreams
+	tc := &ws.tasks
+	gw := a.cfg.Gateway
+	if gw == nil || wsID == "" {
+		return
+	}
+	stale := force || !tc.have || tc.wsID != wsID || a.cfg.Now().Sub(tc.at) >= panelPollInterval
+	if !stale || tc.reading {
+		return
+	}
+	tc.reading = true
+	tc.gen++
+	gen := tc.gen
+	tc.wsID = wsID
+	ws.ensure()
+	ws.tasksSig.Set(tasksSnapshot{
+		wsID: wsID, have: tc.have && tc.wsID == wsID, reading: true, unavail: tc.unavail, err: tc.err, list: tc.list,
+	})
+	go func() {
+		tasks, err := gw.WorkstreamTasks(a.ctx, wsID)
+		a.post(func() {
+			ws.ensure()
+			if tc.gen != gen {
+				return
+			}
+			tc.reading, tc.have, tc.wsID, tc.at = false, true, wsID, a.cfg.Now()
+			switch {
+			case errors.Is(err, gateway.ErrNotFound):
+				tc.unavail, tc.err, tc.list = true, "", nil
+			case err != nil:
+				tc.unavail, tc.err = false, L("Could not load tasks: %s", err)
+			default:
+				tc.unavail, tc.err, tc.list = false, "", tasks
+			}
+			ws.tasksSig.Set(tasksSnapshot{
+				wsID: wsID, have: true, reading: false, unavail: tc.unavail, err: tc.err, list: tc.list,
+			})
+		})
+	}()
+}
+
+func taskStatusTitle(status string) string {
+	switch status {
+	case "in_progress":
+		return L("In progress")
+	case "in_review":
+		return L("In review")
+	case "todo":
+		return L("Todo")
+	case "done":
+		return L("Done")
+	case "canceled":
+		return L("Canceled")
+	}
+	return status
+}
+
+func (a *App) tasksPanel(wsID string) {
+	k, t := a.kit, a.kit.T
+	c := ui.Current()
+	ws := &a.workstreams
+	ws.ensure()
+
+	var cancel func()
+	alive := true
+	ui.OnCleanup(func() {
+		alive = false
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	})
+	var schedule func()
+	schedule = func() {
+		if !alive || wsID == "" || a.cfg.Gateway == nil {
+			return
+		}
+		cancel = c.After(panelPollInterval, func() {
+			if !alive {
+				return
+			}
+			if a.findWorkstream(wsID) != nil {
+				a.loadTasks(wsID, false)
+			}
+			schedule()
+		})
+	}
+	ui.Watch(func() bool {
+		return a.workstreamReactive(wsID) != nil && a.cfg.Gateway != nil
+	}, func(ready, _ bool) {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		if !ready {
+			return
+		}
+		a.loadTasks(wsID, false)
+		schedule()
+	})
+
+	empty := func(title, text string) {
+		ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(k.Px(2)), s.PaddingX(k.Px(24))).Children(func() {
+			k.Text(title, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.FontWeight(s.Medium))
+			if text != "" {
+				k.Text(text, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground), s.TextAlign(s.Center))
+			}
+		})
+	}
+
+	type tasksViewKind uint8
+	const (
+		tasksLoading tasksViewKind = iota
+		tasksUnavailable
+		tasksError
+		tasksEmpty
+		tasksList
+	)
+	kindMemo := ui.NewMemo(func() tasksViewKind {
+		w := a.workstreamReactive(wsID)
+		if w == nil || a.cfg.Gateway == nil {
+			return tasksLoading
+		}
+		snap := ws.tasksSig.Get()
+		if !snap.have || snap.wsID != wsID {
+			return tasksLoading
+		}
+		if snap.unavail {
+			return tasksUnavailable
+		}
+		if snap.err != "" && len(snap.list) == 0 {
+			return tasksError
+		}
+		if len(snap.list) == 0 {
+			return tasksEmpty
+		}
+		return tasksList
+	})
+
+	resolveOwner := func(owner string) (sessionID, label string) {
+		w := a.workstreamReactive(wsID)
+		if owner == "" || w == nil {
+			return "", ""
+		}
+		for _, ag := range w.Agents {
+			if ag.SessionID == owner || (ag.Title != "" && strings.EqualFold(ag.Title, owner)) {
+				return ag.SessionID, trimOr(ag.Title, ag.SessionID)
+			}
+		}
+		return "", owner
+	}
+
+	ui.DynamicOn(kindMemo.Get, func(kind tasksViewKind) {
+		switch kind {
+		case tasksLoading:
+			empty(L("Loading tasks…"), "")
+		case tasksUnavailable:
+			empty(L("Not available for this workstream"), "")
+		case tasksError:
+			empty(ws.tasksSig.Peek().err, "")
+		case tasksEmpty, tasksList:
+			ui.Row().Style(
+				s.NoShrink(true), s.Height(k.Px(34)), s.PaddingX(k.Px(12)), s.Gap(k.Px(6)),
+				s.Align(s.Center), s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
+			).Children(func() {
+				kit.TextOf(k, func() string {
+					count := len(ws.tasksSig.Get().list)
+					if count == 1 {
+						return L("1 task")
+					}
+					return L("%d tasks", count)
+				}, k.Dense(11, 12), 16).Style(s.TextColor(t.MutedForeground), s.Grow(1))
+				k.IconButton("refresh-cw", L("Refresh tasks"), 26).
+					Disabled(func() bool { return ws.tasksSig.Get().reading }).
+					OnClick(func() { a.loadTasks(wsID, true) })
+			})
+			if kind == tasksEmpty {
+				empty(L("No tasks yet"), L("Tasks created by the orchestrator show up here."))
+				return
+			}
+			ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Padding(k.Px(6), k.Px(8), k.Px(12), k.Px(8))).Children(func() {
+				ui.Column().Role(ui.RoleList).Label(L("Tasks")).Style(s.Gap(k.Px(8))).Children(func() {
+					ui.Dynamic(func() {
+						tasks := ws.tasksSig.Get().list
+						byStatus := map[string][]gateway.WorkstreamTask{}
+						for _, tk := range tasks {
+							byStatus[tk.Status] = append(byStatus[tk.Status], tk)
+						}
+						for _, st := range []string{"in_progress", "in_review", "todo", "done", "canceled"} {
+							group := byStatus[st]
+							if len(group) == 0 {
+								continue
+							}
+							title := taskStatusTitle(st)
+							ui.Column().Key("task-group:" + st).Style(s.Gap(k.Px(2))).Children(func() {
+								ui.Row().Style(s.Height(k.Px(22)), s.PaddingX(k.Px(6)), s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+									k.Text(title, k.Dense(11, 12), k.Dense(16, 18)).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground))
+									k.Text(strconv.Itoa(len(group)), k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground), s.FontFeatures("tnum"))
+								})
+								for _, tk := range group {
+									var ownerSID, ownerLabel, prURL, prLabel string
+									for _, ln := range tk.Links {
+										switch ln.Type {
+										case "session", "session_id":
+											if ownerSID == "" {
+												ownerSID = ln.Value
+												ownerLabel = ln.Label
+											}
+										case "pr", "pr_url":
+											if prURL == "" {
+												prURL = ln.Value
+												prLabel = ln.Label
+											}
+										}
+									}
+									if ownerSID == "" && tk.Fields != nil {
+										for _, fk := range []string{"owner_agent", "assignee"} {
+											if v, ok := tk.Fields[fk].(string); ok && v != "" {
+												ownerSID, ownerLabel = resolveOwner(v)
+												break
+											}
+										}
+									} else if ownerSID != "" {
+										if sid, lbl := resolveOwner(ownerSID); sid != "" {
+											ownerSID = sid
+											if ownerLabel == "" {
+												ownerLabel = lbl
+											}
+										} else if ownerLabel == "" {
+											ownerLabel = ownerSID
+										}
+									}
+									ui.Column().Key("task:"+tk.ID).Role(ui.RoleListItem).Style(
+										s.Padding(k.Px(6), k.Px(8), k.Px(6), k.Px(8)), s.Gap(k.Px(4)),
+										s.Radius(k.Px(8)), theme.Border(t.Border.Alpha(0.5)),
+									).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.MinWidth(0)).Children(func() {
+											k.Text(tk.ID, 10, 14).Style(s.Font(k.Mono), s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.NoShrink(true))
+											k.Text(tk.Title, k.Dense(12, 13), k.Dense(18, 19.5)).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+										})
+										if tk.Stage != "" || ownerLabel != "" || prURL != "" {
+											ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.Wrap(true)).Children(func() {
+												if tk.Stage != "" {
+													ui.Box().Style(s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.Radius(k.Px(4)), s.Background(t.Muted.Alpha(0.7))).Children(func() {
+														k.Text(tk.Stage, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground))
+													})
+												}
+												if ownerLabel != "" {
+													if ownerSID != "" {
+														sid := ownerSID
+														ui.ButtonBase().Label(L("Open agent %s", ownerLabel)).Style(
+															s.Height(k.Px(18)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.Radius(k.Px(4)),
+															s.Background(t.Info.Alpha(0.1)), s.Cursor(s.CursorPointer),
+															s.Hover(s.Background(t.Info.Alpha(0.18))),
+														).OnClick(func() {
+															a.openAgent(wsID, sid)
+														}).Children(func() {
+															k.Text(ownerLabel, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(t.Info))
+														})
+													} else {
+														k.Text(ownerLabel, k.Dense(10, 11), k.Dense(14, 16)).Style(s.TextColor(t.MutedForeground))
+													}
+												}
+												if prURL != "" {
+													u := prURL
+													ui.ButtonBase().Label(L("Open pull request")).Tooltip(u).Style(
+														s.Height(k.Px(18)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.Radius(k.Px(4)),
+														theme.Border(t.Border), s.Cursor(s.CursorPointer),
+														s.Hover(s.Background(t.Muted)),
+													).OnClick(func() {
+														c.OpenURL(u)
+													}).Children(func() {
+														k.Text(cmp.Or(prLabel, prRepoShort(u), L("PR")), 10, 14).Style(s.Font(k.Mono), s.TextColor(t.Foreground))
+													})
+												}
+											})
+										}
+									})
+								}
+							})
+						}
+					})
+				})
+			})
+		}
+	})
+}
+
+type remoteGoalSnapshot struct {
+	wsID    string
+	have    bool
+	unavail bool
+	file    string
+	text    string
+}
+
+func sameRemoteGoalSnapshot(a, b remoteGoalSnapshot) bool {
+	return a.wsID == b.wsID && a.have == b.have && a.unavail == b.unavail && a.file == b.file && a.text == b.text
+}
+
+type remoteGoalCache struct {
+	wsID    string
+	at      time.Time
+	file    string
+	text    string
+	have    bool
+	reading bool
+	unavail bool
+	gen     uint64
+}
+
+func (a *App) loadRemoteGoal(wsID string, force bool) {
+	ws := &a.workstreams
+	rg := &ws.remoteGoal
+	gw := a.cfg.Gateway
+	if gw == nil || wsID == "" {
+		return
+	}
+	stale := force || !rg.have || rg.wsID != wsID || a.cfg.Now().Sub(rg.at) >= panelPollInterval
+	if !stale || rg.reading {
+		return
+	}
+	rg.reading = true
+	rg.gen++
+	gen := rg.gen
+	rg.wsID = wsID
+	go func() {
+		entries, err := gw.WorkstreamFiles(a.ctx, wsID, "")
+		var picked, content string
+		var uerr error
+		switch {
+		case err != nil:
+			uerr = err
+		default:
+			byPath := map[string]bool{}
+			for _, e := range entries {
+				byPath[e.Path] = true
+			}
+			for _, cand := range goalCandidates {
+				if byPath[cand] {
+					picked = cand
+					break
+				}
+			}
+			if picked != "" {
+				var res gateway.SharedFileContent
+				res, uerr = gw.ReadWorkstreamFile(a.ctx, wsID, picked)
+				if uerr == nil {
+					content = res.Content
+				} else if errors.Is(uerr, gateway.ErrNotFound) {
+					picked, uerr = "", nil
+				}
+			}
+		}
+		a.post(func() {
+			ws.ensure()
+			if rg.gen != gen {
+				return
+			}
+			rg.reading, rg.have, rg.wsID, rg.at = false, true, wsID, a.cfg.Now()
+			if errors.Is(uerr, gateway.ErrNotFound) {
+				rg.unavail, rg.file, rg.text = true, "", ""
+			} else if uerr == nil {
+				rg.unavail, rg.file, rg.text = false, picked, content
+			}
+			ws.remoteGoalSig.Set(remoteGoalSnapshot{
+				wsID: wsID, have: true, unavail: rg.unavail, file: rg.file, text: rg.text,
+			})
+		})
+	}()
+}
+
+func (a *App) remoteGoalPanel(wsID string) {
+	k, t := a.kit, a.kit.T
+	c := ui.Current()
+	ws := &a.workstreams
+	ws.ensure()
+
+	ws.goalMD.Own = true
+	ui.Watch(func() float32 {
+		return max(k.Px(200), a.paneWidth()-k.Px(28))
+	}, func(room, _ float32) {
+		ws.goalMD.SetRoom(room, room)
+	})
+
+	var cancel func()
+	alive := true
+	ui.OnCleanup(func() {
+		alive = false
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	})
+	var schedule func()
+	schedule = func() {
+		if !alive || wsID == "" || a.cfg.Gateway == nil {
+			return
+		}
+		cancel = c.After(panelPollInterval, func() {
+			if !alive {
+				return
+			}
+			if a.findWorkstream(wsID) != nil {
+				a.loadRemoteGoal(wsID, false)
+			}
+			schedule()
+		})
+	}
+	ui.Watch(func() bool {
+		return a.workstreamReactive(wsID) != nil && a.cfg.Gateway != nil
+	}, func(ready, _ bool) {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		if !ready {
+			return
+		}
+		a.loadRemoteGoal(wsID, false)
+		schedule()
+	})
+
+	empty := func(title, text string) {
+		ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(k.Px(2)), s.PaddingX(k.Px(24))).Children(func() {
+			k.Text(title, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.FontWeight(s.Medium))
+			if text != "" {
+				k.Text(text, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground), s.TextAlign(s.Center))
+			}
+		})
+	}
+
+	type goalViewKind uint8
+	const (
+		goalUnavailable goalViewKind = iota
+		goalLoading
+		goalEmpty
+		goalReady
+	)
+	kindMemo := ui.NewMemo(func() goalViewKind {
+		w := a.workstreamReactive(wsID)
+		if w == nil || a.cfg.Gateway == nil {
+			return goalUnavailable
+		}
+		snap := ws.remoteGoalSig.Get()
+		if !snap.have || snap.wsID != wsID {
+			return goalLoading
+		}
+		if snap.unavail {
+			return goalUnavailable
+		}
+		if snap.file == "" || strings.TrimSpace(snap.text) == "" {
+			return goalEmpty
+		}
+		return goalReady
+	})
+
+	ui.DynamicOn(kindMemo.Get, func(kind goalViewKind) {
+		switch kind {
+		case goalUnavailable:
+			empty(L("Not available for this workstream"), "")
+		case goalLoading:
+			return
+		case goalEmpty:
+			empty(L("No plan yet"), L("The orchestrator’s plan.md in the shared folder shows up here."))
+		case goalReady:
+			fileFn := func() string { return ws.remoteGoalSig.Get().file }
+			ui.Row().Style(
+				s.NoShrink(true), s.Height(k.Px(36)), s.PaddingX(k.Px(12)), s.Gap(k.Px(8)),
+				s.Align(s.Center), s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
+			).Children(func() {
+				k.Icon("file-text", 14, t.MutedForeground)
+				kit.TextOf(k, fileFn, k.Dense(12, 13), 18).Style(
+					s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+				)
+			})
+			ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Padding(k.Px(12), k.Px(14), k.Px(16), k.Px(14))).Children(func() {
+				markdown.View(func() string { return ws.remoteGoalSig.Get().text }, ws.goalMD.Options(k, sessionview.MarkdownStyle{Size: 13}))
+			})
+		}
+	})
+}
+
 // goalPanel is the Goal tab: renders plan.md (or PLAN.md / promise.md)
 // from the Workstream's shared folder, or an empty state when absent.
 func (a *App) goalPanel(wsID string) {
+	if a.following() {
+		a.remoteGoalPanel(wsID)
+		return
+	}
 	k, t := a.kit, a.kit.T
 	c := ui.Current()
 	ws := &a.workstreams
@@ -1016,7 +1604,7 @@ func (a *App) goalPanel(wsID string) {
 		if !alive || dir == "" {
 			return
 		}
-		cancel = c.After(time.Second, func() {
+		cancel = c.After(panelPollInterval, func() {
 			if !alive || dirMemo.Peek() != dir {
 				return
 			}
@@ -1132,7 +1720,7 @@ type goalDoc struct {
 
 func (a *App) loadGoal(dir string, force bool) {
 	gc := &a.workstreams.goal
-	stale := force || !gc.have || gc.dir != dir || a.cfg.Now().Sub(gc.at) >= time.Second
+	stale := force || !gc.have || gc.dir != dir || a.cfg.Now().Sub(gc.at) >= panelPollInterval
 	if !stale || gc.reading {
 		return
 	}
@@ -1184,9 +1772,274 @@ func (a *App) directBadge(hint func() string) {
 	})
 }
 
+type remoteFilesSnapshot struct {
+	wsID    string
+	have    bool
+	reading bool
+	unavail bool
+	err     string
+	list    []gateway.SharedFileEntry
+}
+
+func sameRemoteFilesSnapshot(a, b remoteFilesSnapshot) bool {
+	return a.wsID == b.wsID && a.have == b.have && a.reading == b.reading &&
+		a.unavail == b.unavail && a.err == b.err && slices.Equal(a.list, b.list)
+}
+
+type remoteFilesCache struct {
+	wsID    string
+	at      time.Time
+	list    []gateway.SharedFileEntry
+	have    bool
+	reading bool
+	unavail bool
+	err     string
+	gen     uint64
+}
+
+func (a *App) loadRemoteFiles(wsID string, force bool) {
+	ws := &a.workstreams
+	rf := &ws.remoteFiles
+	gw := a.cfg.Gateway
+	if gw == nil || wsID == "" {
+		return
+	}
+	stale := force || !rf.have || rf.wsID != wsID || a.cfg.Now().Sub(rf.at) >= panelPollInterval
+	if !stale || rf.reading {
+		return
+	}
+	rf.reading = true
+	rf.gen++
+	gen := rf.gen
+	rf.wsID = wsID
+	ws.ensure()
+	ws.remoteFilesSig.Set(remoteFilesSnapshot{
+		wsID: wsID, have: rf.have && rf.wsID == wsID, reading: true, unavail: rf.unavail, err: rf.err, list: rf.list,
+	})
+	go func() {
+		entries, err := gw.WorkstreamFiles(a.ctx, wsID, "")
+		a.post(func() {
+			ws.ensure()
+			if rf.gen != gen {
+				return
+			}
+			rf.reading, rf.have, rf.wsID, rf.at = false, true, wsID, a.cfg.Now()
+			switch {
+			case errors.Is(err, gateway.ErrNotFound):
+				rf.unavail, rf.err, rf.list = true, "", nil
+			case err != nil:
+				rf.unavail, rf.err = false, L("Could not load files: %s", err)
+			default:
+				rf.unavail, rf.err, rf.list = false, "", entries
+			}
+			ws.remoteFilesSig.Set(remoteFilesSnapshot{
+				wsID: wsID, have: true, reading: false, unavail: rf.unavail, err: rf.err, list: rf.list,
+			})
+		})
+	}()
+}
+
+func (a *App) openRemoteFilePreview(wsID, rel string) {
+	gw := a.cfg.Gateway
+	if gw == nil || wsID == "" || rel == "" {
+		return
+	}
+	ws := &a.workstreams
+	ws.ensure()
+	gen := uint64(1)
+	if ws.filePreview != nil {
+		gen = ws.filePreview.gen + 1
+	}
+	ws.filePreview = &filePreviewState{
+		wsID:    wsID,
+		path:    rel,
+		loading: true,
+		gen:     gen,
+	}
+	ws.filePreviewVerSig.Set(ws.filePreviewVerSig.Peek() + 1)
+	ws.filePreviewOpenSig.Set(true)
+	go func() {
+		res, err := gw.ReadWorkstreamFile(a.ctx, wsID, rel)
+		a.post(func() {
+			cur := ws.filePreview
+			if cur == nil || cur.gen != gen {
+				return
+			}
+			cur.loading = false
+			if err != nil {
+				cur.err = L("Could not read file: %s", err)
+			} else {
+				cur.content = res.Content
+			}
+			ws.filePreviewVerSig.Set(ws.filePreviewVerSig.Peek() + 1)
+		})
+	}()
+}
+
+func (a *App) remoteFilesPanel(wsID string) {
+	k, t := a.kit, a.kit.T
+	c := ui.Current()
+	ws := &a.workstreams
+	ws.ensure()
+
+	queryMemo := ui.NewMemo(func() string {
+		return strings.ToLower(strings.TrimSpace(ws.fileQuerySig.Get()))
+	})
+
+	var cancel func()
+	alive := true
+	ui.OnCleanup(func() {
+		alive = false
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	})
+	var schedule func()
+	schedule = func() {
+		if !alive || wsID == "" || a.cfg.Gateway == nil {
+			return
+		}
+		cancel = c.After(panelPollInterval, func() {
+			if !alive {
+				return
+			}
+			if a.findWorkstream(wsID) != nil {
+				a.loadRemoteFiles(wsID, false)
+			}
+			schedule()
+		})
+	}
+	ui.Watch(func() bool {
+		return a.workstreamReactive(wsID) != nil && a.cfg.Gateway != nil
+	}, func(ready, _ bool) {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		if !ready {
+			return
+		}
+		a.loadRemoteFiles(wsID, false)
+		schedule()
+	})
+
+	empty := func(title, text string) {
+		ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(k.Px(2)), s.PaddingX(k.Px(24))).Children(func() {
+			k.Text(title, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.FontWeight(s.Medium))
+			if text != "" {
+				k.Text(text, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground), s.TextAlign(s.Center))
+			}
+		})
+	}
+
+	ui.Show(func() bool { return a.workstreamReactive(wsID) == nil || a.cfg.Gateway == nil }, func() {
+		empty(L("Not available for this workstream"), "")
+	}, func() {
+		ui.Column().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.Row().Style(s.NoShrink(true), s.Padding(k.Px(10), k.Px(12), k.Px(6), k.Px(12))).Children(func() {
+				ui.Row().Style(
+					s.Grow(1), s.MinWidth(0), s.Radius(k.Px(8)), theme.Border(t.Input), s.Background(t.Background),
+					s.Align(s.Center), s.PaddingX(k.Px(8)), s.Gap(k.Px(6)),
+				).Children(func() {
+					k.Icon("search", 14, t.MutedForeground)
+					ui.TextInputBase(ws.fileQuerySig).Placeholder(L("Search files")).
+						Label(L("Search files")).Style(
+						s.Grow(1), s.MinWidth(0), s.Height(k.Px(k.Dense(30, 34))),
+						s.FontSize(k.Px(k.Dense(12, 13))), s.TextColor(t.Foreground),
+					)
+				})
+			})
+
+			filteredMemo := ui.NewMemoFunc(func() []sharedFile {
+				snap := ws.remoteFilesSig.Get()
+				q := queryMemo.Get()
+				var files []sharedFile
+				for _, ent := range snap.list {
+					if ent.IsDir {
+						continue
+					}
+					if q != "" && !strings.Contains(strings.ToLower(ent.Path), q) {
+						continue
+					}
+					var mt time.Time
+					if ent.ModifiedAtMs > 0 {
+						mt = time.UnixMilli(ent.ModifiedAtMs)
+					}
+					files = append(files, sharedFile{rel: filepath.FromSlash(ent.Path), modTime: mt})
+				}
+				return files
+			}, nil)
+
+			type filesViewKind uint8
+			const (
+				filesLoading filesViewKind = iota
+				filesUnavailable
+				filesError
+				filesEmpty
+				filesNoMatch
+				filesTree
+			)
+			kindMemo := ui.NewMemo(func() filesViewKind {
+				snap := ws.remoteFilesSig.Get()
+				if !snap.have || snap.wsID != wsID {
+					return filesLoading
+				}
+				if snap.unavail {
+					return filesUnavailable
+				}
+				if snap.err != "" && len(snap.list) == 0 {
+					return filesError
+				}
+				if len(filteredMemo.Get()) == 0 {
+					if queryMemo.Get() != "" {
+						return filesNoMatch
+					}
+					return filesEmpty
+				}
+				return filesTree
+			})
+
+			treeMemo := ui.NewMemoFunc(func() *fileTreeNode {
+				return buildFileTree(filteredMemo.Get())
+			}, nil)
+
+			ui.Column().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.DynamicOn(kindMemo.Get, func(kind filesViewKind) {
+					switch kind {
+					case filesLoading:
+						return
+					case filesUnavailable:
+						empty(L("Not available for this workstream"), "")
+					case filesError:
+						empty(ws.remoteFilesSig.Peek().err, "")
+					case filesNoMatch:
+						empty(L("No files match your search"), "")
+					case filesEmpty:
+						empty(L("No shared files yet"), L("Files the workstream’s agents save to its shared folder show up here."))
+					case filesTree:
+						ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Padding(0, k.Px(8), k.Px(12), k.Px(8))).Children(func() {
+							ui.Column().Role(ui.RoleList).Label(L("Files")).Style(s.Gap(1)).Children(func() {
+								ui.Dynamic(func() {
+									tree := treeMemo.Get()
+									a.renderFileTree(wsID, tree, 0, func() bool { return queryMemo.Get() != "" })
+								})
+							})
+						})
+					}
+				})
+			})
+		})
+	})
+}
+
 // filesPanel is the Files tab: the Workstream's shared folder, searched by
-// name. Only a folder on this computer is read here.
+// name. Reads local folder or remote shared folder via Gateway.
 func (a *App) filesPanel(wsID string) {
+	if a.following() {
+		a.remoteFilesPanel(wsID)
+		return
+	}
 	k, t := a.kit, a.kit.T
 	c := ui.Current()
 	ws := &a.workstreams
@@ -1223,7 +2076,7 @@ func (a *App) filesPanel(wsID string) {
 		if !alive || fk.dir == "" {
 			return
 		}
-		cancel = c.After(time.Second, func() {
+		cancel = c.After(panelPollInterval, func() {
 			if !alive {
 				return
 			}
@@ -1467,7 +2320,7 @@ type filesCache struct {
 // unless dir or query changed.
 func (a *App) loadSharedFiles(dir, query string, force bool) {
 	fc := &a.workstreams.files
-	stale := force || !fc.have || fc.dir != dir || fc.query != query || a.cfg.Now().Sub(fc.at) >= time.Second
+	stale := force || !fc.have || fc.dir != dir || fc.query != query || a.cfg.Now().Sub(fc.at) >= panelPollInterval
 	if !stale || fc.reading {
 		return
 	}
@@ -1530,7 +2383,9 @@ func (a *App) fileTreeRow(dir string, f sharedFile, depth int) {
 			s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
 			s.Hover(s.Background(t.Muted.Alpha(0.6))),
 		).OnClick(func() {
-			if a.cfg.OpenPath != nil {
+			if a.following() {
+				a.openRemoteFilePreview(dir, filepath.ToSlash(f.rel))
+			} else if a.cfg.OpenPath != nil {
 				path := filepath.Join(dir, f.rel)
 				go func() { _ = a.cfg.OpenPath(path) }()
 			}

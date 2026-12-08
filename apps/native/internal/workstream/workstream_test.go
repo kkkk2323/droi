@@ -21,7 +21,6 @@ import (
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
-	"github.com/kkkk2323/droi/apps/native/internal/automationwork"
 	"github.com/kkkk2323/droi/apps/native/internal/hostsession"
 	"github.com/kkkk2323/droi/apps/native/internal/memory"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
@@ -104,7 +103,13 @@ func newFixture(t *testing.T, sc fakedaemon.Scenario) *fixture {
 	// The Fake Daemon makes worktrees only of the folders it is told are
 	// repositories: the repository, and a folder in it.
 	known := map[string]any{"currentBranch": "main", "branches": []string{"main"}}
-	sc.Input["gitRepos"] = map[string]any{f.repo: known, filepath.Join(f.repo, "svc", "pay"): known}
+	repos := map[string]any{f.repo: known, filepath.Join(f.repo, "svc", "pay"): known}
+	if extra, ok := sc.Input["gitRepos"].(map[string]any); ok {
+		for k, v := range extra {
+			repos[k] = v
+		}
+	}
+	sc.Input["gitRepos"] = repos
 	sc.Input["defaults"] = map[string]any{"worktreeDirectory": f.wtRoot}
 	f.d = fakedaemon.Start(t, sc)
 	srv := httptest.NewServer(http.HandlerFunc(f.serveProxy))
@@ -442,17 +447,21 @@ You are the orchestrator of the Workstream "` + title + `", working in ` + works
 ## Agents
 
 - An agent is a Droid session of its own. ` + where + ` It keeps its context for the life of the Workstream, so give one agent one area of work (a service, a layer, a kind of task) and keep sending it the work in that area.
-- Check list_agents first to see whether an existing agent already owns an area, and prefer send_message to reuse it before starting a new one.
-- spawn_agent starts one. Give it a short title naming its area, and a prompt that states the area, the first task, the constraints (what not to touch, conventions, which tests to run) and what done means. The agent knows only what the prompt and the shared folder tell it.
-- send_message queues more work or an answer for an existing agent (or steers a running one) and never waits for a reply. After spawn_agent or send_message, end your turn. Agents report on their own: reports arrive as messages headed [From agent "<title>" (<id>)], and Droi also tells you when an agent's turn ends without a report. Messages without that header come from the user. Do not call list_agents in a loop to wait.
+- Check list_agents first to see whether an existing agent already owns an area, and prefer send_message to reuse it before starting a new one. Sending a message to an archived agent whose worktree still exists restores that agent automatically.
+- spawn_agent starts one. Give it a short title naming its area, a prompt that states the area, the first task, the constraints (what not to touch, conventions, which tests to run) and what done means, and an optional task_id to link a task. The agent knows only what the prompt, the linked task and the shared folder tell it.
+- send_message queues more work or an answer for an existing agent (or steers a running one) and never waits for a reply; pass optional task_id to attach a task. After spawn_agent or send_message, end your turn. Agents report on their own: reports arrive as messages headed [From agent "<title>" (<id>)], and Droi also tells you when an agent's turn ends without a report. Messages without that header come from the user. Do not call list_agents in a loop to wait.
 - list_agents shows each agent's state (working, idle, or waiting for the user: an approval or a question the user answers in that agent's session), its worktree, branch, transcript_path and last report. When an agent is waiting on the user, the user resolves it in that agent's session; do not resend the instruction.
 - interrupt_agent stops an agent's current turn only when its current work is no longer wanted; never use it to check on progress.
 - rename_agent changes an agent's title when its area of responsibility changes, never to show progress or status. If the user renamed the agent, keep their title.
-- archive_agent ends an agent whose area is merged or finished; Droi removes its worktree when it holds nothing unmerged. Keep idle agents that are waiting on review, CI, or likely follow-ups (idle agents cost nothing).
+- archive_agent ends an agent whose area is merged or finished; Droi refuses if the agent is still working or waiting on the user unless force is true, and removes its worktree when it holds nothing unmerged. Keep idle agents that are waiting on review, CI, or likely follow-ups (idle agents cost nothing).
+
+## Tasks
+
+- Use create_task, list_tasks, read_task, update_task and delete_task to track structured work items (todo, in_progress, in_review, done, canceled) and link sessions, pull requests or documents. Pass task_id to spawn_agent or send_message so the agent receives the task details and links automatically.
 
 ## Shared folder
 
-` + shared + ` is read and written by you and every agent. Keep the plan in ` + shared + `/plan.md (shown in the panel's Goal tab), and keep decisions, interfaces agents agree on and hand-over notes there as files with clear names, instead of repeating them in every message.
+` + shared + ` is read by you and every agent, and you can write files inside it with write_shared_file. Keep the plan in plan.md (shown in the panel's Goal tab), and keep decisions, interfaces agents agree on and hand-over notes there as files with clear names, instead of repeating them in every message.
 
 ## Pull requests and links
 
@@ -478,9 +487,7 @@ func orchestratorOutsideRepo(workspace string) string {
 func wantAgentPrompt(title, workstream, shared, where string) string {
 	return `# You are an agent of a Droi Workstream
 
-You are the agent "` + title + `" of the Workstream "` + workstream + `". An orchestrator session leads it: it sends you work in messages headed [From orchestrator] and reads what you report. Messages without that header come from the user.
-
-` + where + `
+An orchestrator session leads this Workstream: it sends you work in messages headed [From orchestrator] and reads what you report. Messages without that header come from the user.
 
 When you finish a task, when you are blocked, or when you find something that changes the plan, call report with:
 - kind: "done", "blocked" or "update";
@@ -489,11 +496,18 @@ Keep the message short; put long material in the shared folder and name the file
 
 Ask the orchestrator to coordinate cross-area work (by calling report with kind "blocked" or "update"). Use AskUser only for questions only the human can answer.
 
-The shared folder ` + shared + ` holds the plan (plan.md), the decisions and the hand-over notes of the whole Workstream. Read what concerns your area before you start, and write there what other agents need from you.
+Use read_task and list_tasks when you need context on structured tasks. The shared folder holds the plan (plan.md), the decisions and the hand-over notes of the whole Workstream. Read what concerns your area before you start, and write there what other agents need from you.
 
-When commenting on or describing a pull request or issue, refer only to files inside that repository; never name, link or cite ` + shared + `, local worktree paths or external plan files. When mentioning a pull request, issue, commit or other item whose URL you know, format it as a Markdown link to that URL rather than bare or bold text.
+When commenting on or describing a pull request or issue, refer only to files inside that repository; never name, link or cite the shared folder, local worktree paths or external plan files. When mentioning a pull request, issue, commit or other item whose URL you know, format it as a Markdown link to that URL rather than bare or bold text.
 
-The user may also talk to you in this session. Answer them as usual; report those turns only when they change your task.`
+The user may also talk to you in this session. Answer them as usual; report those turns only when they change your task.
+
+## Session details
+
+- Workstream: "` + workstream + `"
+- Agent title: "` + title + `"
+- Shared folder: ` + shared + `
+- ` + where
 }
 
 func agentInWorktree(repository, branch string) string {
@@ -537,7 +551,7 @@ func TestCreateStartsTheOrchestratorWithItsPromptTagsToolsAndGoal(t *testing.T) 
 	}
 	ip := f.initialized(made.OrchestratorID)
 	wantTags := []protocol.SessionTag{{Name: "droi.workstream", Metadata: map[string]string{"workstreamId": made.WorkstreamID, "role": "orchestrator", "agentModel": "gpt-6"}}}
-	wantHidden := slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools, []string{"mcp:droi-workstream/report"})
+	wantHidden := orchestratorHidden()
 	if ip.Cwd != f.repo || ip.Title != "Payments" || ip.ModelID != "glm-5.3-flash" || ip.ReasoningEffort != "high" || ip.Worktree ||
 		!reflect.DeepEqual(ip.Tags, wantTags) || !reflect.DeepEqual(ip.DisabledToolIDs, wantHidden) {
 		t.Fatalf("initialize_session %+v", ip)
@@ -615,9 +629,7 @@ func TestSpawnAgentStartsAnAgentOnABranchOfItsOwnWithItsTask(t *testing.T) {
 	wantTags := []protocol.SessionTag{{Name: "droi.workstream", Metadata: map[string]string{
 		"workstreamId": made.WorkstreamID, "role": "agent", "orchestratorId": made.OrchestratorID, "agentModel": "auto", "agentReasoningEffort": "none",
 	}}}
-	wantHidden := slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools, []string{
-		"mcp:droi-workstream/spawn_agent", "mcp:droi-workstream/send_message", "mcp:droi-workstream/list_agents", "mcp:droi-workstream/interrupt_agent", "mcp:droi-workstream/rename_agent", "mcp:droi-workstream/archive_agent",
-	})
+	wantHidden := agentHidden()
 	if ip.Cwd != f.repo || ip.Title != "API" || !ip.Worktree || ip.WorktreeLifecycle != "persistent" || ip.WorktreeNewBranch != "droid/api" || ip.WorktreeBaseBranch != "" ||
 		ip.ModelID != "auto" || ip.ReasoningEffort != "none" || ip.AutonomyLevel != "low" || !reflect.DeepEqual(ip.Tags, wantTags) || !reflect.DeepEqual(ip.DisabledToolIDs, wantHidden) {
 		t.Fatalf("initialize_session %+v", ip)
@@ -936,14 +948,11 @@ func TestASessionTheDaemonNoLongerHasCountsAsArchived(t *testing.T) {
 	if f.agent(made.WorkstreamID, gone).Awaiting {
 		t.Fatal("the archived agent is still waited on")
 	}
-	time.Sleep(300 * time.Millisecond)
-	// Only the archived agent must stay quiet: the other one may still have
-	// worked when the Daemon went down, and is rightly reported.
-	for _, m := range f.messages(made.OrchestratorID) {
-		if strings.HasPrefix(m, "[From agent") && strings.Contains(m, gone) {
-			t.Fatalf("the orchestrator was told %q", m)
-		}
-	}
+	// An agent archived externally notifies the orchestrator once.
+	wantGone := externalArchiveNotice("API", gone)
+	f.waitFor("the orchestrator to hear external archive", func() bool {
+		return slices.Contains(f.messages(made.OrchestratorID), wantGone)
+	})
 
 	f.archiveFromClient(made.OrchestratorID)
 	reload()
@@ -1403,14 +1412,19 @@ func TestAfterARestartTheOrchestratorHearsOnceOfAnIdleAgentItWaitedOn(t *testing
 	want := []string{
 		`[From agent "API" (` + api + `)] Its turn ended without a report (Droi restarted while it worked). The start of its last reply:` + "\nHalfway there.",
 		`[From agent "Docs" (` + docs + `)] Its turn ended without a report (Droi restarted while it worked).`,
-		`[From agent "Reported" (` + rep + `)] Its turn ended (Droi restarted while it worked) after its report.`,
+		externalArchiveNotice("Gone", gone),
 	}
-	f.waitFor("the restart notices", func() bool {
+	f.waitFor("the restart notices and awaiting cleared", func() bool {
 		got := f.messages(orch)
-		return len(got) == len(want) && !slices.ContainsFunc(want, func(m string) bool { return !slices.Contains(got, m) })
+		return len(got) == len(want) &&
+			!slices.ContainsFunc(want, func(m string) bool { return !slices.Contains(got, m) }) &&
+			!f.agent(w.ID, rep).Awaiting
 	})
 	if a := f.agent(w.ID, api); a.Awaiting {
 		t.Fatal("still awaiting")
+	}
+	if a := f.agent(w.ID, rep); a.Awaiting {
+		t.Fatal("reported agent still awaiting")
 	}
 	if a := f.agent(w.ID, gone); a.ArchivedAt == "" || a.Awaiting {
 		t.Fatalf("the agent archived from a Client %+v", a)
@@ -2328,7 +2342,7 @@ func TestFailedTurnsAdviseRetryAndTrackConsecutiveFailures(t *testing.T) {
 	wantReset := `[From agent "API" (` + id + `)] Its turn ended without a report (model_authentication_failed: Bad key). Retrying will not help until this is fixed; tell the user.`
 	waitMsg(wantReset)
 
-	// Successful report also resets streak; cancelled gives no failure guidance.
+	// Successful report also resets streak; cancelled/spec_handoff after report are not failures.
 	if _, err := f.call(ToolSendMessage, map[string]any{"agent_id": id, "message": "Report."}, made.OrchestratorID); err != nil {
 		t.Fatal(err)
 	}
@@ -2336,7 +2350,12 @@ func TestFailedTurnsAdviseRetryAndTrackConsecutiveFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	finishTurn("cancelled", "")
-	waitMsg(`[From agent "API" (` + id + `)] Its turn ended (cancelled) after its report.`)
+	f.waitFor("awaiting cleared on cancelled turn", func() bool { return !f.agent(made.WorkstreamID, id).Awaiting })
+	for _, m := range f.messages(made.OrchestratorID) {
+		if strings.Contains(m, "Its turn ended (cancelled)") {
+			t.Fatalf("unexpected failure notice for cancelled turn after report: %q", m)
+		}
+	}
 	if _, err := f.call(ToolSendMessage, map[string]any{"agent_id": id, "message": "Next."}, made.OrchestratorID); err != nil {
 		t.Fatal(err)
 	}

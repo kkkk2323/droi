@@ -27,11 +27,109 @@ type fakeWorkstreams struct {
 	settings []gateway.WorkstreamSettings
 	archived []string
 	// made is what Create answers, or createErr; kept what Archive answers.
-	made      gateway.WorkstreamCreated
-	createErr error
-	kept      []string
-	edits     []gateway.WorkstreamEdit
-	setGate   chan struct{}
+	made         gateway.WorkstreamCreated
+	createErr    error
+	kept         []string
+	edits        []gateway.WorkstreamEdit
+	setGate      chan struct{}
+	interrupted  []string
+	renamed      []gateway.WorkstreamAgentAction
+	agentArch    []gateway.WorkstreamAgentAction
+	archConflict *gateway.ConflictError
+	tasks        []gateway.WorkstreamTask
+	sharedFiles  []gateway.SharedFileEntry
+	sharedData   map[string]gateway.SharedFileContent
+	changed      func()
+}
+
+func (f *fakeWorkstreams) OnChange(fn func()) func() {
+	f.mu.Lock()
+	f.changed = fn
+	f.mu.Unlock()
+	return func() {}
+}
+
+func (f *fakeWorkstreams) InterruptAgent(_ context.Context, wsID, agentID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.interrupted = append(f.interrupted, wsID+"/"+agentID)
+	return nil
+}
+
+func (f *fakeWorkstreams) RenameAgent(_ context.Context, wsID, agentID, title string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.renamed = append(f.renamed, gateway.WorkstreamAgentAction{WorkstreamID: wsID, AgentID: agentID, Title: title})
+	for i := range f.list {
+		if f.list[i].ID == wsID {
+			for j := range f.list[i].Agents {
+				if f.list[i].Agents[j].SessionID == agentID {
+					f.list[i].Agents[j].Title = title
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (f *fakeWorkstreams) ArchiveAgent(_ context.Context, wsID, agentID string, force bool) (gateway.WorkstreamAgentArchived, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.agentArch = append(f.agentArch, gateway.WorkstreamAgentAction{WorkstreamID: wsID, AgentID: agentID, Force: force})
+	if !force && f.archConflict != nil {
+		return gateway.WorkstreamAgentArchived{}, f.archConflict
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for i := range f.list {
+		if f.list[i].ID == wsID {
+			for j := range f.list[i].Agents {
+				if f.list[i].Agents[j].SessionID == agentID {
+					f.list[i].Agents[j].ArchivedAt = now
+				}
+			}
+		}
+	}
+	return gateway.WorkstreamAgentArchived{Removed: true}, nil
+}
+
+func (f *fakeWorkstreams) ListTasks(_ context.Context, _ string, _ []string) ([]gateway.WorkstreamTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.tasks), nil
+}
+
+func (f *fakeWorkstreams) ListSharedFiles(_ context.Context, _ string, _ string) ([]gateway.SharedFileEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.sharedFiles), nil
+}
+
+func (f *fakeWorkstreams) ReadSharedFile(_ context.Context, _ string, rel string) (gateway.SharedFileContent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sharedData != nil {
+		if c, ok := f.sharedData[rel]; ok {
+			return c, nil
+		}
+	}
+	return gateway.SharedFileContent{}, gateway.ErrNotFound
+}
+
+func (f *fakeWorkstreams) WriteSharedFile(_ context.Context, req gateway.WriteSharedFileRequest) (gateway.SharedFileMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sharedData == nil {
+		f.sharedData = map[string]gateway.SharedFileContent{}
+	}
+	f.sharedData[req.Path] = gateway.SharedFileContent{Path: req.Path, Content: req.Content, Encoding: "utf-8"}
+	return gateway.SharedFileMeta{Path: req.Path, ByteLength: int64(len(req.Content)), Fingerprint: "fake"}, nil
+}
+
+func (f *fakeWorkstreams) DeleteSharedEntry(_ context.Context, _ string, rel string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.sharedData, rel)
+	return nil
 }
 
 // Edit makes the fake a gateway.WorkstreamEditor.

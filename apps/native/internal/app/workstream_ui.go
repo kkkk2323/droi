@@ -19,6 +19,7 @@ import (
 // The side panel's tabs.
 const (
 	panelAgents = "agents"
+	panelTasks  = "tasks"
 	panelGoal   = "goal"
 	panelPRs    = "prs"
 	panelFiles  = "files"
@@ -78,6 +79,8 @@ func (u *workstreamUI) toggleSubagents(id string) {
 
 func (u workstreamUI) panel() string {
 	switch u.Panel {
+	case panelTasks:
+		return panelTasks
 	case panelFiles:
 		return panelFiles
 	case panelGoal:
@@ -711,6 +714,44 @@ func (a *App) agentTab(ctx *wsContext, id string, tabsMemo *ui.Memo[[]string], t
 	selected := func() bool {
 		return ctx.agentShown && a.wsStateReactive(ctx.id).Active == id
 	}
+	dotMemo := ui.NewMemoFunc(func() struct {
+		has   bool
+		color s.Color
+	} {
+		ws.trackActivity()
+		w := a.workstreamReactive(ctx.id)
+		unread := a.unreadSig.Get()
+		if w != nil {
+			for _, ag := range w.Agents {
+				if ag.SessionID == id {
+					group, _ := a.agentStatus(ag)
+					rid := a.resolve(id)
+					switch {
+					case group == "waiting":
+						return struct {
+							has   bool
+							color s.Color
+						}{true, t.Attention}
+					case group == "working":
+						return struct {
+							has   bool
+							color s.Color
+						}{true, t.Info}
+					case unread[rid]:
+						return struct {
+							has   bool
+							color s.Color
+						}{true, t.Primary}
+					}
+					break
+				}
+			}
+		}
+		return struct {
+			has   bool
+			color s.Color
+		}{}
+	}, nil)
 
 	var tab ui.Element
 	tab = ui.Row().Ref(&tab).Key("tab:"+id).Style(
@@ -759,6 +800,9 @@ func (a *App) agentTab(ctx *wsContext, id string, tabsMemo *ui.Memo[[]string], t
 				}
 			}).
 			Children(func() {
+				ui.Show(func() bool { return dotMemo.Get().has }, func() {
+					kit.Dot(k.Px(6), s.Color{}).Style(s.Background(func() s.Color { return dotMemo.Get().color }))
+				})
 				k.Icon("bot", 14, t.MutedForeground)
 				kit.TextOf(k, titleMemo.Get, k.Dense(12, 13), k.Dense(18, 19.5)).Style(
 					s.TextColor(t.Foreground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),

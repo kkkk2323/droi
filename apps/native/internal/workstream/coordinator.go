@@ -41,7 +41,13 @@ type Config struct {
 	ScriptModels func() gateway.ScriptModelList
 	Log          func(string)
 	Now          func() time.Time
+	Wake         WakeConfig
 }
+
+const (
+	orchestratorCompactionTokenLimit float64 = 300000
+	childWatchInterval                       = 2 * time.Second
+)
 
 // Coordinator keeps the Host's Workstreams: it starts them, carries out
 // their tools, and forwards what the orchestrator must hear. Safe for use
@@ -80,6 +86,11 @@ type Coordinator struct {
 	// completes or the agent successfully reports.
 	failedTurns map[*Agent]int
 
+	sharedMu   map[string]*sync.Mutex
+	taskMu     map[string]*sync.Mutex
+	gates      map[string]*workstreamGate
+	childWatch map[*Agent]context.CancelFunc
+
 	// subsMu guards the subscribers of OnChange, which dirty tells to be
 	// called.
 	subsMu  sync.Mutex
@@ -99,7 +110,10 @@ func New(cfg Config) *Coordinator {
 	c := &Coordinator{
 		cfg: cfg, links: newLineage(cfg.SessionsDir), all: loadAll(cfg.Dir, cfg.Log), activity: map[string]time.Time{},
 		queue: map[*Agent]chan struct{}{}, news: map[string]chan struct{}{}, claimed: map[string]bool{},
-		archiving: map[string]bool{}, failedTurns: map[*Agent]int{}, subs: map[int]func(){}, dirty: make(chan struct{}, 1),
+		archiving: map[string]bool{}, failedTurns: map[*Agent]int{},
+		sharedMu: map[string]*sync.Mutex{}, taskMu: map[string]*sync.Mutex{},
+		gates: map[string]*workstreamGate{}, childWatch: map[*Agent]context.CancelFunc{},
+		subs: map[int]func(){}, dirty: make(chan struct{}, 1),
 	}
 	c.life, c.end = context.WithCancel(context.Background())
 	c.unsubscribe = cfg.Sessions.Subscribe(c.hear)
@@ -119,7 +133,12 @@ var errClosed = errors.New("Droi is quitting")
 func (c *Coordinator) Close() {
 	c.mu.Lock()
 	c.closed = true
+	for a, cancel := range c.childWatch {
+		cancel()
+		delete(c.childWatch, a)
+	}
 	c.mu.Unlock()
+	c.stopAllWakeGates()
 	c.unsubscribe()
 	c.end()
 	c.work.Wait()
@@ -338,13 +357,15 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 		return gateway.WorkstreamCreated{}, err
 	}
 	opened, err := c.cfg.Sessions.Open(ctx, hostsession.Spec{
-		Title:           title,
-		Cwd:             workspace,
-		ModelID:         strings.TrimSpace(in.Model),
-		ReasoningEffort: protocol.ReasoningEffort(strings.TrimSpace(in.ReasoningEffort)),
-		Tags:            []protocol.SessionTag{orchestratorTag(w)},
-		SystemPrompt:    OrchestratorPrompt(title, workspace, shared, isGitRepo(ctx, workspace)),
-		DisabledTools:   orchestratorHidden(),
+		Title:                    title,
+		Cwd:                      workspace,
+		ModelID:                  strings.TrimSpace(in.Model),
+		ReasoningEffort:          protocol.ReasoningEffort(strings.TrimSpace(in.ReasoningEffort)),
+		Tags:                     []protocol.SessionTag{orchestratorTag(w)},
+		SystemPrompt:             OrchestratorPrompt(title, workspace, shared, isGitRepo(ctx, workspace)),
+		DisabledTools:            orchestratorHidden(),
+		DisableInactivityTimeout: true,
+		CompactionTokenLimit:     orchestratorCompactionTokenLimit,
 	})
 	if err != nil {
 		// The Daemon may have started the orchestrator all the same, say
@@ -361,9 +382,13 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 	}
 	c.mu.Lock()
 	w.OrchestratorID = opened.SessionID
+	if opened.AutonomyLevel != "" {
+		w.AutonomyLevel = string(opened.AutonomyLevel)
+	}
 	c.all[w.ID] = w
 	c.save(w)
 	c.mu.Unlock()
+	c.noteOrchestratorActivity(w.ID, c.cfg.Now())
 	// Sent once recorded, so that the orchestrator's first tool call finds
 	// it. The Workstream stands without it: the user can type the goal in
 	// the orchestrator's Session.
@@ -392,11 +417,11 @@ func (c *Coordinator) sendGoal(ctx context.Context, orch, goal string) error {
 }
 
 func orchestratorHidden() []string {
-	return slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools, hostToolsSelector(ToolReport))
+	return slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools, OrchestratorDisabledBuiltinTools, hostToolsSelector(ToolReport))
 }
 
 func agentHidden() []string {
-	return slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools, hostToolsSelector(orchestratorTools...))
+	return slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools, hostToolsSelector(orchestratorOnlyTools...))
 }
 
 // orchestratorTag is w's orchestrator's droi.workstream tag; under c.mu or
@@ -493,8 +518,17 @@ func (c *Coordinator) List(ctx context.Context) ([]gateway.Workstream, error) {
 			g.OrchestratorScriptCapable = scriptCapable(scripts, c.modelOf(w.OrchestratorID, ""))
 		}
 		for _, a := range r.agents {
+			title := a.Title
+			if a.ArchivedAt == "" {
+				if s := c.cfg.Sessions.Session(a.SessionID); s != nil {
+					if live := cleanTitle(s.Title()); live != "" && live != a.Title {
+						title = live
+						c.syncAgentTitle(w.ID, a.SessionID, live)
+					}
+				}
+			}
 			ga := gateway.WorkstreamAgent{
-				SessionID: a.SessionID, Title: a.Title, WorktreePath: a.WorktreePath, Branch: a.Branch, BaseBranch: a.BaseBranch,
+				SessionID: a.SessionID, Title: title, WorktreePath: a.WorktreePath, Branch: a.Branch, BaseBranch: a.BaseBranch,
 				Model: a.Model, ReasoningEffort: a.ReasoningEffort, CreatedAt: a.CreatedAt, ArchivedAt: a.ArchivedAt, Awaiting: a.Awaiting,
 			}
 			if r := a.LastReport; r != nil {
@@ -728,10 +762,29 @@ func (c *Coordinator) follow(ctx context.Context, id string, hidden []string) (*
 
 // send sends a Session a user message, loading it first as follow does.
 func (c *Coordinator) send(ctx context.Context, id string, hidden []string, text string) error {
+	_, err := c.sendTurn(ctx, id, hidden, text)
+	return err
+}
+
+func (c *Coordinator) sendTurn(ctx context.Context, id string, hidden []string, text string) (string, error) {
 	if _, err := c.follow(ctx, id, hidden); err != nil {
-		return err
+		return "", err
 	}
-	return c.cfg.Sessions.Send(ctx, id, text)
+	return c.cfg.Sessions.SendTurn(ctx, id, text)
+}
+
+func (c *Coordinator) syncAgentTitle(wsID, sessionID, title string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	w := c.all[wsID]
+	if w == nil {
+		return
+	}
+	if a := agentIn(w, sessionID); a != nil && a.Title != title {
+		a.Title = title
+		a.UserRenamed = true
+		c.save(w)
+	}
 }
 
 func working(s *session.Session) bool {
@@ -854,10 +907,23 @@ func agentIn(w *Workstream, id string) *Agent {
 	return nil
 }
 
+func branchClaimKey(repo, name string) string {
+	return filepath.Clean(repo) + "\x00" + name
+}
+
+func sameRepoScope(wsWorkspace, repo string) bool {
+	wsClean := filepath.Clean(wsWorkspace)
+	repoClean := filepath.Clean(repo)
+	if wsClean == repoClean {
+		return true
+	}
+	return strings.HasPrefix(wsClean, repoClean+string(filepath.Separator))
+}
+
 // claimBranch is the branch of a new agent titled title in the repository
-// of dir: droid/<slug>, numbered when the repository or another agent has
-// it. release frees the claim once the agent is recorded or failed to start.
-func (c *Coordinator) claimBranch(ctx context.Context, dir, title string) (name string, release func()) {
+// of repoDir: droid/<slug>, numbered when the repository or another agent in
+// that repo has it. release frees the claim once recorded or failed.
+func (c *Coordinator) claimBranch(ctx context.Context, repoDir, title string) (name string, release func()) {
 	c.branches.Lock()
 	defer c.branches.Unlock()
 	base := "droid/" + cmp.Or(slug(title), "agent")
@@ -866,29 +932,32 @@ func (c *Coordinator) claimBranch(ctx context.Context, dir, title string) (name 
 		if n > 1 {
 			name = fmt.Sprintf("%s-%d", base, n)
 		}
-		if !c.branchHeld(name) && !hasBranch(ctx, dir, name) {
+		if !c.branchHeld(repoDir, name) && !hasBranch(ctx, repoDir, name) {
 			break
 		}
 	}
+	key := branchClaimKey(repoDir, name)
 	c.mu.Lock()
-	c.claimed[name] = true
+	c.claimed[key] = true
 	c.mu.Unlock()
 	return name, func() {
 		c.mu.Lock()
-		delete(c.claimed, name)
+		delete(c.claimed, key)
 		c.mu.Unlock()
 	}
 }
 
-// branchHeld reports that an agent has the branch name or is being started
-// on it.
-func (c *Coordinator) branchHeld(name string) bool {
+// branchHeld reports that an active or starting agent in repoDir holds name.
+func (c *Coordinator) branchHeld(repoDir, name string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.claimed[name] {
+	if c.claimed[branchClaimKey(repoDir, name)] {
 		return true
 	}
 	for _, w := range c.all {
+		if !sameRepoScope(w.Workspace, repoDir) {
+			continue
+		}
 		for _, a := range w.Agents {
 			if a.ArchivedAt == "" && a.Branch == name {
 				return true
@@ -912,11 +981,18 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 		c.mu.Unlock()
 		return nil, refuse("The workstream %q is archived.", w.Title)
 	}
-	wsTitle, workspace := w.Title, w.Workspace
+	wsTitle, workspace, savedAutonomy := w.Title, w.Workspace, w.AutonomyLevel
 	c.mu.Unlock()
 	var autonomy protocol.AutonomyLevel
 	if s := c.cfg.Sessions.Session(orch); s != nil {
 		autonomy = s.Settings().AutonomyLevel
+	} else if savedAutonomy != "" {
+		autonomy = protocol.AutonomyLevel(savedAutonomy)
+	} else if s, err := c.follow(ctx, orch, orchestratorHidden()); err == nil {
+		autonomy = s.Settings().AutonomyLevel
+	}
+	if autonomy != "" && string(autonomy) != savedAutonomy {
+		c.update(w, func() { w.AutonomyLevel = string(autonomy) })
 	}
 	at := Place{Workspace: workspace}
 	repo := isGitRepo(ctx, workspace)
@@ -924,29 +1000,31 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 	if repo {
 		base = currentBranch(ctx, workspace)
 		at.Repository, at.Subfolder = repositoryOf(ctx, workspace)
+		repoScope := cmp.Or(at.Repository, workspace)
 		var release func()
-		at.Branch, release = c.claimBranch(ctx, workspace, title)
+		at.Branch, release = c.claimBranch(ctx, repoScope, title)
 		defer release()
 	}
 	started := c.startAgent(w.ID, title)
 	defer started()
 	opened, err := c.cfg.Sessions.Open(ctx, hostsession.Spec{
-		Title:             title,
-		Cwd:               workspace,
-		ModelID:           model,
-		ReasoningEffort:   protocol.ReasoningEffort(effort),
-		AutonomyLevel:     autonomy,
-		Tags:              []protocol.SessionTag{agentTag(w.ID, orch, model, effort)},
-		SystemPrompt:      AgentPrompt(title, wsTitle, c.SharedFolder(w.ID), at),
-		Worktree:          repo,
-		WorktreeNewBranch: at.Branch,
-		DisabledTools:     agentHidden(),
+		Title:                    title,
+		Cwd:                      workspace,
+		ModelID:                  model,
+		ReasoningEffort:          protocol.ReasoningEffort(effort),
+		AutonomyLevel:            autonomy,
+		Tags:                     []protocol.SessionTag{agentTag(w.ID, orch, model, effort)},
+		SystemPrompt:             AgentPrompt(title, wsTitle, c.SharedFolder(w.ID), at),
+		Worktree:                 repo,
+		WorktreeNewBranch:        at.Branch,
+		DisabledTools:            agentHidden(),
+		DisableInactivityTimeout: true,
 	})
 	if err != nil {
 		if opened.SessionID != "" {
 			bg := context.WithoutCancel(ctx)
 			if opened.WorktreePath != "" {
-				_, _, _ = c.removeWorktree(bg, opened.SessionID, opened.WorktreePath, base)
+				_, _, _ = c.removeWorktree(bg, opened.SessionID, opened.WorktreePath, base, true)
 			}
 			_ = c.cfg.Sessions.Archive(bg, opened.SessionID)
 		}
@@ -975,7 +1053,7 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 		c.mu.Unlock()
 		bg := context.WithoutCancel(ctx)
 		if a.WorktreePath != "" {
-			_, _, _ = c.removeWorktree(bg, id, a.WorktreePath, base)
+			_, _, _ = c.removeWorktree(bg, id, a.WorktreePath, base, true)
 		}
 		_ = c.cfg.Sessions.Archive(bg, id)
 		return nil, refuse("The workstream %q is archived.", w.Title)
@@ -987,23 +1065,44 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 	c.mu.Unlock()
 	started()
 	// Recorded first, so that a report in its first turn finds it.
-	if err := c.cfg.Sessions.Send(ctx, id, fromOrchestrator(task)); err != nil {
+	turnID, err := c.cfg.Sessions.SendTurn(ctx, id, fromOrchestrator(task))
+	if err != nil {
 		c.update(w, func() { a.Awaiting = false })
 		return a, err
+	}
+	if turnID != "" {
+		c.update(w, func() { a.LastTurnID = turnID })
 	}
 	return a, nil
 }
 
-// message sends an agent more work, moving it to the settings it is to take
-// first. Run in the agent's line of work.
+// message sends an agent more work, auto-unarchiving it if its worktree remains
+// and moving it to the settings it is to take first. Run in the agent's line of work.
 func (c *Coordinator) message(ctx context.Context, w *Workstream, a *Agent, text string) error {
 	c.mu.Lock()
-	archived := w.ArchivedAt != "" || c.archiving[w.ID] || a.ArchivedAt != ""
+	wsArchived := w.ArchivedAt != "" || c.archiving[w.ID]
+	agArchived := a.ArchivedAt != ""
+	wtPath, title := a.WorktreePath, a.Title
 	c.mu.Unlock()
-	if archived {
-		return fmt.Errorf("Agent %q is archived.", a.Title)
+	if wsArchived {
+		return fmt.Errorf("The workstream %q is archived.", w.Title)
 	}
+	c.cancelChildWatch(a)
 	id := c.newest(ctx, w, a)
+	if agArchived {
+		if wtPath != "" {
+			if _, err := os.Stat(wtPath); err != nil {
+				return fmt.Errorf("Agent %q is archived and its worktree was removed; spawn a new agent instead.", title)
+			}
+		}
+		if err := c.cfg.Sessions.Unarchive(ctx, id); err != nil {
+			return fmt.Errorf("Agent %q is archived and could not be restored: %w", title, err)
+		}
+		if _, err := c.follow(ctx, id, agentHidden()); err != nil {
+			return fmt.Errorf("Agent %q is archived (%v).", title, err)
+		}
+		c.update(w, func() { a.ArchivedAt = "" })
+	}
 	if err := c.moveAgent(ctx, w, a); err != nil {
 		c.cfg.Log("moving agent " + id + " to the workstream's settings: " + err.Error())
 	}
@@ -1015,16 +1114,19 @@ func (c *Coordinator) message(ctx context.Context, w *Workstream, a *Agent, text
 	a.Awaiting, a.ReportedSinceMessage = true, false
 	c.save(w)
 	c.mu.Unlock()
-	if err := c.send(ctx, id, agentHidden(), fromOrchestrator(text)); err != nil {
+	turnID, err := c.sendTurn(ctx, id, agentHidden(), fromOrchestrator(text))
+	if err != nil {
 		c.update(w, func() { a.Awaiting = false })
 		return err
+	}
+	if turnID != "" {
+		c.update(w, func() { a.LastTurnID = turnID })
 	}
 	return nil
 }
 
-// report forwards an agent's report to its orchestrator. Run in the agent's
-// line of work so ReportedSinceMessage stays ordered with message and turnEnded,
-// and only recorded after c.send succeeds so turnEnded never drops endNotice.
+// report forwards an agent's report to its orchestrator (using the Wake Gate
+// to batch non-blocking updates when sibling agents are still running).
 func (c *Coordinator) report(ctx context.Context, w *Workstream, a *Agent, kind, text string) error {
 	c.mu.Lock()
 	if w.ArchivedAt != "" || c.archiving[w.ID] || a.ArchivedAt != "" {
@@ -1033,7 +1135,7 @@ func (c *Coordinator) report(ctx context.Context, w *Workstream, a *Agent, kind,
 	}
 	title, id := a.Title, a.SessionID
 	c.mu.Unlock()
-	if err := c.send(ctx, c.newest(ctx, w, nil), orchestratorHidden(), reportMessage(title, id, kind, text)); err != nil {
+	if err := c.deliverAgentMessage(ctx, w, id, kind, false, reportMessage(title, id, kind, text)); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -1090,31 +1192,139 @@ func (c *Coordinator) renameAgent(ctx context.Context, w *Workstream, a *Agent, 
 	return fmt.Sprintf("Renamed agent %q (%s) (was %q).", newTitle, id, oldTitle), nil
 }
 
-// interrupt stops an agent's turn, which the orchestrator then no longer
-// waits on. Run in the agent's line of work.
+// InterruptAgent implements gateway.WorkstreamAgentController.
+func (c *Coordinator) InterruptAgent(ctx context.Context, wsID, agentID string) error {
+	w, err := c.find(wsID)
+	if err != nil {
+		return err
+	}
+	a, err := c.agentOfWorkstream(w, agentID)
+	if err != nil {
+		return &gateway.RefusedRequest{Reason: err.Error()}
+	}
+	return c.inOrder(ctx, a, func(ctx context.Context) error { return c.interrupt(ctx, w, a) })
+}
+
+// RenameAgent implements gateway.WorkstreamAgentController.
+func (c *Coordinator) RenameAgent(ctx context.Context, wsID, agentID, title string) error {
+	w, err := c.find(wsID)
+	if err != nil {
+		return err
+	}
+	title = cleanTitle(title)
+	if title == "" {
+		return refuse("Enter an agent name.")
+	}
+	if utf8.RuneCountInString(title) > maxAgentTitle {
+		return refuse("Agent name is longer than %d characters.", maxAgentTitle)
+	}
+	a, err := c.agentOfWorkstream(w, agentID)
+	if err != nil {
+		return &gateway.RefusedRequest{Reason: err.Error()}
+	}
+	return c.inOrder(ctx, a, func(ctx context.Context) error {
+		_, err := c.renameAgent(ctx, w, a, title)
+		if err != nil {
+			return &gateway.RefusedRequest{Reason: err.Error()}
+		}
+		return nil
+	})
+}
+
+// ArchiveAgent implements gateway.WorkstreamAgentController.
+func (c *Coordinator) ArchiveAgent(ctx context.Context, wsID, agentID string, force bool) (gateway.WorkstreamAgentArchived, error) {
+	w, err := c.find(wsID)
+	if err != nil {
+		return gateway.WorkstreamAgentArchived{}, err
+	}
+	a, err := c.agentOfWorkstream(w, agentID)
+	if err != nil {
+		return gateway.WorkstreamAgentArchived{}, &gateway.RefusedRequest{Reason: err.Error()}
+	}
+	var out gateway.WorkstreamAgentArchived
+	err = c.inOrder(ctx, a, func(ctx context.Context) error {
+		removed, kept, err := c.archiveAgentWithOptions(ctx, w, a, force)
+		if err != nil {
+			return err
+		}
+		out.Removed = removed
+		if kept != "" {
+			out.KeptWorktree = a.WorktreePath
+			out.Reason = kept
+		}
+		return nil
+	})
+	return out, err
+}
+
 func (c *Coordinator) interrupt(ctx context.Context, w *Workstream, a *Agent) error {
+	c.cancelChildWatch(a)
 	c.update(w, func() { a.Awaiting = false })
 	return c.cfg.Sessions.Interrupt(ctx, c.newest(ctx, w, a))
 }
 
-// archiveAgent archives an agent: it stops its turn, removes its worktree
-// and branch when they hold nothing its base branch does not, which
-// archives the Session with them, else archives the Session alone, then
-// the Sessions it was handed off from; kept says why a worktree stays. A
-// Session archived already, say from a Client, counts as archived. Run in
-// the agent's line of work.
-func (c *Coordinator) archiveAgent(ctx context.Context, w *Workstream, a *Agent) (removed bool, kept string, err error) {
+func (c *Coordinator) agentBusyReason(ctx context.Context, id string) string {
+	if s := c.cfg.Sessions.Session(id); s != nil && c.cfg.Sessions.Following(id) {
+		if working(s) {
+			return "agent is working"
+		}
+		p, q := c.cfg.Sessions.Pending(id)
+		if p > 0 || q > 0 {
+			return "agent is waiting on the user"
+		}
+	}
+	opened := c.openedSessions(ctx)
+	if o, ok := opened[id]; ok {
+		if o.WorkingState != "" && o.WorkingState != protocol.DroidWorkingStateIdle {
+			return "agent is working"
+		}
+		if (o.PendingPermissionRequestCount != nil && *o.PendingPermissionRequestCount > 0) ||
+			(o.PendingAskUserRequestCount != nil && *o.PendingAskUserRequestCount > 0) {
+			return "agent is waiting on the user"
+		}
+		if o.BackgroundWorkCount != nil && *o.BackgroundWorkCount > 0 {
+			return "agent has background work running"
+		}
+	}
+	for _, o := range opened {
+		if o.CallingSessionID != id || o.SessionID == id {
+			continue
+		}
+		if (o.WorkingState != "" && o.WorkingState != protocol.DroidWorkingStateIdle) ||
+			(o.PendingPermissionRequestCount != nil && *o.PendingPermissionRequestCount > 0) ||
+			(o.PendingAskUserRequestCount != nil && *o.PendingAskUserRequestCount > 0) {
+			return "agent has active subagents"
+		}
+	}
+	return ""
+}
+
+func (c *Coordinator) archiveAgentWithOptions(ctx context.Context, w *Workstream, a *Agent, force bool) (removed bool, kept string, err error) {
+	return c.archiveAgentInternal(ctx, w, a, force, force)
+}
+
+func (c *Coordinator) archiveAgentInternal(ctx context.Context, w *Workstream, a *Agent, skipBusyCheck, forceWorktree bool) (removed bool, kept string, err error) {
+	c.cancelChildWatch(a)
+	id := c.newest(ctx, w, a)
+	if !skipBusyCheck {
+		if why := c.agentBusyReason(ctx, id); why != "" {
+			return false, "", &gateway.ConflictError{
+				Code:   "agent_busy",
+				Reason: fmt.Sprintf("agent_busy: %s (%s); pass force: true to interrupt and archive", a.Title, why),
+			}
+		}
+	}
 	gone, err := c.stopAgent(ctx, w, a)
 	if err != nil {
 		return false, "", err
 	}
-	id := c.sessionOf(a)
+	id = c.sessionOf(a)
 	c.mu.Lock()
 	path, base := a.WorktreePath, a.BaseBranch
 	c.mu.Unlock()
 	var archivedWith bool
 	if path != "" {
-		removed, archivedWith, kept = c.removeWorktree(ctx, id, path, base)
+		removed, archivedWith, kept = c.removeWorktree(ctx, id, path, base, forceWorktree)
 	}
 	switch {
 	case archivedWith || gone:
@@ -1167,18 +1377,23 @@ func (c *Coordinator) archiveLinks(ctx context.Context, ids []string) error {
 }
 
 // removeWorktree has the Daemon remove an agent's worktree and its branch,
-// as Settings → Worktrees does, when they hold nothing unmerged; the Daemon
-// archives the agent's Session with them. kept says why they stay.
-func (c *Coordinator) removeWorktree(ctx context.Context, id, path, base string) (removed, archived bool, kept string) {
+// as Settings → Worktrees does, when they hold nothing unmerged (checking
+// squash/rebase/PR merged status unless force is set); kept says why they stay.
+func (c *Coordinator) removeWorktree(ctx context.Context, id, path, base string, force bool) (removed, archived bool, kept string) {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return false, false, ""
 	}
-	held, err := unmergedWork(ctx, path, base)
-	if err != nil {
-		return false, false, "it could not be checked: " + err.Error()
-	}
-	if held != "" {
-		return false, false, held
+	if !force {
+		held, err := unmergedWork(ctx, path, base)
+		if err != nil {
+			return false, false, "it could not be checked: " + err.Error()
+		}
+		if held != "" && !strings.Contains(held, "uncommitted changes") && c.branchPRMerged(ctx, id, path) {
+			held = ""
+		}
+		if held != "" {
+			return false, false, held
+		}
 	}
 	cl, err := c.cfg.Sessions.Client()
 	if err != nil {
@@ -1193,6 +1408,35 @@ func (c *Coordinator) removeWorktree(ctx context.Context, id, path, base string)
 		return false, slices.Contains(res.ArchivedSessionIDs, id), "the Daemon kept it (" + cmp.Or(string(res.PreservedReason), "no reason given") + ")"
 	}
 	return true, slices.Contains(res.ArchivedSessionIDs, id), ""
+}
+
+func (c *Coordinator) branchPRMerged(ctx context.Context, sessionID, worktreePath string) bool {
+	cl, err := c.cfg.Sessions.Client()
+	if err != nil {
+		return false
+	}
+	prCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	subj, err := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectBranch{
+		Kind:      protocol.DaemonPullRequestSubjectKindBranch,
+		SessionID: sessionID,
+		Cwd:       worktreePath,
+	})
+	if err != nil {
+		return false
+	}
+	res, err := cl.ResolvePullRequestStatuses(prCtx, protocol.ResolvePullRequestStatusesParams{
+		Lookups: []protocol.DaemonPullRequestLookup{{Subject: subj}},
+	})
+	if err != nil {
+		return false
+	}
+	for _, r := range res.Statuses {
+		if r.Record != nil && r.Record.State == protocol.DaemonPullRequestStateMerged {
+			return true
+		}
+	}
+	return false
 }
 
 // Archive archives a Workstream: every agent as archive_agent does, then the
@@ -1237,11 +1481,12 @@ func (c *Coordinator) Archive(ctx context.Context, id string) ([]string, error) 
 		})
 	}
 	wg.Wait()
+	c.stopWakeGate(w.ID)
 	kept := []string{}
 	for _, a := range agents {
 		var why string
 		err := c.inOrder(ctx, a, func(ctx context.Context) (err error) {
-			_, why, err = c.archiveAgent(ctx, w, a)
+			_, why, err = c.archiveAgentInternal(ctx, w, a, true, false)
 			return err
 		})
 		if err != nil {
@@ -1264,8 +1509,6 @@ func (c *Coordinator) Archive(ctx context.Context, id string) ([]string, error) 
 	return kept, nil
 }
 
-// hear takes the Runner's events on its event goroutine, which it must not
-// hold up: an agent's turn end waits in the agent's line of work.
 func (c *Coordinator) hear(e hostsession.Event) {
 	switch e := e.(type) {
 	case hostsession.WorkingChanged:
@@ -1273,6 +1516,12 @@ func (c *Coordinator) hear(e hostsession.Event) {
 		c.activity[e.SessionID] = c.cfg.Now()
 		member := c.memberLocked(e.SessionID)
 		c.mu.Unlock()
+		if w := c.orchestratorOf(e.SessionID); w != nil {
+			c.noteOrchestratorActivity(w.ID, c.cfg.Now())
+		}
+		if _, a := c.agentOf(e.SessionID); a != nil && e.State != protocol.DroidWorkingStateIdle {
+			c.cancelChildWatch(a)
+		}
 		if member {
 			c.changed()
 		}
@@ -1281,6 +1530,18 @@ func (c *Coordinator) hear(e hostsession.Event) {
 		news := c.news[e.SessionID]
 		member := c.memberLocked(e.SessionID)
 		c.mu.Unlock()
+		if w := c.orchestratorOf(e.SessionID); w != nil {
+			if s := c.cfg.Sessions.Session(e.SessionID); s != nil {
+				if al := string(s.Settings().AutonomyLevel); al != "" {
+					c.mu.Lock()
+					if w.AutonomyLevel != al {
+						w.AutonomyLevel = al
+						c.save(w)
+					}
+					c.mu.Unlock()
+				}
+			}
+		}
 		if member {
 			// droid's new tool mode for a changed model comes this way.
 			c.changed()
@@ -1292,16 +1553,78 @@ func (c *Coordinator) hear(e hostsession.Event) {
 			}
 		}
 	case hostsession.TurnEnded:
+		if w := c.orchestratorOf(e.SessionID); w != nil {
+			c.noteOrchestratorActivity(w.ID, c.cfg.Now())
+		}
 		if _, a := c.agentOf(e.SessionID); a != nil {
+			c.cancelChildWatch(a)
 			c.serial(a, func() { c.turnEnded(e) })
 		}
 	}
 }
 
+func (c *Coordinator) cancelChildWatch(a *Agent) {
+	c.mu.Lock()
+	if cancel := c.childWatch[a]; cancel != nil {
+		cancel()
+		delete(c.childWatch, a)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Coordinator) hasActiveChildSubagents(ctx context.Context, agentSessionID string) bool {
+	for _, o := range c.openedSessions(ctx) {
+		if o.CallingSessionID != agentSessionID || o.SessionID == agentSessionID {
+			continue
+		}
+		if (o.WorkingState != "" && o.WorkingState != protocol.DroidWorkingStateIdle) ||
+			(o.PendingPermissionRequestCount != nil && *o.PendingPermissionRequestCount > 0) ||
+			(o.PendingAskUserRequestCount != nil && *o.PendingAskUserRequestCount > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Coordinator) startChildWatch(w *Workstream, a *Agent, e hostsession.TurnEnded) {
+	if !c.begin() {
+		return
+	}
+	watchCtx, cancel := context.WithCancel(c.life)
+	c.mu.Lock()
+	if prev := c.childWatch[a]; prev != nil {
+		prev()
+	}
+	c.childWatch[a] = cancel
+	c.mu.Unlock()
+	go func() {
+		defer c.work.Done()
+		defer cancel()
+		tick := time.NewTicker(childWatchInterval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-tick.C:
+				if !c.hasActiveChildSubagents(watchCtx, e.SessionID) {
+					c.mu.Lock()
+					if c.childWatch[a] != nil {
+						delete(c.childWatch, a)
+					}
+					c.mu.Unlock()
+					c.serial(a, func() { c.finalizeTurnEnded(w, a, e) })
+					return
+				}
+			}
+		}
+	}()
+}
+
 // turnEnded tells the orchestrator of the end of an agent's turn it waited
 // on, unless the agent reported since the last message and the turn
-// completed; an agent working again, on a message that came as the turn
-// ended, is still waited on. An idle agent then takes new settings.
+// completed; an agent working again, or still having active child Task
+// subagents, stays awaited until settled. An idle agent then takes new settings.
 func (c *Coordinator) turnEnded(e hostsession.TurnEnded) {
 	w, a := c.agentOf(e.SessionID)
 	if a == nil {
@@ -1324,30 +1647,44 @@ func (c *Coordinator) turnEnded(e hostsession.TurnEnded) {
 	if working(c.cfg.Sessions.Session(e.SessionID)) {
 		return
 	}
-	var (
-		awaiting, reported bool
-		title, advice      string
-	)
+	if !isFailureCompletion(e.Reason) && c.hasActiveChildSubagents(c.life, e.SessionID) {
+		c.startChildWatch(w, a, e)
+		return
+	}
+	c.finalizeTurnEnded(w, a, e)
+}
+
+func (c *Coordinator) finalizeTurnEnded(w *Workstream, a *Agent, e hostsession.TurnEnded) {
+	if working(c.cfg.Sessions.Session(e.SessionID)) {
+		return
+	}
 	c.mu.Lock()
-	awaiting, reported = a.Awaiting, a.ReportedSinceMessage
+	if w.ArchivedAt != "" || a.ArchivedAt != "" {
+		c.mu.Unlock()
+		return
+	}
+	awaiting, reported := a.Awaiting, a.ReportedSinceMessage
 	a.Awaiting = false
+	failed := isFailureCompletion(e.Reason)
+	var advice string
 	switch {
-	case isFailureCompletion(e.Reason):
+	case failed:
 		c.failedTurns[a]++
 		advice = failureGuidance(e.Reason, c.failedTurns[a])
 	case e.Reason == protocol.AgentTurnCompletionReasonCompleted || e.Reason == protocol.AgentTurnCompletionReasonSpecHandoff:
 		delete(c.failedTurns, a)
 	}
 	c.save(w)
-	title = a.Title
+	title := a.Title
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(c.life, time.Minute)
 	defer cancel()
-	failed := e.Reason != protocol.AgentTurnCompletionReasonCompleted
 	if msg := endNotice(title, e.SessionID, turnReason(e), failed, reported, advice, e.LastReply); awaiting && msg != "" {
-		if err := c.send(ctx, c.newest(ctx, w, nil), orchestratorHidden(), msg); err != nil {
+		if err := c.deliverAgentMessage(ctx, w, e.SessionID, "done", failed, msg); err != nil {
 			c.cfg.Log("telling the orchestrator of agent " + e.SessionID + ": " + err.Error())
 		}
+	} else if other, known := c.otherAgentsWorking(w, e.SessionID); known && other == 0 {
+		c.flushWakeGate(w.ID)
 	}
 	if err := c.moveAgent(ctx, w, a); err != nil {
 		c.cfg.Log("moving agent " + e.SessionID + " to the workstream's settings: " + err.Error())
@@ -1355,16 +1692,26 @@ func (c *Coordinator) turnEnded(e hostsession.TurnEnded) {
 }
 
 // agentGone records an agent whose Session id the Daemon no longer has,
-// such as one archived from a Client, as archived, as resumeAgent does: its
-// turn ended with no reply to tell of. One handed off from id goes on in
-// the Session it was handed off to.
+// such as one archived from a Client, as archived, and notifies the
+// orchestrator when it was still active.
 func (c *Coordinator) agentGone(w *Workstream, a *Agent, id string) {
 	ctx, cancel := context.WithTimeout(c.life, time.Minute)
 	defer cancel()
 	if c.newest(ctx, w, a) != id {
 		return
 	}
-	c.update(w, func() { a.Awaiting, a.ArchivedAt = false, c.now() })
+	var (
+		title     string
+		wasActive bool
+	)
+	c.update(w, func() {
+		wasActive = a.ArchivedAt == ""
+		title = a.Title
+		a.Awaiting, a.ArchivedAt = false, c.now()
+	})
+	if wasActive {
+		_ = c.deliverAgentMessage(ctx, w, id, "done", true, externalArchiveNotice(title, id))
+	}
 }
 
 // turnReason is why a turn ended, as the orchestrator is told.
@@ -1378,7 +1725,7 @@ func turnReason(e hostsession.TurnEnded) string {
 
 // resume tells each orchestrator of the agents it waited on that are idle
 // now that Droi has restarted; it follows the working ones, whose turn end
-// tells it.
+// tells it, and applies any pending agent model settings.
 func (c *Coordinator) resume(ctx context.Context) {
 	type waiting struct {
 		w *Workstream
@@ -1391,7 +1738,7 @@ func (c *Coordinator) resume(ctx context.Context) {
 			continue
 		}
 		for _, a := range w.Agents {
-			if a.ArchivedAt == "" && a.Awaiting {
+			if a.ArchivedAt == "" && (a.Awaiting || a.PendingModel != "" || a.PendingReasoningEffort != "") {
 				todo = append(todo, waiting{w, a})
 			}
 		}
@@ -1405,15 +1752,14 @@ func (c *Coordinator) resume(ctx context.Context) {
 	}
 }
 
-// resumeAgent sends the restart notice of one agent the orchestrator waited
-// on, unless it works or is gone: archived from a Client meanwhile, it is
-// recorded archived.
+// resumeAgent checks the recorded turn outcome of one agent the orchestrator
+// waited on, notifies the orchestrator accurately, and applies pending settings.
 func (c *Coordinator) resumeAgent(ctx context.Context, w *Workstream, a *Agent) {
 	id := c.newest(ctx, w, a)
 	s, err := c.follow(ctx, id, agentHidden())
 	switch {
 	case hostsession.IsSessionNotFound(err):
-		c.update(w, func() { a.Awaiting, a.ArchivedAt = false, c.now() })
+		c.agentGone(w, a, id)
 		return
 	case err != nil:
 		c.cfg.Log("following agent " + id + ": " + err.Error())
@@ -1422,21 +1768,42 @@ func (c *Coordinator) resumeAgent(ctx context.Context, w *Workstream, a *Agent) 
 		return
 	}
 	c.mu.Lock()
-	still, reported := a.Awaiting, a.ReportedSinceMessage
+	still, reported, lastTurnID := a.Awaiting, a.ReportedSinceMessage, a.LastTurnID
 	a.Awaiting = false
-	c.save(w)
 	title := a.Title
+	c.save(w)
 	c.mu.Unlock()
-	if !still {
-		return
+	if still {
+		orch := c.newest(ctx, w, nil)
+		reply := ""
+		if s != nil {
+			reply = lastReply(s)
+		}
+		var notice string
+		if reason, final, ok := c.cfg.Sessions.TurnOutcome(ctx, id, lastTurnID); ok {
+			if final != "" {
+				reply = final
+			}
+			failed := isFailureCompletion(reason)
+			var advice string
+			if failed {
+				c.mu.Lock()
+				c.failedTurns[a]++
+				advice = failureGuidance(reason, c.failedTurns[a])
+				c.mu.Unlock()
+			}
+			notice = endNotice(title, id, string(reason), failed, reported, advice, reply)
+		} else if !reported {
+			notice = noReportMessage(title, id, restartReason, "", reply)
+		}
+		if notice != "" {
+			if err := c.send(ctx, orch, orchestratorHidden(), notice); err != nil {
+				c.cfg.Log("telling the orchestrator of agent " + id + ": " + err.Error())
+			}
+		}
 	}
-	orch := c.newest(ctx, w, nil)
-	reply := ""
-	if s != nil {
-		reply = lastReply(s)
-	}
-	if err := c.send(ctx, orch, orchestratorHidden(), endNotice(title, id, restartReason, true, reported, "", reply)); err != nil {
-		c.cfg.Log("telling the orchestrator of agent " + id + ": " + err.Error())
+	if err := c.moveAgent(ctx, w, a); err != nil {
+		c.cfg.Log("moving agent " + id + " to the workstream's settings: " + err.Error())
 	}
 }
 

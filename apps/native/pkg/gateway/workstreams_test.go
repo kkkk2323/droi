@@ -17,9 +17,10 @@ import (
 
 // fakeWorkstreams is the Host's side, recording what it was asked.
 type fakeWorkstreams struct {
-	mu    sync.Mutex
-	calls []any
-	fail  error
+	mu      sync.Mutex
+	calls   []any
+	fail    error
+	changed func()
 	// slow archives until the request's time is up.
 	slow bool
 }
@@ -67,6 +68,64 @@ func (f *fakeWorkstreams) Archive(ctx context.Context, id string) ([]string, err
 		return nil, fmt.Errorf("archiving agent %q: %w", "API", ctx.Err())
 	}
 	return []string{"/wt/a1"}, nil
+}
+
+func (f *fakeWorkstreams) InterruptAgent(_ context.Context, wsID, agentID string) error {
+	return f.record("interrupt " + wsID + "/" + agentID)
+}
+
+func (f *fakeWorkstreams) RenameAgent(_ context.Context, wsID, agentID, title string) error {
+	return f.record("rename " + wsID + "/" + agentID + ":" + title)
+}
+
+func (f *fakeWorkstreams) ArchiveAgent(_ context.Context, wsID, agentID string, force bool) (WorkstreamAgentArchived, error) {
+	if err := f.record(fmt.Sprintf("archiveAgent %s/%s:%v", wsID, agentID, force)); err != nil {
+		return WorkstreamAgentArchived{}, err
+	}
+	return WorkstreamAgentArchived{Removed: true}, nil
+}
+
+func (f *fakeWorkstreams) ListTasks(_ context.Context, wsID string, statuses []string) ([]WorkstreamTask, error) {
+	if err := f.record(fmt.Sprintf("tasks %s:%v", wsID, statuses)); err != nil {
+		return nil, err
+	}
+	return []WorkstreamTask{{ID: "TASK-1", Title: "Ship", Status: "todo", Version: 1}}, nil
+}
+
+func (f *fakeWorkstreams) ListSharedFiles(_ context.Context, wsID, prefix string) ([]SharedFileEntry, error) {
+	if err := f.record("files " + wsID + ":" + prefix); err != nil {
+		return nil, err
+	}
+	return []SharedFileEntry{{Path: "plan.md", Size: 10}}, nil
+}
+
+func (f *fakeWorkstreams) ReadSharedFile(_ context.Context, wsID, relPath string) (SharedFileContent, error) {
+	if err := f.record("read " + wsID + ":" + relPath); err != nil {
+		return SharedFileContent{}, err
+	}
+	return SharedFileContent{Path: relPath, Content: "# Plan\n", Encoding: "utf8", Fingerprint: "abc"}, nil
+}
+
+func (f *fakeWorkstreams) WriteSharedFile(_ context.Context, req WriteSharedFileRequest) (SharedFileMeta, error) {
+	if err := f.record(req); err != nil {
+		return SharedFileMeta{}, err
+	}
+	return SharedFileMeta{Path: req.Path, ByteLength: int64(len(req.Content)), Fingerprint: "def"}, nil
+}
+
+func (f *fakeWorkstreams) DeleteSharedEntry(_ context.Context, wsID, relPath string) error {
+	return f.record("delete " + wsID + ":" + relPath)
+}
+
+func (f *fakeWorkstreams) OnChange(fn func()) func() {
+	f.mu.Lock()
+	f.changed = fn
+	f.mu.Unlock()
+	return func() {
+		f.mu.Lock()
+		f.changed = nil
+		f.mu.Unlock()
+	}
 }
 
 func workstreamsGateway(t *testing.T) (*Gateway, *Client, *fakeWorkstreams) {
@@ -266,5 +325,127 @@ func TestAWorkstreamRequestIsAnsweredWithinTheRelaysWait(t *testing.T) {
 	// and a request's own time.
 	if relayWait := 120 * time.Second; workstreamTimeout > 100*time.Second || workstreamTimeout+requestTimeout >= relayWait {
 		t.Fatalf("the Host takes up to %v", workstreamTimeout)
+	}
+}
+
+func TestWorkstreamAgentTasksFilesAndEventsEndpoints(t *testing.T) {
+	_, c, ws := workstreamsGateway(t)
+	ctx := t.Context()
+
+	if err := c.InterruptWorkstreamAgent(ctx, "w1", "a1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RenameWorkstreamAgent(ctx, "w1", "a1", "Backend"); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := c.ArchiveWorkstreamAgent(ctx, "w1", "a1", true); err != nil || !res.Removed {
+		t.Fatalf("archive agent: %+v, %v", res, err)
+	}
+	tasks, err := c.WorkstreamTasks(ctx, "w1", "todo", "in_progress")
+	if err != nil || len(tasks) != 1 || tasks[0].ID != "TASK-1" {
+		t.Fatalf("tasks: %+v, %v", tasks, err)
+	}
+	files, err := c.WorkstreamFiles(ctx, "w1", "notes")
+	if err != nil || len(files) != 1 || files[0].Path != "plan.md" {
+		t.Fatalf("files: %+v, %v", files, err)
+	}
+	content, err := c.ReadWorkstreamFile(ctx, "w1", "plan.md")
+	if err != nil || content.Content != "# Plan\n" {
+		t.Fatalf("read file: %+v, %v", content, err)
+	}
+	meta, err := c.WriteWorkstreamFile(ctx, WriteSharedFileRequest{ID: "w1", Path: "plan.md", Content: "# v2"})
+	if err != nil || meta.Fingerprint != "def" {
+		t.Fatalf("write file: %+v, %v", meta, err)
+	}
+	if err := c.DeleteWorkstreamFile(ctx, "w1", "plan.md"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Conflict (409) and Elsewhere (503) status mappings.
+	ws.fail = &ConflictError{Code: "agent_busy", Reason: "busy"}
+	var status *StatusError
+	if _, err := c.ArchiveWorkstreamAgent(ctx, "w1", "a1", false); !errors.As(err, &status) || status.Status != 409 {
+		t.Fatalf("expected 409 on conflict, got %v", err)
+	}
+	ws.fail = ErrWorkstreamsElsewhere
+	if _, err := c.Workstreams(ctx); !errors.Is(err, ErrWorkstreamsElsewhere) {
+		t.Fatalf("expected ErrWorkstreamsElsewhere, got %v", err)
+	}
+	ws.fail = nil
+
+	// WebSocket /workstreams/events push.
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	gotChanged := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- c.WatchWorkstreams(watchCtx, func() {
+			select {
+			case gotChanged <- struct{}{}:
+			default:
+			}
+		})
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ws.mu.Lock()
+		fn := ws.changed
+		ws.mu.Unlock()
+		if fn != nil {
+			fn()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-gotChanged:
+	case err := <-done:
+		t.Fatalf("WatchWorkstreams ended early: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WS changed event")
+	}
+	cancel()
+
+	// Older host without optional interfaces answers 404 (ErrNotFound).
+	_, plainClient := startClientGateway(t, func(o *Options) { o.Workstreams = plainWorkstreams{&fakeWorkstreams{}} })
+	if err := plainClient.InterruptWorkstreamAgent(ctx, "w1", "a1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("plain interrupt: %v", err)
+	}
+	if _, err := plainClient.WorkstreamTasks(ctx, "w1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("plain tasks: %v", err)
+	}
+	if _, err := plainClient.WorkstreamFiles(ctx, "w1", ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("plain files: %v", err)
+	}
+	if err := plainClient.WatchWorkstreams(ctx, func() {}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("plain watch: %v", err)
+	}
+}
+
+func TestGatewayCORSPreflight(t *testing.T) {
+	g, _ := startClientGateway(t, func(o *Options) { o.Workstreams = &fakeWorkstreams{} })
+	req, err := http.NewRequest(http.MethodOptions, g.URL()+WorkstreamCreatePath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", "http://localhost:8081")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	req.Header.Set("Access-Control-Request-Headers", "Content-Type")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", res.StatusCode)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("Allow-Origin = %q, want *", got)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Methods"); !strings.Contains(got, "POST") || !strings.Contains(got, "DELETE") {
+		t.Fatalf("Allow-Methods = %q, want POST & DELETE", got)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Content-Type") {
+		t.Fatalf("Allow-Headers = %q, want Content-Type", got)
 	}
 }

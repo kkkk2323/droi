@@ -56,33 +56,43 @@ type formErr struct {
 // Session header take from it, kept between renders. Zero value is ready to use.
 type workstreamsState struct {
 	// Reactive signals (lazily initialized by ensure()).
-	listSig          *ui.Signal[[]gateway.Workstream]
-	listErrSig       *ui.Signal[string]
-	olderSig         *ui.Signal[bool]
-	activityVerSig   *ui.Signal[uint64]
-	actingSig        *ui.Signal[string]
-	noticeSig        *ui.Signal[wsNotice]
-	newOpenSig       *ui.Signal[bool]
-	archiveForSig    *ui.Signal[string]
-	archiveOpenSig   *ui.Signal[bool]
-	settingsForSig   *ui.Signal[string]
-	settingsOpenSig  *ui.Signal[bool]
-	querySig         *ui.Signal[string]
-	fileQuerySig     *ui.Signal[string]
-	paneDrawerSig    *ui.Signal[bool]
-	paneDragSig      *ui.Signal[float32]
-	tabMenuOpenSig   *ui.Signal[bool]
-	renamingSig      *ui.Signal[string]
-	renameSig        *ui.Signal[string]
-	checksVerSig     *ui.Signal[uint64]
-	scriptVerSig     *ui.Signal[uint64]
-	wsUIVerSig       *ui.Signal[uint64]
-	scrollToTabSig   *ui.Signal[string]
-	scrollToAgentSig *ui.Signal[string]
-	expandedDirsSet  *ui.Set[string]
-	goalSig          *ui.Signal[goalSnapshot]
-	filesSig         *ui.Signal[filesSnapshot]
-	prsSig           *ui.Signal[prSnapshot]
+	listSig             *ui.Signal[[]gateway.Workstream]
+	listErrSig          *ui.Signal[string]
+	olderSig            *ui.Signal[bool]
+	activityVerSig      *ui.Signal[uint64]
+	actingSig           *ui.Signal[string]
+	noticeSig           *ui.Signal[wsNotice]
+	newOpenSig          *ui.Signal[bool]
+	archiveForSig       *ui.Signal[string]
+	archiveOpenSig      *ui.Signal[bool]
+	settingsForSig      *ui.Signal[string]
+	settingsOpenSig     *ui.Signal[bool]
+	querySig            *ui.Signal[string]
+	fileQuerySig        *ui.Signal[string]
+	paneDrawerSig       *ui.Signal[bool]
+	paneDragSig         *ui.Signal[float32]
+	tabMenuOpenSig      *ui.Signal[bool]
+	renamingSig         *ui.Signal[string]
+	renameSig           *ui.Signal[string]
+	checksVerSig        *ui.Signal[uint64]
+	scriptVerSig        *ui.Signal[uint64]
+	wsUIVerSig          *ui.Signal[uint64]
+	scrollToTabSig      *ui.Signal[string]
+	scrollToAgentSig    *ui.Signal[string]
+	expandedDirsSet     *ui.Set[string]
+	goalSig             *ui.Signal[goalSnapshot]
+	filesSig            *ui.Signal[filesSnapshot]
+	prsSig              *ui.Signal[prSnapshot]
+	tasksSig            *ui.Signal[tasksSnapshot]
+	remoteGoalSig       *ui.Signal[remoteGoalSnapshot]
+	remoteFilesSig      *ui.Signal[remoteFilesSnapshot]
+	ghPRVerSig          *ui.Signal[uint64]
+	renameAgentOpenSig  *ui.Signal[bool]
+	renameAgentVerSig   *ui.Signal[uint64]
+	archiveForceOpenSig *ui.Signal[bool]
+	archiveForceVerSig  *ui.Signal[uint64]
+	filePreviewOpenSig  *ui.Signal[bool]
+	filePreviewVerSig   *ui.Signal[uint64]
 
 	// list is nil until the first answer; older is a Host without
 	// Workstreams, an older Droi.
@@ -137,12 +147,25 @@ type workstreamsState struct {
 
 	// paneDrawer mirrors paneDrawerSig for tests; files, goal and prs hold
 	// cached reads updated via background goroutines + a.post.
-	paneDrawer bool
-	files      filesCache
-	goal       goalCache
-	goalMD     sessionview.Markdown
-	prs        prCache
-	resolvePRs func(context.Context, protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error)
+	paneDrawer     bool
+	files          filesCache
+	goal           goalCache
+	goalMD         sessionview.Markdown
+	prs            prCache
+	resolvePRs     func(context.Context, protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error)
+	ghView         func(context.Context, string) (prGHMeta, error)
+	subagentBFS    map[string][]sessions.Summary
+	subagentBFSSrc []sessions.Summary
+	subagentBFSSet bool
+	tasks          tasksCache
+	remoteFiles    remoteFilesCache
+	remoteGoal     remoteGoalCache
+	filePreview    *filePreviewState
+	renameAgent    *renameAgentState
+	archiveForce   *archiveAgentForceState
+	watchCancel    context.CancelFunc
+	watchGateway   *gateway.Client
+	watchStopped   bool
 
 	// agentEls tracks Agent row elements for keyboard navigation.
 	agentEls map[string]ui.Element
@@ -238,6 +261,36 @@ func (ws *workstreamsState) ensure() {
 	}
 	if ws.prsSig == nil {
 		ws.prsSig = ui.NewSignalFunc(prSnapshot{}, samePRSnapshot)
+	}
+	if ws.tasksSig == nil {
+		ws.tasksSig = ui.NewSignalFunc(tasksSnapshot{}, sameTasksSnapshot)
+	}
+	if ws.remoteGoalSig == nil {
+		ws.remoteGoalSig = ui.NewSignalFunc(remoteGoalSnapshot{}, sameRemoteGoalSnapshot)
+	}
+	if ws.remoteFilesSig == nil {
+		ws.remoteFilesSig = ui.NewSignalFunc(remoteFilesSnapshot{}, sameRemoteFilesSnapshot)
+	}
+	if ws.ghPRVerSig == nil {
+		ws.ghPRVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.renameAgentOpenSig == nil {
+		ws.renameAgentOpenSig = ui.NewSignal(false)
+	}
+	if ws.renameAgentVerSig == nil {
+		ws.renameAgentVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.archiveForceOpenSig == nil {
+		ws.archiveForceOpenSig = ui.NewSignal(false)
+	}
+	if ws.archiveForceVerSig == nil {
+		ws.archiveForceVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.filePreviewOpenSig == nil {
+		ws.filePreviewOpenSig = ui.NewSignal(false)
+	}
+	if ws.filePreviewVerSig == nil {
+		ws.filePreviewVerSig = ui.NewSignal[uint64](0)
 	}
 }
 
@@ -391,6 +444,9 @@ func (a *App) loadWorkstreams(force bool) {
 	if gw == nil {
 		return
 	}
+	if a.following() && !ws.watchStopped && ws.watchGateway != gw {
+		a.startWorkstreamWatcher(gw)
+	}
 	a.loadPending(force)
 	if ws.loading {
 		ws.listAgain = ws.listAgain || force
@@ -424,6 +480,9 @@ func (a *App) loadWorkstreams(force bool) {
 				ws.older, ws.listErr = false, ""
 				ws.olderSig.Set(false)
 				ws.listErrSig.Set("")
+				ws.tasks.at = time.Time{}
+				ws.remoteFiles.at = time.Time{}
+				ws.remoteGoal.at = time.Time{}
 				ws.setList(list)
 				a.pruneWsStates()
 			}
@@ -433,6 +492,59 @@ func (a *App) loadWorkstreams(force bool) {
 				a.loadWorkstreams(true)
 			}
 		})
+	}()
+}
+
+func (a *App) startWorkstreamWatcher(gw *gateway.Client) {
+	s := &a.workstreams
+	if s.watchCancel != nil {
+		s.watchCancel()
+		s.watchCancel = nil
+	}
+	s.watchGateway = gw
+	parent := a.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	wctx, cancel := context.WithCancel(parent)
+	s.watchCancel = cancel
+	go func() {
+		backoff := time.Second
+		for {
+			err := gw.WatchWorkstreams(wctx, func() {
+				a.post(func() {
+					a.workstreams.tasks.at = time.Time{}
+					a.workstreams.remoteFiles.at = time.Time{}
+					a.workstreams.remoteGoal.at = time.Time{}
+					a.workstreams.files.at = time.Time{}
+					a.workstreams.goal.at = time.Time{}
+					a.loadWorkstreams(true)
+				})
+			})
+			if wctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, gateway.ErrNotFound) {
+				a.post(func() {
+					if a.workstreams.watchGateway == gw {
+						a.workstreams.watchStopped = true
+					}
+				})
+				return
+			}
+			if err == nil {
+				backoff = time.Second
+			} else {
+				backoff = min(backoff*2, 15*time.Second)
+			}
+			t := time.NewTimer(backoff)
+			select {
+			case <-wctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
 	}()
 }
 
@@ -1001,6 +1113,133 @@ func (a *App) archiveWorkstream(id string) {
 		kept, err := gw.ArchiveWorkstream(a.ctx, id)
 		return archivedNotice(kept), err
 	}, archiveFailed, func() { go a.reloadList() })
+}
+
+func (a *App) interruptAgent(wsID, agentID string) {
+	gw := a.cfg.Gateway
+	if gw == nil {
+		return
+	}
+	a.wsAct("interrupt-agent", func() (string, error) {
+		return L("Interrupted agent."), gw.InterruptWorkstreamAgent(a.ctx, wsID, agentID)
+	}, func(err error) string { return L("Could not interrupt the agent: %s", err) }, nil)
+}
+
+func (a *App) openRenameAgent(wsID, agentID, current string) {
+	ws := &a.workstreams
+	ws.ensure()
+	ws.renameAgent = &renameAgentState{
+		wsID:     wsID,
+		agentID:  agentID,
+		titleSig: ui.NewSignal(current),
+	}
+	ws.renameAgentVerSig.Set(ws.renameAgentVerSig.Peek() + 1)
+	ws.renameAgentOpenSig.Set(true)
+}
+
+func (a *App) submitRenameAgent() {
+	ws := &a.workstreams
+	ws.ensure()
+	st := ws.renameAgent
+	gw := a.cfg.Gateway
+	if st == nil || st.saving || gw == nil {
+		return
+	}
+	title := strings.TrimSpace(st.titleSig.Peek())
+	if title == "" {
+		st.err = L("Enter an agent name.")
+		ws.renameAgentVerSig.Set(ws.renameAgentVerSig.Peek() + 1)
+		return
+	}
+	st.saving, st.err = true, ""
+	ws.renameAgentVerSig.Set(ws.renameAgentVerSig.Peek() + 1)
+	wsID, agentID := st.wsID, st.agentID
+	go func() {
+		err := gw.RenameWorkstreamAgent(a.ctx, wsID, agentID, title)
+		a.post(func() {
+			cur := ws.renameAgent
+			if cur == nil || cur.wsID != wsID || cur.agentID != agentID {
+				return
+			}
+			cur.saving = false
+			if err != nil {
+				cur.err = L("Could not rename the agent: %s", err)
+				ws.renameAgentVerSig.Set(ws.renameAgentVerSig.Peek() + 1)
+				return
+			}
+			ws.renameAgent = nil
+			ws.renameAgentOpenSig.Set(false)
+			a.loadWorkstreams(true)
+			go a.reloadList()
+		})
+	}()
+}
+
+func (a *App) archiveAgent(wsID, agentID, title string, force bool) {
+	gw := a.cfg.Gateway
+	if gw == nil {
+		return
+	}
+	ws := &a.workstreams
+	ws.ensure()
+	if !force && ws.acting != "" {
+		return
+	}
+	if force && ws.archiveForce != nil {
+		ws.archiveForce.archiving = true
+		ws.archiveForceVerSig.Set(ws.archiveForceVerSig.Peek() + 1)
+	}
+	ws.acting = "archive-agent"
+	ws.actingSig.Set("archive-agent")
+	a.clearWsNotice()
+	go func() {
+		_, err := gw.ArchiveWorkstreamAgent(a.ctx, wsID, agentID, force)
+		a.post(func() {
+			ws.acting = ""
+			ws.actingSig.Set("")
+			if err == nil {
+				if ws.archiveForce != nil && ws.archiveForce.wsID == wsID && ws.archiveForce.agentID == agentID {
+					ws.archiveForce = nil
+					ws.archiveForceOpenSig.Set(false)
+				}
+				a.setWsNotice(L("Archived %s.", title), false)
+				a.loadWorkstreams(true)
+				go a.reloadList()
+				return
+			}
+			var status *gateway.StatusError
+			if !force && errors.As(err, &status) && status.Status == 409 {
+				ws.archiveForce = &archiveAgentForceState{
+					wsID:    wsID,
+					agentID: agentID,
+					title:   title,
+					reason:  archiveConflictMessage(status.Message),
+				}
+				ws.archiveForceVerSig.Set(ws.archiveForceVerSig.Peek() + 1)
+				ws.archiveForceOpenSig.Set(true)
+				return
+			}
+			if ws.archiveForce != nil {
+				ws.archiveForce.archiving = false
+				ws.archiveForceVerSig.Set(ws.archiveForceVerSig.Peek() + 1)
+			}
+			a.setWsNotice(L("Could not archive the agent: %s", err), true)
+		})
+	}()
+}
+
+func archiveConflictMessage(body string) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return L("This agent is still running or has unmerged changes.")
+	}
+	if strings.Contains(trimmed, "agent_busy") {
+		return L("This agent is currently running. Archiving now will interrupt it.")
+	}
+	if strings.Contains(trimmed, "unmerged") {
+		return L("This agent has unmerged commits on its worktree branch.")
+	}
+	return trimmed
 }
 
 // archiveFailed is what the window says of an archive that failed: one the

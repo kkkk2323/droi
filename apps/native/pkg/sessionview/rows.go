@@ -862,6 +862,10 @@ func (v *View) userEntry(slot *rowSlot) {
 			v.agentMessageCard(e.ID, m)
 			return
 		}
+		if body, ok := transcript.ReadOrchestratorMessage(joined); ok && len(images) == 0 {
+			v.orchestratorMessageCard(e.ID, body)
+			return
+		}
 		text, texts := pasted.Split(joined)
 		v.column().Role(ui.RoleGroup).Label(l10n.L("You")).Style(
 			s.Align(s.End), s.Gap(k.Px(6)), s.PaddingY(k.Px(12)),

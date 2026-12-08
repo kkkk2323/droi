@@ -91,6 +91,9 @@ type Spec struct {
 	// (hosttools.Selector).
 	DisabledTools            []string
 	DisableInactivityTimeout bool
+	// CompactionTokenLimit, when positive, asks the Daemon for a custom
+	// compaction threshold (e.g. 300k for Workstream orchestrators).
+	CompactionTokenLimit float64
 }
 
 // Opened is a Session as the Daemon started it: the settings it answered.
@@ -100,6 +103,7 @@ type Opened struct {
 	WorktreeBranch  string
 	ModelID         string
 	ReasoningEffort string
+	AutonomyLevel   protocol.AutonomyLevel
 	// ToolMode is the tool execution mode the Daemon resolved for ModelID.
 	ToolMode string
 }
@@ -389,9 +393,21 @@ func (r *Runner) Open(ctx context.Context, s Spec) (Opened, error) {
 		r.follow(res.SessionID, true)
 		r.hide(res.SessionID, s.DisabledTools)
 	}
-	o := Opened{SessionID: res.SessionID, ModelID: res.Settings.ModelID, ReasoningEffort: string(res.Settings.ReasoningEffort), ToolMode: string(res.Settings.ToolExecutionMode)}
+	o := Opened{
+		SessionID:       res.SessionID,
+		ModelID:         res.Settings.ModelID,
+		ReasoningEffort: string(res.Settings.ReasoningEffort),
+		AutonomyLevel:   res.Settings.AutonomyLevel,
+		ToolMode:        string(res.Settings.ToolExecutionMode),
+	}
 	if w := res.Worktree; w != nil {
 		o.WorktreePath, o.WorktreeBranch = w.Path, w.Branch
+	}
+	if s.CompactionTokenLimit > 0 {
+		limit := s.CompactionTokenLimit
+		if err := r.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: o.SessionID, CompactionTokenLimit: &limit}); err != nil {
+			r.log("setting compaction token limit on " + o.SessionID + ": " + err.Error())
+		}
 	}
 	if s.SkipPermissions || s.DisableInactivityTimeout {
 		// The Controller keeps a Session's spawn options from its loads, not
@@ -409,7 +425,7 @@ func (r *Runner) Open(ctx context.Context, s Spec) (Opened, error) {
 		}
 	}
 	if s.Prompt != "" {
-		if err := r.prompt(ctx, o.SessionID, s.Prompt); err != nil {
+		if _, err := r.prompt(ctx, o.SessionID, s.Prompt); err != nil {
 			return o, err
 		}
 	}
@@ -418,7 +434,7 @@ func (r *Runner) Open(ctx context.Context, s Spec) (Opened, error) {
 
 // prompt sends a Session a user message under an id of the Runner's,
 // which names the turn it starts when the Session is idle.
-func (r *Runner) prompt(ctx context.Context, sessionID, text string) error {
+func (r *Runner) prompt(ctx context.Context, sessionID, text string) (string, error) {
 	id := uuid.NewString()
 	r.mu.Lock()
 	if f := r.following[sessionID]; f != nil && !f.inTurn {
@@ -437,7 +453,10 @@ func (r *Runner) prompt(ctx context.Context, sessionID, text string) error {
 		}
 	}
 	r.mu.Unlock()
-	return err
+	if err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 // disabled is ids, then Config.HiddenTools that ids lacks.
@@ -496,10 +515,65 @@ func (r *Runner) Load(ctx context.Context, sessionID string, disabledTools ...st
 // Send sends a Session a user message; one sent while it works joins the
 // running turn. A Session the Runner does not follow is loaded first.
 func (r *Runner) Send(ctx context.Context, sessionID, text string) error {
+	_, err := r.SendTurn(ctx, sessionID, text)
+	return err
+}
+
+// SendTurn is Send, returning the message id recorded for the turn.
+func (r *Runner) SendTurn(ctx context.Context, sessionID, text string) (string, error) {
 	if err := r.ensureFollowed(ctx, sessionID); err != nil {
-		return err
+		return "", err
 	}
 	return r.prompt(ctx, sessionID, text)
+}
+
+// Unarchive restores an archived Session in the Daemon.
+func (r *Runner) Unarchive(ctx context.Context, sessionID string) error {
+	cl, err := r.ctl.Client()
+	if err != nil {
+		return err
+	}
+	_, err = cl.UnarchiveSession(ctx, protocol.UnarchiveSessionParams{SessionID: sessionID})
+	return err
+}
+
+// TurnOutcome queries daemon.get_session_turn_outcome for sessionID and turnID.
+func (r *Runner) TurnOutcome(ctx context.Context, sessionID, turnID string) (reason protocol.AgentTurnCompletionReason, final string, ok bool) {
+	if sessionID == "" || turnID == "" {
+		return "", "", false
+	}
+	ask := r.cfg.turnOutcome
+	if ask == nil {
+		cl, err := r.ctl.Client()
+		if err != nil {
+			return "", "", false
+		}
+		ask = cl.GetSessionTurnOutcome
+	}
+	wait := outcomeWait
+	if dl, has := ctx.Deadline(); has {
+		if rem := time.Until(dl); rem > 0 && rem < wait {
+			wait = rem
+		}
+	}
+	res, err := ask(ctx, protocol.GetSessionTurnOutcomeParams{SessionID: sessionID, TurnID: turnID, TimeoutMs: float64(wait.Milliseconds())})
+	if err != nil {
+		r.log("the outcome of " + sessionID + ": " + err.Error())
+		return "", "", false
+	}
+	v, err := res.Value()
+	got, isAvailable := v.(*protocol.DaemonGetSessionTurnOutcomeResultAvailable)
+	if err != nil || !isAvailable || got.TurnID != turnID {
+		return "", "", false
+	}
+	var o struct {
+		TurnID string                             `json:"turnId"`
+		Reason protocol.AgentTurnCompletionReason `json:"reason"`
+	}
+	if json.Unmarshal(got.Outcome.Raw, &o) != nil || o.TurnID != turnID || o.Reason == "" {
+		return "", "", false
+	}
+	return o.Reason, got.FinalOutput, true
 }
 
 func (r *Runner) ensureFollowed(ctx context.Context, sessionID string) error {
@@ -822,32 +896,7 @@ func (r *Runner) askOutcome(sessionID string, f *followed, turnID string) {
 func (r *Runner) turnOutcome(sessionID, turnID string) (reason protocol.AgentTurnCompletionReason, final string, ok bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), outcomeWait+10*time.Second)
 	defer cancel()
-	ask := r.cfg.turnOutcome
-	if ask == nil {
-		cl, err := r.ctl.Client()
-		if err != nil {
-			return "", "", false
-		}
-		ask = cl.GetSessionTurnOutcome
-	}
-	res, err := ask(ctx, protocol.GetSessionTurnOutcomeParams{SessionID: sessionID, TurnID: turnID, TimeoutMs: float64(outcomeWait.Milliseconds())})
-	if err != nil {
-		r.log("the outcome of " + sessionID + ": " + err.Error())
-		return "", "", false
-	}
-	v, err := res.Value()
-	got, isAvailable := v.(*protocol.DaemonGetSessionTurnOutcomeResultAvailable)
-	if err != nil || !isAvailable || got.TurnID != turnID {
-		return "", "", false
-	}
-	var o struct {
-		TurnID string                             `json:"turnId"`
-		Reason protocol.AgentTurnCompletionReason `json:"reason"`
-	}
-	if json.Unmarshal(got.Outcome.Raw, &o) != nil || o.TurnID != turnID || o.Reason == "" {
-		return "", "", false
-	}
-	return o.Reason, got.FinalOutput, true
+	return r.TurnOutcome(ctx, sessionID, turnID)
 }
 
 // seeGone ends a followed Session the Daemon no longer has; see stops

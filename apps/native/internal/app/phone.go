@@ -55,6 +55,9 @@ func (a *App) phoneList() {
 	a.newWorkstreamDialog()
 	a.workstreamSettingsDialog()
 	a.archiveWorkstreamDialog()
+	a.renameAgentDialog()
+	a.archiveAgentForceDialog()
+	a.remoteFilePreviewDialog()
 }
 
 // pickImages asks for images to attach, off the UI thread: the app's own

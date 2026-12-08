@@ -793,3 +793,183 @@ func (a *App) scriptHint(orchModel, agentModel func() string) {
 		})
 	})
 }
+
+type renameAgentState struct {
+	wsID     string
+	agentID  string
+	titleSig *ui.Signal[string]
+	err      string
+	saving   bool
+}
+
+type archiveAgentForceState struct {
+	wsID      string
+	agentID   string
+	title     string
+	reason    string
+	archiving bool
+}
+
+type filePreviewState struct {
+	wsID    string
+	path    string
+	content string
+	err     string
+	loading bool
+	gen     uint64
+}
+
+func (a *App) renameAgentDialog() {
+	ws := &a.workstreams
+	ws.ensure()
+	k, t := a.kit, a.kit.T
+	c := ui.Current()
+
+	ui.Watch(ws.renameAgentOpenSig.Get, func(open, prev bool) {
+		if prev && !open {
+			ws.renameAgent = nil
+		}
+	})
+
+	ui.DialogBase(ws.renameAgentOpenSig, func(backdrop, panel ui.Element) {
+		backdrop.Style(s.Background(t.Scrim))
+		panel.Role(ui.RoleDialog).Label(L("Rename agent")).Style(
+			s.Width(func() s.Length { return s.Px(min(k.Px(400), c.Size().Get().Width-k.Px(32))) }),
+			s.Padding(k.Px(20)), theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.TextColor(t.PopoverForeground),
+			s.Shadow(s.BoxShadow{Y: k.Px(20), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
+		)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(10))).Children(func() {
+			k.Text(L("Rename agent"), k.Dense(14, 15), 22).Role(ui.RoleHeading).Style(s.FontWeight(s.Semibold))
+			ui.DynamicOn(ws.renameAgentVerSig.Get, func(_ uint64) {
+				st := ws.renameAgent
+				if st == nil {
+					return
+				}
+				a.kit.Field(st.titleSig, L("Agent name"), "", false, false).OnSubmit(func() {
+					a.submitRenameAgent()
+				}).AutoFocus()
+				if st.err != "" {
+					k.Text(st.err, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+				}
+				ui.Row().Style(s.Gap(k.Px(8)), s.Justify(s.End), s.MarginTop(k.Px(4))).Children(func() {
+					a.kit.SmallButton(kit.Outline, L("Cancel"), "").OnClick(func() { ws.renameAgentOpenSig.Set(false) })
+					a.kit.SmallButton(kit.Primary, L("Save"), "").
+						Disabled(func() bool { return strings.TrimSpace(st.titleSig.Get()) == "" || st.saving }).
+						OnClick(func() { a.submitRenameAgent() })
+				})
+			})
+		})
+	})
+}
+
+func (a *App) archiveAgentForceDialog() {
+	ws := &a.workstreams
+	ws.ensure()
+	k, t := a.kit, a.kit.T
+	c := ui.Current()
+
+	ui.Watch(ws.archiveForceOpenSig.Get, func(open, prev bool) {
+		if prev && !open && ws.archiveForce != nil && !ws.archiveForce.archiving {
+			ws.archiveForce = nil
+		}
+	})
+
+	ui.DialogBase(ws.archiveForceOpenSig, func(backdrop, panel ui.Element) {
+		labelFn := func() string {
+			ws.archiveForceVerSig.Get()
+			st := ws.archiveForce
+			if st == nil {
+				return ""
+			}
+			return L("Force archive “%s”?", trimOr(st.title, st.agentID))
+		}
+		backdrop.Style(s.Background(t.Scrim))
+		panel.Role(ui.RoleAlertDialog).Label(labelFn).Style(
+			s.Width(func() s.Length { return s.Px(min(k.Px(420), c.Size().Get().Width-k.Px(32))) }),
+			s.Padding(k.Px(20)), theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.TextColor(t.PopoverForeground),
+			s.Shadow(s.BoxShadow{Y: k.Px(20), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
+		)
+		ui.DynamicOn(ws.archiveForceVerSig.Get, func(_ uint64) {
+			st := ws.archiveForce
+			if st == nil {
+				return
+			}
+			title := trimOr(st.title, st.agentID)
+			ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(6))).Children(func() {
+				k.Text(L("Force archive “%s”?", title), k.Dense(14, 15), 22).Role(ui.RoleHeading).Style(s.FontWeight(s.Semibold))
+				k.Text(st.reason, k.Dense(12, 13), k.Dense(18, 20)).Style(s.TextColor(t.MutedForeground))
+				ui.Row().Style(s.Gap(k.Px(8)), s.Justify(s.End), s.MarginTop(k.Px(14))).Children(func() {
+					a.kit.SmallButton(kit.Outline, L("Cancel"), "").
+						Disabled(func() bool { return st.archiving }).
+						OnClick(func() { ws.archiveForceOpenSig.Set(false) })
+					a.dangerButton(L("Force archive"), func() bool { return st.archiving }, func() {
+						a.archiveAgent(st.wsID, st.agentID, title, true)
+					})
+				})
+			})
+		})
+	})
+}
+
+func (a *App) remoteFilePreviewDialog() {
+	ws := &a.workstreams
+	ws.ensure()
+	k, t := a.kit, a.kit.T
+	c := ui.Current()
+
+	ui.Watch(ws.filePreviewOpenSig.Get, func(open, prev bool) {
+		if prev && !open {
+			ws.filePreview = nil
+		}
+	})
+
+	ui.DialogBase(ws.filePreviewOpenSig, func(backdrop, panel ui.Element) {
+		pathFn := func() string {
+			ws.filePreviewVerSig.Get()
+			if st := ws.filePreview; st != nil {
+				return st.path
+			}
+			return ""
+		}
+		backdrop.Style(s.Background(t.Scrim))
+		panel.Role(ui.RoleDialog).Label(pathFn).Style(
+			s.Width(func() s.Length { return s.Px(min(k.Px(640), c.Size().Get().Width-k.Px(32))) }),
+			s.Height(func() s.Length { return s.Px(min(k.Px(520), c.Size().Get().Height-k.Px(48))) }),
+			s.Padding(k.Px(16)), theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.TextColor(t.PopoverForeground),
+			s.Shadow(s.BoxShadow{Y: k.Px(20), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
+		)
+		ui.DynamicOn(ws.filePreviewVerSig.Get, func(_ uint64) {
+			st := ws.filePreview
+			if st == nil {
+				return
+			}
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(k.Px(10))).Children(func() {
+				ui.Row().Style(s.NoShrink(true), s.Align(s.Center), s.Gap(k.Px(8))).Children(func() {
+					k.Icon("file-text", 14, t.MutedForeground)
+					k.Text(st.path, k.Dense(13, 14), 20).Style(
+						s.Font(k.Mono), s.FontWeight(s.Medium), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+					)
+					k.IconButton("x", L("Close"), 26).OnClick(func() { ws.filePreviewOpenSig.Set(false) })
+				})
+				switch {
+				case st.loading:
+					k.Text(L("Loading file…"), k.Dense(12, 13), 18).Role(ui.RoleStatus).Style(s.TextColor(t.MutedForeground))
+				case st.err != "":
+					k.Text(st.err, k.Dense(12, 13), 18).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+				default:
+					ui.ScrollView().Style(
+						s.Grow(1), s.MinHeight(0), s.Padding(k.Px(10)),
+						theme.Surface(t.Background, t.Border, k.Px(8)),
+					).Children(func() {
+						k.Text(st.content, k.Dense(11, 12), k.Dense(16, 18)).Selectable().Style(
+							s.Font(k.Mono), s.TextColor(t.Foreground),
+						)
+					})
+				}
+			})
+		})
+	})
+}

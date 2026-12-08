@@ -2,13 +2,17 @@ package app
 
 import (
 	"cmp"
+	"context"
+	"encoding/json"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -23,6 +27,9 @@ import (
 
 const (
 	prRefreshInterval = 15 * time.Second
+	prRemoteCacheTTL  = 60 * time.Second
+	prGHCacheTTL      = 60 * time.Second
+	prGHTimeout       = 5 * time.Second
 	maxPRLookups      = 20
 )
 
@@ -46,15 +53,46 @@ type prSnapshot struct {
 	reading bool
 }
 
+type prGHMeta struct {
+	Checks    string // "pass", "fail", "pending"
+	Review    string // "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"
+	Mergeable string // "CONFLICTING", "MERGEABLE", "UNKNOWN"
+	at        time.Time
+}
+
+type prRemoteEntry struct {
+	slugs map[string]bool
+	at    time.Time
+}
+
 type prCache struct {
-	wsID    string
-	sig     string
-	at      time.Time
-	list    []workstreamPR
-	byAgent map[string][]workstreamPR
-	have    bool
-	reading bool
-	gen     uint64
+	wsID       string
+	sig        string
+	at         time.Time
+	list       []workstreamPR
+	byAgent    map[string][]workstreamPR
+	remotes    map[string]prRemoteEntry
+	ghMu       sync.Mutex
+	gh         map[string]prGHMeta
+	ghFetching map[string]bool
+	have       bool
+	reading    bool
+	gen        uint64
+}
+
+func (pc *prCache) remoteSlugs(dir string, now time.Time) map[string]bool {
+	if dir == "" {
+		return nil
+	}
+	if ent, ok := pc.remotes[dir]; ok && now.Sub(ent.at) < prRemoteCacheTTL {
+		return ent.slugs
+	}
+	slugs := gitRemoteSlugs(dir)
+	if pc.remotes == nil {
+		pc.remotes = map[string]prRemoteEntry{}
+	}
+	pc.remotes[dir] = prRemoteEntry{slugs: slugs, at: now}
+	return slugs
 }
 
 var prURLRe = regexp.MustCompile(`https?://[^\s"<>)\]\\]+/(?:pull|merge_requests)/(\d+)`)
@@ -404,7 +442,57 @@ type prAgentMeta struct {
 	branch string
 }
 
+func (a *App) prPlanSignature(wsID string, w *gateway.Workstream, listed []sessions.Summary) string {
+	if w == nil {
+		return ""
+	}
+	var sigParts []string
+	sigParts = append(sigParts, wsID)
+	for _, ag := range w.Agents {
+		sid := a.resolve(ag.SessionID)
+		cwd := cmp.Or(ag.WorktreePath, w.Workspace)
+		reportAt := ""
+		if ag.LastReport != nil {
+			reportAt = ag.LastReport.At
+		}
+		sigParts = append(sigParts, "a:"+ag.SessionID+":"+sid+":"+ag.ArchivedAt+":"+ag.LastActivityAt+":"+reportAt)
+		if ag.Branch != "" || cwd != "" {
+			sigParts = append(sigParts, "b:"+sid+":"+ag.Branch)
+		}
+		ids := []string{sid}
+		if ag.SessionID != "" && ag.SessionID != sid {
+			ids = append(ids, ag.SessionID)
+		}
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if sum := findSummary(listed, id); sum != nil {
+				for _, art := range sum.Artifacts {
+					if art.Kind == string(protocol.SessionArtifactKindPullRequest) {
+						if norm := normalizePRURL(art.URL); norm != "" {
+							sigParts = append(sigParts, "u:"+sid+":"+norm)
+						}
+					}
+				}
+			}
+		}
+		if ag.LastReport != nil {
+			for _, u := range extractPRURLs(ag.LastReport.Text) {
+				if norm := normalizePRURL(u); norm != "" {
+					sigParts = append(sigParts, "u:"+sid+":"+norm)
+				}
+			}
+		}
+	}
+	return strings.Join(sigParts, "|")
+}
+
 func (a *App) buildPRQueryPlan(wsID string, w *gateway.Workstream, listed []sessions.Summary) prQueryPlan {
+	return a.buildPRQueryPlanWith(wsID, w, listed, gitRemoteSlugs)
+}
+
+func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []sessions.Summary, fetchRemotes func(string) map[string]bool) prQueryPlan {
 	plan := prQueryPlan{agents: map[string]prAgentMeta{}}
 	if w == nil {
 		return plan
@@ -417,7 +505,7 @@ func (a *App) buildPRQueryPlan(wsID string, w *gateway.Workstream, listed []sess
 		if r, ok := remotesByDir[dir]; ok {
 			return r
 		}
-		r := gitRemoteSlugs(dir)
+		r := fetchRemotes(dir)
 		remotesByDir[dir] = r
 		return r
 	}
@@ -588,9 +676,10 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 	ws := &a.workstreams
 	ws.ensure()
 	pc := &ws.prs
-	plan := a.buildPRQueryPlan(wsID, w, a.listedNow())
+	listed := a.listedNow()
+	sig := a.prPlanSignature(wsID, w, listed)
 	now := a.cfg.Now()
-	sigChanged := pc.have && pc.wsID == wsID && pc.sig != plan.sig
+	sigChanged := pc.have && pc.wsID == wsID && pc.sig != sig
 	stale := !pc.have || pc.wsID != wsID || sigChanged || now.Sub(pc.at) >= prRefreshInterval
 	if !force && !stale {
 		return
@@ -598,6 +687,10 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 	if pc.reading && pc.wsID == wsID && !force {
 		return
 	}
+	plan := a.buildPRQueryPlanWith(wsID, w, listed, func(dir string) map[string]bool {
+		return pc.remoteSlugs(dir, now)
+	})
+	plan.sig = sig
 	if len(plan.subjects) == 0 {
 		pc.gen++
 		pc.reading = false
@@ -998,6 +1091,10 @@ func (a *App) prsPanel(wsID string) {
 			return snap.list
 		}, nil)
 
+		ui.Effect(func() {
+			a.ensureGHPRMeta(wsID, listMemo.Get())
+		})
+
 		ui.Row().Style(
 			s.NoShrink(true), s.Height(k.Px(34)), s.PaddingX(k.Px(12)), s.Gap(k.Px(6)),
 			s.Align(s.Center), s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
@@ -1041,7 +1138,7 @@ func (a *App) prsPanel(wsID string) {
 				ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Padding(k.Px(6), k.Px(8), k.Px(12), k.Px(8))).Children(func() {
 					ui.Column().Role(ui.RoleList).Label(L("Pull requests")).Style(s.Gap(k.Px(2))).Children(func() {
 						ui.For(listMemo.Get, func(pr workstreamPR) string { return pr.URL }, func(initial workstreamPR) {
-							a.prRow(initial.URL, listMemo, initial)
+							a.prRow(wsID, initial.URL, listMemo, initial)
 						})
 					})
 				})
@@ -1050,9 +1147,175 @@ func (a *App) prsPanel(wsID string) {
 	})
 }
 
-func (a *App) prRow(prURL string, listMemo *ui.Memo[[]workstreamPR], initial workstreamPR) {
+func isGitHubPRURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return (host == "github.com" || strings.HasSuffix(host, ".github.com")) && strings.Contains(strings.ToLower(u.Path), "/pull/")
+}
+
+func hasGitDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+func (pc *prCache) ghMeta(rawURL string) prGHMeta {
+	pc.ghMu.Lock()
+	defer pc.ghMu.Unlock()
+	return pc.gh[rawURL]
+}
+
+func (a *App) ensureGHPRMeta(wsID string, list []workstreamPR) {
+	w := a.findWorkstream(wsID)
+	if len(list) == 0 || w == nil || a.following() {
+		return
+	}
+	ws := &a.workstreams
+	fetch := ws.ghView
+	if fetch == nil {
+		if ws.resolvePRs != nil || a.ctl == nil || !hasGitDir(w.Workspace) {
+			return
+		}
+		fetch = execGHPRView
+	}
+	pc := &ws.prs
+	now := a.cfg.Now()
+	var due []string
+	pc.ghMu.Lock()
+	for _, pr := range list {
+		if (pr.State != "open" && pr.State != "draft") || !isGitHubPRURL(pr.URL) {
+			continue
+		}
+		if pc.ghFetching[pr.URL] {
+			continue
+		}
+		if ent, ok := pc.gh[pr.URL]; ok && now.Sub(ent.at) < prGHCacheTTL {
+			continue
+		}
+		if pc.ghFetching == nil {
+			pc.ghFetching = map[string]bool{}
+		}
+		pc.ghFetching[pr.URL] = true
+		due = append(due, pr.URL)
+	}
+	pc.ghMu.Unlock()
+	if len(due) == 0 {
+		return
+	}
+	for _, prURL := range due {
+		go func(u string) {
+			tctx, cancel := context.WithTimeout(a.ctx, prGHTimeout)
+			meta, err := fetch(tctx, u)
+			cancel()
+			meta.at = a.cfg.Now()
+			pc.ghMu.Lock()
+			delete(pc.ghFetching, u)
+			if pc.gh == nil {
+				pc.gh = map[string]prGHMeta{}
+			}
+			if err == nil {
+				pc.gh[u] = meta
+			} else if prev, had := pc.gh[u]; had {
+				prev.at = meta.at
+				pc.gh[u] = prev
+			} else {
+				pc.gh[u] = prGHMeta{at: meta.at}
+			}
+			pc.ghMu.Unlock()
+			a.post(func() {
+				ws.ensure()
+				ws.ghPRVerSig.Set(ws.ghPRVerSig.Peek() + 1)
+			})
+		}(prURL)
+	}
+}
+
+func execGHPRView(ctx context.Context, prURL string) (prGHMeta, error) {
+	if _, err := exec.LookPath("gh"); err != nil {
+		return prGHMeta{}, err
+	}
+	out, err := exec.CommandContext(ctx, "gh", "pr", "view", prURL, "--json", "statusCheckRollup,reviewDecision,mergeable").Output()
+	if err != nil {
+		return prGHMeta{}, err
+	}
+	var payload struct {
+		StatusCheckRollup []struct {
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+			State      string `json:"state"`
+		} `json:"statusCheckRollup"`
+		ReviewDecision string `json:"reviewDecision"`
+		Mergeable      string `json:"mergeable"`
+	}
+	if err := json.Unmarshal(out, &payload); err != nil {
+		return prGHMeta{}, err
+	}
+	meta := prGHMeta{
+		Review:    strings.ToUpper(strings.TrimSpace(payload.ReviewDecision)),
+		Mergeable: strings.ToUpper(strings.TrimSpace(payload.Mergeable)),
+	}
+	if len(payload.StatusCheckRollup) > 0 {
+		allPass := true
+		for _, c := range payload.StatusCheckRollup {
+			concl := strings.ToUpper(c.Conclusion)
+			st := strings.ToUpper(cmp.Or(c.Status, c.State))
+			switch {
+			case concl == "FAILURE" || concl == "TIMED_OUT" || concl == "CANCELLED" || concl == "ACTION_REQUIRED" || st == "FAILURE" || st == "ERROR":
+				meta.Checks = "fail"
+			case concl == "" && (st == "IN_PROGRESS" || st == "QUEUED" || st == "PENDING" || st == "EXPECTED"):
+				allPass = false
+			case concl != "SUCCESS" && concl != "NEUTRAL" && concl != "SKIPPED" && st != "SUCCESS":
+				allPass = false
+			}
+			if meta.Checks == "fail" {
+				break
+			}
+		}
+		if meta.Checks == "" {
+			if allPass {
+				meta.Checks = "pass"
+			} else {
+				meta.Checks = "pending"
+			}
+		}
+	}
+	return meta, nil
+}
+
+func prGHBadgeText(t *theme.Tokens, meta prGHMeta) (string, s.Color) {
+	if meta.Mergeable == "CONFLICTING" {
+		return L("Conflict"), t.DestructiveForeground
+	}
+	if meta.Review == "CHANGES_REQUESTED" {
+		return L("Changes requested"), t.DestructiveForeground
+	}
+	switch meta.Checks {
+	case "fail":
+		return L("Checks failed"), t.DestructiveForeground
+	case "pending":
+		return L("Checks running"), t.AttentionForeground
+	case "pass":
+		if meta.Review == "APPROVED" {
+			return L("Ready"), t.Success
+		}
+		return L("Checks passed"), t.Success
+	}
+	if meta.Review == "APPROVED" {
+		return L("Approved"), t.Success
+	}
+	return "", s.Color{}
+}
+
+func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initial workstreamPR) {
 	k, t := a.kit, a.kit.T
 	c := ui.Current()
+	ws := &a.workstreams
+	ws.ensure()
 	prMemo := ui.NewMemoFunc(func() workstreamPR {
 		for _, pr := range listMemo.Get() {
 			if pr.URL == prURL {
@@ -1097,6 +1360,19 @@ func (a *App) prRow(prURL string, listMemo *ui.Memo[[]workstreamPR], initial wor
 	visual := func() (string, s.Color, string) {
 		return prStatusVisual(t, prMemo.Get().State)
 	}
+	type ghBadge struct {
+		label string
+		color s.Color
+	}
+	ghMemo := ui.NewMemo(func() ghBadge {
+		ws.ghPRVerSig.Get()
+		pr := prMemo.Get()
+		if pr.State != "open" && pr.State != "draft" {
+			return ghBadge{}
+		}
+		lbl, col := prGHBadgeText(t, ws.prs.ghMeta(pr.URL))
+		return ghBadge{label: lbl, color: col}
+	})
 
 	ui.Row().Key("pr-row:" + prURL).Role(ui.RoleListItem).Children(func() {
 		b := ui.ButtonBase().
@@ -1123,9 +1399,23 @@ func (a *App) prRow(prURL string, listMemo *ui.Memo[[]workstreamPR], initial wor
 					}))
 				})
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(k.Px(1))).Children(func() {
-					kit.TextOf(k, headingFn, k.Dense(12, 13), k.Dense(18, 19.5)).Style(
-						s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true),
-					)
+					ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.MinWidth(0)).Children(func() {
+						kit.TextOf(k, headingFn, k.Dense(12, 13), k.Dense(18, 19.5)).Style(
+							s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+						)
+						ui.Show(func() bool { return ghMemo.Get().label != "" }, func() {
+							ui.Box().Style(
+								s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.NoShrink(true),
+								s.Radius(k.Px(4)), s.BorderWidth(1),
+								s.BorderColor(func() s.Color { return ghMemo.Get().color.Alpha(0.35) }),
+								s.Background(func() s.Color { return ghMemo.Get().color.Alpha(0.1) }),
+							).Children(func() {
+								kit.TextOf(k, func() string { return ghMemo.Get().label }, 10, 14).Style(
+									s.FontWeight(s.Medium), s.TextColor(func() s.Color { return ghMemo.Get().color }),
+								)
+							})
+						})
+					})
 					kit.TextOf(k, subFn, k.Dense(11, 12), k.Dense(16, 17)).Style(
 						s.TextColor(t.MutedForeground), s.SingleLine(true),
 					)
@@ -1133,6 +1423,9 @@ func (a *App) prRow(prURL string, listMemo *ui.Memo[[]workstreamPR], initial wor
 				k.Icon("arrow-up-right", 12, t.MutedForeground)
 			})
 		b.ContextMenu(func(m *ui.Menu) {
+			if sid := prMemo.Peek().SessionID; sid != "" {
+				m.Item(L("Open agent")).OnClick(func() { a.openAgent(wsID, sid) })
+			}
 			m.Item(L("Open in browser")).OnClick(func() { c.OpenURL(prURL) })
 			m.Item(L("Copy link")).OnClick(func() { c.WriteClipboard(prURL) })
 		})

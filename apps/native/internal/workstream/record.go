@@ -23,6 +23,10 @@ type Workstream struct {
 	// PreviousOrchestratorIDs are the Sessions the orchestrator was handed
 	// off from, archived with the Workstream.
 	PreviousOrchestratorIDs []string `json:"previousOrchestratorIds,omitempty"`
+	// AutonomyLevel is the orchestrator's autonomy level, kept so restarts do
+	// not drop spawned agents back to the Daemon default when AgentModel and
+	// AgentReasoningEffort are both set.
+	AutonomyLevel string `json:"autonomyLevel,omitempty"`
 	// AgentModel and AgentReasoningEffort are the agents' settings the user
 	// picked; "" is the orchestrator's.
 	AgentModel           string   `json:"agentModel,omitempty"`
@@ -59,6 +63,9 @@ type Agent struct {
 	// Awaiting is set while the orchestrator waits on the agent: from a
 	// message the Host sent it to the end of the turn it started.
 	Awaiting bool `json:"awaiting"`
+	// LastTurnID is the MessageID of the last turn the Host started on this
+	// agent, used on restart to query daemon.get_session_turn_outcome.
+	LastTurnID string `json:"lastTurnId,omitempty"`
 	// ReportedSinceMessage is set once it reported after the last message
 	// the Host sent it.
 	ReportedSinceMessage bool    `json:"reportedSinceMessage"`
@@ -93,7 +100,7 @@ func loadAll(dir string, log func(string)) map[string]*Workstream {
 		return out
 	}
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(dir, e.Name(), recordFile))
