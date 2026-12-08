@@ -45,7 +45,7 @@ packages/
                    # state hooks, Gateway contract, local preferences); no DOM or Electron
 tests/          # @droi/tests: the Playwright suites, one config per folder
 └── mobile/        # The Phone App's web build against the Fake Daemon
-scripts/        # install:phone, release.sh, measure-cpu.py
+scripts/        # install:phone, release.sh, test-native-app.sh, measure-cpu.py
 docs/           # ADRs, agent docs, the README screenshot
 ```
 
@@ -60,6 +60,7 @@ each app declares its own dependencies. TypeScript unit tests sit next to the co
 |---------|-------------|
 | `go run ./apps/native` | Run the native app (needs `droid` on PATH) |
 | `go test ./apps/native/...` | Go unit tests and the native app's view tests |
+| `pnpm test:native:app` | Run `apps/native/internal/app` view tests in parallel worker processes (default + `-cpu 1`; `--workers N`) |
 | `go vet ./apps/native/...` | Once each with `GOOS=darwin`, `windows` and `linux`, as the PR workflow does |
 | `go tool -modfile=apps/native/go.mod mygo build apps/native` | Build the native app (`.app` and `.dmg`; `-platform windows/amd64` for Windows) |
 | `pnpm test` | Run vitest once |
@@ -79,7 +80,10 @@ Before committing run `pnpm check && pnpm test`, and for Go changes
 and `go test` over `./apps/native/...` plus `go test -cpu 1 ./apps/native/internal/app`
 (as the PR workflow does: on one CPU a view test that races the Fake Daemon's answers fails
 there, not in a Release; the workflow runs the view tests in shards of that binary, which
-cover the same tests). Format with that gofmt, which is go.mod's
+cover the same tests). Locally you can run `pnpm test:native:app` (wrapping
+`.github/scripts/shard-go-tests.py`) in place of running `internal/app` single-threaded
+twice—each worker runs in its own OS process (isolating MyGo 1.0's single-threaded reactive
+runtime) across both default and `-cpu 1` modes. Format with that gofmt, which is go.mod's
 Go: a `gofmt` on PATH from another Go lays out `pkg/l10n/zh.go` differently, and the PR
 workflow rejects it (`go test ./apps/native` checks this too). Run
 `pnpm test:e2e:phone` when the Phone App, the shared daemon layer or the Fake Daemon

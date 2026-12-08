@@ -10,6 +10,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e:phone": "pnpm -C tests exec playwright test -c mobile/playwright.config.ts",
+    "test:native:app": "scripts/test-native-app.sh",
     "typecheck:root": "tsc --noEmit -p tsconfig.json",
     "typecheck:mobile": "pnpm -C apps/mobile typecheck",
     "typecheck:tests": "pnpm -C tests typecheck",
