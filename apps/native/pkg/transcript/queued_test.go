@@ -21,10 +21,15 @@ func TestParseQueuedRecords(t *testing.T) {
 		`Q: "Two\nlines?"` + "\n" + `A: "yes, \"quoted\""` + "\n" +
 		"Q: not json\nA: \"lost\"\n" +
 		"Dismissed queued questions (AskUser call call_2): the user closed them without answering; their answers will not arrive.\n" +
-		`Q: "Ship on Friday?"`)
+		`Q: "Ship on Friday?"` + "\n" +
+		"Withdrawn queued questions (AskUser call call_3): the agent withdrew them; no answer will arrive.\n" +
+		`Q: "Still need logs?"` + "\n" +
+		"Superseded queued questions (AskUser call call_4): the agent asked them again.")
 	eq(t, got, []QueuedRecord{
-		{ToolCallID: "call_1", Answers: []QueuedAnswer{{"Which environment?", "staging"}, {"Two\nlines?", `yes, "quoted"`}}},
-		{ToolCallID: "call_2", Dismissed: true, Answers: []QueuedAnswer{{Question: "Ship on Friday?"}}},
+		{ToolCallID: "call_1", State: QueuedAnswered, Answers: []QueuedAnswer{{"Which environment?", "staging"}, {"Two\nlines?", `yes, "quoted"`}}},
+		{ToolCallID: "call_2", State: QueuedDismissed, Dismissed: true, Answers: []QueuedAnswer{{Question: "Ship on Friday?"}}},
+		{ToolCallID: "call_3", State: QueuedWithdrawn, Answers: []QueuedAnswer{{Question: "Still need logs?"}}},
+		{ToolCallID: "call_4", State: QueuedSuperseded},
 	})
 	if got := ParseQueuedRecords("Q: \"orphan\"\nA: \"answer\""); got != nil {
 		t.Fatalf("lines before a header: %#v", got)
@@ -53,8 +58,8 @@ func TestQueuedAskUserRecordsInTheTranscript(t *testing.T) {
 		t.Fatalf("record entry %#v", rec)
 	}
 	eq(t, rec.Blocks[0].Records, []QueuedRecord{
-		{ToolCallID: "call_1", Answers: []QueuedAnswer{{"Which environment?", "staging"}}},
-		{ToolCallID: "call_2", Dismissed: true, Answers: []QueuedAnswer{{Question: "Ship on Friday?"}}},
+		{ToolCallID: "call_1", State: QueuedAnswered, Answers: []QueuedAnswer{{"Which environment?", "staging"}}},
+		{ToolCallID: "call_2", State: QueuedDismissed, Dismissed: true, Answers: []QueuedAnswer{{Question: "Ship on Friday?"}}},
 	})
 	if b := entries[4].Blocks; len(b) != 1 || b[0].Kind != Text || b[0].Text != "not a record" {
 		t.Fatalf("an unreadable record: %#v", b)
@@ -124,4 +129,42 @@ func TestQueuedSummary(t *testing.T) {
 	recs := []QueuedRecord{{Answers: []QueuedAnswer{{"Which?", "this"}}}, {Dismissed: true, Answers: []QueuedAnswer{{Question: "Now?"}}}}
 	eq(t, QueuedSummary(recs), "Answered queued questions: Which? → this; Now?")
 	eq(t, QueuedTitle(recs[1:]), "Dismissed queued questions")
+	withdrawn := []QueuedRecord{{State: QueuedWithdrawn, Answers: []QueuedAnswer{{Question: "Still need logs?"}}}}
+	eq(t, QueuedTitle(withdrawn), "Withdrawn queued questions")
+	eq(t, QueuedSummary(withdrawn), "Withdrawn queued questions: Still need logs?")
+	superseded := []QueuedRecord{{State: QueuedSuperseded}}
+	eq(t, QueuedTitle(superseded), "Superseded queued questions")
+	eq(t, QueuedSummary(superseded), "Superseded queued questions")
+}
+
+func TestWithdrawnAndSupersededQueuedAskUserBuildAndIncremental(t *testing.T) {
+	t.Parallel()
+	queued := quote("Queued. The user's answers will arrive later as a user message naming this AskUser call; keep working.")
+	withdrawn := "Withdrawn queued questions (AskUser call call_w): the agent withdrew them; no answer will arrive.\nQ: \"Which port?\""
+	superseded := "Superseded queued questions (AskUser call call_s): the agent asked them again."
+	msgs := []protocol.FactoryDroidMessage{
+		msg("assistant", `[{"type":"tool_use","id":"call_w","name":"AskUser","input":{"questions":[{"question":"Which port?"}]}},{"type":"tool_use","id":"call_s","name":"AskUser","input":{"questions":[{"question":"Which host?"}]}}]`),
+		msg("tool", `[{"type":"tool_result","toolUseId":"call_w","content":`+queued+`},{"type":"tool_result","toolUseId":"call_s","content":`+queued+`}]`),
+		msg("user", `[{"type":"text","text":`+quote(withdrawn)+`}]`, withID("ask-user-answer:call_w"), at(3)),
+		msg("user", `[{"type":"text","text":`+quote(superseded)+`}]`, withID("ask-user-answer:call_s"), at(4)),
+	}
+	check := func(label string, entries []*Entry) {
+		t.Helper()
+		calls := entries[0].Blocks[0].Calls
+		eq(t, []QueuedState{calls[0].Queued, calls[1].Queued}, []QueuedState{QueuedWithdrawn, QueuedSuperseded})
+		eq(t, Summary(calls[0]), "withdrawn")
+		eq(t, Summary(calls[1]), "superseded")
+		eq(t, roles(entries), []string{"assistant", "user"})
+		eq(t, entries[1].Blocks[0].Records, []QueuedRecord{
+			{ToolCallID: "call_w", State: QueuedWithdrawn, Answers: []QueuedAnswer{{Question: "Which port?"}}},
+			{ToolCallID: "call_s", State: QueuedSuperseded},
+		})
+	}
+	check("Build", Build(msgs))
+	var bl Builder
+	var inc []*Entry
+	for i := range msgs {
+		inc = bl.Build(msgs[:i+1])
+	}
+	check("Builder", inc)
 }
