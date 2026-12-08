@@ -83,7 +83,7 @@ func (h *harness) openUsageTab() {
 
 // scrollUsage scrolls the Usage tab's page to its end, where the keys are.
 func (h *harness) scrollUsage() {
-	h.tt.Scroll(refW-200, refH/2, 0, 4000)
+	h.tt.Scroll(ui.Point{X: refW - 200, Y: refH / 2}, 0, 4000)
 	h.frame()
 }
 
@@ -97,6 +97,24 @@ func (h *harness) addKey(key string) {
 	h.frame()
 	masked := keys.MaskKey(key)
 	h.until("the key "+masked, func() bool { return h.hasText(masked) && !h.hasText("Droi checks the key's quota") })
+}
+
+func observeViewForTest(a *App) llmusage.ObserveView {
+	o := &a.usage.observe
+	o.init()
+	names := map[string]string{}
+	for _, x := range a.listedNow() {
+		if x.Title != "" {
+			names[x.SessionID] = x.Title
+		}
+	}
+	return llmusage.BuildObserve(o.dataSig.Peek(), o.metricSig.Peek(), o.groupingSig.Peek(), func(id string) string { return names[id] })
+}
+
+func usageReadsDone(a *App) bool {
+	us := &a.usage
+	return us.refreshingSig != nil && us.spendBusySig != nil &&
+		!us.spendAt.IsZero() && !us.refreshingSig.Peek() && !us.spendBusySig.Peek()
 }
 
 // Settings → Usage is the Key Pool's, drawn as droid-proxy's window: it is
@@ -129,18 +147,19 @@ func TestTheUsageTabHoldsTheKeyPool(t *testing.T) {
 	h.scrollUsage()
 	h.click(masked)
 	h.until("the key in full", func() bool { return h.hasText("Use this key") })
+	h.settle()
 	h.scrollUsage()
 	h.shoot("usage-key-open")
 	h.click("Use " + masked)
 	h.until("the switch", func() bool { return currentMasked(h0) == masked })
 	// The window keeps the switch disabled until it has heard the action end.
-	h.until("the action to end", func() bool { return h.a.usage.acting == "" })
+	h.until("the action to end", func() bool { return h.a.usage.actingSig.Peek() == "" })
 
 	// Manual keeps the key the user chose; the status bar says so.
 	h.click("Manual")
 	h.until("manual switching", func() bool { return h0.KeyPool().State().Mode == keypool.Manual })
 	h.until("the status bar", func() bool { return h.hasText("Keeps the key you chose") })
-	h.until("the action to end", func() bool { return h.a.usage.acting == "" })
+	h.until("the action to end", func() bool { return h.a.usage.actingSig.Peek() == "" })
 
 	// The other pages read the proxy's records; it is not running, so they
 	// say so instead of failing. The request log is read all the same.
@@ -156,6 +175,7 @@ func TestTheUsageTabHoldsTheKeyPool(t *testing.T) {
 	h.scrollUsage()
 	h.click("Remove " + masked)
 	h.until("the key to go", func() bool { return len(h0.KeyPool().State().Keys) == 1 })
+	h.assertClean()
 }
 
 func currentMasked(h *host.Host) string {
@@ -177,14 +197,18 @@ func TestObservePageAnswersThePointer(t *testing.T) {
 	h.until("the session list", func() bool { return h.hasText("One") })
 	h.click("Settings")
 	h.click("Usage")
-	h.until("the tab's own reads", func() bool { return !h.a.usage.refreshing && !h.a.usage.spendBusy })
+	h.until("the tab's own reads", func() bool { return usageReadsDone(h.a) })
 	usageSample(h.a, time.Now())
 	h.click("Observability")
 	h.click("7 days")
 	o := &h.a.usage.observe
+	o.init()
 	loaded := func(what string, ok func(q llmusage.ObserveQuery) bool) {
 		t.Helper()
-		h.until(what, func() bool { return o.loaded && !o.busy && o.data.Query == o.query && ok(o.query) })
+		h.until(what, func() bool {
+			q := o.querySig.Peek()
+			return o.loadedSig.Peek() && !o.busy && o.dataSig.Peek().Query == q && ok(q)
+		})
 	}
 	loaded("the week", func(q llmusage.ObserveQuery) bool { return q.Period == llmusage.PeriodWeek })
 	shows := func(s string) bool { return slices.Contains(h.tt.Texts(), s) }
@@ -200,25 +224,25 @@ func TestObservePageAnswersThePointer(t *testing.T) {
 			if mid > 80 && mid < refH-80 {
 				return r
 			}
-			h.tt.Scroll(refW/2, refH/2, 0, mid-refH/2)
+			h.tt.Scroll(ui.Point{X: refW / 2, Y: refH / 2}, 0, mid-refH/2)
 			h.frame()
 		}
 		t.Fatalf("%q does not come into view", s)
 		return ui.Rect{}
 	}
 
-	v := h.a.observeView()
+	v := observeViewForTest(h.a)
 	bar := v.Trend.Bars[0]
 	r := reveal(bar.Label)
 	if shows(bar.Total) {
 		t.Fatal("a bar's card shows before the pointer comes")
 	}
-	h.tt.Move(r.X+r.W/2, r.Y-40)
+	h.tt.MoveTo(ui.Point{X: r.X + r.W/2, Y: r.Y - 40})
 	h.frame()
 	if !shows(bar.Title) || !shows(bar.Total) {
 		t.Fatalf("no card for the bar of %s: %q", bar.Title, h.tt.Texts())
 	}
-	h.tt.Move(refW-1, refH-1)
+	h.tt.MoveTo(ui.Point{X: refW - 1, Y: refH - 1})
 	h.frame()
 	if shows(bar.Total) {
 		t.Fatal("the bar's card stays once the pointer leaves")
@@ -233,7 +257,7 @@ func TestObservePageAnswersThePointer(t *testing.T) {
 		}
 	}
 	r = reveal(cell.Help)
-	h.tt.Move(r.X+r.W/2, r.Y+r.H/2)
+	h.tt.MoveTo(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
 	h.frame()
 	if !shows(cell.Title) || !shows(cell.Value) {
 		t.Fatalf("no card for %s: %q", cell.Help, h.tt.Texts())
@@ -241,13 +265,13 @@ func TestObservePageAnswersThePointer(t *testing.T) {
 
 	// Output speed's bars are not split by model, so the legend does not
 	// name the models above the breakdown.
-	o.metric = llmusage.MetricSpeed
+	o.metricSig.Set(llmusage.MetricSpeed)
 	h.frame()
 	const model = "claude-sonnet-5-5"
 	reveal(model)
 	h.click(model)
 	loaded("the model's requests", func(q llmusage.ObserveQuery) bool { return q.Model == model })
-	for _, row := range h.a.observeView().Rows {
+	for _, row := range observeViewForTest(h.a).Rows {
 		if row.Model != model {
 			t.Fatalf("the list holds %s", row.Model)
 		}
@@ -255,8 +279,8 @@ func TestObservePageAnswersThePointer(t *testing.T) {
 	// Another grouping keeps the model; back on the models, its row lets
 	// it go.
 	h.click("Type")
-	if o.query.Model != model {
-		t.Fatalf("grouping by type dropped the model: %+v", o.query)
+	if q := o.querySig.Peek(); q.Model != model {
+		t.Fatalf("grouping by type dropped the model: %+v", q)
 	}
 	h.click("Model")
 	reveal(model)
@@ -267,7 +291,7 @@ func TestObservePageAnswersThePointer(t *testing.T) {
 	// Scrolling over the list scrolls it too: a request it shows. The list
 	// also builds rows just out of view, which a click does not reach.
 	var first llmusage.RequestRowView
-	for _, row := range h.a.observeView().Rows {
+	for _, row := range observeViewForTest(h.a).Rows {
 		if shows(row.Time) && h.tt.Click(row.Time) == nil {
 			first = row
 			break
@@ -280,11 +304,12 @@ func TestObservePageAnswersThePointer(t *testing.T) {
 	h.until("the request's details", func() bool { return h.hasText("Request details") })
 	h.click("Close")
 	h.until("the details to close", func() bool { return !h.hasText("Request details") })
-	if o.reqSel != -1 {
-		t.Fatalf("the request stays chosen: %d", o.reqSel)
+	if sel := o.reqSelSig.Peek(); sel != "" {
+		t.Fatalf("the request stays chosen: %q", sel)
 	}
 	h.click(first.Time)
 	h.until("the request's details again", func() bool { return h.hasText("Request details") })
+	h.assertClean()
 }
 
 // Settings → Advanced offers Droi's droid and says where the Key Pool
@@ -305,6 +330,7 @@ func TestSettingsOffersDroisDroid(t *testing.T) {
 	}
 	h.click("Open Usage")
 	h.until("the Usage tab", func() bool { return h.hasText("Keys and quota") })
+	h.assertClean()
 }
 
 // About has a row for Droi's droid while the Key Pool is on: its version and
@@ -327,6 +353,7 @@ func TestAboutOffersDroisDroidUpdates(t *testing.T) {
 		t.Fatalf("the row does not say what updating does: %q", h.tt.Texts())
 	}
 	h.shoot("settings-about-droi-droid")
+	h.assertClean()
 }
 
 // When DroidVersion pins Droi's droid, About shows the version without
@@ -351,6 +378,7 @@ func TestAboutHidesDroisDroidUpdatesWhenPinned(t *testing.T) {
 	if _, ok := h.tt.Find("Update Droi's droid"); ok {
 		t.Fatalf("unexpected Update button: %q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 // usageSample fills the Usage tab with what a running Key Pool reports, so
@@ -401,16 +429,21 @@ func usageSample(a *App, now time.Time) {
 			{Seq: 2, Time: now.Add(-12 * time.Minute), Kind: "key_switched", Key: "fk-4f2a1...91be", Detail: "the current key cannot serve"},
 		},
 	}
-	s := &a.usage
+	us := &a.usage
+	us.init(a)
 	far := now.Add(time.Hour)
-	s.pool, s.poolAt = st, far
+	us.poolAt = far
+	us.poolSig.Set(st)
 	var daily []llmusage.DaySpend
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	for k := 13; k >= 0; k-- {
 		daily = append(daily, llmusage.DaySpend{Day: midnight.AddDate(0, 0, -k), Spent: float64(8 + (k*7)%9)})
 	}
-	s.spend = llmusage.Spend{Today: 6, UsualByNow: 5, UsualDay: 11, Days: 7, Recent: 10.5, HasRecent: true, Daily: daily}
-	s.hasSpend, s.spendAt = true, far
+	us.spendAt = far
+	us.spendSig.Set(spendState{
+		spend: llmusage.Spend{Today: 6, UsualByNow: 5, UsualDay: 11, Days: 7, Recent: 10.5, HasRecent: true, Daily: daily},
+		has:   true,
+	})
 	var records []diag.RequestRecord
 	for i := range 24 {
 		r := diag.RequestRecord{Seq: 100 - i, Time: now.Add(-time.Duration(i) * 47 * time.Second), Model: "claude-opus-5-5", Provider: "anthropic", Key: "fk-4f2a1...91be",
@@ -427,8 +460,8 @@ func usageSample(a *App, now time.Time) {
 	// A week of calls for the Observe page: models, kinds and sessions
 	// spread over the days and the working hours.
 	session := ""
-	if len(a.listed) > 0 {
-		session = a.listed[0].SessionID
+	if listed := a.listedNow(); len(listed) > 0 {
+		session = listed[0].SessionID
 	}
 	models := []string{"claude-opus-5-5", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5.1", "gpt-6-astra", "glm-5.3-flash", "claude-haiku-4-5-20251001"}
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
@@ -460,9 +493,19 @@ func usageSample(a *App, now time.Time) {
 		_ = os.MkdirAll(filepath.Dir(pool.RequestLog()), 0o700)
 		_ = os.WriteFile(pool.RequestLog(), b, 0o600)
 	}
-	s.observe = observeState{reqSel: -1, inited: true}
-	s.refreshing = false
-	s.model.built = false
+	os := &us.observe
+	os.init()
+	os.log, os.logPath, os.at, os.busy = nil, "", time.Time{}, false
+	os.busySig.Set(false)
+	os.loadedSig.Set(false)
+	os.errSig.Set("")
+	os.dataSig.Set(llmusage.Observation{})
+	os.querySig.Set(llmusage.ObserveQuery{})
+	os.metricSig.Set(0)
+	os.groupingSig.Set(0)
+	os.reqSelSig.Set("")
+	os.detailOpenSig.Set(false)
+	us.refreshingSig.Set(false)
 }
 
 // The Usage tab's pages with data in them, in Chinese, as droid-proxy's
@@ -480,7 +523,7 @@ func TestUsageTabPages(t *testing.T) {
 			h.click(l10n.T("Settings"))
 			h.click(l10n.T("Usage"))
 			// What the tab reads on entering would replace the sample.
-			h.until("the tab's own reads", func() bool { return !h.a.usage.refreshing && !h.a.usage.spendBusy })
+			h.until("the tab's own reads", func() bool { return usageReadsDone(h.a) })
 			usageSample(h.a, time.Now())
 			h.until("the sample", func() bool { return h.hasText("fk-4f2a1...91be") })
 			for _, want := range []string{"今天已用", "近 14 天", "需提前动用", "即将作废", "可用 3/4 把", "额度更新于", "少用 ", "月额度重置前", "到重置前匀速每天", "重置时会作废", "可以加快到每天"} {
@@ -509,7 +552,7 @@ func TestUsageTabPages(t *testing.T) {
 			h.click("7 天")
 			h.until("the week", func() bool {
 				o := &h.a.usage.observe
-				return o.data.Query.Period == llmusage.PeriodWeek && !o.busy
+				return o.dataSig.Peek().Query.Period == llmusage.PeriodWeek && !o.busy
 			})
 			for _, want := range []string{"趋势", "活跃时段", "分组", "Credits"} {
 				if !h.hasText(want) {
@@ -517,14 +560,20 @@ func TestUsageTabPages(t *testing.T) {
 				}
 			}
 			h.shoot("usage-sample-observe-week-" + theme)
-			h.tt.Scroll(260, refH/2, 0, 520)
+			h.tt.Scroll(ui.Point{X: 260, Y: refH / 2}, 0, 520)
 			h.frame()
 			h.shoot("usage-sample-observe-groups-" + theme)
 			h.scrollUsage()
-			h.a.usage.observe.reqSel, h.a.usage.observe.detailOpen = 1, true
+			rows := observeViewForTest(h.a).Rows
+			if len(rows) < 2 {
+				t.Fatalf("expected at least 2 request rows, got %d", len(rows))
+			}
+			h.a.usage.observe.reqSelSig.Set(rows[1].ID)
+			h.a.usage.observe.detailOpenSig.Set(true)
 			h.frame()
 			h.until("a request's details", func() bool { return h.hasText("请求详情") })
 			h.shoot("usage-sample-observe-list-" + theme)
+			h.assertClean()
 		})
 	}
 }
@@ -547,6 +596,7 @@ func TestANewerDroisDroidShowsACard(t *testing.T) {
 	}
 	h.click("Dismiss")
 	h.until("the card to close", func() bool { return !h.hasText("Droi's droid " + p.Latest + " is available") })
+	h.assertClean()
 }
 
 // TestUrgentExpiringSection verifies the dedicated Start soon section renders
@@ -569,7 +619,7 @@ func TestUrgentExpiringSection(t *testing.T) {
 			h.until("the session list", func() bool { return h.hasText("One") })
 			h.click(l10n.T("Settings"))
 			h.click(l10n.T("Usage"))
-			h.until("the tab's own reads", func() bool { return !h.a.usage.refreshing && !h.a.usage.spendBusy })
+			h.until("the tab's own reads", func() bool { return usageReadsDone(h.a) })
 			st := keypool.State{
 				Running: true,
 				Mode:    keypool.Auto,
@@ -608,10 +658,14 @@ func TestUrgentExpiringSection(t *testing.T) {
 					},
 				},
 			}
-			s := &h.a.usage
-			s.pool, s.poolAt = st, now.Add(time.Hour)
-			s.hasSpend, s.spendAt = false, now.Add(time.Hour)
-			s.refreshing, s.model.built = false, false
+			us := &h.a.usage
+			us.init(h.a)
+			far := now.Add(time.Hour)
+			us.poolAt = far
+			us.poolSig.Set(st)
+			us.spendAt = far
+			us.spendSig.Set(spendState{})
+			us.refreshingSig.Set(false)
 			h.until("the Start soon section", func() bool { return h.hasText("需提前动用") })
 			for _, want := range []string{
 				"需提前动用",
@@ -628,7 +682,7 @@ func TestUrgentExpiringSection(t *testing.T) {
 				}
 			}
 			// Scroll directly to the Start soon & Expiring sections for screenshot inspection.
-			h.tt.Scroll(refW/2, refH/2, 0, 360)
+			h.tt.Scroll(ui.Point{X: refW / 2, Y: refH / 2}, 0, 360)
 			h.frame()
 			h.shoot("usage-urgent-expiring-" + theme)
 		})

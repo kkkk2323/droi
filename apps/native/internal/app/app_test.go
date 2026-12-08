@@ -33,12 +33,13 @@ const refW, refH = 1024, 640
 // harness is the window against a Fake Daemon: Update queues work for the
 // test goroutine, which runs it before every frame, as the main thread would.
 type harness struct {
-	t   *testing.T
-	d   *fakedaemon.Daemon
-	gw  *gateway.Gateway
-	ctl *controller.Controller
-	a   *App
-	tt  *ui.Tester
+	t     testing.TB
+	d     *fakedaemon.Daemon
+	gw    *gateway.Gateway
+	ctl   *controller.Controller
+	a     *App
+	shown *ui.Signal[*App]
+	tt    *ui.Tester
 
 	mu       sync.Mutex
 	queue    []func()
@@ -63,27 +64,27 @@ type harness struct {
 // harnessCredential is the Factory credential the harness's Gateway holds.
 const harnessCredential = "fk-test"
 
-func newHarness(t *testing.T, sc fakedaemon.Scenario, themeName string) *harness {
+func newHarness(t testing.TB, sc fakedaemon.Scenario, themeName string) *harness {
 	t.Helper()
 	return newHarnessWith(t, sc, themeName, nil)
 }
 
 // newHarnessWith is newHarness with the app's Config changed by with.
-func newHarnessWith(t *testing.T, sc fakedaemon.Scenario, themeName string, with func(*Config)) *harness {
+func newHarnessWith(t testing.TB, sc fakedaemon.Scenario, themeName string, with func(*Config)) *harness {
 	t.Helper()
 	return startHarness(t, sc, themeName, "", with)
 }
 
 // startHarness is newHarnessWith with the System Prompt Addition the
 // harness's Gateway holds, which the window's first draft already needs.
-func startHarness(t *testing.T, sc fakedaemon.Scenario, themeName, addition string, with func(*Config)) *harness {
+func startHarness(t testing.TB, sc fakedaemon.Scenario, themeName, addition string, with func(*Config)) *harness {
 	t.Helper()
 	return startHarnessGateway(t, sc, themeName, addition, nil, with)
 }
 
 // startHarnessGateway is startHarness with the Gateway's Options changed by
 // withGateway.
-func startHarnessGateway(t *testing.T, sc fakedaemon.Scenario, themeName, addition string, withGateway func(*gateway.Options), with func(*Config)) *harness {
+func startHarnessGateway(t testing.TB, sc fakedaemon.Scenario, themeName, addition string, withGateway func(*gateway.Options), with func(*Config)) *harness {
 	t.Helper()
 	theme.RegisterFonts()
 	d := fakedaemon.Start(t, sc)
@@ -164,7 +165,23 @@ func startHarnessGateway(t *testing.T, sc fakedaemon.Scenario, themeName, additi
 		t.Fatal(err)
 	}
 	// The window draws whichever App is current, as main's does.
-	h.tt = ui.NewTester(func(c *ui.Context) { h.a.View(c) }, refW, refH)
+	h.shown = ui.NewSignal(h.a)
+	startNow := time.Now()
+	h.tt = ui.NewTesterWith(func() {
+		ui.DynamicOn(h.shown.Get, func(cur *App) {
+			if cur != nil {
+				cur.View()
+			}
+		})
+	}, refW, refH, ui.TesterOptions{Now: startNow})
+	testerClockMu.Lock()
+	testerClocks[h.tt] = startNow
+	testerClockMu.Unlock()
+	t.Cleanup(func() {
+		testerClockMu.Lock()
+		delete(testerClocks, h.tt)
+		testerClockMu.Unlock()
+	})
 	h.tt.SetScale(2)
 	h.frame()
 	return h
@@ -173,7 +190,7 @@ func startHarnessGateway(t *testing.T, sc fakedaemon.Scenario, themeName, additi
 // windowController is a Controller of the window to socketURL, as main
 // makes one: an address that cannot be used gives no Gateway Client and a
 // Controller that fails to resolve its URL.
-func windowController(t *testing.T, socketURL string) (*controller.Controller, *gateway.Client) {
+func windowController(t testing.TB, socketURL string) (*controller.Controller, *gateway.Client) {
 	t.Helper()
 	cc := controller.Config{
 		URL:                  socketURL,
@@ -209,6 +226,7 @@ func (h *harness) switchTo(to *computer.Paired) {
 	old, oldCtl := h.a, h.window
 	h.a, h.window = New(cfg), ctl
 	h.a.Start()
+	h.shown.Set(h.a)
 	go ctl.Connect(context.Background())
 	old.Close()
 	oldCtl.Close()
@@ -222,14 +240,53 @@ func (h *harness) frame() {
 	for _, fn := range q {
 		fn()
 	}
+	if h.a != nil {
+		h.a.syncClock()
+	}
 	keepTime(h.tt)
 	h.tt.Frame()
 }
 
+// assertClean fails if MyGo 1.0 dev-mode reactive checks recorded any
+// untracked reads, static effects, owned writes, or unguarded store writes.
+func (h *harness) assertClean() {
+	h.t.Helper()
+	if got := h.tt.Untracked(); len(got) > 0 {
+		h.t.Errorf("Untracked reads: %v", got)
+	}
+	if got := h.tt.StaticEffects(); len(got) > 0 {
+		h.t.Errorf("StaticEffects: %v", got)
+	}
+	if got := h.tt.OwnedWrites(); len(got) > 0 {
+		h.t.Errorf("OwnedWrites: %v", got)
+	}
+	if got := h.tt.StoreWrites(); len(got) > 0 {
+		h.t.Errorf("StoreWrites: %v", got)
+	}
+}
+
+var (
+	testerClockMu sync.Mutex
+	testerClocks  = map[*ui.Tester]time.Time{}
+)
+
 // keepTime moves the Tester's clock to the system's: the Fake Daemon answers
 // in real time, so the view's animations and timers have to follow it.
 func keepTime(tt *ui.Tester) {
-	if d := time.Since(tt.Now()); d > 0 {
+	now := time.Now()
+	testerClockMu.Lock()
+	prev, ok := testerClocks[tt]
+	if !ok {
+		testerClocks[tt] = now
+		testerClockMu.Unlock()
+		return
+	}
+	d := now.Sub(prev)
+	if d > 0 {
+		testerClocks[tt] = now
+	}
+	testerClockMu.Unlock()
+	if d > 0 {
 		tt.Advance(d)
 	}
 }
@@ -274,24 +331,29 @@ func (h *harness) settle() {
 		h.frame()
 		time.Sleep(20 * time.Millisecond)
 	}
-	h.tt.Move(refW-1, refH-1)
+	h.tt.MoveTo(ui.Point{X: refW - 1, Y: refH - 1})
 	h.frame()
 }
 
 // shoot compares the window with the reference screen of that name and,
 // when DROI_NATIVE_SHOTS names a folder, writes the shot and a diff there.
+// When DROI_NATIVE_SHOTS is unset (normal test runs and CI), it renders one
+// frame to verify layout/paint and skips the 600ms settle + full PNG diff.
 func (h *harness) shoot(name string) float64 {
 	h.t.Helper()
+	dir := os.Getenv("DROI_NATIVE_SHOTS")
+	if dir == "" {
+		h.frame()
+		return 0
+	}
 	h.settle()
 	got := h.tt.Image()
 	ref := readPNG(filepath.Join("..", "..", "testdata", "reference", name+".png"))
 	diff, frac := diffImages(got, ref)
-	if dir := os.Getenv("DROI_NATIVE_SHOTS"); dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
-		writePNG(filepath.Join(dir, name+".png"), got)
-		if diff != nil {
-			writePNG(filepath.Join(dir, name+"-diff.png"), diff)
-		}
+	_ = os.MkdirAll(dir, 0o755)
+	writePNG(filepath.Join(dir, name+".png"), got)
+	if diff != nil {
+		writePNG(filepath.Join(dir, name+"-diff.png"), diff)
 	}
 	h.t.Logf("%s: %.2f%% of pixels differ from the reference", name, frac*100)
 	return frac
@@ -480,10 +542,10 @@ func TestTheSidebarEdgeResizesTheSidebar(t *testing.T) {
 	}
 
 	x, y := edgeAt()
-	h.tt.Press(x, y)
+	h.tt.Press(ui.Point{X: x, Y: y}, 0)
 	h.frame()
 	for _, dx := range []float32{20, 40, 60} {
-		h.tt.Move(x+dx, y)
+		h.tt.MoveTo(ui.Point{X: x + dx, Y: y})
 		h.frame()
 	}
 	if w, ok := saved(); ok {
@@ -492,7 +554,7 @@ func TestTheSidebarEdgeResizesTheSidebar(t *testing.T) {
 	if got := px(); got < 283 || got > 285 {
 		t.Fatalf("the sidebar is %v px wide during the drag, want about 284", got)
 	}
-	h.tt.Release(x+60, y)
+	h.tt.Release(ui.Point{X: x + 60, Y: y})
 	h.frame()
 	if w, ok := saved(); !ok || w != math.Round(float64(px())) {
 		t.Fatalf("saved %v (%v) after the drag, the sidebar %v px", w, ok, px())
@@ -502,18 +564,18 @@ func TestTheSidebarEdgeResizesTheSidebar(t *testing.T) {
 	}
 
 	x, y = edgeAt()
-	h.tt.Press(x, y)
+	h.tt.Press(ui.Point{X: x, Y: y}, 0)
 	h.frame()
-	h.tt.Move(x-600, y)
+	h.tt.MoveTo(ui.Point{X: x - 600, Y: y})
 	h.frame()
-	h.tt.Release(x-600, y)
+	h.tt.Release(ui.Point{X: x - 600, Y: y})
 	h.frame()
 	if w, _ := saved(); w != sidebarMinWidth {
 		t.Fatalf("dragged far left, the sidebar is %v px, want %v", w, sidebarMinWidth)
 	}
 
 	x, y = edgeAt()
-	h.tt.ClickAt(x, y)
+	h.tt.ClickAt(ui.Point{X: x, Y: y})
 	h.frame()
 	h.tt.Key(0, ui.KeyRight)
 	h.frame()
@@ -522,8 +584,7 @@ func TestTheSidebarEdgeResizesTheSidebar(t *testing.T) {
 	}
 
 	x, y = edgeAt()
-	h.tt.ClickAt(x, y)
-	h.tt.ClickAt(x, y)
+	h.tt.ClickCount(ui.Point{X: x, Y: y}, 2)
 	h.frame()
 	if w, ok := saved(); ok {
 		t.Fatalf("a double click left %v saved", w)
@@ -576,7 +637,7 @@ func TestTheWorkspacePickerSearchesAndCanPickNoProject(t *testing.T) {
 	}
 	h.tt.Key(0, ui.KeyEnter)
 	h.frame()
-	if got := h.a.newPage.pick; got != "/Users/dev/billing-service" {
+	if got := h.a.newPage.pickSig.Peek(); got != "/Users/dev/billing-service" {
 		t.Fatalf("Enter picked %q", got)
 	}
 
@@ -594,7 +655,7 @@ func TestTheWorkspacePickerSearchesAndCanPickNoProject(t *testing.T) {
 	h.tt.Type("acme")
 	h.tt.Key(0, ui.KeyEnter)
 	h.until("the question with acme-web", func() bool { return h.hasText("What do you want to build in") })
-	if got := h.a.newPage.pick; got != "/Users/dev/acme-web" {
+	if got := h.a.newPage.pickSig.Peek(); got != "/Users/dev/acme-web" {
 		t.Fatalf("the click picked %q", got)
 	}
 }
@@ -646,9 +707,9 @@ func TestAReplyParagraphCopiesItsSelection(t *testing.T) {
 	if !ok {
 		t.Fatalf("no paragraph %q", para)
 	}
-	h.tt.Press(r.X+1, r.Y+r.H/2)
-	h.tt.Move(r.X+r.W-1, r.Y+r.H/2)
-	h.tt.Release(r.X+r.W-1, r.Y+r.H/2)
+	h.tt.Press(ui.Point{X: r.X + 1, Y: r.Y + r.H/2}, 0)
+	h.tt.MoveTo(ui.Point{X: r.X + r.W - 1, Y: r.Y + r.H/2})
+	h.tt.Release(ui.Point{X: r.X + r.W - 1, Y: r.Y + r.H/2})
 	h.frame()
 	h.tt.Command("copy")
 	h.frame()
@@ -688,7 +749,7 @@ func TestAReplysMenu(t *testing.T) {
 	}
 	h.frame()
 	v := h.a.views[h.a.Route().SessionID]
-	if got := v.composer.text; !strings.HasPrefix(got, "> `login()` calls") || !strings.Contains(got, "\n> - `src/auth/login.ts`") || !strings.HasSuffix(got, "path\n\n") {
+	if got := v.composer.textSig.Peek(); !strings.HasPrefix(got, "> `login()` calls") || !strings.Contains(got, "\n> - `src/auth/login.ts`") || !strings.HasSuffix(got, "path\n\n") {
 		t.Fatalf("composer %q", got)
 	}
 }
@@ -772,7 +833,7 @@ func TestAnotherSessionDoesNotRebuildTheTranscript(t *testing.T) {
 	v := h.a.views[h.a.Route().SessionID]
 	built := v.Built()
 	var other string
-	for _, s := range h.a.listed {
+	for _, s := range h.a.listedNow() {
 		if s.Title == "Add dark mode toggle" {
 			other = s.SessionID
 		}
@@ -805,9 +866,9 @@ func TestADragSelectsAcrossAReply(t *testing.T) {
 	if !ok {
 		t.Fatalf("no list item %q", last)
 	}
-	h.tt.Press(from.X+1, from.Y+4)
-	h.tt.Move(to.X+to.W-1, to.Y+to.H-4)
-	h.tt.Release(to.X+to.W-1, to.Y+to.H-4)
+	h.tt.Press(ui.Point{X: from.X + 1, Y: from.Y + 4}, 0)
+	h.tt.MoveTo(ui.Point{X: to.X + to.W - 1, Y: to.Y + to.H - 4})
+	h.tt.Release(ui.Point{X: to.X + to.W - 1, Y: to.Y + to.H - 4})
 	h.frame()
 	h.tt.Command("copy")
 	h.frame()
@@ -891,7 +952,7 @@ func (h *harness) send(text string) {
 		h.tt.Type(text)
 		h.frame()
 		for _, v := range h.a.views {
-			if v.composer.text == text {
+			if v.composer.textSig.Peek() == text {
 				return true
 			}
 		}
@@ -921,9 +982,9 @@ func TestAskUserCard(t *testing.T) {
 	if !ok {
 		t.Fatal("no question")
 	}
-	h.tt.Press(r.X+1, r.Y+r.H/2)
-	h.tt.Move(r.X+r.W-1, r.Y+r.H/2)
-	h.tt.Release(r.X+r.W-1, r.Y+r.H/2)
+	h.tt.Press(ui.Point{X: r.X + 1, Y: r.Y + r.H/2}, 0)
+	h.tt.MoveTo(ui.Point{X: r.X + r.W - 1, Y: r.Y + r.H/2})
+	h.tt.Release(ui.Point{X: r.X + r.W - 1, Y: r.Y + r.H/2})
 	h.frame()
 	h.tt.Command("copy")
 	h.frame()

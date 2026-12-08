@@ -3,11 +3,12 @@ package app
 import (
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/internal/llmusage"
 	"github.com/kkkk2323/droi/apps/native/pkg/dashkit"
-	"github.com/kkkk2323/droi/apps/native/pkg/keypool"
+	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 )
@@ -40,30 +41,29 @@ var iconWindow = dashkit.StrokeIcon(`<rect x="3.5" y="5" width="17" height="14" 
 // MenuBarShown is whether the shell shows the menu bar item: Advanced's
 // setting is on and the Key Pool serves the Daemon.
 func (a *App) MenuBarShown() bool {
+	_ = a.prefsRev()
 	return a.cfg.MenuBar != nil && a.usageTabShown() && prefs.MenuBarUsage.Get(a.prefs)
 }
 
 // MenuBarItem is the item's title, icon and tooltip. Main thread only.
 func (a *App) MenuBarItem() llmusage.MenuBarView {
-	s := &a.usage
-	st := a.poolState()
+	a.readPool(false)
 	a.loadSpend(false)
-	if s.barBuilt && s.barAt.Equal(s.poolAt) && s.barSpendAt.Equal(s.spendAt) && s.barLang == l10n.Code() {
-		return s.bar
-	}
 	now := a.cfg.Now()
-	pool := keyStates(st)
-	s.bar = llmusage.BuildMenuBar(pool, llmusage.BuildExpiring(pool, now, a.spendOrNil()), now)
-	s.barBuilt, s.barAt, s.barSpendAt, s.barLang = true, s.poolAt, s.spendAt, l10n.Code()
-	return s.bar
+	pool := keyStates(a.usage.poolSig.Peek())
+	return llmusage.BuildMenuBar(pool, llmusage.BuildExpiring(pool, now, a.spendOrNil()), now)
 }
 
 func (a *App) spendOrNil() *llmusage.Spend {
-	if !a.usage.hasSpend {
+	if a.usage.spendSig == nil {
 		return nil
 	}
-	sp := a.usage.spend
-	return &sp
+	sp := a.usage.spendSig.Peek()
+	if !sp.has {
+		return nil
+	}
+	v := sp.spend
+	return &v
 }
 
 // OpenUsage shows Settings → Usage. Main thread only.
@@ -87,141 +87,184 @@ func (a *App) menuBarDo(fn func(*MenuBar) func()) {
 // MenuBarPanel is the panel the menu bar item opens, drawn as
 // droid-proxy's: today's spend first, then the pools, what is about to be
 // lost, the keys and the cache warming mode.
-func (a *App) MenuBarPanel(c *ui.Context) {
-	c.SetTheme(a.kit.UITheme(c.Theme()))
-	u := a.usageLook(c)
-	p := u.P
-	base := c.Theme()
-	c.SetTheme(u.Themed(base))
-	defer c.SetTheme(base)
-	c.Root().Background(ui.Transparent)
-	st := a.poolState()
-	a.loadSpend(false)
-	m := a.buildUsage(st)
-	width := u.Px(MenuBarPanelWidth)
-
-	box := ui.Column(c).Width(width)
-	if !c.Vibrancy() {
-		// Where the panel has no material of the system's behind it.
-		box.Background(p.Bg)
-	}
-	box.TextColor(p.Text).FontSize(u.Px(13)).Padding(0, u.Px(12), u.Px(4)).Gap(u.Px(10)).Children(func() {
-		a.panelHeader(c, u, st)
-		if len(st.Keys) == 0 {
-			u.Card(c).Padding(u.Px(22), u.Px(14)).Gap(u.Px(8)).AlignItems(ui.Center).Children(func() {
-				u.Icon(c, dashkit.IconKey, 22, p.Faint)
-				u.Text(c, L("The Key Pool has no key yet. Open Usage to add one."), 12).TextColor(p.Secondary).TextAlign(ui.Center)
-			})
-		} else {
-			u.budgetCard(c, m.runway, m.cycle)
-			u.panelPools(c, m.pools)
-			if e := m.expiring; e.Summary != "" {
-				u.expiringLine(c, e)
-			}
-			a.panelKeys(c, u, m)
-		}
-		if w := m.warming; w.Available {
-			ui.Column(c).Gap(u.Px(6)).Children(func() {
-				u.SectionHead(c, L("Cache warming"), w.Summary, nil)
-				selected := 0
-				labels := make([]string, len(w.Options))
-				for i, o := range w.Options {
-					labels[i] = o.Label
-					if o.Selected {
-						selected = i
-					}
-				}
-				if u.Segmented(c, &selected, labels, L("Cache warming mode"), w.Help, a.usage.acting != "", true) {
-					pool, mode := a.keyPool(), w.Options[selected].Value
-					a.poolAct("warming", func() error { return pool.SetCacheWarmingMode(mode) })
-				}
-			})
-		}
-		ui.Row(c).Gap(u.Px(4)).Padding(0, 0, u.Px(6), u.Px(2)).Children(func() {
-			if m.checked != "" {
-				u.Text(c, m.checked, 11).TextColor(p.Tertiary).SingleLine().Shrink(1)
-			}
-			ui.Spacer(c)
-			if u.TextButton(c, L("Open Usage")) {
-				a.menuBarDo(func(mb *MenuBar) func() { return mb.OpenUsage })
-			}
-			if u.TextButton(c, L("Quit Droi")) {
-				a.menuBarDo(func(mb *MenuBar) func() { return mb.Quit })
-			}
-		})
+func (a *App) MenuBarPanel() {
+	c := ui.Current()
+	a.usage.init(a)
+	ui.Watch(a.kit.Appearance, func(_, _ kit.Appearance) {
+		c.SetTheme(a.kit.UITheme(c.Theme()))
 	})
-	if mb := a.cfg.MenuBar; mb != nil && mb.Fit != nil {
-		if h := box.Bounds().H; h > 0 {
-			mb.Fit(width, h)
-		}
+	c.Root().Style(s.Background(s.Transparent))
+	c.Post(func() {
+		a.readPool(false)
+		a.loadSpend(false)
+	})
+	tick := kit.Clock(poolRefresh)
+	ui.Watch(tick.Get, func(_, _ time.Time) {
+		a.readPool(false)
+		a.loadSpend(false)
+	})
+
+	type visualKey struct {
+		app  kit.Appearance
+		lang l10n.Language
 	}
+	ui.DynamicOn(func() visualKey {
+		_ = a.langSig.Get()
+		return visualKey{app: a.kit.Appearance(), lang: l10n.Code()}
+	}, func(_ visualKey) {
+		a.mountMenuBarPanel()
+	})
+}
+
+func (a *App) mountMenuBarPanel() {
+	u := a.usageLook()
+	p := u.P
+	modelMemo := a.usageModelMemo()
+	width := u.Px(MenuBarPanelWidth)
+	c := ui.Current()
+	vib := c.Vibrancy()
+
+	ui.Themed(func() *ui.Theme { return u.Themed(c.Theme()) }).Style(s.Background(s.Transparent)).Children(func() {
+		box := ui.Column().Style(
+			s.Width(width),
+			s.When(func() bool { return !vib.Get() }, s.Background(p.Bg)),
+			s.TextColor(p.Text), s.FontSize(u.Px(13)),
+			s.Padding(0, u.Px(12), u.Px(4)), s.Gap(u.Px(10)),
+		)
+		box.Children(func() {
+			a.panelHeader(u)
+			ui.Show(func() bool { return len(a.poolState().Keys) == 0 }, func() {
+				u.Card().Style(s.Padding(u.Px(22), u.Px(14)), s.Gap(u.Px(8)), s.Align(s.Center)).Children(func() {
+					u.Icon(dashkit.IconKey, 22, p.Faint)
+					u.Text(L("The Key Pool has no key yet. Open Usage to add one."), 12).Style(s.TextColor(p.Secondary), s.TextAlign(s.Center))
+				})
+			}, func() {
+				ui.Dynamic(func() {
+					m := modelMemo.Get()
+					u.budgetCard(m.runway, m.cycle)
+					u.panelPools(m.pools)
+					if e := m.expiring; e.Summary != "" {
+						u.expiringLine(e)
+					}
+					a.panelKeys(u, m)
+				})
+			})
+			ui.Show(func() bool { return modelMemo.Get().warming.Available }, func() {
+				ui.Column().Style(s.Gap(u.Px(6))).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(u.Px(8)), s.Padding(u.Px(2), u.Px(4), 0)).Children(func() {
+						u.Caps(L("Cache warming")).Role(ui.RoleHeading)
+						ui.Text(func() string { return modelMemo.Get().warming.Summary }).BaseStyle(u.TextStyle(11)).Style(
+							s.TextColor(p.Tertiary), s.FontFeatures("tnum"), s.SingleLine(true), s.Shrink(1),
+						)
+					})
+					a.warmingModeControl(u, modelMemo)
+				})
+			})
+			ui.Row().Style(s.Gap(u.Px(4)), s.Padding(0, 0, u.Px(6), u.Px(2))).Children(func() {
+				ui.Show(func() bool { return modelMemo.Get().checked != "" }, func() {
+					ui.Text(func() string { return modelMemo.Get().checked }).BaseStyle(u.TextStyle(11)).Style(
+						s.TextColor(p.Tertiary), s.SingleLine(true), s.Shrink(1),
+					)
+				})
+				ui.Spacer()
+				u.TextButton(L("Open Usage"), func() {
+					a.menuBarDo(func(mb *MenuBar) func() { return mb.OpenUsage })
+				})
+				u.TextButton(L("Quit Droi"), func() {
+					a.menuBarDo(func(mb *MenuBar) func() { return mb.Quit })
+				})
+			})
+		})
+		if mb := a.cfg.MenuBar; mb != nil && mb.Fit != nil {
+			boxSize := box.Size()
+			ui.Effect(func() {
+				if h := boxSize.Get().Height; h > 0 {
+					mb.Fit(width, h)
+				}
+			})
+		}
+	})
 }
 
 // panelHeader is whether the Key Pool runs, and with which key, beside
 // refresh and the way to the Usage tab.
-func (a *App) panelHeader(c *ui.Context, u usageLook, st keypool.State) {
+func (a *App) panelHeader(u usageLook) {
 	p := u.P
-	tone, note := p.Green, ""
-	for _, k := range st.Keys {
-		if k.Current {
-			note = k.Masked
-		}
+	type headState struct {
+		tone s.Color
+		note string
 	}
-	switch {
-	case len(st.Keys) == 0:
-		tone, note = p.Warning, L("No key yet")
-	case !st.Running:
-		tone, note = p.Danger, L("Not running")
-	}
-	ui.Row(c).Gap(u.Px(8)).Padding(u.Px(12), u.Px(2), 0).Children(func() {
-		ui.Box(c).Size(u.Px(7), u.Px(7)).Radius(999).Background(tone)
-		u.Text(c, L("Key Pool"), 14).FontWeight(600).LetterSpacing(-0.2)
-		u.Text(c, note, 11).Font(u.K.Mono).TextColor(p.Tertiary).SingleLine().Shrink(1)
-		ui.Spacer(c)
-		if u.ToolButton(c, dashkit.IconRefresh, L("Refresh"), L("Read the quota and the records again"), a.usage.refreshing) {
-			a.RefreshKeyPool()
+	headMemo := ui.NewMemo(func() headState {
+		st := a.poolState()
+		_ = a.langSig.Get()
+		tone, note := p.Green, ""
+		for _, k := range st.Keys {
+			if k.Current {
+				note = k.Masked
+			}
 		}
-		if u.ToolButton(c, iconWindow, L("Open Usage"), L("Open Usage"), false) {
+		switch {
+		case len(st.Keys) == 0:
+			tone, note = p.Warning, L("No key yet")
+		case !st.Running:
+			tone, note = p.Danger, L("Not running")
+		}
+		return headState{tone: tone, note: note}
+	})
+
+	ui.Row().Style(s.Gap(u.Px(8)), s.Padding(u.Px(12), u.Px(2), 0)).Children(func() {
+		ui.Box().Style(
+			s.Width(u.Px(7)), s.Height(u.Px(7)), s.Radius(999),
+			s.Background(func() s.Color { return headMemo.Get().tone }),
+		)
+		u.Text(L("Key Pool"), 14).Style(s.FontWeight(s.Semibold), s.LetterSpacing(-0.2))
+		ui.Text(func() string { return headMemo.Get().note }).BaseStyle(u.TextStyle(11)).Style(
+			s.Font(u.K.Mono), s.TextColor(p.Tertiary), s.SingleLine(true), s.Shrink(1),
+		)
+		ui.Spacer()
+		u.ToolButton(dashkit.IconRefresh, L("Refresh"), L("Read the quota and the records again"), a.RefreshKeyPool).
+			Disabled(a.usage.refreshingSig)
+		u.ToolButton(iconWindow, L("Open Usage"), L("Open Usage"), func() {
 			a.menuBarDo(func(mb *MenuBar) func() { return mb.OpenUsage })
-		}
+		})
 	})
 }
 
 // budgetCard is today's spend against the daily limit, with a tick at what
 // is usual by now, how long the pool lasts at today's spend, and whether
 // to speed up or slow down before the monthly resets.
-func (u usageLook) budgetCard(c *ui.Context, r llmusage.RunwayView, cycle llmusage.CycleView) {
+func (u usageLook) budgetCard(r llmusage.RunwayView, cycle llmusage.CycleView) {
 	p := u.P
-	u.Card(c).Padding(u.Px(12), u.Px(14)).Gap(u.Px(8)).Tooltip(r.Help).Children(func() {
-		defer u.cycleLine(c, cycle)
+	u.Card().Tooltip(r.Help).Style(s.Padding(u.Px(12), u.Px(14)), s.Gap(u.Px(8))).Children(func() {
+		defer u.cycleLine(cycle)
 		if !r.Available {
-			u.Text(c, r.Empty, 12).TextColor(p.Secondary)
+			u.Text(r.Empty, 12).Style(s.TextColor(p.Secondary))
 			return
 		}
 		b := r.Budget
-		ui.Row(c).Gap(u.Px(6)).AlignItems(ui.End).Children(func() {
-			ui.Column(c).Gap(1).Children(func() {
-				u.Text(c, L("Used today"), 11).FontWeight(600).TextColor(p.Secondary)
-				ui.Row(c).Gap(u.Px(6)).AlignItems(ui.End).Children(func() {
-					u.Text(c, b.Spent, 20).FontWeight(600).LetterSpacing(-0.3).FontFeatures("tnum")
-					u.Text(c, b.SpentShare, 12).FontWeight(500).TextColor(p.Secondary).FontFeatures("tnum").Padding(0, 0, u.Px(3))
+		ui.Row().Style(s.Gap(u.Px(6)), s.Align(s.End)).Children(func() {
+			ui.Column().Style(s.Gap(1)).Children(func() {
+				u.Text(L("Used today"), 11).Style(s.FontWeight(s.Semibold), s.TextColor(p.Secondary))
+				ui.Row().Style(s.Gap(u.Px(6)), s.Align(s.End)).Children(func() {
+					u.Text(b.Spent, 20).Style(s.FontWeight(s.Semibold), s.LetterSpacing(-0.3), s.FontFeatures("tnum"))
+					u.Text(b.SpentShare, 12).Style(s.FontWeight(s.Medium), s.TextColor(p.Secondary), s.FontFeatures("tnum"), s.Padding(0, 0, u.Px(3)))
 				})
 			})
-			ui.Spacer(c)
-			u.Text(c, L("Daily limit %s", b.Limit), 11).TextColor(p.Tertiary).FontFeatures("tnum").Padding(0, 0, u.Px(3)).SingleLine().Shrink(1)
+			ui.Spacer()
+			u.Text(L("Daily limit %s", b.Limit), 11).Style(s.TextColor(p.Tertiary), s.FontFeatures("tnum"), s.Padding(0, 0, u.Px(3)), s.SingleLine(true), s.Shrink(1))
 		})
 		mark := -1.0
 		if b.HasUsual {
 			mark = b.Usual
 		}
-		ui.Row(c).Children(func() { u.Meter(c, b.Bar.Value, b.Bar.Tone, 6, mark).Label(L("Used today")) })
-		u.Text(c, b.Note, 11).TextColor(u.Tone(b.NoteTone)).FontFeatures("tnum")
+		ui.Row().Children(func() { u.Meter(b.Bar.Value, b.Bar.Tone, 6, mark).Label(L("Used today")) })
+		u.Text(b.Note, 11).Style(s.TextColor(u.Tone(b.NoteTone)), s.FontFeatures("tnum"))
 		if len(r.Lines) > 0 {
 			l := r.Lines[0]
-			ui.Row(c).Gap(u.Px(6)).Children(func() {
-				u.Text(c, l.Label, 11).TextColor(p.Tertiary).FontFeatures("tnum").SingleLine().Shrink(1)
-				ui.Spacer(c)
-				u.Text(c, l.Value, 11).FontWeight(600).TextColor(u.Tone(l.Tone)).FontFeatures("tnum").NoWrap()
+			ui.Row().Style(s.Gap(u.Px(6))).Children(func() {
+				u.Text(l.Label, 11).Style(s.TextColor(p.Tertiary), s.FontFeatures("tnum"), s.SingleLine(true), s.Shrink(1))
+				ui.Spacer()
+				u.Text(l.Value, 11).Style(s.FontWeight(s.Semibold), s.TextColor(u.Tone(l.Tone)), s.FontFeatures("tnum"), s.NoWrap(true))
 			})
 		}
 	})
@@ -229,48 +272,53 @@ func (u usageLook) budgetCard(c *ui.Context, r llmusage.RunwayView, cycle llmusa
 
 // cycleLine is the even pace to the monthly resets and, once the log holds
 // the last days, whether to speed up or slow down; the tooltip says why.
-func (u usageLook) cycleLine(c *ui.Context, v llmusage.CycleView) {
+func (u usageLook) cycleLine(v llmusage.CycleView) {
 	if !v.Available {
 		return
 	}
 	p := u.P
 	tip := v.Stage
-	for _, s := range []string{v.Verdict, v.Advice} {
-		if s != "" {
-			tip += "\n" + s
+	for _, part := range []string{v.Verdict, v.Advice} {
+		if part != "" {
+			tip += "\n" + part
 		}
 	}
-	ui.Row(c).Gap(u.Px(6)).Tooltip(tip).Children(func() {
-		u.Text(c, v.Target, 11).TextColor(p.Tertiary).FontFeatures("tnum").SingleLine().Shrink(1)
-		ui.Spacer(c)
+	ui.Row().Tooltip(tip).Style(s.Gap(u.Px(6))).Children(func() {
+		u.Text(v.Target, 11).Style(s.TextColor(p.Tertiary), s.FontFeatures("tnum"), s.SingleLine(true), s.Shrink(1))
+		ui.Spacer()
 		if v.Short != "" {
-			u.Text(c, v.Short, 11).FontWeight(600).TextColor(u.Tone(dashkit.PrimaryTone(v.Tone))).FontFeatures("tnum").NoWrap()
+			u.Text(v.Short, 11).Style(s.FontWeight(s.Semibold), s.TextColor(u.Tone(dashkit.PrimaryTone(v.Tone))), s.FontFeatures("tnum"), s.NoWrap(true))
 		}
 	})
 }
 
 // panelPools are the pools side by side, with the even-pace tick but
 // without the resets and the pace in words, which their tooltips say.
-func (u usageLook) panelPools(c *ui.Context, pools []llmusage.PoolSummaryView) {
+func (u usageLook) panelPools(pools []llmusage.PoolSummaryView) {
 	p := u.P
-	u.Card(c).Children(func() {
-		ui.Row(c).AlignItems(ui.Stretch).Children(func() {
+	u.Card().Children(func() {
+		ui.Row().Style(s.Align(s.Stretch)).Children(func() {
 			for i, pool := range pools {
 				if i > 0 {
-					u.VHairline(c)
+					u.VHairline()
 				}
 				pad := u.Px(11)
-				ui.Column(c.Key(pool.Title)).Role(ui.RoleGroup).Label(pool.Title).Grow(1).Basis(0).MinWidth(0).Gap(u.Px(7)).Padding(pad-2, pad, pad).Children(func() {
-					ui.Row(c).Gap(u.Px(6)).Children(func() {
-						u.Text(c, pool.Title, 13).FontWeight(600)
-						ui.Spacer(c)
-						u.Text(c, pool.Note, 11).TextColor(p.Tertiary).FontFeatures("tnum").SingleLine().Shrink(1)
+				ui.Column().Key(pool.Title).Role(ui.RoleGroup).Label(pool.Title).Style(
+					s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(u.Px(7)), s.Padding(pad-2, pad, pad),
+				).Children(func() {
+					ui.Row().Style(s.Gap(u.Px(6))).Children(func() {
+						u.Text(pool.Title, 13).Style(s.FontWeight(s.Semibold))
+						ui.Spacer()
+						u.Text(pool.Note, 11).Style(s.TextColor(p.Tertiary), s.FontFeatures("tnum"), s.SingleLine(true), s.Shrink(1))
 					})
 					for _, w := range pool.Windows {
-						ui.Row(c.Key(w.Label)).Gap(u.Px(8)).Tooltip(w.Help + "\n" + w.Reset).Children(func() {
-							u.Text(c, w.Label, 11).TextColor(p.Secondary).Width(u.Px(36)).NoWrap()
-							u.Meter(c, w.Bar.Value, w.Bar.Tone, 5, paceMark(w)).Label(w.Name)
-							u.Text(c, w.Percent, 12).FontWeight(600).TextColor(u.Tone(dashkit.PrimaryTone(w.PercentTone))).FontFeatures("tnum").Width(u.Px(38)).TextAlign(ui.End)
+						ui.Row().Key(w.Label).Tooltip(w.Help + "\n" + w.Reset).Style(s.Gap(u.Px(8))).Children(func() {
+							u.Text(w.Label, 11).Style(s.TextColor(p.Secondary), s.Width(u.Px(36)), s.NoWrap(true))
+							u.Meter(w.Bar.Value, w.Bar.Tone, 5, paceMark(w)).Label(w.Name)
+							u.Text(w.Percent, 12).Style(
+								s.FontWeight(s.Semibold), s.TextColor(u.Tone(dashkit.PrimaryTone(w.PercentTone))),
+								s.FontFeatures("tnum"), s.Width(u.Px(38)), s.TextAlign(s.End),
+							)
 						})
 					}
 				})
@@ -280,52 +328,52 @@ func (u usageLook) panelPools(c *ui.Context, pools []llmusage.PoolSummaryView) {
 }
 
 // expiringLine is the panel's one line about monthly quota about to be lost.
-func (u usageLook) expiringLine(c *ui.Context, e llmusage.ExpiringView) {
+func (u usageLook) expiringLine(e llmusage.ExpiringView) {
 	p := u.P
-	u.Card(c).Padding(u.Px(10), u.Px(14)).Gap(u.Px(4)).Tooltip(e.Help).Children(func() {
-		ui.Row(c).Gap(u.Px(6)).Children(func() {
-			u.Icon(c, dashkit.IconClock, 12, u.Tone(e.SummaryTone))
-			u.Text(c, L("Expiring"), 12).FontWeight(600).TextColor(u.Tone(dashkit.PrimaryTone(dashkit.QuietTone(e.SummaryTone))))
-			u.Text(c, e.Summary, 11).TextColor(p.Secondary).FontFeatures("tnum").SingleLine().Shrink(1)
+	u.Card().Tooltip(e.Help).Style(s.Padding(u.Px(10), u.Px(14)), s.Gap(u.Px(4))).Children(func() {
+		ui.Row().Style(s.Gap(u.Px(6))).Children(func() {
+			u.Icon(dashkit.IconClock, 12, u.Tone(e.SummaryTone))
+			u.Text(L("Expiring"), 12).Style(s.FontWeight(s.Semibold), s.TextColor(u.Tone(dashkit.PrimaryTone(dashkit.QuietTone(e.SummaryTone)))))
+			u.Text(e.Summary, 11).Style(s.TextColor(p.Secondary), s.FontFeatures("tnum"), s.SingleLine(true), s.Shrink(1))
 		})
-		ui.Row(c).Gap(u.Px(6)).Padding(0, 0, 0, u.Px(18)).AlignItems(ui.End).Children(func() {
-			u.Text(c, e.Credits, 14).FontWeight(600).FontFeatures("tnum")
-			u.Text(c, L("credits expire"), 11).TextColor(p.Tertiary)
+		ui.Row().Style(s.Gap(u.Px(6)), s.Padding(0, 0, 0, u.Px(18)), s.Align(s.End)).Children(func() {
+			u.Text(e.Credits, 14).Style(s.FontWeight(s.Semibold), s.FontFeatures("tnum"))
+			u.Text(L("credits expire"), 11).Style(s.TextColor(p.Tertiary))
 			if e.Loss != "" {
-				ui.Spacer(c)
-				u.Text(c, e.Loss, 11).FontWeight(500).TextColor(p.Danger).FontFeatures("tnum")
+				ui.Spacer()
+				u.Text(e.Loss, 11).Style(s.FontWeight(s.Medium), s.TextColor(p.Danger), s.FontFeatures("tnum"))
 			} else if e.RiskLoss != "" {
-				ui.Spacer(c)
-				u.Text(c, e.RiskLoss, 11).FontWeight(500).TextColor(p.Warning).FontFeatures("tnum")
+				ui.Spacer()
+				u.Text(e.RiskLoss, 11).Style(s.FontWeight(s.Medium), s.TextColor(p.Warning), s.FontFeatures("tnum"))
 			}
 		})
 	})
 }
 
 // panelKeys are the keys, a line each, scrolling past panelKeyRows.
-func (a *App) panelKeys(c *ui.Context, u usageLook, m *usageModel) {
+func (a *App) panelKeys(u usageLook, m usageModel) {
 	note := countL(len(m.rows), l10n.N("%d key"), l10n.N("%d keys"))
 	if m.problems > 0 {
 		note = L("%s · %d need attention", note, m.problems)
 	}
-	ui.Column(c).Gap(u.Px(6)).Children(func() {
-		u.SectionHead(c, L("Keys"), note, func() {
-			u.Caps(c, "Standard").Width(u.Px(panelPoolColW)).TextAlign(ui.End)
-			u.Caps(c, "Core").Width(u.Px(panelPoolColW)).TextAlign(ui.End)
+	ui.Column().Style(s.Gap(u.Px(6))).Children(func() {
+		u.SectionHead(L("Keys"), note, func() {
+			u.Caps("Standard").Style(s.Width(u.Px(panelPoolColW)), s.TextAlign(s.End))
+			u.Caps("Core").Style(s.Width(u.Px(panelPoolColW)), s.TextAlign(s.End))
 		})
-		u.Card(c).Children(func() {
+		u.Card().Children(func() {
 			rows := func() {
 				for i, row := range m.rows {
 					if i > 0 {
-						u.Hairline(c)
+						u.Hairline()
 					}
-					u.panelKeyRow(c, row)
+					u.panelKeyRow(row)
 				}
 			}
 			if len(m.rows) > panelKeyRows {
-				ui.Scroll(c).Height((u.Px(panelRowH) + 1) * panelKeyRows).Children(rows)
+				ui.ScrollView().Style(s.Height((u.Px(panelRowH) + 1) * panelKeyRows)).Children(rows)
 			} else {
-				ui.Column(c).Children(rows)
+				ui.Column().Children(rows)
 			}
 		})
 	})
@@ -333,28 +381,30 @@ func (a *App) panelKeys(c *ui.Context, u usageLook, m *usageModel) {
 
 // panelKeyRow is one key: its number, the masked key, a star on the one
 // droid sends with, then a small bar per pool or what is wrong.
-func (u usageLook) panelKeyRow(c *ui.Context, row llmusage.KeyRowView) {
+func (u usageLook) panelKeyRow(row llmusage.KeyRowView) {
 	p := u.P
-	ui.Row(c.Key(row.Index)).Role(ui.RoleGroup).Label(row.Key).Gap(u.Px(8)).Height(u.Px(panelRowH)).Padding(0, u.Px(12)).Tooltip(row.Help).Children(func() {
-		u.Text(c, itoa(row.Index), 10).TextColor(p.Tertiary).FontFeatures("tnum").Width(u.Px(14))
-		u.Text(c, row.Key, 11).Font(u.K.Mono).SingleLine().Shrink(1)
-		star := u.Icon(c, dashkit.IconStar, 9, p.Warning).Label(L("Current"))
+	ui.Row().Key(row.Index).Role(ui.RoleGroup).Label(row.Key).Tooltip(row.Help).Style(
+		s.Gap(u.Px(8)), s.Height(u.Px(panelRowH)), s.Padding(0, u.Px(12)),
+	).Children(func() {
+		u.Text(itoa(row.Index), 10).Style(s.TextColor(p.Tertiary), s.FontFeatures("tnum"), s.Width(u.Px(14)))
+		u.Text(row.Key, 11).Style(s.Font(u.K.Mono), s.SingleLine(true), s.Shrink(1))
+		star := u.Icon(dashkit.IconStar, 9, p.Warning).Label(L("Current"))
 		if !row.Active {
-			star.Invisible()
+			star.Style(s.Invisible(true))
 		}
-		ui.Spacer(c)
+		ui.Spacer()
 		if row.Problem {
-			u.Badge(c, row.Badge, true)
+			u.Badge(row.Badge, true)
 			return
 		}
 		for i, b := range row.Pools {
-			ui.Row(c.Key(i)).Width(u.Px(panelPoolColW)).Gap(u.Px(4)).Children(func() {
+			ui.Row().Key(i).Style(s.Width(u.Px(panelPoolColW)), s.Gap(u.Px(4))).Children(func() {
 				if b.HasValue {
-					u.Meter(c, b.Bar.Value, b.Bar.Tone, 4, -1)
+					u.Meter(b.Bar.Value, b.Bar.Tone, 4, -1)
 				} else {
-					ui.Spacer(c)
+					ui.Spacer()
 				}
-				u.Text(c, b.Percent, 10).TextColor(u.Tone(b.PercentTone)).FontFeatures("tnum").Width(u.Px(30)).TextAlign(ui.End)
+				u.Text(b.Percent, 10).Style(s.TextColor(u.Tone(b.PercentTone)), s.FontFeatures("tnum"), s.Width(u.Px(30)), s.TextAlign(s.End))
 			})
 		}
 	})

@@ -175,7 +175,6 @@ type warmCredit struct {
 	model        string
 	lastRealAt   time.Time
 	ttl          time.Duration
-	refreshes    int
 }
 
 // warmCapture is one finished real LLM request as handleRequest saw it.
@@ -278,7 +277,7 @@ func (w *CacheWarmer) RealRequestStarted(h http.Header) {
 		return
 	}
 	if e.refreshes > 0 {
-		w.credits[id] = warmCredit{promptTokens: e.promptTokens, prefix1h: e.prefix1h, model: e.model, lastRealAt: e.lastRealAt, ttl: e.ttl, refreshes: e.refreshes}
+		w.credits[id] = warmCredit{promptTokens: e.promptTokens, prefix1h: e.prefix1h, model: e.model, lastRealAt: e.lastRealAt, ttl: e.ttl}
 	}
 	w.dropLocked(id, e)
 }

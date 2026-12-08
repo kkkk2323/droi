@@ -28,9 +28,11 @@ func (v *View) SendWithFailure(text string, images []attachments.Image, placemen
 	if ctl == nil || trimmed == "" && len(images) == 0 {
 		return
 	}
-	v.err = ""
+	v.SetErr("")
+	v.mu.Lock()
 	v.sendGen++
 	gen := v.sendGen
+	v.mu.Unlock()
 	requestID, messageID := uuid.NewString(), uuid.NewString()
 	var content []protocol.ContentBlock
 	if trimmed != "" {
@@ -63,36 +65,59 @@ func (v *View) SendWithFailure(text string, images []attachments.Image, placemen
 			if placement == "" {
 				ctl.Store().CancelOptimisticSubmit(requestID)
 			}
-			v.env.Update(func() {
-				if v.sendGen == gen {
-					v.err = err.Error()
-				}
-				if onFail != nil {
-					onFail()
-				}
-			})
+			v.failGen(gen, err)
+			if onFail != nil {
+				v.postUI(onFail)
+			}
 		}
 	}()
 }
 
 func (v *View) failGen(gen uint64, err error) {
-	v.env.Update(func() {
-		if v.sendGen == gen {
-			v.err = err.Error()
+	if err == nil {
+		return
+	}
+	v.mu.Lock()
+	stale := v.sendGen != gen
+	if !stale {
+		v.errMsg = err.Error()
+	}
+	v.mu.Unlock()
+	if stale {
+		return
+	}
+	v.postUI(func() {
+		v.mu.Lock()
+		ok := v.sendGen == gen
+		v.mu.Unlock()
+		if ok {
+			v.syncErr()
 		}
 	})
 }
 
 // Fail shows err as the composer's error. Any goroutine.
 func (v *View) Fail(err error) {
-	v.env.Update(func() { v.err = err.Error() })
+	if err == nil {
+		return
+	}
+	msg := err.Error()
+	v.mu.Lock()
+	v.errMsg = msg
+	v.mu.Unlock()
+	v.postUI(func() { v.syncErr() })
 }
 
-// Err is the composer's error line, "" for none.
-func (v *View) Err() string { return v.err }
+// Err is the composer's error line, "" for none. Reactive when read in a binding.
+func (v *View) Err() string { return v.errSig.Get() }
 
 // SetErr sets the composer's error line; "" clears it. UI thread only.
-func (v *View) SetErr(msg string) { v.err = msg }
+func (v *View) SetErr(msg string) {
+	v.mu.Lock()
+	v.errMsg = msg
+	v.mu.Unlock()
+	v.errSig.Set(msg)
+}
 
 // Interrupt stops the Session's running turn.
 func (v *View) Interrupt() {

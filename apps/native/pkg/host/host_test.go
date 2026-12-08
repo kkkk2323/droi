@@ -17,6 +17,7 @@ import (
 )
 
 func TestSettingsCreatesTokenAndKeepsComputerID(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	s := OpenSettings(file, func(string) string { return "" })
 	first := s.Get()
@@ -37,6 +38,7 @@ func TestSettingsCreatesTokenAndKeepsComputerID(t *testing.T) {
 }
 
 func TestSettingsReadsDesktopShellFile(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	os.WriteFile(file, []byte(`{"remoteAccess":false,"droidPath":null,"factoryApiBaseUrl":"http://127.0.0.1:9","appendSystemPrompt":"Be brief","pairingHost":null,"scratchFolder":null,"memoryEnabled":true,"memoryModel":null,"pairingToken":"tok","computerId":"cid","apiKey":"fk-x","login":null}`), 0o600)
 	s := OpenSettings(file, func(string) string { return "" })
@@ -62,6 +64,7 @@ func TestSettingsReadsDesktopShellFile(t *testing.T) {
 }
 
 func TestScratchFolderParsing(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{"~": "/h", "~/x/../y": "/h/y", "/abs/": "/abs", "rel": "", "": ""} {
 		if got := deref(ScratchFolderOf(in, "/h")); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
@@ -70,6 +73,7 @@ func TestScratchFolderParsing(t *testing.T) {
 }
 
 func TestRelayAddressParsing(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string][2]string{
 		"https://relay.example.com/#key=Zk3-x_9": {"https://relay.example.com", "Zk3-x_9"},
 		" https://relay.example.com#key=Zk3 ":    {"https://relay.example.com", "Zk3"},
@@ -92,6 +96,7 @@ func TestRelayAddressParsing(t *testing.T) {
 }
 
 func TestTheRelayAddressInRelayURLCarriesItsKey(t *testing.T) {
+	t.Parallel()
 	h := New(Config{UserData: t.TempDir(), Home: t.TempDir(), Env: func(string) string { return "" }})
 	_ = h.Settings.Update(func(s *Settings) {
 		s.RelayURL = OptString("https://relay.example.com/#key=from-the-address")
@@ -104,6 +109,7 @@ func TestTheRelayAddressInRelayURLCarriesItsKey(t *testing.T) {
 }
 
 func TestDroidInstallDirs(t *testing.T) {
+	t.Parallel()
 	if got := droidInstallDirs("darwin", "/h"); !reflect.DeepEqual(got, []string{filepath.Join("/h", ".local", "bin")}) {
 		t.Errorf("darwin: %q", got)
 	}
@@ -113,6 +119,7 @@ func TestDroidInstallDirs(t *testing.T) {
 }
 
 func TestLocateDroidOrder(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	mk := func(p string) string {
 		os.MkdirAll(filepath.Dir(p), 0o755)
@@ -139,6 +146,7 @@ func TestLocateDroidOrder(t *testing.T) {
 }
 
 func TestDroidBuildReplaced(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "droid")
 	os.WriteFile(p, []byte("a"), 0o755)
 	b := BuildOf(p)
@@ -159,6 +167,7 @@ func TestDroidBuildReplaced(t *testing.T) {
 }
 
 func TestDaemonArgs(t *testing.T) {
+	t.Parallel()
 	got := strings.Join(DaemonArgs(4242, []string{"--liveness-fd", "3"}, ""), " ")
 	if got != "daemon --host 127.0.0.1 --port 4242 --liveness-fd 3" {
 		t.Fatal(got)
@@ -181,6 +190,7 @@ func jwt(claims map[string]any) string {
 }
 
 func TestCliLoginFromFileStore(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	key := []byte("0123456789abcdef0123456789abcdef")
 	os.WriteFile(filepath.Join(home, "auth.v2.key"), []byte(base64.StdEncoding.EncodeToString(key)), 0o600)
@@ -201,6 +211,7 @@ func TestCliLoginFromFileStore(t *testing.T) {
 }
 
 func TestWriteCliLoginIsTheCLIsLogin(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	key := []byte("0123456789abcdef0123456789abcdef")
 	os.WriteFile(filepath.Join(home, "auth.v2.key"), []byte(base64.StdEncoding.EncodeToString(key)), 0o600)
@@ -234,6 +245,7 @@ func TestWriteCliLoginIsTheCLIsLogin(t *testing.T) {
 }
 
 func TestWriteCliLoginMakesAKey(t *testing.T) {
+	t.Parallel()
 	home := filepath.Join(t.TempDir(), ".factory")
 	if err := WriteCliLogin(home, jwt(map[string]any{"sub": "u"}), "r"); err != nil {
 		t.Fatal(err)
@@ -245,6 +257,7 @@ func TestWriteCliLoginMakesAKey(t *testing.T) {
 }
 
 func TestAStoredDroiLoginMovesToTheCLI(t *testing.T) {
+	t.Parallel()
 	home, data := t.TempDir(), t.TempDir()
 	cfg := Config{UserData: data, Home: home, Env: func(string) string { return "" }}
 	login, _ := json.Marshal(storedLogin{AccessToken: jwt(map[string]any{"sub": "u"}), RefreshToken: "r", Account: Account{UserID: "u"}})
@@ -264,6 +277,7 @@ func TestAStoredDroiLoginMovesToTheCLI(t *testing.T) {
 }
 
 func TestSupervisorRestartsAfterCrash(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("needs a shell")
 	}
@@ -312,6 +326,7 @@ func TestSupervisorRestartsAfterCrash(t *testing.T) {
 // Stop asks through Terminate and waits StopGrace before it kills; Exited
 // hears of the end either way.
 func TestSupervisorStopsThroughTerminate(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("needs sleep")
 	}
@@ -354,6 +369,7 @@ func TestSupervisorStopsThroughTerminate(t *testing.T) {
 }
 
 func TestSupervisorKeepsWhyTheLastAttemptFailed(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var states []DaemonState
 	s := &Supervisor{

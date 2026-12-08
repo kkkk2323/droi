@@ -363,26 +363,12 @@ export type WorkspaceSort = 'sessions' | 'recent' | 'name' | 'manual'
 /** How the Sessions inside a group (Recents too) are ordered. */
 export type SessionSort = 'recent' | 'created'
 
-export const WORKSPACE_SORT_LABELS: Record<WorkspaceSort, string> = {
-  sessions: 'Most sessions',
-  recent: 'Recently active',
-  name: 'Name',
-  manual: 'Manual',
-}
-export const SESSION_SORT_LABELS: Record<SessionSort, string> = {
-  recent: 'Recently active',
-  created: 'Created',
-}
-
 export interface SortOrder {
   workspaces: WorkspaceSort
   sessions: SessionSort
   /** Workspace keys in the order the user dragged them into; for `manual`. */
   manual: readonly string[]
-  /**
-   * When each Session was first seen, in ms; for `created`. The Daemon lists no
-   * creation time, so the Client keeps its own (see noteFirstSeen).
-   */
+  /** When each Session was first seen, in ms; for `created`. */
   firstSeen: Readonly<Record<string, number>>
   /** The Session Times (session-times.ts), which date a Session by its last message sent. */
   times?: ReadonlyMap<string, SessionTimes>
@@ -513,27 +499,6 @@ export const DEFAULT_SORT: SortOrder = {
 }
 
 /**
- * The first-seen times with any Session not seen before added. A Session is
- * never made after its last change, so its time is the earlier of now and
- * that change: a new one lands at about its creation, and an old one the
- * Client meets for the first time keeps its place among the others. Returns
- * the same object when nothing was new.
- */
-export function noteFirstSeen(
-  firstSeen: Readonly<Record<string, number>>,
-  sessions: readonly SessionSummary[],
-  now = Date.now(),
-): Readonly<Record<string, number>> {
-  let next: Record<string, number> | null = null
-  for (const session of sessions) {
-    if (firstSeen[session.sessionId] !== undefined) continue
-    next ??= { ...firstSeen }
-    next[session.sessionId] = Math.min(now, session.updatedAt * 1000)
-  }
-  return next ?? firstSeen
-}
-
-/**
  * The Workspace groups in the chosen order (by default the one with the most
  * conversations first, ties broken by the newest), and inside each the
  * Sessions busy first, then unread, then newest first (sortKey), or by when
@@ -610,25 +575,6 @@ export function groupByWorkspace(
       chosen[order.workspaces](a, b),
   )
   return [...(pinned ? [pinned] : []), ...result, ...(recents ? [recents] : [])]
-}
-
-/**
- * The manual order after moving one Workspace next to another, as shown now
- * (`shown` is the current order of every group's key). Starts from what is
- * shown, so the first drag keeps everything else where it was.
- */
-export function moveWorkspace(
-  shown: readonly string[],
-  key: string,
-  target: string,
-  place: 'before' | 'after',
-): string[] {
-  if (key === target) return [...shown]
-  const rest = shown.filter((k) => k !== key)
-  const at = rest.indexOf(target)
-  if (at === -1) return [...shown]
-  rest.splice(place === 'before' ? at : at + 1, 0, key)
-  return rest
 }
 
 /** A Workspace none of whose Sessions changed in this long waits behind "Show N older workspaces". */

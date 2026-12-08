@@ -15,6 +15,7 @@ func quote(s string) string {
 }
 
 func TestParseQueuedRecords(t *testing.T) {
+	t.Parallel()
 	got := ParseQueuedRecords("Answered queued questions (AskUser call call_1):\n" +
 		`Q: "Which environment?"` + "\n" + `A: "staging"` + "\n" +
 		`Q: "Two\nlines?"` + "\n" + `A: "yes, \"quoted\""` + "\n" +
@@ -33,6 +34,7 @@ func TestParseQueuedRecords(t *testing.T) {
 // The receipt is not shown; the records that follow each other are one block
 // of a user entry; a record that does not parse reads as the text it is.
 func TestQueuedAskUserRecordsInTheTranscript(t *testing.T) {
+	t.Parallel()
 	answered := "Answered queued questions (AskUser call call_1):\nQ: \"Which environment?\"\nA: \"staging\""
 	dismissed := "Dismissed queued questions (AskUser call call_2): the user closed them without answering; their answers will not arrive.\nQ: \"Ship on Friday?\""
 	entries := Build([]protocol.FactoryDroidMessage{
@@ -69,6 +71,7 @@ func TestQueuedAskUserRecordsInTheTranscript(t *testing.T) {
 
 // A receipt marks its call answered before the record arrives.
 func TestAReceiptResolvesItsCall(t *testing.T) {
+	t.Parallel()
 	answered := "Answered queued questions (AskUser call call_1):\nQ: \"Which?\"\nA: \"this\""
 	entries := Build([]protocol.FactoryDroidMessage{
 		msg("assistant", `[{"type":"tool_use","id":"call_1","name":"AskUser","input":{"blocking":false}}]`),
@@ -84,6 +87,7 @@ func TestAReceiptResolvesItsCall(t *testing.T) {
 // From droid 1.23 a queued call's input has no `blocking`; its result's first
 // line says it queued, or that it repeats a pending set, which it stands with.
 func TestQueuedAskUserFromDroid123(t *testing.T) {
+	t.Parallel()
 	queued := quote("Queued. The user's answers will arrive later as a user message naming this AskUser call; keep working.\nPending queued questions:\n1. Which region?")
 	repeat := quote("Not queued again: these questions are already pending as AskUser call call_1. The user's answers will arrive later as a user message; keep working.")
 	answered := "Answered queued questions (AskUser call call_1):\nQ: \"Which region?\"\nA: \"eu-west\""
@@ -116,6 +120,7 @@ func TestQueuedAskUserFromDroid123(t *testing.T) {
 	eq(t, states(calls(uses)), []QueuedState{NotQueued, NotQueued, NotQueued, NotQueued})
 }
 func TestQueuedSummary(t *testing.T) {
+	t.Parallel()
 	recs := []QueuedRecord{{Answers: []QueuedAnswer{{"Which?", "this"}}}, {Dismissed: true, Answers: []QueuedAnswer{{Question: "Now?"}}}}
 	eq(t, QueuedSummary(recs), "Answered queued questions: Which? → this; Now?")
 	eq(t, QueuedTitle(recs[1:]), "Dismissed queued questions")

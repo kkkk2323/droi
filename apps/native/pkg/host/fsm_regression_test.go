@@ -2,15 +2,19 @@ package host
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,22 +22,52 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/keypool"
 )
 
+func TestHelperHealthServer(t *testing.T) {
+	port := os.Getenv("DROI_HELPER_HEALTH_PORT")
+	if port == "" {
+		return
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		t.Fatalf("listen 127.0.0.1:%s: %v", port, err)
+	}
+	defer ln.Close()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	_ = srv.Serve(ln)
+	os.Exit(0)
+}
+
 func startHealthHTTPServer(t *testing.T, port int) *exec.Cmd {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("needs sh/python3")
-	}
-	script := "import http.server,signal,sys\n" +
-		"signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n" +
-		"class H(http.server.BaseHTTPRequestHandler):\n" +
-		"  def do_GET(s): s.send_response(200); s.end_headers()\n" +
-		"  def log_message(s,*a): pass\n" +
-		"http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()\n"
-	cmd := exec.Command("python3", "-c", script, strconv.Itoa(port))
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHealthServer$")
+	cmd.Env = append(os.Environ(), "DROI_HELPER_HEALTH_PORT="+strconv.Itoa(port))
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	return cmd
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return cmd
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	t.Fatalf("helper health server did not listen on %s within 5s", addr)
+	return nil
 }
 
 func TestSupervisorStopDoesNotClobberConcurrentStart(t *testing.T) {
@@ -181,7 +215,11 @@ func TestHostStopPreventsResurrectionFromAsyncRestart(t *testing.T) {
 		},
 	}
 	h.Start()
+	waitUntil := time.Now().Add(15 * time.Second)
 	for h.Daemon.State().Status != DaemonRunning {
+		if time.Now().After(waitUntil) {
+			t.Fatalf("daemon did not reach DaemonRunning within 15s (state=%v)", h.Daemon.State())
+		}
 		time.Sleep(20 * time.Millisecond)
 	}
 

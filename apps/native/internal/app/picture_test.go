@@ -7,6 +7,7 @@ import (
 	"image/png"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 )
 
@@ -85,7 +86,7 @@ func TestClickingAPictureEnlargesIt(t *testing.T) {
 	if !ok || big.W <= small.W*1.5 {
 		t.Fatalf("enlarged %+v (found %v), thumbnail %+v", big, ok, small)
 	}
-	h.tt.ClickAt(big.X+big.W/2, big.Y+big.H/2)
+	h.tt.ClickAt(ui.Point{X: big.X + big.W/2, Y: big.Y + big.H/2})
 	h.frame()
 	if v.Zoomed() {
 		t.Fatal("a click did not close the picture")

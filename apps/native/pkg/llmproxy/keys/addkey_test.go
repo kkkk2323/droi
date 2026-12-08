@@ -28,6 +28,16 @@ func addKeyTestRotator(t *testing.T, handler http.HandlerFunc, initial ...string
 	return NewKeyRotator(cfg, initial)
 }
 
+func addTestKey(ctx context.Context, r *KeyRotator, key string) error {
+	key = strings.TrimSpace(key)
+	usage, err := r.CheckKey(ctx, key)
+	if err != nil {
+		return err
+	}
+	r.AddCheckedKey(key, usage)
+	return nil
+}
+
 func TestAddKey_ValidatesAndAppends(t *testing.T) {
 	r := addKeyTestRotator(t, func(w http.ResponseWriter, req *http.Request) {
 		if strings.Contains(req.Header.Get("Authorization"), "fk-bad") {
@@ -38,8 +48,8 @@ func TestAddKey_ValidatesAndAppends(t *testing.T) {
 		w.Write([]byte(addKeyUsageBody))
 	}, "fk-first-1234567890")
 
-	if err := r.AddKey(context.Background(), "  fk-new-1234567890  "); err != nil {
-		t.Fatalf("AddKey: %v", err)
+	if err := addTestKey(context.Background(), r, "  fk-new-1234567890  "); err != nil {
+		t.Fatalf("CheckKey/AddCheckedKey: %v", err)
 	}
 	states := r.Snapshot()
 	if len(states) != 2 {
@@ -49,13 +59,13 @@ func TestAddKey_ValidatesAndAppends(t *testing.T) {
 		t.Fatalf("new key should have probed usage, got status %q", states[1].Status)
 	}
 
-	if err := r.AddKey(context.Background(), "fk-new-1234567890"); err == nil {
+	if err := addTestKey(context.Background(), r, "fk-new-1234567890"); err == nil {
 		t.Fatal("expected duplicate key to be rejected")
 	}
-	if err := r.AddKey(context.Background(), "fk-bad-1234567890"); err == nil {
+	if err := addTestKey(context.Background(), r, "fk-bad-1234567890"); err == nil {
 		t.Fatal("expected upstream-rejected key to be refused")
 	}
-	if err := r.AddKey(context.Background(), "   "); err == nil {
+	if err := addTestKey(context.Background(), r, "   "); err == nil {
 		t.Fatal("expected empty key to be refused")
 	}
 	if got := len(r.Snapshot()); got != 2 {

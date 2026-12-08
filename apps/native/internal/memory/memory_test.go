@@ -265,7 +265,6 @@ func TestSessionFilesTellTheWorkspaceAndTheTags(t *testing.T) {
 	dir := tempDir(t)
 	writeSessionFile(t, dir, "-Users-dev-app", "bbb", `{"type":"session_start","id":"bbb","cwd":"/Users/dev/app"}`)
 	transcript := FindSessionTranscript(dir, "bbb")
-	eq(t, ReadSessionWorkspace(transcript), "/Users/dev/app")
 	eq(t, FindSessionTranscript(dir, "../etc/passwd"), "")
 	eq(t, IsMemorySessionTranscript(transcript), false)
 	writeFile(t, SessionSettingsFile(transcript), `{"tags":[{"name":"droi.memory"}]}`)

@@ -11,7 +11,7 @@ import (
 func TestTheSessionHeaderMenuPinsCopiesAndRenames(t *testing.T) {
 	h := newHarness(t, sessionsScenario(), "")
 	h.openSession("Fix the login race")
-	id := h.a.route.SessionID
+	id := h.a.Route().SessionID
 	h.click("Session actions")
 	h.click("Pin")
 	if !prefs.PinnedSessions.Has(h.a.prefs, id) {

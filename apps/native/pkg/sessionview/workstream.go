@@ -3,9 +3,12 @@ package sessionview
 import (
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
@@ -27,7 +30,7 @@ type wsRow struct {
 	title, line string
 	// badge is a small mark after the line, such as a report's kind.
 	badge      string
-	badgeColor func() ui.Color
+	badgeColor func() s.Color
 	state      transcript.CallState
 	// agent is the Session of the agent the row opens from its button.
 	agent string
@@ -55,7 +58,7 @@ func (v *View) agentOf(call *transcript.ToolCall) (id, title string, info AgentI
 }
 
 // workstreamRow draws the row of a Workstream tool call.
-func (v *View) workstreamRow(c *ui.Context, call *transcript.ToolCall, tool string) {
+func (v *View) workstreamRow(call *transcript.ToolCall, tool string) {
 	k, t := v.look()
 	id, title, info := v.agentOf(call)
 	name := title
@@ -70,22 +73,26 @@ func (v *View) workstreamRow(c *ui.Context, call *transcript.ToolCall, tool stri
 	}
 	prose := func(text string) func() {
 		return func() {
-			ui.Column(c).Selectable().Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)).Gap(k.Px(8)).Children(func() {
-				v.reply(c, text, mdReply, false)
+			ui.Column().Selectable().Style(
+				s.Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)), s.Gap(k.Px(8)),
+			).Children(func() {
+				v.reply(text, mdReply)
 				if failure != "" {
-					k.Text(c, failure, 11.5, 17.25).Font(k.Mono).TextColor(t.DestructiveForeground).Selectable()
+					k.Text(failure, 11.5, 17.25).Selectable().Style(
+						s.Font(k.Mono), s.TextColor(t.DestructiveForeground),
+					)
 				}
 			})
 		}
 	}
 	plain := func(text string) func() {
 		return func() {
-			ui.Column(c).Selectable().Padding(k.Px(10)).Children(func() {
+			ui.Column().Selectable().Style(s.Padding(k.Px(10))).Children(func() {
 				color := t.MutedForeground
 				if r.state == transcript.CallFailed {
 					color = t.DestructiveForeground
 				}
-				k.Text(c, text, 11.5, 17.25).Font(k.Mono).TextColor(color).Selectable()
+				k.Text(text, 11.5, 17.25).Selectable().Style(s.Font(k.Mono), s.TextColor(color))
 			})
 		}
 	}
@@ -146,127 +153,177 @@ func (v *View) workstreamRow(c *ui.Context, call *transcript.ToolCall, tool stri
 		if strings.TrimSpace(message) != "" || failure != "" {
 			r.panel = prose(message)
 		}
+	case transcript.ToolCreateTask, transcript.ToolReadTask, transcript.ToolListTasks, transcript.ToolUpdateTask, transcript.ToolDeleteTask:
+		r.icon, r.agent = "list-todo", ""
+		if taskID, _ := call.Input["task_id"].(string); strings.TrimSpace(taskID) != "" {
+			r.title = strings.TrimSpace(taskID)
+		} else if taskTitle, _ := call.Input["title"].(string); strings.TrimSpace(taskTitle) != "" {
+			r.title = strings.TrimSpace(taskTitle)
+		}
+		if text := transcript.ResultText(call.Result); text != "" {
+			r.panel = plain(text)
+		} else if failure != "" {
+			r.panel = plain(failure)
+		}
+	case transcript.ToolWriteSharedFile:
+		r.icon, r.agent = "file-text", ""
+		if p, _ := call.Input["path"].(string); strings.TrimSpace(p) != "" {
+			r.title = strings.TrimSpace(p)
+		}
+		if content, _ := call.Input["content"].(string); strings.TrimSpace(content) != "" || failure != "" {
+			r.panel = prose(content)
+		}
 	}
-	v.wsRow(c, call.Use.ID, r)
+	v.wsRow(call.Use.ID, r)
 }
 
 // reportKind is the mark of a report's kind: its words and its colour.
-func (v *View) reportKind(kind string) (string, func() ui.Color) {
+func (v *View) reportKind(kind string) (string, func() s.Color) {
 	t := v.kit().T
 	switch kind {
 	case "done":
-		return l10n.L("Done"), func() ui.Color { return t.Success }
+		return l10n.L("Done"), func() s.Color { return t.Success }
 	case "blocked":
-		return l10n.L("Blocked"), func() ui.Color { return t.AttentionForeground }
+		return l10n.L("Blocked"), func() s.Color { return t.AttentionForeground }
 	case "update":
-		return l10n.L("Update"), func() ui.Color { return t.MutedForeground }
+		return l10n.L("Update"), func() s.Color { return t.MutedForeground }
 	}
 	return "", nil
 }
 
 // wsRow draws a row of a Workstream tool call.
-func (v *View) wsRow(c *ui.Context, key string, r wsRow) {
+func (v *View) wsRow(key string, r wsRow) {
 	k, t := v.look()
 	open := v.flag("ws:"+key, false)
 	label := r.line
 	if r.title != "" {
 		label = r.title + ": " + r.line
 	}
-	ui.Column(c.Key(key)).Children(func() {
-		var p ui.CollapsibleParts
-		content := func(hover bool, chevron func()) {
+	ui.Column().Key(key).Children(func() {
+		var p *ui.CollapsibleParts
+		content := func(chevron func()) {
 			fg, iconColor := t.Foreground, t.MutedForeground
 			if r.state == transcript.CallFailed {
 				fg, iconColor = t.DestructiveForeground, t.DestructiveForeground
 			}
-			k.Icon(c, r.icon, 14, iconColor)
+			k.Icon(r.icon, 14, iconColor)
 			if r.title != "" {
-				k.Text(c, r.title, 12.5, 18.75).FontWeight(500).TextColor(fg).SingleLine().Shrink(1).MinWidth(0)
+				k.Text(r.title, 12.5, 18.75).Style(
+					s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+				)
 			}
 			lineColor := t.MutedForeground
 			if r.title == "" {
 				lineColor = fg
 			}
-			text := k.Text(c, r.line, 12.5, 18.75).TextColor(lineColor).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+			lineStyle := s.Of(s.TextColor(lineColor), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0))
 			if r.title == "" {
-				text.FontWeight(500)
+				lineStyle = s.Of(lineStyle, s.FontWeight(s.Medium))
 			}
+			k.Text(r.line, 12.5, 18.75).Style(lineStyle)
 			if r.badge != "" {
-				ui.Row(c).Height(k.Px(16)).PaddingX(k.Px(5)).AlignItems(ui.Center).Shrink(0).Radius(k.Px(4)).Border(1, t.Border).Children(func() {
-					k.Text(c, r.badge, 10, 14).FontWeight(500).TextColor(r.badgeColor())
+				ui.Row().Style(
+					s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.NoShrink(true),
+					theme.Border(t.Border), s.Radius(k.Px(4)),
+				).Children(func() {
+					k.Text(r.badge, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(r.badgeColor()))
 				})
 			}
 			switch r.state {
 			case transcript.CallRunning:
-				k.Spinner(c, 14, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
+				k.Spinner(14, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
 			case transcript.CallFailed:
-				k.Icon(c, "circle-x", 14, t.DestructiveForeground).Label(l10n.L("Failed"))
+				k.Icon("circle-x", 14, t.DestructiveForeground).Label(l10n.L("Failed"))
 			default:
-				k.Icon(c, "check", 14, t.Success).Label(l10n.L("Succeeded"))
+				k.Icon("check", 14, t.Success).Label(l10n.L("Succeeded"))
 			}
 			if chevron != nil {
 				chevron()
 			} else {
 				// Room for the chevron the rows that open have, so that the marks
 				// stand in one column.
-				ui.Box(c).Size(k.Px(14), k.Px(14)).Shrink(0)
+				ui.Box().Style(s.Width(k.Px(14)), s.Height(k.Px(14)), s.NoShrink(true))
 			}
 		}
 		// lead is what opens or acts: the trigger, the button or the plain row.
 		lead := func() ui.Element {
 			switch {
 			case r.panel != nil:
-				p = v.rowTrigger(c, open, label)
-				hover := p.Trigger.Hovered() || p.Trigger.Focused()
+				p = v.rowTrigger(open, label)
 				p.Trigger.Children(func() {
-					content(hover, func() {
-						ch := k.Icon(c, "chevron-right", 14, t.MutedForeground).Rotate(90 * p.Progress())
-						if !hover && !*open && p.Progress() == 0 {
-							ch.Opacity(0)
-						}
-					})
+					content(func() { v.quietChevron(open, 14) })
 				})
 				return p.Trigger
 			case r.click != nil:
-				b := ui.ButtonBase(c).Label(label).FillWidth().Height(k.Px(28)).Gap(k.Px(8)).PaddingX(k.Px(6)).Margin(0, 0, 0, -k.Px(6)).
-					Radius(k.Px(8)).FontSize(k.Px(12.5)).Cursor(ui.CursorPointer)
-				if b.Hovered() {
-					b.Background(t.Muted.Alpha(0.7))
-				}
-				b.Children(func() { content(b.Hovered(), nil) })
-				if b.Clicked() {
-					r.click()
-				}
+				b := ui.ButtonBase().Label(label).Style(
+					s.Direction(s.Horizontal), s.Align(s.Center),
+					s.Width(s.Fill), s.Height(k.Px(28)), s.Gap(k.Px(8)),
+					s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)),
+					s.Radius(k.Px(8)), s.FontSize(k.Px(12.5)), s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(t.Muted.Alpha(0.7))),
+				).OnClick(r.click)
+				b.Children(func() { content(nil) })
 				return b
 			}
-			return ui.Row(c).Role(ui.RoleStatus).Label(label).FillWidth().Height(k.Px(28)).Gap(k.Px(8)).AlignItems(ui.Center).Children(func() { content(false, nil) })
+			return ui.Row().Role(ui.RoleStatus).Label(label).Style(
+				s.Width(s.Fill), s.Height(k.Px(28)), s.Gap(k.Px(8)), s.Align(s.Center),
+			).Children(func() { content(nil) })
 		}
 		if v.env.OpenSession == nil {
 			lead()
 		} else {
 			// The slot at the right is there on every row, so that the marks
 			// of the rows stand in one column.
-			ui.Row(c).Gap(k.Px(4)).Children(func() {
-				lead().Shrink(1).MinWidth(0)
+			ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
+				lead().Style(s.Shrink(1), s.MinWidth(0))
 				if r.agent == "" {
-					ui.Box(c).Size(k.Px(28), k.Px(28)).Shrink(0)
+					ui.Box().Style(s.Width(k.Px(28)), s.Height(k.Px(28)), s.NoShrink(true))
 					return
 				}
 				name := r.title
 				if name == "" {
 					name = r.agent
 				}
-				if k.IconButton(c, "arrow-up-right", l10n.L("Open %s", name), 28).Clicked() {
-					v.env.OpenSession(r.agent)
-				}
+				agentID := r.agent
+				k.IconButton("arrow-up-right", l10n.L("Open %s", name), 28).OnClick(func() {
+					v.env.OpenSession(agentID)
+				})
 			})
 		}
 		if r.panel != nil {
-			p.Panel(func() {
-				ui.Column(c).Margin(k.Px(2), 0, k.Px(4), 0).Radius(k.Px(10)).Border(1, t.Border).Background(t.Card.Alpha(0.6)).Clip().Children(r.panel)
+			p.Panel(func(ui.Element) {
+				ui.Column().Style(
+					s.Margin(k.Px(2), 0, k.Px(4), 0),
+					theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(10)),
+					s.Overflow(s.Clip),
+				).Children(r.panel)
 			})
 		}
 	})
+}
+
+// liftedCall reports whether one call is eligible for workstream lifting (ok)
+// and whether it contributes at least one leaf workstream call (hasLeaf).
+func (v *View) liftedCall(call *transcript.ToolCall) (ok bool, hasLeaf bool) {
+	if call.Lifecycle {
+		run := v.scriptRun(call)
+		if st := run.Status; st == "failed" || st == "cancelled" || st == "stalled" {
+			return false, false
+		}
+		// What the program printed or returned is shown by its row.
+		if strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" {
+			return false, false
+		}
+		for _, inner := range call.Nested {
+			if _, ws := transcript.WorkstreamTool(inner); !ws {
+				return false, false
+			}
+			hasLeaf = true
+		}
+		return true, hasLeaf
+	}
+	_, ws := transcript.WorkstreamTool(call)
+	return ws, ws
 }
 
 // lifted is whether a cluster holds only calls of the Workstream's tools, made
@@ -274,112 +331,130 @@ func (v *View) wsRow(c *ui.Context, key string, r wsRow) {
 // rows of their own with no cluster or Script row over them: a Script that
 // failed, or was cancelled, or has output, keeps its row.
 func (v *View) lifted(b transcript.Block) bool {
-	leaves := transcript.LeafCalls(b.Calls)
-	if len(leaves) == 0 {
-		return false
-	}
+	hasLeaf := false
 	for _, call := range b.Calls {
-		if call.Lifecycle {
-			run := v.scriptRun(call)
-			if st := run.Status; st == "failed" || st == "cancelled" || st == "stalled" {
-				return false
-			}
-			// What the program printed or returned is shown by its row.
-			if strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" {
-				return false
-			}
-		}
-	}
-	for _, call := range leaves {
-		if _, ok := transcript.WorkstreamTool(call); !ok {
+		ok, leaf := v.liftedCall(call)
+		if !ok {
 			return false
 		}
+		if leaf {
+			hasLeaf = true
+		}
 	}
-	return true
+	return hasLeaf
 }
 
 // groupHeader is the line over a run of calls done to several agents: what
 // was done to how many. Clicking it folds or unfolds the group's calls.
-func (v *View) groupHeader(c *ui.Context, groupKey string, call *transcript.ToolCall, label string) {
+func (v *View) groupHeader(slot *rowSlot) {
 	k, t := v.look()
-	tool, _ := transcript.WorkstreamTool(call)
+	init := slot.data.Peek()
+	tool, _ := transcript.WorkstreamTool(init.call)
 	icon := map[string]string{
 		transcript.ToolSpawnAgent: "bot", transcript.ToolSendMessage: "send",
 		transcript.ToolInterruptAgent: "square", transcript.ToolRenameAgent: "pencil",
 		transcript.ToolArchiveAgent: "archive",
 	}[tool]
-	open := v.flag("wsgroup:"+groupKey, true)
-	tr := ui.ButtonBase(c).Label(label).Expanded(*open).AlignSelf(ui.Start).Height(k.Px(24)).Gap(k.Px(6)).PaddingX(k.Px(6)).
-		Margin(0, 0, 0, -k.Px(6)).Radius(k.Px(8)).Cursor(ui.CursorPointer)
-	color := t.MutedForeground
-	hovered := tr.Hovered() || tr.Focused()
-	if hovered {
-		color = t.Foreground
-	}
-	tr.Children(func() {
-		k.Icon(c, icon, 12, color)
-		k.Text(c, label, 12, 16).FontWeight(500).TextColor(color).SingleLine()
-		rot := float32(0)
-		if *open {
-			rot = 90
-		}
-		ch := k.Icon(c, "chevron-right", 12, color).Rotate(rot)
-		if *open && !hovered {
-			ch.Opacity(0)
-		}
-	})
-	if tr.Clicked() {
-		*open = !*open
+	open := v.flag("wsgroup:"+init.groupKey, true)
+	tr := ui.ButtonBase().Group().Label(func() string { return slot.data.Get().label }).Expanded(open).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.AlignSelf(s.Start),
+		s.Height(k.Px(24)), s.Gap(k.Px(6)), s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)),
+		s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
+		s.TextColor(t.MutedForeground),
+		s.Hover(s.TextColor(t.Foreground)),
+		s.Focused(s.TextColor(t.Foreground)),
+	).OnClick(func() {
+		open.Set(!open.Peek())
 		v.rowsGen++
 		v.hold()
-	}
+		v.syncRows(0, true)
+	})
+	tr.Children(func() {
+		k.Icon(icon, 12, s.Color{})
+		kit.TextOf(k, func() string { return slot.data.Get().label }, 12, 16).Style(
+			s.FontWeight(s.Medium), s.SingleLine(true),
+		)
+		k.Icon("chevron-right", 12, s.Color{}).Style(
+			s.Rotate(func() float32 {
+				if open.Get() {
+					return 90
+				}
+				return 0
+			}),
+			s.Opacity(func() float32 {
+				if open.Get() {
+					return 0
+				}
+				return 1
+			}),
+			s.GroupHover(s.Opacity(1)),
+			s.GroupFocusWithin(s.Opacity(1)),
+		)
+	})
 }
 
 // activitySegmentRow is the trigger of a folded run of thinking and regular
 // tool calls in a Workstream orchestrator's transcript.
-func (v *View) activitySegmentRow(c *ui.Context, r transcriptRow) {
+func (v *View) activitySegmentRow(slot *rowSlot) {
 	k, t := v.look()
-	open := v.flag(r.key, false)
-	label := l10n.L("Activity · %d events", r.segEvents)
-	if r.segWorking {
-		label = l10n.L("Working · %d events", r.segEvents)
-	}
-	accLabel := label
-	var failedLabel string
-	if r.segFailed > 0 {
-		failedLabel = l10n.L("%d failed", r.segFailed)
-		accLabel = label + ", " + failedLabel
-	}
-	tr := ui.ButtonBase(c).Label(accLabel).Expanded(*open).AlignSelf(ui.Start).Height(k.Px(24)).Gap(k.Px(6)).PaddingX(k.Px(6)).
-		Margin(0, 0, 0, -k.Px(6)).Radius(k.Px(8)).Cursor(ui.CursorPointer)
-	color := t.MutedForeground
-	if tr.Hovered() || tr.Focused() {
-		color = t.Foreground
-	}
-	tr.Children(func() {
+	open := v.flag(slot.key, false)
+	labelFn := func() string {
+		r := slot.data.Get()
 		if r.segWorking {
-			k.Spinner(c, 12, color)
+			return l10n.L("Working · %d events", r.segEvents)
 		}
-		k.Text(c, label, 12, 16).FontWeight(500).TextColor(color).SingleLine()
-		if failedLabel != "" {
-			k.Text(c, failedLabel, 11.5, 16).TextColor(t.DestructiveForeground).FontFeatures("tnum").SingleLine()
+		return l10n.L("Activity · %d events", r.segEvents)
+	}
+	failedFn := func() string {
+		if n := slot.data.Get().segFailed; n > 0 {
+			return l10n.L("%d failed", n)
 		}
-		rot := float32(0)
-		if *open {
-			rot = 90
+		return ""
+	}
+	accLabel := func() string {
+		lbl := labelFn()
+		if fl := failedFn(); fl != "" {
+			return lbl + ", " + fl
 		}
-		k.Icon(c, "chevron-right", 12, color).Rotate(rot)
-	})
-	if tr.Clicked() {
-		*open = !*open
+		return lbl
+	}
+	tr := ui.ButtonBase().Label(accLabel).Expanded(open).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.AlignSelf(s.Start),
+		s.Height(k.Px(24)), s.Gap(k.Px(6)), s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)),
+		s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
+		s.TextColor(t.MutedForeground),
+		s.Hover(s.TextColor(t.Foreground)),
+		s.Focused(s.TextColor(t.Foreground)),
+	).OnClick(func() {
+		open.Set(!open.Peek())
 		v.rowsGen++
 		v.hold()
-	}
+		v.syncRows(0, true)
+	})
+	tr.Children(func() {
+		ui.Show(func() bool { return slot.data.Get().segWorking }, func() {
+			k.Spinner(12, t.MutedForeground)
+		})
+		kit.TextOf(k, labelFn, 12, 16).Style(s.FontWeight(s.Medium), s.SingleLine(true))
+		ui.Show(func() bool { return slot.data.Get().segFailed > 0 }, func() {
+			kit.TextOf(k, failedFn, 11.5, 16).Style(
+				s.TextColor(t.DestructiveForeground), s.FontFeatures("tnum"), s.SingleLine(true),
+			)
+		})
+		k.Icon("chevron-right", 12, s.Color{}).Style(
+			s.Rotate(func() float32 {
+				if open.Get() {
+					return 90
+				}
+				return 0
+			}),
+		)
+	})
 }
 
 // agentMessageCard is a message the Host gave the orchestrator for an agent's
 // report: a card that opens to the report, with a button to the agent.
-func (v *View) agentMessageCard(c *ui.Context, id string, m transcript.AgentMessage) {
+func (v *View) agentMessageCard(id string, m transcript.AgentMessage) {
 	k, t := v.look()
 	open := v.flag("agentmsg:"+id, false)
 	_, _, info := v.agentOf(&transcript.ToolCall{Input: map[string]any{"agent_id": m.ID}})
@@ -389,44 +464,97 @@ func (v *View) agentMessageCard(c *ui.Context, id string, m transcript.AgentMess
 	}
 	heading := l10n.L("Received message from %s", title)
 	badge, color := v.reportKind(m.Kind)
-	v.column(c).Role(ui.RoleGroup).Label(heading).PaddingY(k.Px(12)).Children(func() {
-		ui.Column(c).FillWidth().Radius(k.Px(12)).Border(1, t.Border).Background(t.Card.Alpha(0.6)).Clip().Children(func() {
-			var p ui.CollapsibleParts
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				p = ui.CollapsibleBase(c, open)
-				v.holdOnToggle(p.Trigger)
-				tr := p.Trigger.Label(heading).Grow(1).Shrink(1).MinWidth(0).Gap(k.Px(10)).Padding(k.Px(8), k.Px(10)).Cursor(ui.CursorPointer)
-				if tr.Hovered() {
-					tr.Background(t.Muted.Alpha(0.6))
-				}
-				tr.Children(func() {
-					ui.Box(c).Size(k.Px(28), k.Px(28)).Radius(k.Px(8)).Background(t.Muted).Center().Shrink(0).Children(func() {
-						k.Icon(c, "inbox", 14, t.MutedForeground)
+	v.column().Role(ui.RoleGroup).Label(heading).Style(s.PaddingY(k.Px(12))).Children(func() {
+		ui.Column().Style(
+			s.Width(s.Fill), theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(12)), s.Overflow(s.Clip),
+		).Children(func() {
+			var p *ui.CollapsibleParts
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+				p = ui.CollapsibleBase(open)
+				p.Trigger.Label(heading).OnChange(func() { v.hold() }).Style(
+					s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Gap(k.Px(10)),
+					s.Padding(k.Px(8), k.Px(10)), s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(t.Muted.Alpha(0.6))),
+				).Children(func() {
+					ui.Box().Style(
+						s.Width(k.Px(28)), s.Height(k.Px(28)), s.Radius(k.Px(8)),
+						s.Background(t.Muted), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					).Children(func() {
+						k.Icon("inbox", 14, t.MutedForeground)
 					})
 					// The fixed words on a line of their own, then the name, which
 					// is cut last, with the kind after it.
-					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-						k.Text(c, l10n.L("Received message from"), 13, 19.5).FontWeight(500).TextColor(t.Foreground).SingleLine()
-						ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Center).Children(func() {
-							k.Text(c, title, 12, 18).TextColor(t.MutedForeground).SingleLine().Shrink(1).MinWidth(0)
+					ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0)).Children(func() {
+						k.Text(l10n.L("Received message from"), 13, 19.5).Style(
+							s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true),
+						)
+						ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+							k.Text(title, 12, 18).Style(
+								s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+							)
 							if badge != "" {
-								ui.Row(c).Height(k.Px(16)).PaddingX(k.Px(5)).AlignItems(ui.Center).Shrink(0).Radius(k.Px(4)).Border(1, t.Border).Children(func() {
-									k.Text(c, badge, 10, 14).FontWeight(500).TextColor(color())
+								ui.Row().Style(
+									s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.NoShrink(true),
+									theme.Border(t.Border), s.Radius(k.Px(4)),
+								).Children(func() {
+									k.Text(badge, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(color()))
 								})
 							}
 						})
 					})
-					k.Icon(c, "chevron-right", 14, t.MutedForeground).Rotate(90 * p.Progress())
+					v.chevron(open, 14, t.MutedForeground)
 				})
 				if v.env.OpenSession != nil {
-					if k.IconButton(c, "arrow-up-right", l10n.L("Open %s", title), 28).Margin(0, k.Px(8), 0, 0).Clicked() {
+					k.IconButton("arrow-up-right", l10n.L("Open %s", title), 28).Style(s.MarginRight(k.Px(8))).OnClick(func() {
 						v.env.OpenSession(m.ID)
-					}
+					})
 				}
 			})
-			p.Panel(func() {
-				ui.Column(c).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)).Selectable().Children(func() {
-					v.reply(c, m.Body, mdReply, false)
+			p.Panel(func(ui.Element) {
+				ui.Column().Selectable().Style(
+					s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border),
+					s.Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)),
+				).Children(func() {
+					v.reply(m.Body, mdReply)
+				})
+			})
+		})
+	})
+}
+
+// orchestratorMessageCard renders an instruction sent by the orchestrator to an agent.
+func (v *View) orchestratorMessageCard(id, body string) {
+	k, t := v.look()
+	open := v.flag("orchmsg:"+id, true)
+	heading := l10n.L("From orchestrator")
+	v.column().Role(ui.RoleGroup).Label(l10n.L("Orchestrator message")).Style(s.PaddingY(k.Px(12))).Children(func() {
+		ui.Column().Style(
+			s.Width(s.Fill), theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(12)), s.Overflow(s.Clip),
+		).Children(func() {
+			p := ui.CollapsibleBase(open)
+			p.Trigger.Label(heading).OnChange(func() { v.hold() }).Style(
+				s.Width(s.Fill), s.Gap(k.Px(10)),
+				s.Padding(k.Px(8), k.Px(10)), s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(t.Muted.Alpha(0.6))),
+			).Children(func() {
+				ui.Box().Style(
+					s.Width(k.Px(28)), s.Height(k.Px(28)), s.Radius(k.Px(8)),
+					s.Background(t.Muted), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				).Children(func() {
+					k.Icon("bot", 14, t.MutedForeground)
+				})
+				k.Text(heading, 13, 19.5).Style(
+					s.FontWeight(s.Medium), s.TextColor(t.Foreground),
+					s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+				)
+				v.chevron(open, 14, t.MutedForeground)
+			})
+			p.Panel(func(ui.Element) {
+				ui.Column().Selectable().Style(
+					s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border),
+					s.Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)),
+				).Children(func() {
+					v.reply(body, mdReply)
 				})
 			})
 		})

@@ -9,9 +9,11 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
@@ -19,59 +21,68 @@ import (
 // JobOutputLines is how much of a background command's output its preview shows.
 const JobOutputLines = 20
 
-// jobsRead is how often a View reads its jobs again while a turn streams
-// into the last message, and checks the processes of those running.
+// jobsRead is how often a View checks running background processes and tails
+// local command output files.
 const jobsRead = 2 * time.Second
+
+type bgWorkState struct {
+	n         int
+	known     bool
+	procCount int
+}
 
 // jobsState is what a View knows of its Session's background jobs.
 type jobsState struct {
 	reader transcript.JobReader
 	list   []transcript.Job
 	byID   map[string]int
-	// rev, count and at are the revision, message count and time list was
-	// read at: a job starts and ends with a new message, so a turn
-	// streaming into the last one reads them again only now and then.
-	rev   int64
-	count int
-	at    time.Time
+	// count and at track when list was last read while messages stream into
+	// the last message; syncedWithNotice is true when reader was last fed the
+	// exact same ReadMessages snapshot as View.noticeReader.
+	count            int
+	at               time.Time
+	syncedWithNotice bool
 	// gone are the commands whose process is no longer on this computer:
 	// the Daemon's record of the end may never come when it stopped first.
 	gone    map[string]bool
 	checked time.Time
-	tails   map[string]*jobTail
-	// stopping are the jobs StopJob waits on the Daemon to stop.
-	stopping map[string]bool
 }
 
-type jobTail struct {
-	text    string
-	at      time.Time
-	reading bool
+func (js *jobsState) rebuildIndex() {
+	if js.byID == nil {
+		js.byID = make(map[string]int, len(js.list))
+	} else if len(js.byID) > 0 {
+		clear(js.byID)
+	}
+	for i, j := range js.list {
+		js.byID[j.ID] = i
+	}
 }
 
 func (v *View) local() bool { return v.env.Local != nil && v.env.Local() }
 
-// Jobs are the Session's background jobs, oldest first: commands an Execute
-// left running and Scripts still going after their first answer.
-func (v *View) Jobs() []transcript.Job {
+// syncJobs refreshes background job signals from the Store on the UI thread.
+func (v *View) syncJobs(msgsChanged bool) {
 	ctl := v.env.Controller
 	if ctl == nil {
-		return nil
+		v.jobsSig.Set(nil)
+		v.bgWorkSig.Set(bgWorkState{})
+		return
 	}
-	s := ctl.Store().Session(v.id)
-	if s == nil {
-		return nil
+	sess := ctl.Store().Session(v.id)
+	if sess == nil {
+		v.jobsSig.Set(nil)
+		v.bgWorkSig.Set(bgWorkState{})
+		return
 	}
 	js := &v.jobs
 	now := v.env.Now()
-	rev, count := v.env.Revisions.Messages(v.id), s.MessageCount()
-	if js.byID == nil || rev != js.rev && (count != js.count || now.Sub(js.at) >= jobsRead) {
-		js.rev, js.count, js.at = rev, count, now
-		s.ReadMessages(func(msgs []protocol.FactoryDroidMessage) { js.list = js.reader.Read(msgs) })
-		js.byID = make(map[string]int, len(js.list))
-		for i, j := range js.list {
-			js.byID[j.ID] = i
-		}
+	count := sess.MessageCount()
+	if js.byID == nil || (msgsChanged && (count != js.count || now.Sub(js.at) >= jobsRead)) {
+		js.count, js.at = count, now
+		js.syncedWithNotice = false
+		sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) { js.list = js.reader.Read(msgs) })
+		js.rebuildIndex()
 	}
 	if v.local() && transcript.RunningJobs(js.list) > 0 && now.Sub(js.checked) >= jobsRead {
 		js.checked = now
@@ -89,8 +100,30 @@ func (v *View) Jobs() []transcript.Job {
 			js.list[i].Done = true
 		}
 	}
-	return withProcesses(js.list, js.byID, js.gone, s.BackgroundProcesses())
+	procs := sess.BackgroundProcesses()
+	bgN, bgKnown := sess.BackgroundWork()
+	v.bgWorkSig.Set(bgWorkState{n: bgN, known: bgKnown, procCount: len(procs)})
+	combined := withProcesses(js.list, js.byID, js.gone, procs)
+	if !slices.EqualFunc(v.jobsSig.Peek(), combined, sameJob) {
+		v.jobsSig.Set(combined)
+	}
 }
+
+func sameJob(a, b transcript.Job) bool {
+	if a.ID != b.ID || a.Summary != b.Summary || a.Script != b.Script || a.Background != b.Background ||
+		a.PID != b.PID || a.ProcessID != b.ProcessID || a.OutputFile != b.OutputFile ||
+		a.StartedAt != b.StartedAt || a.EndedAt != b.EndedAt || a.Done != b.Done || a.Status != b.Status {
+		return false
+	}
+	if (a.ExitCode == nil) != (b.ExitCode == nil) {
+		return false
+	}
+	return a.ExitCode == nil || *a.ExitCode == *b.ExitCode
+}
+
+// Jobs are the Session's background jobs, oldest first: commands an Execute
+// left running and Scripts still going after their first answer. Reactive.
+func (v *View) Jobs() []transcript.Job { return v.jobsSig.Get() }
 
 // withProcesses are jobs with the Daemon's list of the Session's background
 // processes: a job it lists can be stopped, and one whose start is not among
@@ -119,14 +152,10 @@ func withProcesses(jobs []transcript.Job, byID map[string]int, gone map[string]b
 // StopJob asks the Daemon to stop a background command it lists. UI thread.
 func (v *View) StopJob(j transcript.Job) {
 	ctl := v.env.Controller
-	js := &v.jobs
-	if ctl == nil || j.ProcessID == "" || js.stopping[j.ID] {
+	if ctl == nil || j.ProcessID == "" || v.jobsStopping.PeekHas(j.ID) {
 		return
 	}
-	if js.stopping == nil {
-		js.stopping = map[string]bool{}
-	}
-	js.stopping[j.ID] = true
+	v.jobsStopping.Add(j.ID)
 	go func() {
 		cl, err := ctl.Client()
 		var res *protocol.KillBackgroundProcessResult
@@ -136,34 +165,28 @@ func (v *View) StopJob(j transcript.Job) {
 		if err == nil && !res.Killed {
 			err = errors.New(l10n.L("it is not running, or droid could not signal it"))
 		}
-		v.env.Update(func() {
-			delete(js.stopping, j.ID)
+		v.postUI(func() {
+			v.jobsStopping.Delete(j.ID)
 			if err != nil {
-				v.err = l10n.L("Could not stop %s: %s", j.Summary, err.Error())
+				v.SetErr(l10n.L("Could not stop %s: %s", j.Summary, err.Error()))
 				return
 			}
 			// The Daemon tells the end as the process exits; until then
 			// the job reads as ended, so it is not stopped twice.
-			if js.gone == nil {
-				js.gone = map[string]bool{}
+			if v.jobs.gone == nil {
+				v.jobs.gone = map[string]bool{}
 			}
-			js.gone[j.ID] = true
+			v.jobs.gone[j.ID] = true
+			v.syncJobs(false)
 		})
 	}()
 }
 
-// Stopping is whether StopJob waits on the Daemon for j.
-func (v *View) Stopping(j transcript.Job) bool { return v.jobs.stopping[j.ID] }
+// Stopping is whether StopJob waits on the Daemon for j. Reactive.
+func (v *View) Stopping(j transcript.Job) bool { return v.jobsStopping.Has(j.ID) }
 
 // BackgroundTasks are the Session's background work still running, oldest
-// first: commands an Execute left running, and Scripts left running.
-//
-// A Script still going after its first answer may be one a turn waits on,
-// and one that ran before the Daemon restarted ended without a record of
-// its end. So Scripts count as far as the Daemon's count of the Session's
-// background work goes past its commands, newest first; while a turn runs,
-// whose new Scripts that count has not seen yet, so do those that asked to
-// start in the background. A droid that counts nothing leaves only those.
+// first: commands an Execute left running, and Scripts left running. Reactive.
 func (v *View) BackgroundTasks() []transcript.Job {
 	jobs := v.Jobs()
 	var out []transcript.Job
@@ -180,22 +203,21 @@ func (v *View) BackgroundTasks() []transcript.Job {
 	if len(scripts) == 0 {
 		return out
 	}
-	s := v.env.Controller.Store().Session(v.id)
-	if s == nil {
+	if v.sessionSig.Get() == nil {
 		return out
 	}
-	n, known := s.BackgroundWork()
-	idle := s.WorkingState() == protocol.DroidWorkingStateIdle
+	bg := v.bgWorkSig.Get()
+	idle := v.workingSig.Get() == string(protocol.DroidWorkingStateIdle)
 	room := 0
-	if known {
-		room = n - len(s.BackgroundProcesses())
+	if bg.known {
+		room = bg.n - bg.procCount
 	}
 	for i := len(scripts) - 1; i >= 0; i-- {
 		j := scripts[i]
 		switch {
 		case room > 0:
 			room--
-		case j.Background && (!known || !idle):
+		case j.Background && (!bg.known || !idle):
 		default:
 			continue
 		}
@@ -205,29 +227,35 @@ func (v *View) BackgroundTasks() []transcript.Job {
 	return out
 }
 
-// lastNotification is the last notification the Script run told Droid.
+// lastNotification is the last notification the Script run told Droid. Reactive.
 func (v *View) lastNotification(run string) (transcript.Notice, bool) {
-	for i := len(v.notices) - 1; i >= 0; i-- {
-		if n := v.notices[i]; n.Kind == transcript.ScriptNotified && n.Run == run {
+	notices := v.noticesSig.Get()
+	for i := len(notices) - 1; i >= 0; i-- {
+		if n := notices[i]; n.Kind == transcript.ScriptNotified && n.Run == run {
 			return n, true
 		}
 	}
 	return transcript.Notice{}, false
 }
 
-// job is the background job a tool call started, if any; jobs must be
-// read this frame.
+// job is the background job a tool call started, if any. Reactive.
 func (v *View) job(id string) (transcript.Job, bool) {
-	if i, ok := v.jobs.byID[id]; ok {
-		return v.jobs.list[i], true
+	for _, j := range v.jobsSig.Get() {
+		if j.ID == id {
+			return j, true
+		}
 	}
 	return transcript.Job{}, false
 }
 
 // JobState is how a job reads: running for how long, or how it ended.
 func (v *View) JobState(j transcript.Job) string {
+	return v.jobStateAt(j, v.env.Now())
+}
+
+func (v *View) jobStateAt(j transcript.Job, now time.Time) string {
 	if !j.Done {
-		took := v.env.Now().Sub(time.UnixMilli(int64(j.StartedAt)))
+		took := now.Sub(time.UnixMilli(int64(j.StartedAt)))
 		return l10n.L("Running in background · %s", transcript.FormatDuration(float64(max(took, time.Second).Milliseconds())))
 	}
 	var state string
@@ -249,24 +277,73 @@ func (v *View) JobState(j transcript.Job) string {
 
 // jobMark is a background job's mark at the end of its row: how it runs
 // or ended, and for how long.
-func (v *View) jobMark(c *ui.Context, j transcript.Job) {
+func (v *View) jobMark(getJob func() transcript.Job) {
 	k, t := v.look()
-	state := v.JobState(j)
-	ui.Row(c).Role(ui.RoleStatus).Label(state).Gap(k.Px(6)).Shrink(0).Children(func() {
-		k.Text(c, state, 11, 16.5).TextColor(t.MutedForeground).FontFeatures("tnum").SingleLine()
-		switch {
-		case !j.Done:
-			c.After(time.Second)
-			k.Spinner(c, 14, t.Info)
-		case j.Failed():
-			k.Icon(c, "circle-x", 14, t.DestructiveForeground)
-		default:
-			k.Icon(c, "check", 14, t.Success)
+	// Run a 1-second timer only while this job is running, stopping on unmount or completion.
+	tick := ui.NewSignal(v.env.Now())
+	c := ui.Current()
+	done := ui.NewMemo(func() bool { return getJob().Done })
+	ui.Effect(func() {
+		if done.Get() {
+			return
 		}
+		alive := true
+		var cancel func()
+		var schedule func()
+		schedule = func() {
+			cancel = c.After(time.Second, func() {
+				if !alive {
+					return
+				}
+				tick.Set(v.env.Now())
+				if v.local() {
+					v.syncJobs(false)
+				}
+				schedule()
+			})
+		}
+		schedule()
+		ui.OnCleanup(func() {
+			alive = false
+			if cancel != nil {
+				cancel()
+			}
+		})
+	})
+	stateText := func() string {
+		j := getJob()
+		if !j.Done {
+			return v.jobStateAt(j, tick.Get())
+		}
+		return v.jobStateAt(j, v.env.Now())
+	}
+	ui.Row().Role(ui.RoleStatus).Label(stateText).Style(s.Gap(k.Px(6)), s.NoShrink(true)).Children(func() {
+		kit.TextOf(k, stateText, 11, 16.5).Style(
+			s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.SingleLine(true),
+		)
+		ui.DynamicOn(func() int {
+			j := getJob()
+			if !j.Done {
+				return 0
+			}
+			if j.Failed() {
+				return 1
+			}
+			return 2
+		}, func(kind int) {
+			switch kind {
+			case 0:
+				k.Spinner(14, t.Info)
+			case 1:
+				k.Icon("circle-x", 14, t.DestructiveForeground)
+			default:
+				k.Icon("check", 14, t.Success)
+			}
+		})
 	})
 }
 
-// ShowsOutput is whether JobOutput draws anything for j.
+// ShowsOutput is whether JobOutput draws anything for j. Reactive for Scripts.
 func (v *View) ShowsOutput(j transcript.Job) bool {
 	if j.Script {
 		n, ok := v.lastNotification(j.ID)
@@ -275,69 +352,109 @@ func (v *View) ShowsOutput(j transcript.Job) bool {
 	return j.OutputFile != "" && v.local()
 }
 
-// JobOutput is the last lines a background command wrote, read from its
-// output file while the Daemon runs on this computer, or the last
-// notification a Script told Droid; false draws nothing.
-func (v *View) JobOutput(c *ui.Context, j transcript.Job) bool {
-	if !v.ShowsOutput(j) {
+// JobOutput mounts the last lines a background command wrote, read from its
+// output file while the Daemon runs on this computer, or the last notification
+// a Script told Droid; false draws nothing.
+func (v *View) JobOutput(j transcript.Job) bool {
+	if !ui.Untrack(func() bool { return v.ShowsOutput(j) }) {
 		return false
 	}
 	k, t := v.look()
 	if j.Script {
-		n, _ := v.lastNotification(j.ID)
-		ui.Column(c).Role(ui.RoleGroup).Label(l10n.L("Last notification")).Children(func() {
-			ui.Scroll(c).MaxHeight(k.Px(240)).Children(func() {
-				k.Text(c, n.Text, 11.5, 20).Font(k.Mono).TextColor(t.MutedForeground).Selectable().Padding(k.Px(6), k.Px(10))
+		ui.Column().Role(ui.RoleGroup).Label(l10n.L("Last notification")).Children(func() {
+			ui.ScrollView().Style(s.MaxHeight(k.Px(240))).Children(func() {
+				kit.TextOf(k, func() string {
+					n, _ := v.lastNotification(j.ID)
+					return n.Text
+				}, 11.5, 20).Selectable().Style(
+					s.Font(k.Mono), s.TextColor(t.MutedForeground), s.Padding(k.Px(6), k.Px(10)),
+				)
 			})
-			k.Text(c, l10n.L("Last notification · %s", transcript.FormatTimestamp(n.CreatedAt, v.env.Now())), 10.5, 15.75).
-				TextColor(t.MutedForeground.Alpha(0.7)).SingleLine().Padding(0, k.Px(10), k.Px(6), k.Px(10))
+			kit.TextOf(k, func() string {
+				n, _ := v.lastNotification(j.ID)
+				return l10n.L("Last notification · %s", transcript.FormatTimestamp(n.CreatedAt, v.env.Now()))
+			}, 10.5, 15.75).Style(
+				s.TextColor(t.MutedForeground.Alpha(0.7)), s.SingleLine(true),
+				s.Padding(0, k.Px(10), k.Px(6), k.Px(10)),
+			)
 		})
 		return true
 	}
-	text, read := v.jobTail(j)
-	if !j.Done {
-		c.After(jobsRead)
-	}
-	color := t.MutedForeground
-	if text == "" {
-		color = t.MutedForeground.Alpha(0.7)
-		text = l10n.L("No output yet")
-		if !read {
-			text = l10n.L("Reading output…")
-		}
-	}
-	ui.Column(c).Role(ui.RoleGroup).Label(l10n.L("Output")).Children(func() {
-		ui.Scroll(c).MaxHeight(k.Px(240)).Children(func() {
-			k.Text(c, text, 11.5, 20).Font(k.Mono).TextColor(color).Selectable().Padding(k.Px(6), k.Px(10))
-		})
-		k.Text(c, j.OutputFile, 10.5, 15.75).Font(k.Mono).TextColor(t.MutedForeground.Alpha(0.7)).Tooltip(j.OutputFile).
-			SingleLine().Padding(0, k.Px(10), k.Px(6), k.Px(10))
-	})
-	return true
-}
 
-// jobTail is the command's last lines as last read, reading them again
-// while it runs; read is false until the first read came back.
-func (v *View) jobTail(j transcript.Job) (text string, read bool) {
-	js := &v.jobs
-	if js.tails == nil {
-		js.tails = map[string]*jobTail{}
+	type tailState struct {
+		text string
+		read bool
 	}
-	tl := js.tails[j.ID]
-	if tl == nil {
-		tl = &jobTail{}
-		js.tails[j.ID] = tl
-	}
-	now := v.env.Now()
-	if !tl.reading && (tl.at.IsZero() || !j.Done && now.Sub(tl.at) >= jobsRead) {
-		tl.reading = true
-		path := j.OutputFile
+	tail := ui.NewSignal(tailState{})
+	sc := kit.NewScope()
+	c := ui.Current()
+	path := j.OutputFile
+	fetch := func() {
 		go func() {
-			text := lastLines(path, JobOutputLines)
-			v.env.Update(func() { tl.text, tl.at, tl.reading = text, now, false })
+			txt := lastLines(path, JobOutputLines)
+			sc.Post(func() { tail.Set(tailState{text: txt, read: true}) })
 		}()
 	}
-	return tl.text, !tl.at.IsZero()
+	fetch()
+	isDone := ui.NewMemo(func() bool {
+		if cur, ok := v.job(j.ID); ok {
+			return cur.Done
+		}
+		return j.Done
+	})
+	ui.Effect(func() {
+		if isDone.Get() {
+			return
+		}
+		alive := true
+		var cancel func()
+		var poll func()
+		poll = func() {
+			cancel = c.After(jobsRead, func() {
+				if !alive {
+					return
+				}
+				fetch()
+				poll()
+			})
+		}
+		poll()
+		ui.OnCleanup(func() {
+			alive = false
+			if cancel != nil {
+				cancel()
+			}
+		})
+	})
+
+	ui.Column().Role(ui.RoleGroup).Label(l10n.L("Output")).Children(func() {
+		ui.ScrollView().Style(s.MaxHeight(k.Px(240))).Children(func() {
+			kit.TextOf(k, func() string {
+				st := tail.Get()
+				if st.text != "" {
+					return st.text
+				}
+				if !st.read {
+					return l10n.L("Reading output…")
+				}
+				return l10n.L("No output yet")
+			}, 11.5, 20).Selectable().Style(
+				s.Font(k.Mono),
+				s.TextColor(func() s.Color {
+					if tail.Get().text == "" {
+						return t.MutedForeground.Alpha(0.7)
+					}
+					return t.MutedForeground
+				}),
+				s.Padding(k.Px(6), k.Px(10)),
+			)
+		})
+		k.Text(j.OutputFile, 10.5, 15.75).Tooltip(j.OutputFile).Style(
+			s.Font(k.Mono), s.TextColor(t.MutedForeground.Alpha(0.7)), s.SingleLine(true),
+			s.Padding(0, k.Px(10), k.Px(6), k.Px(10)),
+		)
+	})
+	return true
 }
 
 // lastLines are a file's last n lines, from its last 32 KiB; "" when it

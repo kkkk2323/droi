@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
@@ -80,9 +81,9 @@ func TestAQueuedMessageCopiesItsSelection(t *testing.T) {
 	const text = "open a PR when done"
 	h.queueDuringTurn(text)
 	r, _ := h.tt.Find(text)
-	h.tt.Press(r.X+1, r.Y+r.H/2)
-	h.tt.Move(r.X+r.W-1, r.Y+r.H/2)
-	h.tt.Release(r.X+r.W-1, r.Y+r.H/2)
+	h.tt.Press(ui.Point{X: r.X + 1, Y: r.Y + r.H/2}, 0)
+	h.tt.MoveTo(ui.Point{X: r.X + r.W - 1, Y: r.Y + r.H/2})
+	h.tt.Release(ui.Point{X: r.X + r.W - 1, Y: r.Y + r.H/2})
 	h.frame()
 	h.tt.Command("copy")
 	h.frame()
@@ -95,7 +96,7 @@ func TestAQueuedMessageCopiesItsSelection(t *testing.T) {
 // a keyboard; a tap queues it after the turn.
 func TestAPhonesQueueHeldHandsTheMessageToTheTurn(t *testing.T) {
 	h := newHarnessWith(t, deployScenario(slowTurn()), "", func(c *Config) { c.Phone = true; c.InsetTop = false })
-	h.tt.SetSize(402, 874)
+	h.tt.Resize(402, 874)
 	h.openSession("Deploy")
 	h.send("Deploy it")
 	h.until("the turn to run", func() bool { _, ok := h.tt.Find("Cancel"); return ok })
@@ -107,10 +108,10 @@ func TestAPhonesQueueHeldHandsTheMessageToTheTurn(t *testing.T) {
 	if !ok {
 		t.Fatal("no Queue button")
 	}
-	x, y := q.X+q.W/2, q.Y+q.H/2
-	h.tt.FingerDown(x, y)
+	pt := ui.Point{X: q.X + q.W/2, Y: q.Y + q.H/2}
+	h.tt.FingerDown(pt)
 	h.tt.Advance(700 * time.Millisecond)
-	h.tt.FingerUp(x, y)
+	h.tt.FingerUp(pt)
 	h.frame()
 	req, err := h.d.WaitForRequest("daemon.add_user_message", 2)
 	if err != nil {

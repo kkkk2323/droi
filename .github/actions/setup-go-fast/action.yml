@@ -1,0 +1,183 @@
+name: Setup Go (Fast Split Cache)
+description: >-
+  Installs the exact Go version from apps/native/go.mod using a cached SDK
+  archive (skipping repeated download/toolcache copies) and decoupled
+  immutable GOMODCACHE + rolling GOCACHE caches.
+
+inputs:
+  cache-scope:
+    description: Scope prefix for GOMODCACHE and rolling GOCACHE keys.
+    required: true
+  save-gocache:
+    description: >-
+      Whether to save the rolling GOCACHE at job completion ('true' for main,
+      workflow_dispatch, or primary shard 1; 'false' for restore-only shards).
+    required: false
+    default: 'false'
+  go-version-file:
+    description: Path to go.mod declaring the Go toolchain version.
+    required: false
+    default: apps/native/go.mod
+  cache-dependency-path:
+    description: Path to go.sum used to key GOMODCACHE and GOCACHE prefixes.
+    required: false
+    default: apps/native/go.sum
+
+runs:
+  using: composite
+  steps:
+    - name: Exclude Go paths from Windows Defender
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $goSdk = Join-Path $env:USERPROFILE "go-sdk"
+        $goMod = Join-Path $env:USERPROFILE "go\pkg\mod"
+        $goBuild = Join-Path $env:LOCALAPPDATA "go-build"
+        try {
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $goSdk, $goMod, $goBuild -ErrorAction SilentlyContinue
+        } catch {
+          Write-Host "Defender exclusion skipped: $_"
+        }
+
+    - name: Resolve Go version and cache paths
+      id: meta
+      shell: bash
+      run: |
+        set -euo pipefail
+        ver="$(awk '/^go[[:space:]]+/ { print $2; exit }' "${{ inputs.go-version-file }}")"
+        test -n "$ver" || { echo "::error::Could not parse Go version from ${{ inputs.go-version-file }}"; exit 1; }
+
+        case "${{ runner.arch }}" in
+          X64)   go_arch="x64" ;;
+          ARM64) go_arch="arm64" ;;
+          *)     go_arch="${{ runner.arch }}" ;;
+        esac
+
+        tc_unix="${RUNNER_TOOL_CACHE}"
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          tc_unix="$(cygpath -u "${RUNNER_TOOL_CACHE}")"
+        fi
+
+        preinstalled=""
+        for candidate in \
+          "${tc_unix}/go/${ver}/${go_arch}" \
+          "${tc_unix}/go/${ver}/${{ runner.arch }}"; do
+          if [ -x "${candidate}/bin/go" ] || [ -x "${candidate}/bin/go.exe" ]; then
+            preinstalled="$candidate"
+            break
+          fi
+        done
+
+        sdk_dir="${HOME}/go-sdk/${ver}"
+        gomod_dir="${HOME}/go/pkg/mod"
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          gocache_dir="$(cygpath -u "${LOCALAPPDATA}/go-build")"
+          sdk_native="$(cygpath -w "$sdk_dir")"
+          sdk_bin_native="${sdk_native}\\bin"
+          gomod_native="$(cygpath -w "$gomod_dir")"
+          gocache_native="$(cygpath -w "$gocache_dir")"
+          preinstalled_native=""
+          preinstalled_bin_native=""
+          if [ -n "$preinstalled" ]; then
+            preinstalled_native="$(cygpath -w "$preinstalled")"
+            preinstalled_bin_native="${preinstalled_native}\\bin"
+          fi
+        else
+          gocache_dir="${HOME}/.cache/go-build"
+          sdk_native="$sdk_dir"
+          sdk_bin_native="${sdk_dir}/bin"
+          gomod_native="$gomod_dir"
+          gocache_native="$gocache_dir"
+          preinstalled_native="$preinstalled"
+          preinstalled_bin_native="${preinstalled}/bin"
+        fi
+
+        {
+          echo "go_version=${ver}"
+          echo "preinstalled=${preinstalled}"
+          echo "preinstalled_native=${preinstalled_native}"
+          echo "preinstalled_bin_native=${preinstalled_bin_native}"
+          echo "sdk_dir=${sdk_dir}"
+          echo "sdk_native=${sdk_native}"
+          echo "sdk_bin_native=${sdk_bin_native}"
+          echo "gomod_dir=${gomod_dir}"
+          echo "gomod_native=${gomod_native}"
+          echo "gocache_dir=${gocache_dir}"
+          echo "gocache_native=${gocache_native}"
+        } >> "$GITHUB_OUTPUT"
+
+        {
+          echo "GOMODCACHE=${gomod_native}"
+          echo "GOCACHE=${gocache_native}"
+          echo "GOTOOLCHAIN=local"
+        } >> "$GITHUB_ENV"
+
+    - name: Restore cached Go SDK
+      if: steps.meta.outputs.preinstalled == ''
+      id: sdk-cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ steps.meta.outputs.sdk_dir }}
+        key: gosdk-${{ runner.os }}-${{ runner.arch }}-go-${{ steps.meta.outputs.go_version }}
+
+    - name: Install Go SDK on cache miss
+      if: steps.meta.outputs.preinstalled == '' && steps.sdk-cache.outputs.cache-hit != 'true'
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: ${{ inputs.go-version-file }}
+        cache: false
+
+    - name: Activate Go SDK
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -n "${{ steps.meta.outputs.preinstalled }}" ]; then
+          echo "${{ steps.meta.outputs.preinstalled_bin_native }}" >> "$GITHUB_PATH"
+          echo "GOROOT=${{ steps.meta.outputs.preinstalled_native }}" >> "$GITHUB_ENV"
+          export PATH="${{ steps.meta.outputs.preinstalled }}/bin:$PATH"
+        elif [ "${{ steps.sdk-cache.outputs.cache-hit }}" = "true" ]; then
+          echo "${{ steps.meta.outputs.sdk_bin_native }}" >> "$GITHUB_PATH"
+          echo "GOROOT=${{ steps.meta.outputs.sdk_native }}" >> "$GITHUB_ENV"
+          export PATH="${{ steps.meta.outputs.sdk_dir }}/bin:$PATH"
+        else
+          src="$(go env GOROOT)"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            src="$(cygpath -u "$src")"
+          fi
+          mkdir -p "$(dirname "${{ steps.meta.outputs.sdk_dir }}")"
+          rm -rf "${{ steps.meta.outputs.sdk_dir }}"
+          cp -R "$src" "${{ steps.meta.outputs.sdk_dir }}"
+        fi
+        go version
+
+    - name: Cache Go modules (immutable by go.sum)
+      uses: actions/cache@v6
+      with:
+        path: ${{ steps.meta.outputs.gomod_dir }}
+        key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles(inputs.cache-dependency-path) }}
+        restore-keys: |
+          gomod-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-
+
+    - name: Cache rolling Go build cache (read + write)
+      if: inputs.save-gocache == 'true'
+      uses: actions/cache@v6
+      with:
+        path: ${{ steps.meta.outputs.gocache_dir }}
+        key: >-
+          gobuild-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles(inputs.cache-dependency-path) }}-${{ github.ref == 'refs/heads/main' && format('main-{0}', github.run_id) || format('pr-{0}', github.event.pull_request.number || github.run_id) }}
+        restore-keys: |
+          gobuild-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles(inputs.cache-dependency-path) }}-main-
+          gobuild-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles(inputs.cache-dependency-path) }}-
+          gobuild-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-
+
+    - name: Restore rolling Go build cache (read-only)
+      if: inputs.save-gocache != 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.meta.outputs.gocache_dir }}
+        key: >-
+          gobuild-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles(inputs.cache-dependency-path) }}-main-${{ github.run_id }}
+        restore-keys: |
+          gobuild-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles(inputs.cache-dependency-path) }}-main-
+          gobuild-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles(inputs.cache-dependency-path) }}-
+          gobuild-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-

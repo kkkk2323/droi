@@ -44,6 +44,7 @@ func TestTheSidebarSwitchesComputersFromItsTopLeft(t *testing.T) {
 	if rl.n != 0 || h.switches != 3 {
 		t.Fatalf("relaunched %d times, switched %d", rl.n, h.switches)
 	}
+	h.assertClean()
 }
 
 func TestTheComputerMenuOpensTheComputerSettings(t *testing.T) {
@@ -64,6 +65,7 @@ func TestTheComputerMenuOpensTheComputerSettings(t *testing.T) {
 	if h.switches != 0 {
 		t.Fatalf("switched %d times", h.switches)
 	}
+	h.assertClean()
 }
 
 func TestNoComputerMenuWithoutAnotherComputer(t *testing.T) {
@@ -72,4 +74,5 @@ func TestNoComputerMenuWithoutAnotherComputer(t *testing.T) {
 	if h.hasButton("Computer: This computer") {
 		t.Fatal("a computer menu with nothing to switch to")
 	}
+	h.assertClean()
 }

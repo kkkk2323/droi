@@ -2,23 +2,34 @@ package app
 
 import (
 	"cmp"
+	"context"
+	"encoding/json"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
+	"github.com/kkkk2323/droi/apps/native/pkg/kit"
+	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 const (
 	prRefreshInterval = 15 * time.Second
+	prRemoteCacheTTL  = 60 * time.Second
+	prGHCacheTTL      = 60 * time.Second
+	prGHTimeout       = 5 * time.Second
 	maxPRLookups      = 20
 )
 
@@ -34,15 +45,54 @@ type workstreamPR struct {
 	fromArtifact bool
 }
 
-type prCache struct {
+type prSnapshot struct {
 	wsID    string
-	sig     string
-	at      time.Time
 	list    []workstreamPR
 	byAgent map[string][]workstreamPR
 	have    bool
 	reading bool
-	gen     uint64
+}
+
+type prGHMeta struct {
+	Checks    string // "pass", "fail", "pending"
+	Review    string // "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"
+	Mergeable string // "CONFLICTING", "MERGEABLE", "UNKNOWN"
+	at        time.Time
+}
+
+type prRemoteEntry struct {
+	slugs map[string]bool
+	at    time.Time
+}
+
+type prCache struct {
+	wsID       string
+	sig        string
+	at         time.Time
+	list       []workstreamPR
+	byAgent    map[string][]workstreamPR
+	remotes    map[string]prRemoteEntry
+	ghMu       sync.Mutex
+	gh         map[string]prGHMeta
+	ghFetching map[string]bool
+	have       bool
+	reading    bool
+	gen        uint64
+}
+
+func (pc *prCache) remoteSlugs(dir string, now time.Time) map[string]bool {
+	if dir == "" {
+		return nil
+	}
+	if ent, ok := pc.remotes[dir]; ok && now.Sub(ent.at) < prRemoteCacheTTL {
+		return ent.slugs
+	}
+	slugs := gitRemoteSlugs(dir)
+	if pc.remotes == nil {
+		pc.remotes = map[string]prRemoteEntry{}
+	}
+	pc.remotes[dir] = prRemoteEntry{slugs: slugs, at: now}
+	return slugs
 }
 
 var prURLRe = regexp.MustCompile(`https?://[^\s"<>)\]\\]+/(?:pull|merge_requests)/(\d+)`)
@@ -387,18 +437,66 @@ type prQueryPlan struct {
 }
 
 type prAgentMeta struct {
-	tab        string
-	resolvedID string
-	title      string
-	branch     string
+	tab    string
+	title  string
+	branch string
 }
 
-func (a *App) buildPRQueryPlan(ctx *wsContext) prQueryPlan {
+func (a *App) prPlanSignature(wsID string, w *gateway.Workstream, listed []sessions.Summary) string {
+	if w == nil {
+		return ""
+	}
+	var sigParts []string
+	sigParts = append(sigParts, wsID)
+	for _, ag := range w.Agents {
+		sid := a.resolve(ag.SessionID)
+		cwd := cmp.Or(ag.WorktreePath, w.Workspace)
+		reportAt := ""
+		if ag.LastReport != nil {
+			reportAt = ag.LastReport.At
+		}
+		sigParts = append(sigParts, "a:"+ag.SessionID+":"+sid+":"+ag.ArchivedAt+":"+ag.LastActivityAt+":"+reportAt)
+		if ag.Branch != "" || cwd != "" {
+			sigParts = append(sigParts, "b:"+sid+":"+ag.Branch)
+		}
+		ids := []string{sid}
+		if ag.SessionID != "" && ag.SessionID != sid {
+			ids = append(ids, ag.SessionID)
+		}
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if sum := findSummary(listed, id); sum != nil {
+				for _, art := range sum.Artifacts {
+					if art.Kind == string(protocol.SessionArtifactKindPullRequest) {
+						if norm := normalizePRURL(art.URL); norm != "" {
+							sigParts = append(sigParts, "u:"+sid+":"+norm)
+						}
+					}
+				}
+			}
+		}
+		if ag.LastReport != nil {
+			for _, u := range extractPRURLs(ag.LastReport.Text) {
+				if norm := normalizePRURL(u); norm != "" {
+					sigParts = append(sigParts, "u:"+sid+":"+norm)
+				}
+			}
+		}
+	}
+	return strings.Join(sigParts, "|")
+}
+
+func (a *App) buildPRQueryPlan(wsID string, w *gateway.Workstream, listed []sessions.Summary) prQueryPlan {
+	return a.buildPRQueryPlanWith(wsID, w, listed, gitRemoteSlugs)
+}
+
+func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []sessions.Summary, fetchRemotes func(string) map[string]bool) prQueryPlan {
 	plan := prQueryPlan{agents: map[string]prAgentMeta{}}
-	if ctx.w == nil {
+	if w == nil {
 		return plan
 	}
-	listed := a.listedNow()
 	remotesByDir := map[string]map[string]bool{}
 	remotesFor := func(dir string) map[string]bool {
 		if dir == "" {
@@ -407,20 +505,20 @@ func (a *App) buildPRQueryPlan(ctx *wsContext) prQueryPlan {
 		if r, ok := remotesByDir[dir]; ok {
 			return r
 		}
-		r := gitRemoteSlugs(dir)
+		r := fetchRemotes(dir)
 		remotesByDir[dir] = r
 		return r
 	}
 	var sigParts []string
-	sigParts = append(sigParts, ctx.id)
+	sigParts = append(sigParts, wsID)
 	seenURL := map[string]bool{}
-	for _, ag := range ctx.w.Agents {
+	for _, ag := range w.Agents {
 		sid := a.resolve(ag.SessionID)
 		title := trimOr(ag.Title, L("Agent"))
-		cwd := cmp.Or(ag.WorktreePath, ctx.w.Workspace)
-		repoDir := cmp.Or(ctx.w.Workspace, ag.WorktreePath)
+		cwd := cmp.Or(ag.WorktreePath, w.Workspace)
+		repoDir := cmp.Or(w.Workspace, ag.WorktreePath)
 		remotes := remotesFor(repoDir)
-		meta := prAgentMeta{tab: ag.SessionID, resolvedID: sid, title: title, branch: ag.Branch}
+		meta := prAgentMeta{tab: ag.SessionID, title: title, branch: ag.Branch}
 		plan.agents[ag.SessionID] = meta
 		plan.agents[sid] = meta
 		reportAt := ""
@@ -519,41 +617,102 @@ func (a *App) buildPRQueryPlan(ctx *wsContext) prQueryPlan {
 	return plan
 }
 
-func (a *App) loadWorkstreamPRs(ctx *wsContext, force bool) {
-	if ctx.w == nil {
+// watchWorkstreamPRs drives PR resolution reactively while an Agents or PRs
+// tab is mounted, refreshing when the query plan changes or every prRefreshInterval.
+func (a *App) watchWorkstreamPRs(wsID string) {
+	c := ui.Current()
+	a.workstreams.ensure()
+
+	var cancel func()
+	alive := true
+	ui.OnCleanup(func() {
+		alive = false
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	})
+
+	var schedule func()
+	schedule = func() {
+		if !alive {
+			return
+		}
+		cancel = c.After(prRefreshInterval, func() {
+			if !alive {
+				return
+			}
+			a.loadWorkstreamPRs(wsID, false)
+			schedule()
+		})
+	}
+
+	ui.Watch(func() string {
+		w := a.workstreamReactive(wsID)
+		a.workstreams.trackActivity()
+		listed := a.allListed()
+		if w == nil {
+			return ""
+		}
+		return a.buildPRQueryPlan(wsID, w, listed).sig
+	}, func(sig, _ string) {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		if sig == "" {
+			return
+		}
+		a.loadWorkstreamPRs(wsID, false)
+		schedule()
+	})
+}
+
+func (a *App) loadWorkstreamPRs(wsID string, force bool) {
+	w := a.findWorkstream(wsID)
+	if w == nil {
 		return
 	}
-	pc := &a.workstreams.prs
-	plan := a.buildPRQueryPlan(ctx)
+	ws := &a.workstreams
+	ws.ensure()
+	pc := &ws.prs
+	listed := a.listedNow()
+	sig := a.prPlanSignature(wsID, w, listed)
 	now := a.cfg.Now()
-	sigChanged := pc.have && pc.wsID == ctx.id && pc.sig != plan.sig
-	stale := !pc.have || pc.wsID != ctx.id || sigChanged || now.Sub(pc.at) >= prRefreshInterval
+	sigChanged := pc.have && pc.wsID == wsID && pc.sig != sig
+	stale := !pc.have || pc.wsID != wsID || sigChanged || now.Sub(pc.at) >= prRefreshInterval
 	if !force && !stale {
 		return
 	}
-	if pc.reading && pc.wsID == ctx.id && !force {
+	if pc.reading && pc.wsID == wsID && !force {
 		return
 	}
+	plan := a.buildPRQueryPlanWith(wsID, w, listed, func(dir string) map[string]bool {
+		return pc.remoteSlugs(dir, now)
+	})
+	plan.sig = sig
 	if len(plan.subjects) == 0 {
 		pc.gen++
 		pc.reading = false
-		pc.have, pc.wsID, pc.sig, pc.at = true, ctx.id, plan.sig, now
+		pc.have, pc.wsID, pc.sig, pc.at = true, wsID, plan.sig, now
 		pc.list, pc.byAgent = nil, nil
+		ws.prsSig.Set(prSnapshot{wsID: wsID, have: true})
 		return
 	}
-	resolve := a.workstreams.resolvePRs
+	resolve := ws.resolvePRs
 	if resolve == nil && a.ctl == nil {
 		list, byAgent := mergeWorkstreamPRs(nil, plan.fallback, plan.agents, true, nil)
-		pc.have, pc.wsID, pc.sig, pc.at = true, ctx.id, plan.sig, now
+		pc.have, pc.wsID, pc.sig, pc.at = true, wsID, plan.sig, now
 		pc.list, pc.byAgent = list, byAgent
+		ws.prsSig.Set(prSnapshot{wsID: wsID, list: list, byAgent: byAgent, have: true})
 		return
 	}
-	wsID := ctx.id
 	shouldInvalidate := force || sigChanged
 	pc.gen++
 	gen := pc.gen
 	pc.reading = true
 	pc.wsID = wsID
+	ws.prsSig.Set(prSnapshot{wsID: pc.wsID, list: pc.list, byAgent: pc.byAgent, have: pc.have, reading: true})
 	go func() {
 		lookups := make([]protocol.DaemonPullRequestLookup, 0, len(plan.subjects))
 		for _, sub := range plan.subjects {
@@ -611,13 +770,21 @@ func (a *App) loadWorkstreamPRs(ctx *wsContext, force bool) {
 			}
 		}
 		list, byAgent := mergeWorkstreamPRs(resolved, plan.fallback, plan.agents, false, failedURLs)
-		a.cfg.Update(func() {
+		a.post(func() {
+			ws.ensure()
 			if pc.gen != gen {
 				return
 			}
 			pc.reading, pc.have = false, true
 			pc.wsID, pc.sig, pc.at = wsID, plan.sig, a.cfg.Now()
 			pc.list, pc.byAgent = list, byAgent
+			ws.prsSig.Set(prSnapshot{wsID: wsID, list: list, byAgent: byAgent, have: true, reading: false})
+			// If inputs changed while this lookup was in flight, re-run immediately.
+			if curW := a.findWorkstream(wsID); curW != nil {
+				if curPlan := a.buildPRQueryPlan(wsID, curW, a.listedNow()); curPlan.sig != pc.sig {
+					a.loadWorkstreamPRs(wsID, false)
+				}
+			}
 		})
 	}()
 }
@@ -789,21 +956,22 @@ func prFromResult(r protocol.DaemonPullRequestStatusResult, agents map[string]pr
 	return pr, true
 }
 
-func (a *App) agentPRs(tab, resolvedID string) []workstreamPR {
-	byAgent := a.workstreams.prs.byAgent
-	if len(byAgent) == 0 {
+func (a *App) agentPRsReactive(wsID, tab, resolvedID string) []workstreamPR {
+	a.workstreams.ensure()
+	snap := a.workstreams.prsSig.Get()
+	if snap.wsID != wsID || len(snap.byAgent) == 0 {
 		return nil
 	}
-	if prs := byAgent[tab]; len(prs) > 0 {
+	if prs := snap.byAgent[tab]; len(prs) > 0 {
 		return prs
 	}
 	if resolvedID != "" && resolvedID != tab {
-		return byAgent[resolvedID]
+		return snap.byAgent[resolvedID]
 	}
 	return nil
 }
 
-func prStatusVisual(t *theme.Tokens, state string) (icon string, color ui.Color, label string) {
+func prStatusVisual(t *theme.Tokens, state string) (icon string, color s.Color, label string) {
 	switch state {
 	case "draft":
 		return "git-pull-request", t.MutedForeground, L("Draft")
@@ -816,149 +984,450 @@ func prStatusVisual(t *theme.Tokens, state string) (icon string, color ui.Color,
 	}
 }
 
-func (a *App) agentPRBadge(c *ui.Context, pr workstreamPR) {
+func (a *App) agentPRBadge(prURL string, shownPRs *ui.Memo[[]workstreamPR], initial workstreamPR) {
 	k, t := a.kit, a.kit.T
-	icon, color, statusLabel := prStatusVisual(t, pr.State)
-	num := L("PR")
-	if pr.Number > 0 {
-		num = "#" + strconv.Itoa(pr.Number)
+	c := ui.Current()
+	prMemo := ui.NewMemoFunc(func() workstreamPR {
+		for _, pr := range shownPRs.Get() {
+			if pr.URL == prURL {
+				return pr
+			}
+		}
+		return initial
+	}, nil)
+
+	numFn := func() string {
+		if n := prMemo.Get().Number; n > 0 {
+			return "#" + strconv.Itoa(n)
+		}
+		return L("PR")
 	}
-	tip := num + " · " + statusLabel
-	if pr.Title != "" {
-		tip = pr.Title + " (" + statusLabel + ")"
+	visual := func() (string, s.Color, string) {
+		return prStatusVisual(t, prMemo.Get().State)
 	}
-	b := ui.ButtonBase(c.Key("pr:"+pr.URL)).Label(L("Pull request %s, %s", num, statusLabel)).Tooltip(tip).
-		Height(k.Px(18)).PaddingX(k.Px(5)).Gap(k.Px(3)).AlignItems(ui.Center).Shrink(0).Radius(k.Px(4)).
-		Border(1, color.Alpha(0.35)).Background(color.Alpha(0.1)).Cursor(ui.CursorPointer)
-	if b.Hovered() {
-		b.Background(color.Alpha(0.18))
+	colorFn := func() s.Color {
+		_, color, _ := visual()
+		return color
 	}
-	b.Children(func() {
-		k.Icon(c, icon, 10, color)
-		k.Text(c, num, 10, 14).FontWeight(500).TextColor(color).Font(k.Mono)
+	labelFn := func() string {
+		_, _, statusLabel := visual()
+		return L("Pull request %s, %s", numFn(), statusLabel)
+	}
+	tipFn := func() string {
+		pr := prMemo.Get()
+		_, _, statusLabel := prStatusVisual(t, pr.State)
+		if pr.Title != "" {
+			return pr.Title + " (" + statusLabel + ")"
+		}
+		return numFn() + " · " + statusLabel
+	}
+
+	ui.ButtonBase().Key("pr:"+prURL).Label(labelFn).Tooltip(tipFn).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+		s.Height(k.Px(18)), s.PaddingX(k.Px(5)), s.Gap(k.Px(3)), s.NoShrink(true),
+		s.Radius(k.Px(4)), s.BorderWidth(1),
+		s.BorderColor(func() s.Color { return colorFn().Alpha(0.35) }),
+		s.Background(func() s.Color { return colorFn().Alpha(0.1) }),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(t.Muted.Alpha(0.4))),
+	).OnClick(func() {
+		c.OpenURL(prURL)
+	}).Children(func() {
+		k.DynamicIcon(func() string {
+			icon, _, _ := visual()
+			return icon
+		}, 10, s.Color{}).Style(s.TextColor(colorFn))
+		kit.TextOf(k, numFn, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(colorFn), s.Font(k.Mono))
 	})
-	if b.Clicked() {
-		c.OpenURL(pr.URL)
-	}
 }
 
-func (a *App) agentMorePRsBadge(c *ui.Context, wsID string, more, total int) {
+func (a *App) agentMorePRsBadge(wsID string, counts func() (more, total int)) {
 	k, t := a.kit, a.kit.T
-	label := "+" + strconv.Itoa(more)
-	tip := L("Show all %d pull requests", total)
-	b := ui.ButtonBase(c.Key("pr-more")).Label(tip).Tooltip(tip).
-		Height(k.Px(18)).PaddingX(k.Px(5)).AlignItems(ui.Center).Shrink(0).Radius(k.Px(4)).
-		Border(1, t.Border).Background(t.Muted.Alpha(0.5)).Cursor(ui.CursorPointer)
-	if b.Hovered() {
-		b.Background(t.Muted)
+	label := func() string {
+		more, _ := counts()
+		return "+" + strconv.Itoa(more)
 	}
-	b.Children(func() {
-		k.Text(c, label, 10, 14).FontWeight(500).TextColor(t.MutedForeground).Font(k.Mono)
-	})
-	if b.Clicked() {
+	tip := func() string {
+		_, total := counts()
+		return L("Show all %d pull requests", total)
+	}
+	ui.ButtonBase().Key("pr-more").Label(tip).Tooltip(tip).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+		s.Height(k.Px(18)), s.PaddingX(k.Px(5)), s.NoShrink(true),
+		s.Radius(k.Px(4)), theme.Border(t.Border), s.Background(t.Muted.Alpha(0.5)),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(t.Muted)),
+	).OnClick(func() {
 		a.setWsState(wsID, func(u *workstreamUI) { u.Panel = panelPRs })
-	}
+	}).Children(func() {
+		kit.TextOf(k, label, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.Font(k.Mono))
+	})
 }
 
-func (a *App) prsPanel(c *ui.Context, ctx *wsContext) {
+func (a *App) prsPanel(wsID string) {
 	k, t := a.kit, a.kit.T
-	a.loadWorkstreamPRs(ctx, false)
-	pc := &a.workstreams.prs
+	ws := &a.workstreams
+	ws.ensure()
+
+	a.watchWorkstreamPRs(wsID)
+
 	empty := func(title, text string) {
-		ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Gap(k.Px(2)).PaddingX(k.Px(24)).Children(func() {
-			k.Text(c, title, k.Dense(12, 13), k.Dense(18, 20)).FontWeight(500).Role(ui.RoleStatus)
+		ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(k.Px(2)), s.PaddingX(k.Px(24))).Children(func() {
+			k.Text(title, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.FontWeight(s.Medium))
 			if text != "" {
-				k.Text(c, text, k.Dense(11, 12), k.Dense(16, 18)).TextColor(t.MutedForeground).TextAlign(ui.Center)
+				k.Text(text, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground), s.TextAlign(s.Center))
 			}
 		})
 	}
-	if ctx.w == nil {
+
+	ui.Show(func() bool { return a.workstreamReactive(wsID) == nil }, func() {
 		empty(L("Loading pull requests…"), "")
-		return
-	}
-	ui.Row(c).Shrink(0).Height(k.Px(34)).PaddingX(k.Px(12)).Gap(k.Px(6)).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border.Alpha(0.6)).Children(func() {
-		count := len(pc.list)
-		label := L("%d pull requests", count)
-		if count == 1 {
-			label = L("1 pull request")
-		}
-		k.Text(c, label, k.Dense(11, 12), 16).TextColor(t.MutedForeground).Grow(1)
-		if k.IconButton(c, "refresh-cw", L("Refresh pull requests"), 26).Disabled(pc.reading).Clicked() {
-			a.loadWorkstreamPRs(ctx, true)
-		}
-	})
-	if !pc.have && pc.reading {
-		empty(L("Loading pull requests…"), "")
-		return
-	}
-	if len(pc.list) == 0 {
-		empty(L("No pull requests yet"), L("Pull requests opened by this workstream’s agents show up here."))
-		return
-	}
-	ui.Scroll(c).Grow(1).MinHeight(0).Padding(k.Px(6), k.Px(8), k.Px(12), k.Px(8)).Children(func() {
-		ui.Column(c).Role(ui.RoleList).Label(L("Pull requests")).Gap(k.Px(2)).Children(func() {
-			for _, pr := range pc.list {
-				a.prRow(c, pr)
+	}, func() {
+		listMemo := ui.NewMemoFunc(func() []workstreamPR {
+			snap := ws.prsSig.Get()
+			if snap.wsID != wsID {
+				return nil
+			}
+			return snap.list
+		}, nil)
+
+		ui.Effect(func() {
+			a.ensureGHPRMeta(wsID, listMemo.Get())
+		})
+
+		ui.Row().Style(
+			s.NoShrink(true), s.Height(k.Px(34)), s.PaddingX(k.Px(12)), s.Gap(k.Px(6)),
+			s.Align(s.Center), s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
+		).Children(func() {
+			kit.TextOf(k, func() string {
+				count := len(listMemo.Get())
+				if count == 1 {
+					return L("1 pull request")
+				}
+				return L("%d pull requests", count)
+			}, k.Dense(11, 12), 16).Style(s.TextColor(t.MutedForeground), s.Grow(1))
+			k.IconButton("refresh-cw", L("Refresh pull requests"), 26).
+				Disabled(func() bool { return ws.prsSig.Get().reading }).
+				OnClick(func() { a.loadWorkstreamPRs(wsID, true) })
+		})
+
+		type prsViewKind uint8
+		const (
+			prsLoading prsViewKind = iota
+			prsEmpty
+			prsList
+		)
+		kindMemo := ui.NewMemo(func() prsViewKind {
+			snap := ws.prsSig.Get()
+			if (!snap.have || snap.wsID != wsID) && snap.reading {
+				return prsLoading
+			}
+			if len(listMemo.Get()) == 0 {
+				return prsEmpty
+			}
+			return prsList
+		})
+
+		ui.DynamicOn(kindMemo.Get, func(kind prsViewKind) {
+			switch kind {
+			case prsLoading:
+				empty(L("Loading pull requests…"), "")
+			case prsEmpty:
+				empty(L("No pull requests yet"), L("Pull requests opened by this workstream’s agents show up here."))
+			case prsList:
+				ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Padding(k.Px(6), k.Px(8), k.Px(12), k.Px(8))).Children(func() {
+					ui.Column().Role(ui.RoleList).Label(L("Pull requests")).Style(s.Gap(k.Px(2))).Children(func() {
+						ui.For(listMemo.Get, func(pr workstreamPR) string { return pr.URL }, func(initial workstreamPR) {
+							a.prRow(wsID, initial.URL, listMemo, initial)
+						})
+					})
+				})
 			}
 		})
 	})
 }
 
-func (a *App) prRow(c *ui.Context, pr workstreamPR) {
+func isGitHubPRURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return (host == "github.com" || strings.HasSuffix(host, ".github.com")) && strings.Contains(strings.ToLower(u.Path), "/pull/")
+}
+
+func hasGitDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+func (pc *prCache) ghMeta(rawURL string) prGHMeta {
+	pc.ghMu.Lock()
+	defer pc.ghMu.Unlock()
+	return pc.gh[rawURL]
+}
+
+func (a *App) ensureGHPRMeta(wsID string, list []workstreamPR) {
+	w := a.findWorkstream(wsID)
+	if len(list) == 0 || w == nil || a.following() {
+		return
+	}
+	ws := &a.workstreams
+	fetch := ws.ghView
+	if fetch == nil {
+		if ws.resolvePRs != nil || a.ctl == nil || !hasGitDir(w.Workspace) {
+			return
+		}
+		fetch = execGHPRView
+	}
+	pc := &ws.prs
+	now := a.cfg.Now()
+	var due []string
+	pc.ghMu.Lock()
+	for _, pr := range list {
+		if (pr.State != "open" && pr.State != "draft") || !isGitHubPRURL(pr.URL) {
+			continue
+		}
+		if pc.ghFetching[pr.URL] {
+			continue
+		}
+		if ent, ok := pc.gh[pr.URL]; ok && now.Sub(ent.at) < prGHCacheTTL {
+			continue
+		}
+		if pc.ghFetching == nil {
+			pc.ghFetching = map[string]bool{}
+		}
+		pc.ghFetching[pr.URL] = true
+		due = append(due, pr.URL)
+	}
+	pc.ghMu.Unlock()
+	if len(due) == 0 {
+		return
+	}
+	for _, prURL := range due {
+		go func(u string) {
+			tctx, cancel := context.WithTimeout(a.ctx, prGHTimeout)
+			meta, err := fetch(tctx, u)
+			cancel()
+			meta.at = a.cfg.Now()
+			pc.ghMu.Lock()
+			delete(pc.ghFetching, u)
+			if pc.gh == nil {
+				pc.gh = map[string]prGHMeta{}
+			}
+			if err == nil {
+				pc.gh[u] = meta
+			} else if prev, had := pc.gh[u]; had {
+				prev.at = meta.at
+				pc.gh[u] = prev
+			} else {
+				pc.gh[u] = prGHMeta{at: meta.at}
+			}
+			pc.ghMu.Unlock()
+			a.post(func() {
+				ws.ensure()
+				ws.ghPRVerSig.Set(ws.ghPRVerSig.Peek() + 1)
+			})
+		}(prURL)
+	}
+}
+
+func execGHPRView(ctx context.Context, prURL string) (prGHMeta, error) {
+	if _, err := exec.LookPath("gh"); err != nil {
+		return prGHMeta{}, err
+	}
+	out, err := exec.CommandContext(ctx, "gh", "pr", "view", prURL, "--json", "statusCheckRollup,reviewDecision,mergeable").Output()
+	if err != nil {
+		return prGHMeta{}, err
+	}
+	var payload struct {
+		StatusCheckRollup []struct {
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+			State      string `json:"state"`
+		} `json:"statusCheckRollup"`
+		ReviewDecision string `json:"reviewDecision"`
+		Mergeable      string `json:"mergeable"`
+	}
+	if err := json.Unmarshal(out, &payload); err != nil {
+		return prGHMeta{}, err
+	}
+	meta := prGHMeta{
+		Review:    strings.ToUpper(strings.TrimSpace(payload.ReviewDecision)),
+		Mergeable: strings.ToUpper(strings.TrimSpace(payload.Mergeable)),
+	}
+	if len(payload.StatusCheckRollup) > 0 {
+		allPass := true
+		for _, c := range payload.StatusCheckRollup {
+			concl := strings.ToUpper(c.Conclusion)
+			st := strings.ToUpper(cmp.Or(c.Status, c.State))
+			switch {
+			case concl == "FAILURE" || concl == "TIMED_OUT" || concl == "CANCELLED" || concl == "ACTION_REQUIRED" || st == "FAILURE" || st == "ERROR":
+				meta.Checks = "fail"
+			case concl == "" && (st == "IN_PROGRESS" || st == "QUEUED" || st == "PENDING" || st == "EXPECTED"):
+				allPass = false
+			case concl != "SUCCESS" && concl != "NEUTRAL" && concl != "SKIPPED" && st != "SUCCESS":
+				allPass = false
+			}
+			if meta.Checks == "fail" {
+				break
+			}
+		}
+		if meta.Checks == "" {
+			if allPass {
+				meta.Checks = "pass"
+			} else {
+				meta.Checks = "pending"
+			}
+		}
+	}
+	return meta, nil
+}
+
+func prGHBadgeText(t *theme.Tokens, meta prGHMeta) (string, s.Color) {
+	if meta.Mergeable == "CONFLICTING" {
+		return L("Conflict"), t.DestructiveForeground
+	}
+	if meta.Review == "CHANGES_REQUESTED" {
+		return L("Changes requested"), t.DestructiveForeground
+	}
+	switch meta.Checks {
+	case "fail":
+		return L("Checks failed"), t.DestructiveForeground
+	case "pending":
+		return L("Checks running"), t.AttentionForeground
+	case "pass":
+		if meta.Review == "APPROVED" {
+			return L("Ready"), t.Success
+		}
+		return L("Checks passed"), t.Success
+	}
+	if meta.Review == "APPROVED" {
+		return L("Approved"), t.Success
+	}
+	return "", s.Color{}
+}
+
+func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initial workstreamPR) {
 	k, t := a.kit, a.kit.T
-	icon, color, statusLabel := prStatusVisual(t, pr.State)
-	num := ""
-	if pr.Number > 0 {
-		num = "#" + strconv.Itoa(pr.Number)
-	}
-	var heading string
-	switch {
-	case num != "" && pr.Title != "":
-		heading = num + " " + pr.Title
-	case pr.Title != "":
-		heading = pr.Title
-	case num != "" && prRepoShort(pr.URL) != "":
-		heading = prRepoShort(pr.URL) + num
-	case prDisplayURL(pr.URL) != "":
-		heading = prDisplayURL(pr.URL)
-	default:
-		heading = cmp.Or(num, pr.Branch, L("PR"))
-	}
-	var subParts []string
-	subParts = append(subParts, statusLabel)
-	if pr.AgentTitle != "" {
-		subParts = append(subParts, pr.AgentTitle)
-	}
-	if pr.Branch != "" {
-		subParts = append(subParts, pr.Branch)
-	}
-	sub := strings.Join(subParts, " · ")
-	ui.Row(c.Key("pr-row:" + pr.URL)).Role(ui.RoleListItem).Children(func() {
-		b := ui.ButtonBase(c).Label(listName(heading, statusLabel)).Tooltip(pr.URL).Grow(1).MinWidth(0).
-			Padding(k.Px(6), k.Px(8), k.Px(6), k.Px(8)).Gap(k.Px(8)).Justify(ui.Start).Radius(k.Px(8)).Cursor(ui.CursorPointer)
-		if b.Hovered() {
-			b.Background(t.Muted.Alpha(0.6))
+	c := ui.Current()
+	ws := &a.workstreams
+	ws.ensure()
+	prMemo := ui.NewMemoFunc(func() workstreamPR {
+		for _, pr := range listMemo.Get() {
+			if pr.URL == prURL {
+				return pr
+			}
 		}
-		b.Children(func() {
-			ui.Box(c).Size(k.Px(16), k.Px(16)).Center().Shrink(0).Children(func() {
-				k.Icon(c, icon, 14, color)
-			})
-			ui.Column(c).Grow(1).MinWidth(0).Gap(k.Px(1)).Children(func() {
-				k.Text(c, heading, k.Dense(12, 13), k.Dense(18, 19.5)).FontWeight(500).TextColor(t.Foreground).SingleLine()
-				k.Text(c, sub, k.Dense(11, 12), k.Dense(16, 17)).TextColor(t.MutedForeground).SingleLine()
-			})
-			k.Icon(c, "arrow-up-right", 12, t.MutedForeground)
-		})
-		if b.Clicked() {
-			c.OpenURL(pr.URL)
+		return initial
+	}, nil)
+
+	headingFn := func() string {
+		pr := prMemo.Get()
+		num := ""
+		if pr.Number > 0 {
+			num = "#" + strconv.Itoa(pr.Number)
 		}
+		switch {
+		case num != "" && pr.Title != "":
+			return num + " " + pr.Title
+		case pr.Title != "":
+			return pr.Title
+		case num != "" && prRepoShort(pr.URL) != "":
+			return prRepoShort(pr.URL) + num
+		case prDisplayURL(pr.URL) != "":
+			return prDisplayURL(pr.URL)
+		default:
+			return cmp.Or(num, pr.Branch, L("PR"))
+		}
+	}
+	subFn := func() string {
+		pr := prMemo.Get()
+		_, _, statusLabel := prStatusVisual(t, pr.State)
+		var subParts []string
+		subParts = append(subParts, statusLabel)
+		if pr.AgentTitle != "" {
+			subParts = append(subParts, pr.AgentTitle)
+		}
+		if pr.Branch != "" {
+			subParts = append(subParts, pr.Branch)
+		}
+		return strings.Join(subParts, " · ")
+	}
+	visual := func() (string, s.Color, string) {
+		return prStatusVisual(t, prMemo.Get().State)
+	}
+	type ghBadge struct {
+		label string
+		color s.Color
+	}
+	ghMemo := ui.NewMemo(func() ghBadge {
+		ws.ghPRVerSig.Get()
+		pr := prMemo.Get()
+		if pr.State != "open" && pr.State != "draft" {
+			return ghBadge{}
+		}
+		lbl, col := prGHBadgeText(t, ws.prs.ghMeta(pr.URL))
+		return ghBadge{label: lbl, color: col}
+	})
+
+	ui.Row().Key("pr-row:" + prURL).Role(ui.RoleListItem).Children(func() {
+		b := ui.ButtonBase().
+			Label(func() string {
+				_, _, statusLabel := visual()
+				return listName(headingFn(), statusLabel)
+			}).
+			Tooltip(prURL).
+			Style(
+				s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start),
+				s.Grow(1), s.MinWidth(0), s.Padding(k.Px(6), k.Px(8), k.Px(6), k.Px(8)),
+				s.Gap(k.Px(8)), s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(t.Muted.Alpha(0.6))),
+			).
+			OnClick(func() { c.OpenURL(prURL) }).
+			Children(func() {
+				ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(16)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+					k.DynamicIcon(func() string {
+						icon, _, _ := visual()
+						return icon
+					}, 14, s.Color{}).Style(s.TextColor(func() s.Color {
+						_, color, _ := visual()
+						return color
+					}))
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(k.Px(1))).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.MinWidth(0)).Children(func() {
+						kit.TextOf(k, headingFn, k.Dense(12, 13), k.Dense(18, 19.5)).Style(
+							s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+						)
+						ui.Show(func() bool { return ghMemo.Get().label != "" }, func() {
+							ui.Box().Style(
+								s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.NoShrink(true),
+								s.Radius(k.Px(4)), s.BorderWidth(1),
+								s.BorderColor(func() s.Color { return ghMemo.Get().color.Alpha(0.35) }),
+								s.Background(func() s.Color { return ghMemo.Get().color.Alpha(0.1) }),
+							).Children(func() {
+								kit.TextOf(k, func() string { return ghMemo.Get().label }, 10, 14).Style(
+									s.FontWeight(s.Medium), s.TextColor(func() s.Color { return ghMemo.Get().color }),
+								)
+							})
+						})
+					})
+					kit.TextOf(k, subFn, k.Dense(11, 12), k.Dense(16, 17)).Style(
+						s.TextColor(t.MutedForeground), s.SingleLine(true),
+					)
+				})
+				k.Icon("arrow-up-right", 12, t.MutedForeground)
+			})
 		b.ContextMenu(func(m *ui.Menu) {
-			if m.Item(L("Open in browser")).Chosen() {
-				c.OpenURL(pr.URL)
+			if sid := prMemo.Peek().SessionID; sid != "" {
+				m.Item(L("Open agent")).OnClick(func() { a.openAgent(wsID, sid) })
 			}
-			if m.Item(L("Copy link")).Chosen() {
-				c.WriteClipboard(pr.URL)
-			}
+			m.Item(L("Open in browser")).OnClick(func() { c.OpenURL(prURL) })
+			m.Item(L("Copy link")).OnClick(func() { c.WriteClipboard(prURL) })
 		})
 	})
 }

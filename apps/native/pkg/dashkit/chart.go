@@ -3,19 +3,17 @@ package dashkit
 import (
 	"strconv"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/chart"
+
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
-// The charts are drawn with MyGo's ui/chart: the values' axis on the left
-// with a hairline at each tick, the buckets' names under the bars, and a
-// card of what the bar or the cell under the pointer holds, shown at once
-// rather than after a tooltip's wait.
-
 // AxisLabel draws a tick's label of a chart.Plot's axes.
-func (u Look) AxisLabel(c *ui.Context) func(chart.Side, chart.Tick) {
+func (u Look) AxisLabel() func(chart.Side, chart.Tick) {
 	return func(_ chart.Side, t chart.Tick) {
-		u.Text(c, t.Label, 10).TextColor(u.P.Tertiary).FontFeatures("tnum").NoWrap()
+		u.Text(t.Label, 10).Style(s.TextColor(u.P.Tertiary), s.FontFeatures("tnum"), s.NoWrap(true))
 	}
 }
 
@@ -30,33 +28,23 @@ func (u Look) GridLines(area ui.Element, ticks []chart.Tick) {
 	})
 }
 
-// ChartTip is the card of what target holds: beside it, or above it
-// unless side. The pointer goes through it, so that the mark under it
-// stays chosen.
-func (u Look) ChartTip(c *ui.Context, target ui.Element, side bool, build func()) {
+// ChartTip attaches a pass-through tooltip card beside target (or above when !side).
+func (u Look) ChartTip(target ui.Element, side bool, build func()) {
 	p := u.P
-	ui.Overlay(c, func() {
-		tip := ui.Column(c).Role(ui.RoleTooltip).PassThrough().Gap(u.Px(4)).Padding(u.Px(8), u.Px(10)).MaxWidth(u.Px(320)).
-			Radius(u.Px(8)).Background(p.Card).Border(1, p.Line).Shadow(0, u.Px(6), u.Px(16), -u.Px(4), p.Shadow)
-		if side {
-			tip.AttachTo(target, ui.AnchorRight, ui.AnchorLeft).MarginStart(u.Px(8))
-		} else {
-			tip.AttachTo(target, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, u.Px(6), 0)
-		}
-		tip.Children(build)
+	place := ui.Placement{Side: ui.SideTop, Align: s.Center, Offset: u.Px(6)}
+	if side {
+		place = ui.Placement{Side: ui.SideRight, Align: s.Center, Offset: u.Px(8)}
+	}
+	ui.AttachTo(target, place, func(panel ui.Element) {
+		panel.Role(ui.RoleTooltip).PassThrough(true).BaseStyle(
+			s.Gap(u.Px(4)), s.Padding(u.Px(8), u.Px(10)), s.MaxWidth(u.Px(320)),
+			theme.Surface(p.Card, p.Line, u.Px(8)),
+			s.Shadow(s.BoxShadow{Y: u.Px(6), Blur: u.Px(16), Spread: -u.Px(4), Color: p.Shadow}),
+		).Children(build)
 	})
 }
 
-// hoveredBar is the bar under the pointer, or the one the arrows chose,
-// -1 for none; the plot's area keeps it.
-func hoveredBar(c *ui.Context, area ui.Element, xs []float32, describe func(int) string) int {
-	sel := ui.Local(area, "hovered", func() int { return -1 })
-	chart.Select(c, area, sel, xs, describe)
-	return *sel
-}
-
-// bandStep is the i-th band of x with the room around it, half the gap to
-// each neighbour.
+// bandStep is the i-th band of x with half the gap to each neighbour.
 func bandStep(x chart.Band, i int) chart.Span {
 	b := x.Band(i)
 	pad := x.Width() * x.Inner / (1 - x.Inner) / 2
@@ -65,10 +53,10 @@ func bandStep(x chart.Band, i int) chart.Span {
 
 // Chart is v's bars against its limit, a dashed line; today's bar is the
 // accent, a bar over the limit amber.
-func (u Look) Chart(c *ui.Context, v ChartView, height float32) {
+func (u Look) Chart(v ChartView, height float32) ui.Element {
 	n := len(v.Bars)
 	if v.Top <= 0 || n == 0 {
-		return
+		return ui.Element{}
 	}
 	p := u.P
 	height = u.Px(height)
@@ -82,7 +70,8 @@ func (u Look) Chart(c *ui.Context, v ChartView, height float32) {
 		xs[i] = x.At(i)
 	}
 	names := []chart.Tick{{At: xs[0], Label: v.First}, {At: xs[n-1], Label: v.Last}}
-	chart.Plot(c, chart.Axes{Left: ticks, Bottom: names, Label: u.AxisLabel(c)}, func(area ui.Element) {
+	sel := ui.NewSignal(-1)
+	return chart.Plot(chart.Axes{Left: ticks, Bottom: names, Label: u.AxisLabel(), Gap: u.Px(6)}, func(area ui.Element) {
 		u.GridLines(area, ticks)
 		limit, dash := y.At(v.Limit*k), p.Secondary.Alpha(0.8)
 		area.DrawOver(func(pt *ui.Painter, r ui.Rect) {
@@ -91,11 +80,17 @@ func (u Look) Chart(c *ui.Context, v ChartView, height float32) {
 				pt.Line(lx, ly, min(lx+4, r.X+r.W), ly, 1, dash)
 			}
 		})
-		at := hoveredBar(c, area, xs, func(i int) string { return v.Bars[i].Help })
-		var band ui.Element
-		if at >= 0 {
-			band = chart.Rect(c.Key("hovered"), bandStep(x, at), chart.Span{Hi: 1}).Radius(u.Px(4)).Background(p.Hover)
-		}
+		chart.Select(area, chart.Selection{
+			Index: sel, Xs: func() []float32 { return xs }, Label: v.Label,
+			Describe: func(i int) string { return v.Bars[i].Help },
+		})
+		ui.DynamicOn(sel.Get, func(at int) {
+			if at < 0 || at >= n {
+				return
+			}
+			band := chart.Rect(bandStep(x, at), chart.Span{Hi: 1}).Key("hovered").Style(s.Radius(u.Px(4)), s.Background(p.Hover))
+			u.ChartTip(band, true, func() { u.Text(v.Bars[at].Help, 12).Style(s.FontFeatures("tnum"), s.NoWrap(true)) })
+		})
 		for i, b := range v.Bars {
 			color := p.Accent.Alpha(0.28)
 			switch {
@@ -106,24 +101,19 @@ func (u Look) Chart(c *ui.Context, v ChartView, height float32) {
 			case b.Over:
 				color = p.Warning.Alpha(0.6)
 			}
-			// A bar without a value still shows where it is.
 			top := max(y.At(b.Value*k), 2/height)
-			chart.Rect(c.Key(i), x.Band(i), chart.Span{Hi: top}).Role(ui.RoleMeter).Label(b.Help).Radius(u.Px(3)).Background(color)
+			chart.Rect(x.Band(i), chart.Span{Hi: top}).Key(i).Role(ui.RoleMeter).Label(b.Help).Style(s.Radius(u.Px(3)), s.Background(color))
 		}
-		if at >= 0 {
-			u.ChartTip(c, band, true, func() { u.Text(c, v.Bars[at].Help, 12).FontFeatures("tnum").NoWrap() })
-		}
-	}).Label(v.Label).Height(height).GapX(u.Px(8)).GapY(u.Px(6))
+	}).Label(v.Label).Style(s.Height(height))
 }
 
-// trendColors are the legend's first parts' colors, then Other's.
-func (u Look) trendColors() []ui.Color {
+func (u Look) trendColors() []s.Color {
 	p := u.P
-	return []ui.Color{p.Accent, p.Series[0], p.Series[1], p.Series[2], p.Series[3], p.Faint}
+	return []s.Color{p.Accent, p.Series[0], p.Series[1], p.Series[2], p.Series[3], p.Faint}
 }
 
 // PartColor is the color of part i of parts, the last being Other.
-func (u Look) PartColor(i, parts int) ui.Color {
+func (u Look) PartColor(i, parts int) s.Color {
 	colors := u.trendColors()
 	if i == parts-1 {
 		return colors[len(colors)-1]
@@ -131,17 +121,14 @@ func (u Look) PartColor(i, parts int) ui.Color {
 	return colors[min(i, len(colors)-2)]
 }
 
-// TrendChart is a bar a bucket, split among the legend's parts from the
-// bottom up when stacked, on an axis of v.Tick; the current bucket is
-// drawn full, the others a little lighter.
-func (u Look) TrendChart(c *ui.Context, v TrendView, height float32) {
+// TrendChart is a bar per bucket, stacked by legend parts when v.Stacked.
+func (u Look) TrendChart(v TrendView, height float32) ui.Element {
 	n := len(v.Bars)
 	if n == 0 {
-		return
+		return ui.Element{}
 	}
 	p := u.P
 	x := chart.NewBand(make([]string, n)...).Padding(0.25, 0.05)
-	// A low top still gets whole ticks, not "0.5 requests".
 	y := chart.NewLinear(0, max(v.Top, 4)).Nice(4)
 	y.Format = v.Tick
 	ticks := y.Ticks(4)
@@ -153,86 +140,94 @@ func (u Look) TrendChart(c *ui.Context, v TrendView, height float32) {
 			names = append(names, chart.Tick{At: xs[i], Label: b.Label})
 		}
 	}
-	chart.Plot(c, chart.Axes{Left: ticks, Bottom: names, Label: u.AxisLabel(c)}, func(area ui.Element) {
+	sel := ui.NewSignal(-1)
+	selected := ui.NewSelector(sel)
+	return chart.Plot(chart.Axes{Left: ticks, Bottom: names, Label: u.AxisLabel(), Gap: u.Px(6)}, func(area ui.Element) {
 		u.GridLines(area, ticks)
-		at := hoveredBar(c, area, xs, func(i int) string { return v.Bars[i].Help })
-		var band ui.Element
-		if at >= 0 {
-			band = chart.Rect(c.Key("hovered"), bandStep(x, at), chart.Span{Hi: 1}).Radius(u.Px(4)).Background(p.Hover)
-		}
+		chart.Select(area, chart.Selection{
+			Index: sel, Xs: func() []float32 { return xs }, Label: v.Label,
+			Describe: func(i int) string { return v.Bars[i].Help },
+		})
+		ui.DynamicOn(sel.Get, func(at int) {
+			if at < 0 || at >= n {
+				return
+			}
+			band := chart.Rect(bandStep(x, at), chart.Span{Hi: 1}).Key("hovered").Style(s.Radius(u.Px(4)), s.Background(p.Hover))
+			u.ChartTip(band, true, func() { u.trendTip(v, v.Bars[at]) })
+		})
 		for i, b := range v.Bars {
-			lo := 0.0
+			barIdx, current, lo := i, b.Current, 0.0
 			for j, part := range b.Parts {
 				if part <= 0 {
 					continue
 				}
-				color := p.Accent
+				base := p.Accent
 				if v.Stacked {
-					color = u.PartColor(j, len(b.Parts))
+					base = u.PartColor(j, len(b.Parts))
 				}
-				if !b.Current && i != at {
-					color = color.Alpha(0.82)
+				rect := chart.Rect(x.Band(barIdx), y.Span(lo, lo+part)).Key([2]int{barIdx, j})
+				if current {
+					rect.Style(s.Background(base))
+				} else {
+					dim := base.Alpha(0.82)
+					rect.Style(s.Background(func() s.Color {
+						if selected.Is(barIdx) {
+							return base
+						}
+						return dim
+					}))
 				}
-				chart.Rect(c.Key([2]int{i, j}), x.Band(i), y.Span(lo, lo+part)).Background(color)
 				lo += part
 			}
 		}
-		if at >= 0 {
-			u.ChartTip(c, band, true, func() { u.trendTip(c, v, v.Bars[at]) })
-		}
-	}).Label(v.Label).Description(v.About).Height(u.Px(height)).GapX(u.Px(8)).GapY(u.Px(6))
+	}).Label(v.Label).Description(v.About).Style(s.Height(u.Px(height)))
 }
 
-// trendTip is a bar's card: its bucket, its total, then each part by its
-// color.
-func (u Look) trendTip(c *ui.Context, v TrendView, b TrendBar) {
+func (u Look) trendTip(v TrendView, b TrendBar) {
 	p := u.P
-	u.Text(c, b.Title, 12).FontWeight(600).NoWrap()
-	u.Text(c, b.Total, 11).TextColor(p.Secondary).FontFeatures("tnum").NoWrap()
+	u.Text(b.Title, 12).Style(s.FontWeight(s.Semibold), s.NoWrap(true))
+	u.Text(b.Total, 11).Style(s.TextColor(p.Secondary), s.FontFeatures("tnum"), s.NoWrap(true))
 	if len(b.Lines) == 0 {
 		return
 	}
-	ui.Column(c).Gap(u.Px(3)).Padding(u.Px(2), 0, 0).Children(func() {
+	ui.Column().Style(s.Gap(u.Px(3)), s.PaddingTop(u.Px(2))).Children(func() {
 		for _, l := range b.Lines {
-			ui.Row(c.Key(l.Part)).Gap(u.Px(6)).Children(func() {
-				ui.Box(c).Size(u.Px(8), u.Px(8)).Radius(u.Px(2)).Background(u.PartColor(l.Part, len(v.Legend)))
-				name := u.Text(c, l.Name, 11).TextColor(p.Secondary).NoWrap()
+			ui.Row().Key(l.Part).Style(s.Gap(u.Px(6))).Children(func() {
+				ui.Box().Style(s.Width(u.Px(8)), s.Height(u.Px(8)), s.Radius(u.Px(2)), s.Background(u.PartColor(l.Part, len(v.Legend))))
+				name := u.Text(l.Name, 11).Style(s.TextColor(p.Secondary), s.NoWrap(true))
 				if l.Part < len(v.Legend)-1 {
-					name.Font(u.K.Mono)
+					name.Style(s.Font(u.K.Mono))
 				}
-				ui.Box(c).Grow(1).MinWidth(u.Px(16))
-				u.Text(c, l.Value, 11).FontFeatures("tnum").NoWrap()
+				ui.Box().Style(s.Grow(1), s.MinWidth(u.Px(16)))
+				u.Text(l.Value, 11).Style(s.FontFeatures("tnum"), s.NoWrap(true))
 			})
 		}
 	})
 }
 
-// Legend is the parts' names by their colors; all but Other, the last,
-// in the monospaced font.
-func (u Look) Legend(c *ui.Context, names []string) {
-	ui.Row(c).Wrap().Gap(u.Px(14)).Children(func() {
+// Legend is the parts' names by their colors; all but Other, the last, in mono.
+func (u Look) Legend(names []string) ui.Element {
+	return ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(u.Px(14))).Children(func() {
 		for i, name := range names {
-			ui.Row(c.Key(i)).Gap(u.Px(5)).Children(func() {
-				ui.Box(c).Size(u.Px(8), u.Px(8)).Radius(u.Px(2)).Background(u.PartColor(i, len(names)))
-				t := u.Text(c, name, 11).TextColor(u.P.Secondary).NoWrap()
+			ui.Row().Key(i).Style(s.Gap(u.Px(5))).Children(func() {
+				ui.Box().Style(s.Width(u.Px(8)), s.Height(u.Px(8)), s.Radius(u.Px(2)), s.Background(u.PartColor(i, len(names))))
+				t := u.Text(name, 11).Style(s.TextColor(u.P.Secondary), s.NoWrap(true))
 				if i < len(names)-1 {
-					t.Font(u.K.Mono)
+					t.Style(s.Font(u.K.Mono))
 				}
 			})
 		}
 	})
 }
 
-// HeatMap is v's rows by the hours, each cell darker the more it holds;
-// the cell under the pointer shows its card.
-func (u Look) HeatMap(c *ui.Context, v HeatView) {
+// HeatMap is v's rows by the 24 hours; hovering a cell shows its card.
+func (u Look) HeatMap(v HeatView) ui.Element {
 	days := len(v.Rows)
 	if days == 0 {
-		return
+		return ui.Element{}
 	}
 	p := u.P
-	levels := []ui.Color{p.Track, p.Accent.Alpha(0.22), p.Accent.Alpha(0.45), p.Accent.Alpha(0.7), p.Accent}
-	// The axis counts up from the bottom; the first row is the top one.
+	levels := [5]s.Color{p.Track, p.Accent.Alpha(0.22), p.Accent.Alpha(0.45), p.Accent.Alpha(0.7), p.Accent}
 	row := func(d int) int { return days - 1 - d }
 	y := chart.NewBand(make([]string, days)...).Padding(0.18, 0)
 	x := chart.NewBand(make([]string, 24)...).Padding(0.12, 0)
@@ -243,32 +238,46 @@ func (u Look) HeatMap(c *ui.Context, v HeatView) {
 	for h := 0; h < 24; h += 3 {
 		bottom = append(bottom, chart.Tick{At: x.At(h), Label: strconv.Itoa(h)})
 	}
-	chart.Plot(c, chart.Axes{Left: left, Bottom: bottom, Label: u.AxisLabel(c)}, func(area ui.Element) {
-		hd, hh := -1, -1
-		if px, py, over := area.PointerPosition(); over {
-			if b := area.Bounds(); b.W > 0 && b.H > 0 {
-				h, inX := x.Index(px / b.W)
-				r, inY := y.Index(1 - py/b.H)
-				if inX && inY {
-					hd, hh = row(r), h
-				}
+	hovered := ui.NewSignal([2]int{-1, -1})
+	selected := ui.NewSelector(hovered)
+	return chart.Plot(chart.Axes{Left: left, Bottom: bottom, Label: u.AxisLabel(), Gap: u.Px(6)}, func(area ui.Element) {
+		cells := make([][24]ui.Element, days)
+		area.OnPointerMove(func(px, py float32) {
+			b := area.Bounds()
+			if b.W <= 0 || b.H <= 0 {
+				return
 			}
-		}
-		var hovered ui.Element
+			h, inX := x.Index(px / b.W)
+			r, inY := y.Index(1 - py/b.H)
+			if inX && inY {
+				hovered.Set([2]int{row(r), h})
+			} else {
+				hovered.Set([2]int{-1, -1})
+			}
+		}).OnHover(func(in bool) {
+			if !in {
+				hovered.Set([2]int{-1, -1})
+			}
+		})
+		hiBorder := s.Of(s.BorderWidth(1.5), s.BorderColor(p.Text.Alpha(0.55)))
 		for d, r := range v.Rows {
 			for h, cell := range r.Cells {
-				e := chart.Rect(c.Key(d*24+h), x.Band(h), y.Band(row(d))).Role(ui.RoleMeter).Label(cell.Help).Radius(u.Px(3)).Background(levels[cell.Level])
-				if d == hd && h == hh {
-					hovered = e.Border(1.5, p.Text.Alpha(0.55))
-				}
+				coord := [2]int{d, h}
+				lvl := max(0, min(cell.Level, len(levels)-1))
+				cells[d][h] = chart.Rect(x.Band(h), y.Band(row(d))).Key(d*24+h).Role(ui.RoleMeter).Label(cell.Help).
+					Style(s.Radius(u.Px(3)), s.Background(levels[lvl]), s.When(func() bool { return selected.Is(coord) }, hiBorder))
 			}
 		}
-		if hd >= 0 {
+		ui.DynamicOn(hovered.Get, func(coord [2]int) {
+			hd, hh := coord[0], coord[1]
+			if hd < 0 || hd >= days || hh < 0 || hh >= 24 {
+				return
+			}
 			cell := v.Rows[hd].Cells[hh]
-			u.ChartTip(c, hovered, false, func() {
-				u.Text(c, cell.Title, 12).FontWeight(600).FontFeatures("tnum").NoWrap()
-				u.Text(c, cell.Value, 11).TextColor(p.Secondary).FontFeatures("tnum").NoWrap()
+			u.ChartTip(cells[hd][hh], false, func() {
+				u.Text(cell.Title, 12).Style(s.FontWeight(s.Semibold), s.FontFeatures("tnum"), s.NoWrap(true))
+				u.Text(cell.Value, 11).Style(s.TextColor(p.Secondary), s.FontFeatures("tnum"), s.NoWrap(true))
 			})
-		}
-	}).Label(v.Label).Description(v.Note).Height(u.Px(float32(days*17 + 16))).GapX(u.Px(10)).GapY(u.Px(4))
+		})
+	}).Label(v.Label).Description(v.Note).Style(s.Height(u.Px(float32(days*17 + 16))))
 }

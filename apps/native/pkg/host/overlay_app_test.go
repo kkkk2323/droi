@@ -11,6 +11,7 @@ import (
 // autonomy when it asks, Memory's name kept for Memory, hooks after
 // Memory's and the environment merged.
 func TestTheRuntimeOverlayCarriesAnAppsOwnServers(t *testing.T) {
+	t.Parallel()
 	corp := map[string]any{"type": "http", "url": "https://mcp.example.com/db"}
 	o := OverlayOptions{
 		ApprovedAt: "2026-10-24T08:00:00.000Z",
@@ -53,6 +54,7 @@ func TestTheRuntimeOverlayCarriesAnAppsOwnServers(t *testing.T) {
 // A server's tools can have levels of their own over the server's, as
 // droid's mcpAutonomyOverrides takes them; a tool's alone makes an entry.
 func TestTheRuntimeOverlayCarriesToolAutonomy(t *testing.T) {
+	t.Parallel()
 	o := OverlayOptions{MCPServers: map[string]MCPServer{
 		"corp":   {Config: map[string]any{"type": "stdio", "command": "/bin/corp"}, Autonomy: "low", Tools: map[string]string{"run_pipeline": "high"}},
 		"deploy": {Config: map[string]any{"type": "stdio", "command": "/bin/deploy"}, Tools: map[string]string{"deploy": "high"}},
@@ -68,6 +70,7 @@ func TestTheRuntimeOverlayCarriesToolAutonomy(t *testing.T) {
 
 // Without Memory, an app's server alone makes an overlay, with no hooks.
 func TestTheRuntimeOverlayCarriesAnAppsServersWithoutMemory(t *testing.T) {
+	t.Parallel()
 	got := BuildRuntimeOverlayWith(MemoryAttachment{}, OverlayOptions{MCPServers: map[string]MCPServer{"corp-db": {Config: map[string]any{"type": "http", "url": "u"}, Approved: true}}})
 	approved := got["mcp"].(map[string]any)["persistentPermissions"].(map[string]any)["servers"].(map[string]any)["corp-db"].(map[string]any)
 	if approved["approvedAt"] == "" || got["hooks"] != nil || got["blockOnMcpLoad"] != nil {
@@ -76,6 +79,7 @@ func TestTheRuntimeOverlayCarriesAnAppsServersWithoutMemory(t *testing.T) {
 }
 
 func TestOverlayOptionsAddKeepsTheFirstName(t *testing.T) {
+	t.Parallel()
 	a := OverlayOptions{CustomModels: []any{"m1"}, MCPServers: map[string]MCPServer{"x": {Autonomy: "low"}}, Hooks: map[string][]any{"SessionEnd": {"a"}}}
 	b := OverlayOptions{CustomModels: []any{"m2"}, MCPServers: map[string]MCPServer{"x": {Autonomy: "high"}, "y": {}}, Hooks: map[string][]any{"SessionEnd": {"b"}}, Env: map[string]string{"K": "v"}, BlockOnMCPLoad: true}
 	got := a.Add(b)
@@ -94,6 +98,7 @@ func TestOverlayOptionsAddKeepsTheFirstName(t *testing.T) {
 // Config.Overlay alone makes the Host write an overlay; read again at each
 // start.
 func TestTheHostWritesConfigOverlay(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	url := "https://mcp.example.com/a"
 	h := New(Config{UserData: dir, Home: dir, Env: func(string) string { return "" }, Overlay: func() OverlayOptions {
@@ -125,6 +130,7 @@ func TestTheHostWritesConfigOverlay(t *testing.T) {
 }
 
 func TestTheSystemPromptAdditionAddsTheApps(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	app := ""
 	h := New(Config{UserData: dir, Home: dir, Env: func(string) string { return "" }, AppendSystemPrompt: func() string { return app }})

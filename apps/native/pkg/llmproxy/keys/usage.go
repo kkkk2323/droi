@@ -147,15 +147,6 @@ func (u *KeyUsage) usablePools(requestPool string) []string {
 	}
 }
 
-// usablePool returns the preferred pool this key can serve, or "" when none.
-func (u *KeyUsage) usablePool(requestPool string) string {
-	pools := u.usablePools(requestPool)
-	if len(pools) == 0 {
-		return ""
-	}
-	return pools[0]
-}
-
 // usablePoolFor returns the first pool the key can serve for requestPool that is
 // not under a whole-key or pool-scoped cooldown, or "" when none.
 func (r *KeyRotator) usablePoolFor(usage *KeyUsage, requestPool string) string {
@@ -343,7 +334,6 @@ type candidate struct {
 	expiresTsMs float64 // raw milliseconds for precise comparison
 	usedRatio   float64
 	remaining   float64
-	total       float64
 	pool        string // billing pool this key would serve (standard or core)
 	tier        int    // preference rank of pool for this request (0 = preferred)
 	// unopened: serving this request would start the key's Standard month.
@@ -634,19 +624,6 @@ func (r *KeyRotator) GetActiveKey() string {
 	return ""
 }
 
-// AddKey probes key against the billing endpoint and, when the probe
-// succeeds, appends it to the rotation. It returns an error when the key is
-// already configured or the upstream rejects it.
-func (r *KeyRotator) AddKey(ctx context.Context, key string) error {
-	key = strings.TrimSpace(key)
-	usage, err := r.CheckKey(ctx, key)
-	if err != nil {
-		return err
-	}
-	r.AddCheckedKey(key, usage)
-	return nil
-}
-
 // CheckKey probes key against the billing endpoint without adding it, for
 // AddCheckedKey on this rotator or on one made while the probe ran.
 func (r *KeyRotator) CheckKey(ctx context.Context, key string) (*KeyUsage, error) {
@@ -773,12 +750,6 @@ func (r *KeyRotator) llmCooldown() time.Duration {
 	return time.Duration(secs) * time.Second
 }
 
-// LLMCooldownSeconds exposes the configured runtime error cooldown for
-// diagnostics.
-func (r *KeyRotator) LLMCooldownSeconds() int {
-	return int(r.llmCooldown() / time.Second)
-}
-
 // isLLMCooledDown reports whether the key is still within the runtime LLM error
 // cooldown and must be skipped by the rotator.
 func (r *KeyRotator) isLLMCooledDown(usage *KeyUsage) bool {
@@ -804,15 +775,6 @@ func (r *KeyRotator) isPoolCooledDown(usage *KeyUsage, pool string) bool {
 	return r.nowTime().Before(until)
 }
 
-// ResolveKeyForRequest keeps the original model-agnostic behaviour: it prefers
-// the presented key and rotates only on exhaustion, cooldown or an expiring
-// month (see expiringKeyFor). Retained for
-// callers that do not know the model; LLM requests should use SelectKeyForModel.
-func (r *KeyRotator) ResolveKeyForRequest(presentedKey string) string {
-	key, _ := r.SelectKeyForModel(presentedKey, "", nil)
-	return key
-}
-
 // SelectKeyForModel chooses the key for one LLM request and returns the key
 // together with the billing pool it will serve. The model's billing pool gates
 // selection so that Standard-only models never land on a key whose Standard
@@ -822,12 +784,6 @@ func (r *KeyRotator) SelectKeyForModel(presentedKey, modelID string, excluded ma
 	key, pool := r.selectKeyForModel(presentedKey, modelID, excluded)
 	r.noteKeyUsed(key)
 	return key, pool
-}
-
-// PreviewKeyForModel is the key the next request for modelID would get,
-// without counting it as a request.
-func (r *KeyRotator) PreviewKeyForModel(modelID string) (string, string) {
-	return r.selectKeyForModel("", modelID, nil)
 }
 
 // CanServePool reports whether key currently has usable quota (not errored,
@@ -1007,10 +963,6 @@ func (r *KeyRotator) expiringKeyFor(presented string, presentedUsage *KeyUsage, 
 	return best
 }
 
-func (r *KeyRotator) MarkKeyError(key string) {
-	r.MarkKeyHTTPError(key, http.StatusUnauthorized)
-}
-
 func (r *KeyRotator) MarkKeyHTTPError(key string, statusCode int) {
 	label := fmt.Sprintf("http_%d", statusCode)
 	now := r.nowTime()
@@ -1161,7 +1113,6 @@ func (r *KeyRotator) buildCandidatesForPool(requestPool string, excluded map[str
 			expiresTsMs: expiresTsMs,
 			usedRatio:   percent / 100,
 			remaining:   remaining,
-			total:       100,
 			pool:        chosen,
 			tier:        poolTier(requestPool, chosen),
 			unopened:    chosen == PoolStandard && isUnopenedStandard(usage, now),

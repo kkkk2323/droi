@@ -1,16 +1,18 @@
 package sessionview
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
 // wakeEntry is what woke the Session while no one spoke to it, where it
 // woke: one quiet row saying what woke it, which opens to what the Daemon
 // told Droid and the calls a background Script made meanwhile.
-func (v *View) wakeEntry(c *ui.Context, e *transcript.Entry) {
+func (v *View) wakeEntry(e *transcript.Entry) {
 	k, t := v.look()
 	b := e.Blocks[0]
 	label, detail := transcript.WakeLabel(b)
@@ -27,17 +29,22 @@ func (v *View) wakeEntry(c *ui.Context, e *transcript.Entry) {
 	}
 	when := transcript.FormatTimestamp(e.CreatedAt, v.env.Now())
 	line := func(chevron func()) {
-		k.Icon(c, icon, 14, fg)
-		k.Text(c, label, 12.5, 18.75).FontWeight(500).TextColor(fg).Shrink(0)
-		k.Text(c, detail, 11.5, 17.25).Font(k.Mono).TextColor(t.MutedForeground).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-		k.Text(c, when, 11, 16.5).TextColor(t.MutedForeground).FontFeatures("tnum").Shrink(0)
+		k.Icon(icon, 14, fg)
+		k.Text(label, 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(fg), s.NoShrink(true))
+		k.Text(detail, 11.5, 17.25).Style(
+			s.Font(k.Mono), s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+		)
+		k.Text(when, 11, 16.5).Style(s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true))
 		if chevron != nil {
 			chevron()
 		}
 	}
-	v.column(c).Role(ui.RoleGroup).Label(label).PaddingX(k.Px(24)).Children(func() {
+	v.column().Role(ui.RoleGroup).Label(label).Style(s.PaddingX(k.Px(24))).Children(func() {
 		if !wakeHasDetail(b) {
-			ui.Row(c).FillWidth().Height(k.Px(28)).Gap(k.Px(8)).PaddingX(k.Px(6)).Margin(0, 0, 0, -k.Px(6)).Children(func() { line(nil) })
+			ui.Row().Style(
+				s.Width(s.Fill), s.Height(k.Px(28)), s.Gap(k.Px(8)),
+				s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)), s.Align(s.Center),
+			).Children(func() { line(nil) })
 			return
 		}
 		open := v.flag("wake:"+e.ID, false)
@@ -45,17 +52,11 @@ func (v *View) wakeEntry(c *ui.Context, e *transcript.Entry) {
 		if detail != "" {
 			name += ": " + detail
 		}
-		p := v.rowTrigger(c, open, name)
-		hover := p.Trigger.Hovered() || p.Trigger.Focused()
+		p := v.rowTrigger(open, name)
 		p.Trigger.Children(func() {
-			line(func() {
-				ch := k.Icon(c, "chevron-right", 14, t.MutedForeground).Rotate(90 * p.Progress())
-				if !hover && !*open && p.Progress() == 0 {
-					ch.Opacity(0)
-				}
-			})
+			line(func() { v.quietChevron(open, 14) })
 		})
-		p.Panel(func() { v.wakeDetail(c, b) })
+		p.Panel(func(ui.Element) { v.wakeDetail(b) })
 	})
 }
 
@@ -72,9 +73,9 @@ func wakeHasDetail(b transcript.Block) bool {
 }
 
 // wakeDetail is what the Daemon told Droid, and the calls the Script made.
-func (v *View) wakeDetail(c *ui.Context, b transcript.Block) {
+func (v *View) wakeDetail(b transcript.Block) {
 	k, t := v.look()
-	ui.Column(c).Gap(k.Px(6)).Margin(k.Px(4), 0, k.Px(4), 0).Children(func() {
+	ui.Column().Style(s.Gap(k.Px(6)), s.MarginY(k.Px(4))).Children(func() {
 		for _, n := range b.Notices {
 			if n.Text == "" {
 				continue
@@ -83,18 +84,31 @@ func (v *View) wakeDetail(c *ui.Context, b transcript.Block) {
 			if n.Kind == transcript.CommandEnded {
 				label = l10n.L("Output")
 			}
-			ui.Column(c.Key(n.ID)).Role(ui.RoleGroup).Label(label).Radius(k.Px(6)).Border(1, t.Border).Background(t.Card.Alpha(0.6)).Clip().Children(func() {
-				ui.Scroll(c).MaxHeight(k.Px(240)).Children(func() {
-					k.Text(c, n.Text, 11.5, 20).Font(k.Mono).TextColor(t.MutedForeground).Selectable().Padding(k.Px(6), k.Px(10))
+			ui.Column().Key(n.ID).Role(ui.RoleGroup).Label(label).Style(
+				theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(6)), s.Overflow(s.Clip),
+			).Children(func() {
+				ui.ScrollView().Style(s.MaxHeight(k.Px(240))).Children(func() {
+					k.Text(n.Text, 11.5, 20).Selectable().Style(
+						s.Font(k.Mono), s.TextColor(t.MutedForeground), s.Padding(k.Px(6), k.Px(10)),
+					)
 				})
 			})
 		}
 		if len(b.Calls) == 0 {
 			return
 		}
-		ui.Column(c).Margin(0, 0, 0, k.Px(6)).BorderWidth(0, 0, 0, 1).BorderColor(t.Border).Padding(0, 0, 0, k.Px(12)).Gap(k.Px(2)).Children(func() {
+		ui.Column().Style(
+			s.MarginLeft(k.Px(6)), s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border),
+			s.PaddingLeft(k.Px(12)), s.Gap(k.Px(2)),
+		).Children(func() {
 			for _, call := range b.Calls {
-				ui.Column(c.Key(call.Use.ID)).Children(func() { v.toolRow(c, call) })
+				call := call
+				sl := &rowSlot{
+					key:  call.Use.ID,
+					kind: rowCall,
+					data: ui.NewSignalFunc(transcriptRow{kind: rowCall, key: call.Use.ID, call: call}, sameTranscriptRow),
+				}
+				ui.Column().Key(call.Use.ID).Children(func() { v.toolRow(sl) })
 			}
 		})
 	})

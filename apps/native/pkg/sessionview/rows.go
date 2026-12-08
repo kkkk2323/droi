@@ -5,19 +5,20 @@ import (
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/pasted"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
-// The transcript's list builds only the rows in view, so an entry is cut
+// The transcript's list mounts only the rows in view, so an entry is cut
 // into rows of its own: a turn of dozens of tool calls would otherwise be
-// one row, built and laid out whole on every frame it shows. Each row
-// keeps the room the entry's flow would put above it, so the cut does not
-// show.
+// one row. Each row keeps the room the entry's flow would put above it,
+// so the cut does not show.
 
 type rowKind uint8
 
@@ -32,7 +33,29 @@ const (
 	// rowActivitySegment is the trigger of a folded run of regular activity.
 	rowActivitySegment
 	rowTurnEnd
+	// rowLead and rowActivity are the list's fixed leading and trailing rows.
+	rowLead
+	rowActivity
 )
+
+// rowSlot is the stable identity handed to ui.List for one transcript row.
+// Unchanged rows keep the exact same *rowSlot pointer across updates so
+// ui.List never remounts or remeasures them; changing rows update data in place.
+type rowSlot struct {
+	key       string
+	kind      rowKind
+	blockKind transcript.BlockKind
+	data      *ui.Signal[transcriptRow]
+}
+
+const noBlockKind transcript.BlockKind = 255
+
+func rowBlockKind(r transcriptRow) transcript.BlockKind {
+	if r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) {
+		return r.e.Blocks[r.block].Kind
+	}
+	return noBlockKind
+}
 
 type transcriptRow struct {
 	kind     rowKind
@@ -63,13 +86,73 @@ type transcriptRow struct {
 	turn []*transcript.Entry
 }
 
-// rowCache keeps the transcript's rows from frame to frame. Cutting every
-// entry again on each frame made a frame of a long Session cost what its
-// whole history holds: 17 MB of garbage a frame at 27,000 messages. An
-// entry's rows depend only on it, the next entry (whether its turn ends
-// there), the turn before it, whether the Session runs and which entry
-// streams, so a change cuts again only from the entry before the first one
-// that changed.
+func entryIsError(e *transcript.Entry) bool { return e != nil && e.IsError }
+
+func sameBlockData(a, b transcript.Block) bool {
+	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Streaming != b.Streaming ||
+		a.DurationMs != b.DurationMs || a.Call != b.Call || a.Image != b.Image {
+		return false
+	}
+	if !slices.Equal(a.Calls, b.Calls) {
+		return false
+	}
+	if len(a.Records) != len(b.Records) || len(a.Notices) != len(b.Notices) {
+		return false
+	}
+	return len(a.Records) == 0 && len(a.Notices) == 0
+}
+
+func sameTranscriptRow(a, b transcriptRow) bool {
+	if a.kind != b.kind || a.key != b.key || a.block != b.block || a.call != b.call ||
+		a.top != b.top || a.bottom != b.bottom || a.first != b.first || a.grouped != b.grouped ||
+		a.lifted != b.lifted || a.inSegment != b.inSegment || a.label != b.label || a.groupKey != b.groupKey ||
+		a.segEvents != b.segEvents || a.segFailed != b.segFailed || a.segWorking != b.segWorking ||
+		a.streaming != b.streaming || a.end != b.end {
+		return false
+	}
+	if a.e != b.e {
+		switch a.kind {
+		case rowCall, rowNested, rowGroup:
+			// Call/nested/group rows render from r.call / r.label and only read
+			// r.e.IsError for text color.
+			if entryIsError(a.e) != entryIsError(b.e) {
+				return false
+			}
+		case rowBlock:
+			if a.e == nil || b.e == nil || a.e.ID != b.e.ID || a.e.IsError != b.e.IsError {
+				return false
+			}
+			if a.block >= 0 {
+				if a.block >= len(a.e.Blocks) || a.block >= len(b.e.Blocks) ||
+					!sameBlockData(a.e.Blocks[a.block], b.e.Blocks[b.block]) {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	if len(a.turn) != len(b.turn) {
+		return false
+	}
+	if len(a.turn) > 0 && (a.turn[0] != b.turn[0] || a.turn[len(a.turn)-1] != b.turn[len(b.turn)-1]) {
+		return false
+	}
+	if (a.subBlock == nil) != (b.subBlock == nil) {
+		return false
+	}
+	if a.subBlock != nil {
+		if a.subBlock.ID != b.subBlock.ID || !slices.Equal(a.subBlock.Calls, b.subBlock.Calls) {
+			return false
+		}
+	}
+	return true
+}
+
+// rowCache keeps the transcript's rows across updates. An entry's rows depend
+// only on it, the next entry (whether its turn ends there), the turn before it,
+// whether the Session runs and which entry streams, so a change cuts again only
+// from the entry before the first one that changed.
 type rowCache struct {
 	entries     []*transcript.Entry
 	streamingID string
@@ -104,14 +187,28 @@ func (v *View) cachedRows(entries []*transcript.Entry, streamingID string, runni
 // cutRows brings rc's rows up to date with entries and returns them, in px
 // before Kit.Px. A zero rowCache cuts every entry.
 func (v *View) cutRows(rc *rowCache, entries []*transcript.Entry, streamingID string, running bool) []transcriptRow {
+	rows, _, _ := v.cutRowsIncremental(rc, entries, -1, true, streamingID, running)
+	return rows
+}
+
+// cutRowsIncremental updates rc's rows in O(len(entries)-dirtyFrom) time when
+// dirtyFrom >= 0 is supplied by transcript.Builder.BuildWithNoticesDelta.
+func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dirtyFrom int, entriesChanged bool, streamingID string, running bool) ([]transcriptRow, int, bool) {
 	from := 0
 	if rc.gen == v.rowsGen && len(rc.starts) == len(rc.entries) {
 		n := min(len(rc.entries), len(entries))
-		from = n
-		for i := range n {
-			if rc.entries[i] != entries[i] {
-				from = i
-				break
+		switch {
+		case !entriesChanged && len(rc.entries) == len(entries):
+			from = n
+		case dirtyFrom >= 0:
+			from = min(dirtyFrom, n)
+		default:
+			from = n
+			for i := range n {
+				if rc.entries[i] != entries[i] {
+					from = i
+					break
+				}
 			}
 		}
 		if from < len(rc.entries) || len(entries) != len(rc.entries) || streamingID != rc.streamingID || running != rc.running {
@@ -123,19 +220,23 @@ func (v *View) cutRows(rc *rowCache, entries []*transcript.Entry, streamingID st
 			from = min(from, rc.streamingAt)
 		}
 		if from == len(entries) && from == len(rc.entries) {
-			return rc.rows
+			return rc.rows, len(rc.rows), false
 		}
 		if v.env.FoldActivity && from > 0 && from < len(rc.turns) && (from >= len(entries) || !entries[from].User) {
 			from = rc.turns[from].first
 		}
 	}
 	var st turnState
+	rowDirtyFrom := 0
+	prevRows := rc.rows
 	if from < len(rc.starts) {
 		st = rc.turns[from]
-		rc.rows = rc.rows[:rc.starts[from]]
+		rowDirtyFrom = rc.starts[from]
+		rc.rows = rc.rows[:rowDirtyFrom]
 		rc.starts, rc.turns = rc.starts[:from], rc.turns[:from]
 	} else {
 		from = 0
+		rowDirtyFrom = 0
 		rc.rows, rc.starts, rc.turns = rc.rows[:0], rc.starts[:0], rc.turns[:0]
 		rc.streamingAt = -1
 	}
@@ -143,6 +244,9 @@ func (v *View) cutRows(rc *rowCache, entries []*transcript.Entry, streamingID st
 		rc.streamingAt = -1
 	}
 	rows := rc.rows
+	if cap(rows) == len(rows) && len(entries) > from {
+		rows = slices.Grow(rows, 64)
+	}
 	turnRowStart := len(rows)
 	for i := from; i < len(entries); i++ {
 		e := entries[i]
@@ -175,18 +279,20 @@ func (v *View) cutRows(rc *rowCache, entries []*transcript.Entry, streamingID st
 			end = transcript.TurnEnd{EndedAt: e.CreatedAt, StartedAt: st.startedAt, HasStart: st.hasStart}
 			st.hasStart = false
 		}
-		rows = v.cutEntry(rows, entries, i, st.first, streamingID, end, closes)
+		rows = v.cutEntry(rows, prevRows, entries, i, st.first, streamingID, end, closes)
 	}
 	if v.env.FoldActivity && turnRowStart < len(rows) {
 		rows = v.foldActivityTurn(rows, turnRowStart, streamingID)
 	}
 	rc.rows, rc.entries, rc.streamingID, rc.running, rc.gen = rows, entries, streamingID, running, v.rowsGen
-	return rows
+	return rows, rowDirtyFrom, true
 }
 
 // cutEntry appends the rows of the assistant's entries[i] to rows; turnStart
 // is the index of its turn's user entry, end its turn's end if it closes one.
-func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, turnStart int, streamingID string, end transcript.TurnEnd, closes bool) []transcriptRow {
+// prevRows holds the previous cut's rows (possibly aliasing rows' backing array
+// at indices >= len(rows)) so unchanged row keys are reused without allocating.
+func (v *View) cutEntry(rows, prevRows []transcriptRow, entries []*transcript.Entry, i, turnStart int, streamingID string, end transcript.TurnEnd, closes bool) []transcriptRow {
 	e := entries[i]
 	start := len(rows)
 	pending, started := float32(0), false
@@ -200,17 +306,40 @@ func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, tu
 		rows = append(rows, r)
 		started, pending = true, bottom
 	}
-	for i, b := range e.Blocks {
-		key := e.ID + "/" + strconv.Itoa(i)
+	var splitScratch [1]toolBlockPart
+	for bi, b := range e.Blocks {
+		var key string
+		blockKey := func() string {
+			if key == "" {
+				key = e.ID + "/" + strconv.Itoa(bi)
+			}
+			return key
+		}
+		if pos := len(rows); pos < len(prevRows) {
+			old := &prevRows[pos]
+			if old.block == bi && old.subBlock == nil && old.e != nil && old.e.ID == e.ID {
+				switch b.Kind {
+				case transcript.Tools:
+					if old.kind == rowCluster {
+						key = old.key
+					}
+				default:
+					if old.kind == rowBlock {
+						key = old.key
+					}
+				}
+			}
+		}
 		switch b.Kind {
 		case transcript.Text:
-			last := e.ID == streamingID && i == len(e.Blocks)-1
-			add(transcriptRow{kind: rowBlock, key: key, block: i, streaming: last}, 8, 8)
+			last := e.ID == streamingID && bi == len(e.Blocks)-1
+			add(transcriptRow{kind: rowBlock, key: blockKey(), block: bi, streaming: last}, 8, 8)
 		case transcript.Tools:
-			for _, part := range v.splitToolsBlock(b) {
+			for _, part := range v.splitToolsBlock(b, &splitScratch) {
 				if part.lifted {
 					// Only the Workstream's own calls: their rows stand at the
 					// top, without a "Used N tools" over them.
+					bk := blockKey()
 					first := true
 					for _, run := range transcript.WorkstreamRuns(transcript.LeafCalls(part.block.Calls)) {
 						label, grouped := transcript.WorkstreamGroup(run)
@@ -218,8 +347,8 @@ func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, tu
 						groupOpen := true
 						if grouped {
 							groupKey = part.block.ID + "/" + run[0].Use.ID
-							groupOpen = *v.flag("wsgroup:"+groupKey, true)
-							r := transcriptRow{kind: rowGroup, lifted: true, key: key + "/" + run[0].Use.ID + "/group", block: i, call: run[0], label: label, groupKey: groupKey, first: first}
+							groupOpen = v.flagPeek("wsgroup:", groupKey, true)
+							r := transcriptRow{kind: rowGroup, lifted: true, key: bk + "/" + run[0].Use.ID + "/group", block: bi, call: run[0], label: label, groupKey: groupKey, first: first}
 							if first {
 								add(r, 8, 8)
 							} else {
@@ -232,7 +361,17 @@ func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, tu
 							continue
 						}
 						for _, call := range run {
-							r := transcriptRow{kind: rowCall, lifted: true, key: key + "/" + call.Use.ID, block: i, call: call, first: first, grouped: grouped}
+							callKey := ""
+							if pos := len(rows); pos < len(prevRows) {
+								old := &prevRows[pos]
+								if old.kind == rowCall && old.lifted && old.block == bi && old.e != nil && old.e.ID == e.ID && old.call != nil && old.call.Use.ID == call.Use.ID {
+									callKey = old.key
+								}
+							}
+							if callKey == "" {
+								callKey = bk + "/" + call.Use.ID
+							}
+							r := transcriptRow{kind: rowCall, lifted: true, key: callKey, block: bi, call: call, first: first, grouped: grouped}
 							if first {
 								add(r, 8, 8)
 							} else {
@@ -250,29 +389,62 @@ func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, tu
 					subCopy := sub
 					subPtr = &subCopy
 				}
-				rowKey := key
+				rowKey := ""
 				if part.split {
-					rowKey = key + "/" + sub.Calls[0].Use.ID + "/cluster"
+					rowKey = blockKey() + "/" + sub.Calls[0].Use.ID + "/cluster"
+				} else {
+					rowKey = blockKey()
 				}
-				add(transcriptRow{kind: rowCluster, key: rowKey, block: i, subBlock: subPtr}, 8, 8)
-				if !*v.flag("cluster:"+sub.ID, true) {
+				add(transcriptRow{kind: rowCluster, key: rowKey, block: bi, subBlock: subPtr}, 8, 8)
+				if !v.flagPeek("cluster:", sub.ID, true) {
 					continue
 				}
 				j := 0
 				for _, call := range sub.Calls {
-					rows = append(rows, transcriptRow{kind: rowCall, key: key + "/" + call.Use.ID, e: e, block: i, call: call, first: j == 0})
+					callKey := ""
+					if pos := len(rows); pos < len(prevRows) {
+						old := &prevRows[pos]
+						if old.kind == rowCall && !old.lifted && old.block == bi && old.e != nil && old.e.ID == e.ID && old.call != nil && old.call.Use.ID == call.Use.ID {
+							callKey = old.key
+						}
+					}
+					if callKey == "" {
+						callKey = blockKey() + "/" + call.Use.ID
+					}
+					rows = append(rows, transcriptRow{kind: rowCall, key: callKey, e: e, block: bi, call: call, first: j == 0})
 					j++
-					for k, inner := range call.Nested {
-						rows = append(rows, transcriptRow{kind: rowNested, key: key + "/" + call.Use.ID + "/" + inner.Use.ID, e: e, block: i, call: inner, first: k == 0})
+					for ci, inner := range call.Nested {
+						nestedKey := ""
+						if pos := len(rows); pos < len(prevRows) {
+							old := &prevRows[pos]
+							if old.kind == rowNested && old.block == bi && old.e != nil && old.e.ID == e.ID && old.call != nil && old.call.Use.ID == inner.Use.ID &&
+								len(old.key) == len(callKey)+1+len(inner.Use.ID) && strings.HasPrefix(old.key, callKey) {
+								nestedKey = old.key
+							}
+						}
+						if nestedKey == "" {
+							nestedKey = callKey + "/" + inner.Use.ID
+						}
+						rows = append(rows, transcriptRow{kind: rowNested, key: nestedKey, e: e, block: bi, call: inner, first: ci == 0})
 					}
 				}
 			}
 		default:
-			add(transcriptRow{kind: rowBlock, key: key, block: i}, 8, 8)
+			add(transcriptRow{kind: rowBlock, key: blockKey(), block: bi}, 8, 8)
 		}
 	}
 	if closes && end.EndedAt > 0 {
-		add(transcriptRow{kind: rowTurnEnd, key: e.ID + "/end", end: end, turn: entries[turnStart : i+1]}, 8, 0)
+		endKey := ""
+		if pos := len(rows); pos < len(prevRows) {
+			old := &prevRows[pos]
+			if old.kind == rowTurnEnd && old.e != nil && old.e.ID == e.ID {
+				endKey = old.key
+			}
+		}
+		if endKey == "" {
+			endKey = e.ID + "/end"
+		}
+		add(transcriptRow{kind: rowTurnEnd, key: endKey, end: end, turn: entries[turnStart : i+1]}, 8, 0)
 	}
 	if len(rows) == start {
 		rows = append(rows, transcriptRow{kind: rowBlock, key: e.ID, e: e, block: -1})
@@ -293,151 +465,204 @@ func (v *View) cutEntry(rows []transcriptRow, entries []*transcript.Entry, i, tu
 	return rows
 }
 
-// row builds one of the transcript's rows.
-func (v *View) row(c *ui.Context, r transcriptRow) {
+// row mounts one retained transcript row for slot. It runs ONCE per mounted
+// row; subsequent updates to the row flow through slot.data.
+func (v *View) row(slot *rowSlot) {
 	k, t := v.look()
-	if r.kind == rowUser {
-		v.userEntry(c, r.e)
+	if slot.kind == rowUser {
+		v.userEntry(slot)
 		return
 	}
-	color := t.Foreground
-	if r.e != nil && r.e.IsError {
-		color = t.DestructiveForeground
-	}
-	col := v.column(c).Padding(k.Px(r.top), k.Px(24), k.Px(r.bottom), k.Px(24)).TextColor(color)
-	if r.kind != rowCall && r.kind != rowNested && r.kind != rowGroup && r.kind != rowActivitySegment {
+	col := v.column().Style(
+		s.Padding(func() s.Edges {
+			r := slot.data.Get()
+			return s.Edges{Top: k.Px(r.top), Right: k.Px(24), Bottom: k.Px(r.bottom), Left: k.Px(24)}
+		}),
+		s.TextColor(func() s.Color {
+			r := slot.data.Get()
+			if r.e != nil && r.e.IsError {
+				return t.DestructiveForeground
+			}
+			return t.Foreground
+		}),
+	)
+	if slot.kind != rowCall && slot.kind != rowNested && slot.kind != rowGroup && slot.kind != rowActivitySegment {
 		col.Role(ui.RoleGroup).Label(l10n.L("Assistant"))
 	}
-	if r.kind == rowBlock && r.block >= 0 && r.e.Blocks[r.block].Kind == transcript.Text {
-		text := r.e.Blocks[r.block].Text
+	if slot.kind == rowBlock && slot.blockKind == transcript.Text {
+		c := ui.Current()
 		col.Selectable().ContextMenu(func(m *ui.Menu) {
+			r := slot.data.Peek()
+			if r.block < 0 || r.e == nil || r.block >= len(r.e.Blocks) {
+				return
+			}
+			text := r.e.Blocks[r.block].Text
 			m.EditItems()
 			m.Separator()
-			if m.Item(l10n.L("Copy as Markdown")).Chosen() {
+			m.Item(l10n.L("Copy as Markdown")).OnClick(func() {
 				c.WriteClipboard(text)
 				c.Toast(l10n.L("Copied as Markdown"))
-			}
-			if m.Item(l10n.L("Quote in message")).Chosen() {
+			})
+			m.Item(l10n.L("Quote in message")).OnClick(func() {
 				v.quote(text)
-			}
+			})
 		})
 	}
 	draw := func() {
-		if r.kind == rowActivitySegment {
-			v.activitySegmentRow(c, r)
-			return
-		}
-		if r.block < 0 {
-			return
-		}
-		switch r.kind {
-		case rowTurnEnd:
-			ui.Row(c).Gap(k.Px(4)).AlignItems(ui.Center).Children(func() {
-				if text := transcript.ReplyText(r.turn); text != "" {
-					// The negative margins keep the row as tall as its text and
-					// the icon in line with the reply's left edge.
-					b := ui.ButtonBase(c).Label(l10n.L("Copy reply")).Tooltip(l10n.L("Copy reply")).Size(k.Px(24), k.Px(24)).
-						Margin(-k.Px(4), 0, -k.Px(4), -k.Px(5)).Radius(k.Px(6)).Center().Cursor(ui.CursorPointer)
-					color := t.MutedForeground
-					if b.Hovered() {
-						b.Background(t.Muted)
-						color = t.Foreground
-					}
-					b.Children(func() { k.Icon(c, "copy", 14, color) })
-					if b.Clicked() {
-						c.WriteClipboard(text)
-						c.Toast(l10n.L("Copied the reply"))
-					}
-				}
-				k.Text(c, transcript.FormatTurnEnd(r.end, v.env.Now()), 12, 16).TextColor(t.MutedForeground)
-			})
-		case rowCluster:
-			b := r.e.Blocks[r.block]
-			if r.subBlock != nil {
-				b = *r.subBlock
-			}
-			v.cluster(c, b)
+		switch slot.kind {
 		case rowActivitySegment:
-			v.activitySegmentRow(c, r)
+			v.activitySegmentRow(slot)
+		case rowTurnEnd:
+			v.turnEndRow(slot)
+		case rowCluster:
+			v.cluster(slot)
 		case rowGroup:
-			gap := k.Px(4)
-			if r.first {
-				gap = 0
-			}
-			ui.Column(c).Padding(gap, 0, 0, 0).Children(func() { v.groupHeader(c, r.groupKey, r.call, r.label) })
+			ui.Column().Style(s.PaddingTop(func() float32 {
+				if slot.data.Get().first {
+					return 0
+				}
+				return k.Px(4)
+			})).Children(func() { v.groupHeader(slot) })
 		case rowCall, rowNested:
-			if r.lifted {
-				gap := k.Px(2)
-				if r.first {
-					gap = 0
-				}
-				ui.Column(c).Padding(gap, 0, 0, 0).Children(func() {
-					if !r.grouped {
-						v.toolRow(c, r.call)
-						return
-					}
-					// Under its group's header, a step in.
-					ui.Column(c).Margin(0, 0, 0, k.Px(7)).BorderWidth(0, 0, 0, 1).BorderColor(t.Border).BorderStyle(ui.BorderDashed).
-						Padding(0, 0, 0, k.Px(12)).Children(func() { v.toolRow(c, r.call) })
-				})
-				return
-			}
-			// The cluster's calls column: 4px under its trigger and 2px
-			// between calls; a Script's calls hang right under its row.
-			callTop, callGap := k.Px(4), float32(0)
-			switch {
-			case r.kind == rowNested:
-				callTop = 0
-			case !r.first:
-				callTop, callGap = 0, k.Px(2)
-			}
-			ui.Column(c).Margin(callTop, 0, 0, k.Px(6)).BorderWidth(0, 0, 0, 1).BorderColor(t.Border).Padding(callGap, 0, 0, k.Px(12)).Children(func() {
-				if r.kind == rowCall {
-					if r.call.Nested != nil {
-						v.scriptGroup(c, r.call)
-					} else {
-						v.toolRow(c, r.call)
-					}
-					return
-				}
-				innerGap := k.Px(2)
-				if r.first {
-					innerGap = 0
-				}
-				ui.Column(c).Margin(0, 0, 0, k.Px(7)).BorderWidth(0, 0, 0, 1).BorderColor(t.Border).BorderStyle(ui.BorderDashed).
-					Padding(innerGap, 0, 0, k.Px(12)).Children(func() { v.toolRow(c, r.call) })
-			})
-		default:
-			b := r.e.Blocks[r.block]
-			switch b.Kind {
+			v.callSlotRow(slot)
+		case rowBlock:
+			switch slot.blockKind {
 			case transcript.Text:
-				style := mdReply
-				if r.e.IsError {
-					style = mdError
+				init := slot.data.Peek()
+				mdStyle := mdReply
+				if init.e != nil && init.e.IsError {
+					mdStyle = mdError
 				}
-				v.reply(c, b.Text, style, r.streaming)
-				if r.streaming {
-					cursor := ui.Box(c).Label(l10n.L("Assistant is typing")).Size(k.Px(8), k.Px(16)).Margin(0, 0, 0, k.Px(2))
-					kit.Pulse(cursor, k.Px(2), func(w float32) ui.Color { return t.Foreground.Alpha(0.6 * (0.5 + 0.5*w)) })
-				}
+				v.replyRow(slot, mdStyle)
+				ui.Show(func() bool { return slot.data.Get().streaming }, func() {
+					cursor := ui.Box().Label(l10n.L("Assistant is typing")).Style(
+						s.Width(k.Px(8)), s.Height(k.Px(16)), s.MarginLeft(k.Px(2)),
+					)
+					kit.Pulse(cursor, k.Px(2), func(w float32) s.Color { return t.Foreground.Alpha(0.6 * (0.5 + 0.5*w)) })
+				})
 			case transcript.Picture:
-				v.picture(c, b.ID, b.Image, 288, l10n.L("Image from Droid"))
+				init := slot.data.Peek()
+				if init.block >= 0 && init.e != nil && init.block < len(init.e.Blocks) {
+					b := init.e.Blocks[init.block]
+					v.picture(b.ID, b.Image, 288, l10n.L("Image from Droid"))
+				}
 			case transcript.Thinking:
-				v.thinking(c, b, r.e.ID == v.streamingID)
+				v.thinking(slot)
 			case transcript.Subagent:
-				v.subagentCard(c, b.Call, v.links)
+				v.subagentCard(slot)
 			case transcript.Spec:
-				v.specCard(c, b.Call)
+				v.specCard(slot)
 			}
 		}
 	}
 	col.Children(func() {
-		if r.inSegment {
-			ui.Column(c).Margin(0, 0, 0, k.Px(7)).BorderWidth(0, 0, 0, 1).BorderColor(t.Border).
-				Padding(0, 0, 0, k.Px(12)).Children(draw)
+		inSeg := ui.NewMemo(func() bool { return slot.data.Get().inSegment })
+		ui.Column().Style(s.When(inSeg, s.Of(
+			s.MarginLeft(k.Px(7)),
+			s.BorderWidth(0, 0, 0, 1),
+			s.BorderColor(t.Border),
+			s.PaddingLeft(k.Px(12)),
+		))).Children(draw)
+	})
+}
+
+func (v *View) turnEndRow(slot *rowSlot) {
+	k, t := v.look()
+	c := ui.Current()
+	replyText := ui.NewMemo(func() string {
+		return transcript.ReplyText(slot.data.Get().turn)
+	})
+	ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
+		ui.Show(func() bool { return replyText.Get() != "" }, func() {
+			// The negative margins keep the row as tall as its text and
+			// the icon in line with the reply's left edge.
+			b := ui.ButtonBase().Label(l10n.L("Copy reply")).Tooltip(l10n.L("Copy reply")).Style(
+				s.Width(k.Px(24)), s.Height(k.Px(24)),
+				s.Margin(-k.Px(4), 0, -k.Px(4), -k.Px(5)),
+				s.Radius(k.Px(6)), s.Align(s.Center), s.Justify(s.Center),
+				s.Cursor(s.CursorPointer),
+				s.TextColor(t.MutedForeground),
+				s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+			).OnClick(func() {
+				if txt := replyText.Peek(); txt != "" {
+					c.WriteClipboard(txt)
+					c.Toast(l10n.L("Copied the reply"))
+				}
+			})
+			b.Children(func() { k.Icon("copy", 14, s.Color{}) })
+		})
+		kit.TextOf(k, func() string {
+			return transcript.FormatTurnEnd(slot.data.Get().end, v.env.Now())
+		}, 12, 16).Style(s.TextColor(t.MutedForeground))
+	})
+}
+
+func (v *View) callSlotRow(slot *rowSlot) {
+	k, t := v.look()
+	init := slot.data.Peek()
+	if init.lifted {
+		ui.Column().Style(s.PaddingTop(func() float32 {
+			if slot.data.Get().first {
+				return 0
+			}
+			return k.Px(2)
+		})).Children(func() {
+			if !init.grouped {
+				v.toolRow(slot)
+				return
+			}
+			// Under its group's header, a step in.
+			ui.Column().Style(
+				s.MarginLeft(k.Px(7)), s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border),
+				s.BorderStyle(s.Dashed), s.PaddingLeft(k.Px(12)),
+			).Children(func() { v.toolRow(slot) })
+		})
+		return
+	}
+	// The cluster's calls column: 4px under its trigger and 2px
+	// between calls; a Script's calls hang right under its row.
+	ui.Column().Style(
+		s.Margin(func() s.Edges {
+			r := slot.data.Get()
+			top := k.Px(4)
+			if r.kind == rowNested || !r.first {
+				top = 0
+			}
+			return s.Edges{Top: top, Left: k.Px(6)}
+		}),
+		s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border),
+		s.Padding(func() s.Edges {
+			r := slot.data.Get()
+			gap := float32(0)
+			if r.kind != rowNested && !r.first {
+				gap = k.Px(2)
+			}
+			return s.Edges{Top: gap, Left: k.Px(12)}
+		}),
+	).Children(func() {
+		if slot.kind == rowCall {
+			isScript := ui.NewMemo(func() bool {
+				c := slot.data.Get().call
+				return c != nil && c.Nested != nil
+			})
+			ui.Show(isScript, func() {
+				v.scriptGroup(slot)
+			}, func() {
+				v.toolRow(slot)
+			})
 			return
 		}
-		draw()
+		ui.Column().Style(
+			s.MarginLeft(k.Px(7)), s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border),
+			s.BorderStyle(s.Dashed),
+			s.Padding(func() s.Edges {
+				gap := k.Px(2)
+				if slot.data.Get().first {
+					gap = 0
+				}
+				return s.Edges{Top: gap, Left: k.Px(12)}
+			}),
+		).Children(func() { v.toolRow(slot) })
 	})
 }
 
@@ -457,7 +682,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 			out = append(out, seg...)
 		} else {
 			segKey := "actseg:" + seg[0].key
-			open := *v.flag(segKey, false)
+			open := v.flagPeek("", segKey, false)
 			hdr := transcriptRow{
 				kind:       rowActivitySegment,
 				key:        segKey,
@@ -532,12 +757,14 @@ type toolBlockPart struct {
 // splitToolsBlock separates top-level liftable Workstream tool calls from
 // regular tool calls when activity folding is active, so that a Read followed
 // by spawn_agent in consecutive turns never swallows spawn_agent into Activity.
-func (v *View) splitToolsBlock(b transcript.Block) []toolBlockPart {
+func (v *View) splitToolsBlock(b transcript.Block, scratch *[1]toolBlockPart) []toolBlockPart {
 	if !v.env.FoldActivity || len(b.Calls) <= 1 {
-		return []toolBlockPart{{block: b, lifted: v.lifted(b)}}
+		scratch[0] = toolBlockPart{block: b, lifted: v.lifted(b)}
+		return scratch[:1]
 	}
 	isCallLifted := func(call *transcript.ToolCall) bool {
-		return v.lifted(transcript.Block{Kind: transcript.Tools, Calls: []*transcript.ToolCall{call}})
+		ok, leaf := v.liftedCall(call)
+		return ok && leaf
 	}
 	firstLifted := isCallLifted(b.Calls[0])
 	mixed := false
@@ -548,7 +775,8 @@ func (v *View) splitToolsBlock(b transcript.Block) []toolBlockPart {
 		}
 	}
 	if !mixed {
-		return []toolBlockPart{{block: b, lifted: firstLifted}}
+		scratch[0] = toolBlockPart{block: b, lifted: firstLifted}
+		return scratch[:1]
 	}
 	var parts []toolBlockPart
 	for i := 0; i < len(b.Calls); {
@@ -600,87 +828,116 @@ func activityBlockStats(b transcript.Block) (events, failed int, working bool) {
 	return events, failed, working
 }
 
-// userEntry is the user's bubble on the right.
-func (v *View) userEntry(c *ui.Context, e *transcript.Entry) {
-	if transcript.IsWake(e) {
-		v.wakeEntry(c, e)
-		return
-	}
-	k, t := v.look()
-	if len(e.Blocks) == 1 && e.Blocks[0].Kind == transcript.QueuedAnswers {
-		v.queuedRecord(c, e.Blocks[0].Records)
-		return
-	}
-	var parts []string
-	var images []transcript.Block
-	for _, b := range e.Blocks {
-		switch b.Kind {
-		case transcript.Text:
-			parts = append(parts, b.Text)
-		case transcript.Picture:
-			images = append(images, b)
+// userEntry mounts the user's bubble (or wake / queued / handoff / agent card).
+func (v *View) userEntry(slot *rowSlot) {
+	ui.DynamicOn(func() *transcript.Entry { return slot.data.Get().e }, func(e *transcript.Entry) {
+		if e == nil {
+			return
 		}
-	}
-	if h, ok := transcript.ReadSpecHandoff(strings.Join(parts, "\n")); ok && len(images) == 0 {
-		v.handoffCard(c, e.ID, h)
-		return
-	}
-	if m, ok := transcript.ReadAgentMessage(strings.Join(parts, "\n")); ok && len(images) == 0 {
-		v.agentMessageCard(c, e.ID, m)
-		return
-	}
-	text, texts := pasted.Split(strings.Join(parts, "\n"))
-	v.column(c).Role(ui.RoleGroup).Label(l10n.L("You")).AlignItems(ui.End).Gap(k.Px(6)).PaddingY(k.Px(12)).Children(func() {
-		if len(images) > 0 {
-			ui.Row(c).Wrap().Justify(ui.End).Gap(k.Px(6)).MaxWidthPercent(85).Children(func() {
-				for _, b := range images {
-					v.picture(c, b.ID, b.Image, 192, l10n.L("Attached image"))
-				}
-			})
+		if transcript.IsWake(e) {
+			v.wakeEntry(e)
+			return
 		}
-		for i, p := range texts {
-			open := v.flag("paste:"+e.ID+":"+strconv.Itoa(i), false)
-			action := l10n.L("Show text")
-			if *open {
-				action = l10n.L("Hide text")
+		k, t := v.look()
+		if len(e.Blocks) == 1 && e.Blocks[0].Kind == transcript.QueuedAnswers {
+			v.queuedRecord(e.Blocks[0].Records)
+			return
+		}
+		var parts []string
+		var images []transcript.Block
+		for _, b := range e.Blocks {
+			switch b.Kind {
+			case transcript.Text:
+				parts = append(parts, b.Text)
+			case transcript.Picture:
+				images = append(images, b)
 			}
-			ui.Column(c.Key("paste" + strconv.Itoa(i))).AlignItems(ui.End).Gap(k.Px(6)).MaxWidthPercent(85).Children(func() {
-				if acted, _ := PastedCard(c, k, p, action, open, ""); acted {
-					*open = !*open
-				}
-				if *open {
-					k.Text(c, p, 12.5, 20).Font(k.Mono).Selectable().Padding(k.Px(8), k.Px(12)).Radius(k.Px(8)).
-						Border(1, t.Border).Background(t.Muted).TextColor(t.Foreground)
-				}
-			})
 		}
-		if text != "" {
-			// The reference's user bubble: rounded-2xl, the faint secondary
-			// fill, at the transcript's reading size.
-			k.Text(c, text, k.Dense(13, 15), k.Dense(21, 24)).Selectable().MaxWidthPercent(85).Padding(k.Px(10), k.Px(14)).Radius(k.Px(12)).
-				Background(t.Secondary).TextColor(t.SecondaryForeground)
+		joined := strings.Join(parts, "\n")
+		if h, ok := transcript.ReadSpecHandoff(joined); ok && len(images) == 0 {
+			v.handoffCard(e.ID, h)
+			return
 		}
+		if m, ok := transcript.ReadAgentMessage(joined); ok && len(images) == 0 {
+			v.agentMessageCard(e.ID, m)
+			return
+		}
+		if body, ok := transcript.ReadOrchestratorMessage(joined); ok && len(images) == 0 {
+			v.orchestratorMessageCard(e.ID, body)
+			return
+		}
+		text, texts := pasted.Split(joined)
+		v.column().Role(ui.RoleGroup).Label(l10n.L("You")).Style(
+			s.Align(s.End), s.Gap(k.Px(6)), s.PaddingY(k.Px(12)),
+		).Children(func() {
+			if len(images) > 0 {
+				ui.Row().Style(
+					s.Wrap(true), s.Justify(s.End), s.Gap(k.Px(6)), s.MaxWidth(s.Percent(85)),
+				).Children(func() {
+					for _, b := range images {
+						v.picture(b.ID, b.Image, 192, l10n.L("Attached image"))
+					}
+				})
+			}
+			for i, p := range texts {
+				p := p
+				open := v.flag("paste:"+e.ID+":"+strconv.Itoa(i), false)
+				action := func() string {
+					if open.Get() {
+						return l10n.L("Hide text")
+					}
+					return l10n.L("Show text")
+				}
+				ui.Column().Key("paste"+strconv.Itoa(i)).Style(
+					s.Align(s.End), s.Gap(k.Px(6)), s.MaxWidth(s.Percent(85)),
+				).Children(func() {
+					PastedCard(k, PastedCardOptions{
+						Text:     p,
+						Action:   action,
+						Expanded: open,
+						OnAction: func() { open.Set(!open.Peek()) },
+					})
+					ui.Show(open, func() {
+						k.Text(p, 12.5, 20).Selectable().Style(
+							s.Font(k.Mono), s.Padding(k.Px(8), k.Px(12)),
+							theme.Surface(t.Muted, t.Border, k.Px(8)), s.TextColor(t.Foreground),
+						)
+					})
+				})
+			}
+			if text != "" {
+				// The reference's user bubble: rounded-2xl, the faint secondary
+				// fill, at the transcript's reading size.
+				k.Text(text, k.Dense(13, 15), k.Dense(21, 24)).Selectable().Style(
+					s.MaxWidth(s.Percent(85)), s.Padding(k.Px(10), k.Px(14)), s.Radius(k.Px(12)),
+					s.Background(t.Secondary), s.TextColor(t.SecondaryForeground),
+				)
+			}
+		})
 	})
 }
 
 // queuedRecord is the user's answers to queued question sets, or their
 // dismissal, as the agent got them: a compact card in the bubble's place,
 // each question over its answer.
-func (v *View) queuedRecord(c *ui.Context, records []transcript.QueuedRecord) {
+func (v *View) queuedRecord(records []transcript.QueuedRecord) {
 	k, t := v.look()
 	title := transcript.QueuedTitle(records)
 	answered := slices.ContainsFunc(records, func(r transcript.QueuedRecord) bool { return !r.Dismissed })
-	v.column(c).Role(ui.RoleGroup).Label(l10n.L("You")).AlignItems(ui.End).PaddingY(k.Px(12)).Children(func() {
-		ui.Column(c).Role(ui.RoleGroup).Label(title).Gap(k.Px(6)).MaxWidthPercent(85).Padding(k.Px(8), k.Px(14), k.Px(10), k.Px(14)).
-			Radius(k.Px(12)).Background(t.Secondary).Children(func() {
-			ui.Row(c).Gap(k.Px(6)).Children(func() {
-				k.Icon(c, "message-circle-question-mark", 12, t.MutedForeground)
-				k.Text(c, title, 11, 16.5).FontWeight(600).TextColor(t.MutedForeground)
+	v.column().Role(ui.RoleGroup).Label(l10n.L("You")).Style(s.Align(s.End), s.PaddingY(k.Px(12))).Children(func() {
+		ui.Column().Role(ui.RoleGroup).Label(title).Style(
+			s.Gap(k.Px(6)), s.MaxWidth(s.Percent(85)),
+			s.Padding(k.Px(8), k.Px(14), k.Px(10), k.Px(14)),
+			s.Radius(k.Px(12)), s.Background(t.Secondary),
+		).Children(func() {
+			ui.Row().Style(s.Gap(k.Px(6))).Children(func() {
+				k.Icon("message-circle-question-mark", 12, t.MutedForeground)
+				k.Text(title, 11, 16.5).Style(s.FontWeight(s.Semibold), s.TextColor(t.MutedForeground))
 			})
 			for _, r := range records {
 				for _, a := range r.Answers {
-					ui.Column(c).Gap(k.Px(2)).Children(func() {
-						k.Text(c, a.Question, k.Dense(12, 13), k.Dense(18, 19.5)).TextColor(t.MutedForeground).Selectable()
+					ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
+						k.Text(a.Question, k.Dense(12, 13), k.Dense(18, 19.5)).Selectable().Style(s.TextColor(t.MutedForeground))
 						// A set dismissed among answered ones says so; alone, the title does.
 						if r.Dismissed && !answered {
 							return
@@ -689,9 +946,11 @@ func (v *View) queuedRecord(c *ui.Context, records []transcript.QueuedRecord) {
 						if r.Dismissed {
 							answer, color = l10n.L("dismissed"), t.MutedForeground
 						}
-						ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Start).Children(func() {
-							k.Text(c, "↳", k.Dense(12, 13), k.Dense(18, 19.5)).TextColor(t.MutedForeground).Shrink(0)
-							k.Text(c, answer, k.Dense(12, 13), k.Dense(18, 19.5)).FontWeight(500).TextColor(color).Selectable().Grow(1).MinWidth(0)
+						ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
+							k.Text("↳", k.Dense(12, 13), k.Dense(18, 19.5)).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+							k.Text(answer, k.Dense(12, 13), k.Dense(18, 19.5)).Selectable().Style(
+								s.FontWeight(s.Medium), s.TextColor(color), s.Grow(1), s.MinWidth(0),
+							)
 						})
 					})
 				}

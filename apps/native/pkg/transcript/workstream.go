@@ -14,13 +14,19 @@ const WorkstreamServer = "droi-workstream"
 
 // The tools of the Workstream server.
 const (
-	ToolSpawnAgent     = "spawn_agent"
-	ToolSendMessage    = "send_message"
-	ToolListAgents     = "list_agents"
-	ToolInterruptAgent = "interrupt_agent"
-	ToolRenameAgent    = "rename_agent"
-	ToolArchiveAgent   = "archive_agent"
-	ToolReport         = "report"
+	ToolSpawnAgent      = "spawn_agent"
+	ToolSendMessage     = "send_message"
+	ToolListAgents      = "list_agents"
+	ToolInterruptAgent  = "interrupt_agent"
+	ToolRenameAgent     = "rename_agent"
+	ToolArchiveAgent    = "archive_agent"
+	ToolReport          = "report"
+	ToolCreateTask      = "create_task"
+	ToolReadTask        = "read_task"
+	ToolListTasks       = "list_tasks"
+	ToolUpdateTask      = "update_task"
+	ToolDeleteTask      = "delete_task"
+	ToolWriteSharedFile = "write_shared_file"
 )
 
 // WorkstreamTool is the tool of the Workstream server that call is, ok false
@@ -31,7 +37,8 @@ func WorkstreamTool(c *ToolCall) (tool string, ok bool) {
 		return "", false
 	}
 	switch name {
-	case ToolSpawnAgent, ToolSendMessage, ToolListAgents, ToolInterruptAgent, ToolRenameAgent, ToolArchiveAgent, ToolReport:
+	case ToolSpawnAgent, ToolSendMessage, ToolListAgents, ToolInterruptAgent, ToolRenameAgent, ToolArchiveAgent, ToolReport,
+		ToolCreateTask, ToolReadTask, ToolListTasks, ToolUpdateTask, ToolDeleteTask, ToolWriteSharedFile:
 		return name, true
 	}
 	return "", false
@@ -103,6 +110,18 @@ func WorkstreamLine(c *ToolCall, tool, name string) string {
 		return pick(l10n.N("Archiving %s"), l10n.N("Archived %s"), l10n.N("Failed to archive %s"))
 	case ToolListAgents:
 		return pick(l10n.N("Listing available agents"), l10n.N("Listed available agents"), l10n.N("Failed to list available agents"))
+	case ToolCreateTask:
+		return pick(l10n.N("Creating task"), l10n.N("Created task"), l10n.N("Failed to create task"))
+	case ToolReadTask:
+		return pick(l10n.N("Reading task"), l10n.N("Read task"), l10n.N("Failed to read task"))
+	case ToolListTasks:
+		return pick(l10n.N("Listing tasks"), l10n.N("Listed tasks"), l10n.N("Failed to list tasks"))
+	case ToolUpdateTask:
+		return pick(l10n.N("Updating task"), l10n.N("Updated task"), l10n.N("Failed to update task"))
+	case ToolDeleteTask:
+		return pick(l10n.N("Deleting task"), l10n.N("Deleted task"), l10n.N("Failed to delete task"))
+	case ToolWriteSharedFile:
+		return pick(l10n.N("Writing shared file"), l10n.N("Wrote shared file"), l10n.N("Failed to write shared file"))
 	}
 	return pick(l10n.N("Sending report to the orchestrator"), l10n.N("Sent report back to the orchestrator"), l10n.N("Failed to send the report"))
 }
@@ -227,4 +246,16 @@ func ReadAgentMessage(text string) (AgentMessage, bool) {
 		_ = hasMore
 	}
 	return m, true
+}
+
+// ReadOrchestratorMessage reads an instruction headed [From orchestrator].
+func ReadOrchestratorMessage(text string) (string, bool) {
+	rest, ok := strings.CutPrefix(text, "[From orchestrator]")
+	if !ok {
+		return "", false
+	}
+	if rest != "" && !strings.HasPrefix(rest, "\n") {
+		return "", false
+	}
+	return strings.TrimSpace(rest), true
 }

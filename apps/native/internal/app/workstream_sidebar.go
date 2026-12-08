@@ -2,16 +2,20 @@ package app
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/internal/activity"
+	"github.com/kkkk2323/droi/apps/native/pkg/icons"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 const workstreamsSectionKey = "droi:workstreams"
@@ -19,263 +23,352 @@ const workstreamsSectionKey = "droi:workstreams"
 // workstreamsSection is the sidebar's Workstreams: one row for each, which is
 // its orchestrator's Session, under a title that folds them and starts a
 // new one. Their agents are in the page of the Workstream.
-func (a *App) workstreamsSection(c *ui.Context, listed []sessions.Summary, selected string, busy map[string]activity.Activity) {
-	if !prefs.ShowWorkstreams.Get(a.prefs) {
-		return
-	}
-	live := a.liveOrchestrators(listed)
-	if (a.cfg.Gateway == nil || a.workstreams.older) && len(live) == 0 {
-		return
-	}
+func (a *App) workstreamsSection() {
+	a.workstreams.ensure()
 	k := a.kit
-	open := !a.foldedWorkspaces().Has(a.prefs, workstreamsSectionKey)
-	sorted := a.sortedByUse(live)
-	ui.Column(c.Key("workstreams")).Role(ui.RoleGroup).Label(L("Workstreams")).Margin(0, 0, k.Px(8), 0).Children(func() {
-		a.workstreamsHeader(c, open, sorted, busy)
-		if !open {
-			return
+
+	sorted := ui.NewMemoFunc(func() []sessions.Summary {
+		return a.sortedByUse(a.liveOrchestrators(a.allListed()))
+	}, nil)
+
+	visible := ui.NewMemo(func() bool {
+		a.prefsRev()
+		if !prefs.ShowWorkstreams.Get(a.prefs) {
+			return false
 		}
-		if len(sorted) == 0 {
-			if b := a.sidebarRow(c, "plus", L("New Workstream"), false, nil); b.Clicked() {
-				a.openNewWorkstream()
-			}
-			return
+		if (a.cfg.Gateway == nil || a.workstreams.olderSig.Get()) && len(sorted.Get()) == 0 {
+			return false
 		}
-		ui.Column(c).Gap(1).Children(func() {
-			for _, s := range sorted {
-				a.workstreamRow(c, s, s.SessionID == selected, busy[s.SessionID])
-			}
+		return true
+	})
+
+	open := ui.NewMemo(func() bool {
+		a.prefsRev()
+		return !a.foldedWorkspaces().Has(a.prefs, workstreamsSectionKey)
+	})
+
+	ui.Show(visible, func() {
+		ui.Column().Key("workstreams").Role(ui.RoleGroup).Label(L("Workstreams")).Style(s.MarginBottom(k.Px(8))).Children(func() {
+			a.workstreamsHeader(open, sorted)
+			ui.Show(open, func() {
+				ui.Show(func() bool { return len(sorted.Get()) == 0 }, func() {
+					a.sidebarRow("plus", L("New Workstream"), nil, nil, a.openNewWorkstream)
+				}, func() {
+					ui.Column().Style(s.Gap(1)).Children(func() {
+						ui.For(sorted.Get, func(sum sessions.Summary) string { return sum.SessionID }, func(sum sessions.Summary) {
+							a.workstreamRow(sum.SessionID, sum)
+						})
+					})
+				})
+			})
 		})
 	})
 }
 
-// liveOrchestrators is the orchestrators of the Workstreams not archived,
-// found again only when the list changed: a frame comes 24 times a second
-// while a spinner turns.
+// liveOrchestrators is the orchestrators of the Workstreams not archived.
 func (a *App) liveOrchestrators(listed []sessions.Summary) []sessions.Summary {
-	m := &a.listMemo
-	if !m.leadsSet || m.leadsRev != a.shownRev {
-		m.leadsSet, m.leadsRev, m.leads = true, a.shownRev, nil
-		for _, s := range sessions.FoldContinued(sessions.WithoutAutomationRuns(sessions.Orchestrators(sessions.MainSessions(listed)))) {
-			if s.ArchivedAt == "" {
-				m.leads = append(m.leads, s)
-			}
+	var leads []sessions.Summary
+	for _, sum := range sessions.FoldContinued(sessions.WithoutAutomationRuns(sessions.Orchestrators(sessions.MainSessions(listed)))) {
+		if sum.ArchivedAt == "" {
+			leads = append(leads, sum)
 		}
 	}
-	return m.leads
+	return leads
 }
 
 // sortedByUse is list with the Session used last first.
 func (a *App) sortedByUse(list []sessions.Summary) []sessions.Summary {
+	times, _ := a.sessionTimes()
 	out := append([]sessions.Summary(nil), list...)
 	slices.SortStableFunc(out, func(x, y sessions.Summary) int {
-		return cmp.Compare(sessions.UsedAt(y, a.sidebar.times), sessions.UsedAt(x, a.sidebar.times))
+		return cmp.Compare(sessions.UsedAt(y, times), sessions.UsedAt(x, times))
 	})
 	return out
 }
 
 // workstreamsHeader is the Workstreams' title row: the name, the Beta mark,
 // and the button that starts one.
-func (a *App) workstreamsHeader(c *ui.Context, open bool, list []sessions.Summary, busy map[string]activity.Activity) {
+func (a *App) workstreamsHeader(open *ui.Memo[bool], list *ui.Memo[[]sessions.Summary]) {
 	k, t := a.kit, a.kit.T
-	row := ui.Row(c).Height(k.Px(28)).Margin(k.Px(4), 0, 0, 0).Radius(k.Px(10))
-	hovered := row.Hovered()
-	if hovered {
-		row.Background(t.SidebarAccent.Alpha(0.6))
-	}
-	row.Children(func() {
-		b := ui.ButtonBase(c).Label(L("Workstreams")).Grow(1).FillHeight().PaddingX(k.Px(8)).Gap(k.Px(6)).Justify(ui.Start).Radius(k.Px(10)).Expanded(open).Cursor(ui.CursorPointer)
-		color := t.MutedForeground
-		if hovered {
-			color = t.Foreground
-		}
-		b.Children(func() {
-			k.Text(c, L("Workstreams"), 11, 16.5).FontWeight(500).TextColor(color).SingleLine()
-			ui.Row(c).Height(k.Px(16)).PaddingX(k.Px(5)).AlignItems(ui.Center).Radius(k.Px(4)).Border(1, t.SidebarBorder).Children(func() {
-				k.Text(c, L("Beta"), 10, 14).FontWeight(500).TextColor(color)
-			})
-			rot := float32(0)
-			if open {
-				rot = 90
-			}
-			ch := k.Icon(c, "chevron-right", 12, color).Rotate(rot)
-			if !hovered {
-				ch.Opacity(0)
-			}
-			if !open {
-				if n, ok := activity.CountBusy(list, busy, a.sidebar.subagentsRunning); ok {
-					a.busyMark(c, n)
-				}
-			}
-		})
-		if b.Clicked() {
+	ui.Row().Group().Style(
+		s.Height(k.Px(28)), s.MarginTop(k.Px(4)), s.Radius(k.Px(10)), s.Align(s.Center),
+		s.Hover(s.Background(t.SidebarAccent.Alpha(0.6))),
+	).Children(func() {
+		ui.ButtonBase().Label(L("Workstreams")).Expanded(open).Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start),
+			s.Grow(1), s.Height(s.Fill), s.PaddingX(k.Px(8)), s.Gap(k.Px(6)),
+			s.Radius(k.Px(10)), s.Cursor(s.CursorPointer),
+			s.TextColor(t.MutedForeground), s.GroupHover(s.TextColor(t.Foreground)),
+		).OnClick(func() {
 			a.foldedWorkspaces().Toggle(a.prefs, workstreamsSectionKey)
-		}
-		add := ui.ButtonBase(c).Label(L("New Workstream")).Tooltip(L("New Workstream")).Size(k.Px(24), k.Px(24)).Radius(k.Px(8)).Margin(0, k.Px(4), 0, 0).Cursor(ui.CursorPointer)
-		addColor := t.MutedForeground
-		if add.Hovered() {
-			add.Background(t.SidebarAccent)
-			addColor = t.Foreground
-		}
-		add.Children(func() { k.Icon(c, "plus", 14, addColor) })
-		if add.Clicked() {
-			a.openNewWorkstream()
-		}
+			a.syncPrefs()
+		}).Children(func() {
+			k.Text(L("Workstreams"), 11, 16.5).Style(s.FontWeight(s.Medium), s.SingleLine(true))
+			ui.Row().Style(
+				s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center),
+				s.Radius(k.Px(4)), theme.Border(t.SidebarBorder),
+			).Children(func() {
+				k.Text(L("Beta"), 10, 14).Style(s.FontWeight(s.Medium))
+			})
+			k.Icon("chevron-right", 12, s.Color{}).Style(
+				s.Rotate(func() float32 {
+					if open.Get() {
+						return 90
+					}
+					return 0
+				}),
+				s.Opacity(0),
+				s.GroupHover(s.Opacity(1)),
+			)
+			ui.Show(func() bool { return !open.Get() }, func() {
+				a.busyMark(func() (activity.Busy, bool) {
+					busy := maps.Clone(a.currentActivity())
+					if busy == nil {
+						busy = map[string]activity.Activity{}
+					}
+					a.liftOrchestrators(busy)
+					return activity.CountBusy(list.Get(), busy, a.subagentsRunning())
+				})
+			})
+		})
+
+		ui.ButtonBase().Label(L("New Workstream")).Tooltip(L("New Workstream")).Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+			s.Width(k.Px(24)), s.Height(k.Px(24)), s.Radius(k.Px(8)), s.MarginRight(k.Px(4)),
+			s.Cursor(s.CursorPointer), s.TextColor(t.MutedForeground),
+			s.Hover(s.Background(t.SidebarAccent), s.TextColor(t.Foreground)),
+		).OnClick(a.openNewWorkstream).Children(func() {
+			k.Icon("plus", 14, s.Color{})
+		})
 	})
 }
 
 // workstreamRow is a Workstream in the sidebar: its symbol, its name and when
 // it was last used, and under them how many of its agents wait on the user
 // or work.
-func (a *App) workstreamRow(c *ui.Context, s sessions.Summary, selected bool, doing activity.Activity) {
+func (a *App) workstreamRow(sessionID string, initial sessions.Summary) {
 	k, t := a.kit, a.kit.T
-	id, _, _ := sessions.Workstream(s.Tags)
-	if id != "" && a.workstreams.renaming == id {
-		a.workstreamRenameField(c, s, id)
-		return
-	}
-	a.sidebar.numbered = append(a.sidebar.numbered, s.SessionID)
-	n := len(a.sidebar.numbered)
-	canEdit := !a.following() && a.cfg.Gateway != nil && !a.workstreams.older && id != ""
-	sym := sessions.WorkstreamSymbol(s.Tags)
-	symOpen := canEdit && a.workstreams.symbolFor == id
+	c := ui.Current()
+	ws := &a.workstreams
+	ws.ensure()
 
-	row := ui.Row(c.Key(s.SessionID)).Padding(k.Px(6), k.Px(8), k.Px(6), k.Px(4)).Gap(k.Px(4)).AlignItems(ui.Start).Radius(k.Px(6))
-	switch {
-	case selected:
-		row.Background(t.SidebarAccent)
-	case row.Hovered():
-		row.Background(t.SidebarAccent.Alpha(0.5))
+	sumMemo := ui.NewMemoFunc(func() sessions.Summary {
+		if found := findSummary(a.allListed(), sessionID); found != nil {
+			return *found
+		}
+		return initial
+	}, nil)
+
+	wsID := func() string {
+		id, _, _ := sessions.Workstream(sumMemo.Get().Tags)
+		return id
 	}
-	row.Children(func() {
-		symBtn := ui.ButtonBase(c).Label(L("Change symbol for %s", s.Title)).Tooltip(L("Workstream symbol")).
-			Expanded(symOpen).Disabled(!canEdit).Size(k.Px(22), k.Px(22)).Radius(k.Px(6)).Center()
-		if canEdit {
-			symBtn.Cursor(ui.CursorPointer)
-			if symOpen || symBtn.Hovered() {
-				symBtn.Background(t.SidebarAccent)
-			}
+	isRenaming := func() bool {
+		id := wsID()
+		return id != "" && ws.renamingSig.Get() == id
+	}
+
+	ui.Show(isRenaming, func() {
+		a.workstreamRenameField(sessionID, sumMemo)
+	}, func() {
+		sel := func() bool {
+			r := a.routeSig.Get()
+			return r.Name == "session" && r.SessionID == sessionID
 		}
-		symBtn.Children(func() {
-			k.IconStroke(c, sym, 1.6, 14, t.SidebarForeground).Role(ui.RoleImage).Label(L("Workstream"))
-		})
-		if canEdit && symBtn.Clicked() {
-			if symOpen {
-				a.workstreams.symbolFor = ""
-			} else {
-				a.workstreams.symbolFor = id
-			}
+		canEdit := func() bool {
+			return !a.following() && a.cfg.Gateway != nil && !ws.olderSig.Get() && wsID() != ""
 		}
-		if symOpen {
-			open := true
-			ui.PopoverBase(c, symBtn, &open, func(p ui.Element) {
-				a.symbolGrid(c, p, sym, func(picked string) {
-					open = false
-					a.workstreams.symbolFor = ""
-					if picked != sym {
+		symFn := func() string { return sessions.WorkstreamSymbol(sumMemo.Get().Tags) }
+		symOpen := ui.NewSignal(false)
+		unreadFn := func() bool { return a.unreadSessions()[sessionID] }
+
+		row := ui.Row().Key(sessionID).Style(
+			s.Padding(k.Px(6), k.Px(8), k.Px(6), k.Px(4)), s.Gap(k.Px(4)),
+			s.Align(s.Start), s.Radius(k.Px(6)),
+			s.Hover(s.Background(t.SidebarAccent.Alpha(0.5))),
+			s.When(sel, s.Background(t.SidebarAccent)),
+		)
+		row.Children(func() {
+			var symBtn ui.Element
+			symBtn = ui.ButtonBase().Ref(&symBtn).
+				Label(func() string { return L("Change symbol for %s", sumMemo.Get().Title) }).
+				Tooltip(L("Workstream symbol")).
+				Expanded(symOpen).
+				Disabled(func() bool { return !canEdit() }).
+				Style(
+					s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+					s.Width(k.Px(22)), s.Height(k.Px(22)), s.Radius(k.Px(6)), s.NoShrink(true),
+					s.When(canEdit, s.Cursor(s.CursorPointer)),
+					s.Hover(s.Background(t.SidebarAccent)),
+					s.Disabled(s.Background(s.Transparent)),
+					s.When(func() bool { return canEdit() && symOpen.Get() }, s.Background(t.SidebarAccent)),
+				).
+				OnClick(func() {
+					if !canEdit() {
+						return
+					}
+					symOpen.Set(!symOpen.Peek())
+				}).
+				Children(func() {
+					icons.DynamicStroked(symFn, 1.6, k.Px(14), t.SidebarForeground).Role(ui.RoleImage).Label(L("Workstream"))
+				})
+
+			ui.PopoverBase(symBtn, symOpen, func(p ui.Element) {
+				a.symbolGrid(p, symFn, func(picked string) {
+					symOpen.Set(false)
+					cur := sumMemo.Peek()
+					id, _, _ := sessions.Workstream(cur.Tags)
+					if picked != sessions.WorkstreamSymbol(cur.Tags) && id != "" {
 						a.editWorkstream(id, nil, &picked)
 					}
 				})
 			})
-			if !open {
-				a.workstreams.symbolFor = ""
-			}
-		}
 
-		b := ui.ButtonBase(c).Label(s.Title).Tooltip(s.Title).Column().AlignItems(ui.Stretch).Justify(ui.Start).
-			Grow(1).MinWidth(0).Gap(k.Px(2)).Cursor(ui.CursorPointer)
-		kit.Selected(b, selected)
-		b.Children(func() {
-			ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Center).MinHeight(k.Px(22)).Children(func() {
-				title := k.Text(c, s.Title, k.Dense(12, 13), k.Dense(18, 19.5)).TextColor(t.Foreground).SingleLine().Grow(1).Shrink(1)
-				if a.sidebar.unread[s.SessionID] {
-					title.FontWeight(500)
-					kit.Dot(c, k.Px(6), t.Info).Role(ui.RoleImage).Label(L("Unread"))
-				}
-				if n <= 9 && c.Modifiers() == ui.Cmd {
-					k.Text(c, shortcut(sessionCommand(n)), 11, k.Dense(15, 16.5)).TextColor(t.Foreground).FontFeatures("tnum").Shrink(0)
-				} else {
-					k.Text(c, relativeTime(time.UnixMilli(sessions.UsedAt(s, a.sidebar.times)), a.cfg.Now()), k.Dense(10, 11), k.Dense(15, 16.5)).
-						TextColor(t.SidebarMutedForeground).FontFeatures("tnum").Shrink(0)
-				}
-			})
-			a.rowStatus(c, s, selected, doing, 8)
+			ui.ButtonBase().
+				Label(func() string { return sumMemo.Get().Title }).
+				Tooltip(func() string { return sumMemo.Get().Title }).
+				AccessSelected(sel).
+				Style(
+					s.Direction(s.Vertical), s.Align(s.Stretch), s.Justify(s.Start),
+					s.Grow(1), s.MinWidth(0), s.Gap(k.Px(2)), s.Cursor(s.CursorPointer),
+				).
+				OnClick(func() { a.Go(Route{Name: "session", SessionID: sessionID}) }).
+				Children(func() {
+					ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center), s.MinHeight(k.Px(22))).Children(func() {
+						kit.TextOf(k, func() string { return sumMemo.Get().Title }, k.Dense(12, 13), k.Dense(18, 19.5)).Style(
+							s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+							s.FontWeight(func() s.Weight {
+								if unreadFn() {
+									return s.Medium
+								}
+								return s.Regular
+							}),
+						)
+						ui.Show(unreadFn, func() {
+							kit.Dot(k.Px(6), t.Info).Role(ui.RoleImage).Label(L("Unread"))
+						})
+						showShortcut := func() bool {
+							n := a.sessionShortcutIndex(sessionID)
+							return n > 0 && n <= 9 && c.Modifiers() == ui.Cmd
+						}
+						ui.Show(showShortcut, func() {
+							kit.TextOf(k, func() string {
+								n := a.sessionShortcutIndex(sessionID)
+								if n <= 0 || n > 9 {
+									return ""
+								}
+								return shortcut(sessionCommand(n))
+							}, 11, k.Dense(15, 16.5)).Style(s.TextColor(t.Foreground), s.FontFeatures("tnum"), s.NoShrink(true))
+						}, func() {
+							kit.TextOf(k, func() string {
+								times, _ := a.sessionTimes()
+								return relativeTime(time.UnixMilli(sessions.UsedAt(sumMemo.Get(), times)), a.now())
+							}, k.Dense(10, 11), k.Dense(15, 16.5)).Style(s.TextColor(t.SidebarMutedForeground), s.FontFeatures("tnum"), s.NoShrink(true))
+						})
+					})
+					a.rowStatus(sessionID, 8)
+				})
 		})
-		if b.Clicked() {
-			a.Go(Route{Name: "session", SessionID: s.SessionID})
-		}
-	})
-	row.ContextMenu(func(m *ui.Menu) {
-		if canEdit && m.Item(L("Rename")).Chosen() {
-			a.workstreams.renaming, a.workstreams.rename = id, s.Title
-		}
-		if m.Item(L("Workstream settings")).Chosen() {
-			a.openWorkstreamSettings(id)
-		}
-		if m.Item(L("Archive Workstream…")).Chosen() {
-			a.workstreams.archiveFor = id
-		}
-		m.Separator()
-		if m.Item(L("Copy session ID")).Chosen() {
-			c.WriteClipboard(s.SessionID)
-		}
+
+		row.ContextMenu(func(m *ui.Menu) {
+			cur := sumMemo.Peek()
+			id, _, _ := sessions.Workstream(cur.Tags)
+			editable := !a.following() && a.cfg.Gateway != nil && !ws.older && id != ""
+			if editable {
+				m.Item(L("Rename")).OnClick(func() {
+					ws.renameSig.Set(cur.Title)
+					ws.renamingSig.Set(id)
+				})
+			}
+			m.Item(L("Workstream settings")).OnClick(func() {
+				a.openWorkstreamSettings(id)
+			})
+			m.Item(L("Archive Workstream…")).OnClick(func() {
+				a.openArchiveWorkstream(id)
+			})
+			m.Separator()
+			m.Item(L("Copy session ID")).OnClick(func() {
+				c.WriteClipboard(sessionID)
+			})
+		})
 	})
 }
 
 // workstreamRenameField edits a Workstream's title in place: Enter saves, Escape cancels.
-func (a *App) workstreamRenameField(c *ui.Context, s sessions.Summary, id string) {
+func (a *App) workstreamRenameField(sessionID string, sumMemo *ui.Memo[sessions.Summary]) {
 	k, t := a.kit, a.kit.T
-	ui.Row(c.Key(s.SessionID)).Radius(k.Px(8)).Background(t.SidebarAccent).Padding(k.Px(6), k.Px(8), k.Px(6), k.Px(8)).Children(func() {
-		in := ui.TextInputBase(c, &a.workstreams.rename).Label(L("Workstream name")).AutoFocus().Grow(1).Height(k.Px(30)).PaddingX(k.Px(6)).
-			Radius(k.Px(6)).Border(1, t.Border).Background(t.Background).FontSize(k.Px(13)).TextColor(t.Foreground)
-		done := func(save bool) {
-			title := strings.TrimSpace(a.workstreams.rename)
-			a.workstreams.renaming = ""
-			if save && title != "" && title != s.Title {
-				a.editWorkstream(id, &title, nil)
-			}
+	ws := &a.workstreams
+	done := func(save bool) {
+		cur := sumMemo.Peek()
+		id, _, _ := sessions.Workstream(cur.Tags)
+		title := strings.TrimSpace(ws.renameSig.Peek())
+		ws.renamingSig.Set("")
+		if save && id != "" && title != "" && title != cur.Title {
+			a.editWorkstream(id, &title, nil)
 		}
-		switch {
-		case in.Submitted():
-			done(true)
-		case in.Shortcut(0, ui.KeyEscape):
-			done(false)
-		}
+	}
+	ui.Row().Key(sessionID).Style(
+		s.Radius(k.Px(8)), s.Background(t.SidebarAccent),
+		s.Padding(k.Px(6), k.Px(8), k.Px(6), k.Px(8)),
+	).Children(func() {
+		ui.TextInputBase(ws.renameSig).
+			OnSubmit(func() { done(true) }).
+			Label(L("Workstream name")).
+			AutoFocus().
+			OnShortcut(0, ui.KeyEscape, func() { done(false) }).
+			Style(
+				s.Grow(1), s.MinWidth(0), s.Height(k.Px(30)), s.PaddingX(k.Px(6)),
+				s.Radius(k.Px(6)), theme.Border(t.Border), s.Background(t.Background),
+				s.FontSize(k.Px(13)), s.TextColor(t.Foreground),
+			)
 	})
 }
 
 // rowStatus is the line under a Workstream's name: how many of its agents
 // wait on the user or work, else what the orchestrator itself does. It
 // draws nothing when there is nothing to say.
-func (a *App) rowStatus(c *ui.Context, s sessions.Summary, selected bool, doing activity.Activity, indent float32) {
+func (a *App) rowStatus(sessionID string, indent float32) {
 	k, t := a.kit, a.kit.T
-	status := func(icon string, color ui.Color, label string, spin bool) {
-		ui.Row(c).Role(ui.RoleStatus).Label(label).Gap(k.Px(4)).Margin(0, 0, 0, k.Px(indent-8)).Shrink(1).MinWidth(0).Children(func() {
-			if spin {
-				k.Spinner(c, 12, color)
+	type statusInfo struct {
+		kind  string // "", "warn", "spin"
+		label string
+	}
+	ui.DynamicOn(func() statusInfo {
+		lifted, waiting, isLifted := a.liftedStatus(sessionID)
+		doing := a.currentActivity()[sessionID]
+		switch {
+		case isLifted && waiting:
+			return statusInfo{kind: "warn", label: lifted}
+		case isLifted:
+			return statusInfo{kind: "spin", label: lifted}
+		case doing == activity.NeedsInput:
+			return statusInfo{kind: "warn", label: L("Needs input")}
+		case doing == activity.Compacting:
+			return statusInfo{kind: "spin", label: L("Compacting")}
+		case doing == activity.Working:
+			return statusInfo{kind: "spin", label: L("Working")}
+		case a.jobsRunning(sessionID) > 0:
+			return statusInfo{kind: "spin", label: countL(a.jobsRunning(sessionID), "%d background task running", "%d background tasks running")}
+		default:
+			return statusInfo{}
+		}
+	}, func(st statusInfo) {
+		if st.kind == "" {
+			return
+		}
+		color := t.Info
+		if st.kind == "warn" {
+			color = t.Attention
+		}
+		ui.Row().Role(ui.RoleStatus).Label(st.label).Style(
+			s.Gap(k.Px(4)), s.MarginLeft(k.Px(indent-8)), s.Align(s.Center), s.Shrink(1), s.MinWidth(0),
+		).Children(func() {
+			if st.kind == "spin" {
+				k.Spinner(12, color)
 			} else {
-				k.Icon(c, icon, 12, color)
+				k.Icon("circle-alert", 12, color)
 			}
-			k.Text(c, label, 11, 16.5).TextColor(color).SingleLine()
+			k.Text(st.label, 11, 16.5).Style(s.TextColor(color), s.SingleLine(true))
 		})
-	}
-	lifted, waiting, isLifted := a.liftedStatus(s.SessionID)
-	if _, ok := a.workstreams.lifted[s.SessionID]; ok && !isLifted {
-		// An orchestrator's own state wins over its agents'.
-		doing = a.workstreams.busy[s.SessionID]
-	}
-	switch {
-	case isLifted && waiting:
-		status("circle-alert", t.Attention, lifted, false)
-	case isLifted:
-		status("", t.Info, lifted, true)
-	case doing == activity.NeedsInput:
-		status("circle-alert", t.Attention, L("Needs input"), false)
-	case doing == activity.Compacting:
-		status("", t.Info, L("Compacting"), true)
-	case doing == activity.Working:
-		status("", t.Info, L("Working"), true)
-	case a.jobsRunning(s.SessionID) > 0:
-		status("", t.Info, countL(a.jobsRunning(s.SessionID), "%d background task running", "%d background tasks running"), true)
-	}
+	})
 }

@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	droid "github.com/kkkk2323/droid-sdk-go"
 	"github.com/kkkk2323/droid-sdk-go/controller"
@@ -22,22 +22,19 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
-// harness is one Session's View against a Fake Daemon: Update queues work
-// for the test goroutine, which runs it before every frame, as the UI
-// thread would.
+// harness is one Session's View against a Fake Daemon in a MyGo 1.0 Tester.
 type harness struct {
-	t   *testing.T
-	d   *fakedaemon.Daemon
-	ctl *controller.Controller
-	v   *View
-	tt  *ui.Tester
-
-	mu    sync.Mutex
-	queue []func()
+	t     *testing.T
+	d     *fakedaemon.Daemon
+	ctl   *controller.Controller
+	v     *View
+	tt    *ui.Tester
+	clock time.Time
 }
 
 func newHarness(t *testing.T, sc fakedaemon.Scenario) *harness {
 	t.Helper()
+	ui.TakeTurn(t)
 	theme.RegisterFonts()
 	d := fakedaemon.Start(t, sc)
 	ctl := controller.New(controller.Config{
@@ -47,8 +44,6 @@ func newHarness(t *testing.T, sc fakedaemon.Scenario) *harness {
 	})
 	t.Cleanup(func() { ctl.Close() })
 	h := &harness{t: t, d: d, ctl: ctl}
-	revs := new(Revisions)
-	t.Cleanup(revs.Watch(ctl.Store(), func() { h.update(func() {}) }))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := ctl.Connect(ctx); err != nil {
@@ -59,42 +54,44 @@ func newHarness(t *testing.T, sc fakedaemon.Scenario) *harness {
 		Controller: ctl,
 		Ctx:        context.Background(),
 		Kit:        func() *kit.Kit { return k },
-		Update:     h.update,
-		Revisions:  revs,
 	})
 	h.v.Open()
-	h.tt = ui.NewTester(func(c *ui.Context) {
-		c.SetTheme(k.UITheme(c.Theme()))
-		h.v.Build(c, nil)
-	}, 900, 640)
+	start := time.Now()
+	h.clock = start
+	h.tt = ui.NewTesterWith(func() {
+		k.BindTheme()
+		h.v.Build(nil)
+	}, 900, 640, ui.TesterOptions{Now: start})
+	t.Cleanup(func() {
+		assertCleanReactive(t, h.tt)
+	})
 	h.frame()
 	return h
 }
 
-func (h *harness) update(fn func()) {
-	h.mu.Lock()
-	h.queue = append(h.queue, fn)
-	h.mu.Unlock()
+func assertCleanReactive(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %q", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %q", se)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Errorf("owned signal writes: %q", ow)
+	}
+	if sw := tt.StoreWrites(); len(sw) > 0 {
+		t.Errorf("unmanaged store writes: %q", sw)
+	}
 }
 
 func (h *harness) frame() {
-	h.mu.Lock()
-	q := h.queue
-	h.queue = nil
-	h.mu.Unlock()
-	for _, fn := range q {
-		fn()
+	if d := time.Since(h.clock); d > 0 {
+		h.clock = h.clock.Add(d)
+		h.tt.Advance(d)
+		return
 	}
-	keepTime(h.tt)
 	h.tt.Frame()
-}
-
-// keepTime moves the Tester's clock to the system's: the Fake Daemon answers
-// in real time, so the view's animations and timers have to follow it.
-func keepTime(tt *ui.Tester) {
-	if d := time.Since(tt.Now()); d > 0 {
-		tt.Advance(d)
-	}
 }
 
 // until draws frames until ok holds, failing after a few seconds.
@@ -184,8 +181,8 @@ func TestEnterInThePlainComposerSendsTheMessage(t *testing.T) {
 	if !h.hasText("Say hello") {
 		t.Errorf("the sent message is not shown: %q", h.tt.Texts())
 	}
-	if h.v.plain.text != "" {
-		t.Errorf("the composer kept %q", h.v.plain.text)
+	if got := h.v.plain.text.Peek(); got != "" {
+		t.Errorf("the composer kept %q", got)
 	}
 }
 
@@ -403,18 +400,24 @@ func TestAnArchivedSessionOpensAndStaysArchived(t *testing.T) {
 
 func promptWindowTester(t *testing.T, w, h int, zoom float64, perms []controller.Permission, asks []controller.AskUser) (*View, *ui.Tester) {
 	t.Helper()
+	ui.TakeTurn(t)
 	theme.RegisterFonts()
 	k := kit.New(theme.Parse("light"), theme.FontChoice(""), theme.TextSize(""), zoom)
 	v := New("s-test", Env{Kit: func() *kit.Kit { return k }})
-	tt := ui.NewTester(func(c *ui.Context) {
-		c.SetTheme(k.UITheme(c.Theme()))
-		ui.Column(c).Fill().Children(func() {
-			ui.Box(c).Grow(1).MinHeight(0)
-			Column(c, k).Shrink(0).Padding(0, k.Px(20), k.Px(8), k.Px(20)).Children(func() {
-				v.Prompts(c, perms, asks)
+	permsSig := ui.NewSignalFunc(perms, nil)
+	asksSig := ui.NewSignalFunc(asks, nil)
+	tt := ui.NewTester(func() {
+		k.BindTheme()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.Box().Style(s.Grow(1), s.MinHeight(0))
+			Column(k).Style(s.NoShrink(true), s.Padding(0, k.Px(20), k.Px(8), k.Px(20))).Children(func() {
+				v.Prompts(permsSig.Get, asksSig.Get)
 			})
 		})
-	}, w, h)
+	}, float32(w), float32(h))
+	t.Cleanup(func() {
+		assertCleanReactive(t, tt)
+	})
 	tt.Frame()
 	return v, tt
 }

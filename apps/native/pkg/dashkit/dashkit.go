@@ -1,59 +1,93 @@
 // Package dashkit draws dashboards in droid-proxy's look: a neutral page
 // with white cards a hairline apart, one blue for the controls that show
-// state, and color kept for status. It holds the palette, the surfaces and
-// controls (Look), the charts, and the view models they draw, which say
-// what to show in words and Tones rather than in colors.
+// state, and color kept for status. It holds the palette (including an
+// Adaptive style.LightDark palette that follows light/dark themes without
+// bindings), the surfaces and controls (Look), the charts, and the view models
+// they draw, which say what to show in words and Tones rather than in colors.
 package dashkit
 
-import "github.com/egoist/mygo/ui"
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
 
-// Palette is droid-proxy's colors, Light or Dark.
+// Palette is droid-proxy's colors: Light, Dark, or Adaptive (LightDark).
 type Palette struct {
-	Bg, Card, Text, Secondary, Tertiary, Faint, Line, Track, Hover, Selected ui.Color
-	SegTrack, SegThumb, SegText                                              ui.Color
-	Accent, Green, Warning, Danger                                           ui.Color
+	Bg, Card, Text, Secondary, Tertiary, Faint, Line, Track, Hover, Selected s.Color
+	SegTrack, SegThumb, SegText                                              s.Color
+	Accent, Green, Warning, Danger                                           s.Color
 	// Shadow lifts a popover or chart tooltip, SegShadow a segmented
 	// control's thumb; OnAccent is text on a filled Accent button.
-	Shadow, SegShadow, OnAccent ui.Color
+	Shadow, SegShadow, OnAccent s.Color
 	// Series colors a trend's parts after Accent.
-	Series [4]ui.Color
+	Series [4]s.Color
 	// Providers marks each model provider in its brand's color, by
 	// provider class ("anthropic", "openai", "google"); "" is any other.
-	Providers map[string]ui.Color
+	Providers map[string]s.Color
 }
 
 // The same in both palettes.
 var (
-	series    = [4]ui.Color{ui.Hex("#8b5cf6"), ui.Hex("#14a3a3"), ui.Hex("#e08a2c"), ui.Hex("#d6578a")}
-	providers = map[string]ui.Color{
-		"anthropic": ui.Hex("#cc784d"), "openai": ui.Hex("#1aa68c"), "google": ui.Hex("#4285f5"), "": ui.Hex("#8e8e93"),
+	series    = [4]s.Color{s.Hex("#8b5cf6"), s.Hex("#14a3a3"), s.Hex("#e08a2c"), s.Hex("#d6578a")}
+	providers = map[string]s.Color{
+		"anthropic": s.Hex("#cc784d"), "openai": s.Hex("#1aa68c"), "google": s.Hex("#4285f5"), "": s.Hex("#8e8e93"),
 	}
 )
 
 var (
 	Light = Palette{
-		Bg: ui.Hex("#f4f4f6"), Card: ui.Hex("#ffffff"), Text: ui.Hex("#1c1c21"),
-		Secondary: ui.Hex("#66666e"), Tertiary: ui.Hex("#9a9aa3"), Faint: ui.Hex("#c6c6ce"),
-		Line: ui.Hex("#e4e4e9"), Track: ui.Hex("#ececf0"),
-		Hover: ui.RGBA(20, 20, 30, 0.045), Selected: ui.RGBA(20, 20, 30, 0.075),
-		SegTrack: ui.Hex("#e0e0e6"), SegThumb: ui.Hex("#ffffff"), SegText: ui.Hex("#3f3f46"),
-		Accent: ui.Hex("#2f6fe4"), Green: ui.Hex("#189a58"), Warning: ui.Hex("#c2710c"), Danger: ui.Hex("#d64545"),
-		Shadow: ui.RGBA(0, 0, 0, 0.16), SegShadow: ui.RGBA(0, 0, 0, 0.14), OnAccent: ui.Hex("#ffffff"),
+		Bg: s.Hex("#f4f4f6"), Card: s.Hex("#ffffff"), Text: s.Hex("#1c1c21"),
+		Secondary: s.Hex("#66666e"), Tertiary: s.Hex("#9a9aa3"), Faint: s.Hex("#c6c6ce"),
+		Line: s.Hex("#e4e4e9"), Track: s.Hex("#ececf0"),
+		Hover: s.RGBA(20, 20, 30, 0.045), Selected: s.RGBA(20, 20, 30, 0.075),
+		SegTrack: s.Hex("#e0e0e6"), SegThumb: s.Hex("#ffffff"), SegText: s.Hex("#3f3f46"),
+		Accent: s.Hex("#2f6fe4"), Green: s.Hex("#189a58"), Warning: s.Hex("#c2710c"), Danger: s.Hex("#d64545"),
+		Shadow: s.RGBA(0, 0, 0, 0.16), SegShadow: s.RGBA(0, 0, 0, 0.14), OnAccent: s.Hex("#ffffff"),
 		Series:    series,
 		Providers: providers,
 	}
 	Dark = Palette{
-		Bg: ui.Hex("#1a1a1e"), Card: ui.Hex("#232327"), Text: ui.Hex("#ededf1"),
-		Secondary: ui.Hex("#a3a3ad"), Tertiary: ui.Hex("#74747e"), Faint: ui.Hex("#56565f"),
-		Line: ui.Hex("#333339"), Track: ui.Hex("#303036"),
-		Hover: ui.RGBA(255, 255, 255, 0.05), Selected: ui.RGBA(255, 255, 255, 0.085),
-		SegTrack: ui.Hex("#2a2a2f"), SegThumb: ui.Hex("#4a4a52"), SegText: ui.Hex("#c9c9d1"),
-		Accent: ui.Hex("#7ea6ff"), Green: ui.Hex("#6fd99b"), Warning: ui.Hex("#f2b544"), Danger: ui.Hex("#f28b82"),
-		Shadow: ui.RGBA(0, 0, 0, 0.16), SegShadow: ui.RGBA(0, 0, 0, 0.14), OnAccent: ui.Hex("#ffffff"),
+		Bg: s.Hex("#1a1a1e"), Card: s.Hex("#232327"), Text: s.Hex("#ededf1"),
+		Secondary: s.Hex("#a3a3ad"), Tertiary: s.Hex("#74747e"), Faint: s.Hex("#56565f"),
+		Line: s.Hex("#333339"), Track: s.Hex("#303036"),
+		Hover: s.RGBA(255, 255, 255, 0.05), Selected: s.RGBA(255, 255, 255, 0.085),
+		SegTrack: s.Hex("#2a2a2f"), SegThumb: s.Hex("#4a4a52"), SegText: s.Hex("#c9c9d1"),
+		Accent: s.Hex("#7ea6ff"), Green: s.Hex("#6fd99b"), Warning: s.Hex("#f2b544"), Danger: s.Hex("#f28b82"),
+		Shadow: s.RGBA(0, 0, 0, 0.16), SegShadow: s.RGBA(0, 0, 0, 0.14), OnAccent: s.Hex("#ffffff"),
 		Series:    series,
 		Providers: providers,
 	}
+	// Adaptive resolves each color against the window's light or dark theme
+	// at paint time via style.LightDark, requiring no reactive bindings.
+	Adaptive = Palette{
+		Bg: s.LightDark(Light.Bg, Dark.Bg), Card: s.LightDark(Light.Card, Dark.Card),
+		Text: s.LightDark(Light.Text, Dark.Text), Secondary: s.LightDark(Light.Secondary, Dark.Secondary),
+		Tertiary: s.LightDark(Light.Tertiary, Dark.Tertiary), Faint: s.LightDark(Light.Faint, Dark.Faint),
+		Line: s.LightDark(Light.Line, Dark.Line), Track: s.LightDark(Light.Track, Dark.Track),
+		Hover: s.LightDark(Light.Hover, Dark.Hover), Selected: s.LightDark(Light.Selected, Dark.Selected),
+		SegTrack: s.LightDark(Light.SegTrack, Dark.SegTrack), SegThumb: s.LightDark(Light.SegThumb, Dark.SegThumb),
+		SegText: s.LightDark(Light.SegText, Dark.SegText),
+		Accent:  s.LightDark(Light.Accent, Dark.Accent), Green: s.LightDark(Light.Green, Dark.Green),
+		Warning: s.LightDark(Light.Warning, Dark.Warning), Danger: s.LightDark(Light.Danger, Dark.Danger),
+		Shadow: Light.Shadow, SegShadow: Light.SegShadow, OnAccent: Light.OnAccent,
+		Series:    series,
+		Providers: providers,
+	}
+
+	// Precomputed derived LightDark pairs (allocated once so widget mounts never
+	// consume additional style.LightDark table entries).
+	adaptivePushHover          = Adaptive.Hover.Over(Adaptive.Card)
+	adaptivePushPrimaryPressed = Adaptive.Accent.Mix(Adaptive.Text, 0.15)
+	adaptiveDropdownHover      = Adaptive.SegTrack.Mix(Adaptive.Text, 0.06)
 )
+
+// PaletteFor returns the concrete Light or Dark palette.
+func PaletteFor(dark bool) *Palette {
+	if dark {
+		return &Dark
+	}
+	return &Light
+}
 
 // Tone is a semantic color a Look maps to its palette.
 type Tone uint8

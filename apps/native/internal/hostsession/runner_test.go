@@ -115,6 +115,7 @@ func testContext(t *testing.T) context.Context {
 }
 
 func TestOpenStartsTheSessionItsSpecAsksForAndHearsItsTurnEnd(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{
 		Turn:  &fakedaemon.Turn{Kind: "reply", Deltas: []string{"All", " green."}, DelayMs: 20},
 		Input: map[string]any{"gitRepos": map[string]any{repo: map[string]any{"currentBranch": "main", "branches": []string{"main"}}}},
@@ -198,6 +199,7 @@ func TestOpenStartsTheSessionItsSpecAsksForAndHearsItsTurnEnd(t *testing.T) {
 }
 
 func TestABlankSystemPromptIsLeftOutAndNoPromptSendsNothing(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}}})
 	r, _ := start(t, d, "  \n")
 	opened, err := r.Open(testContext(t), Spec{Cwd: repo, SystemPrompt: " ", SkipPermissions: true, DisableInactivityTimeout: true})
@@ -228,6 +230,7 @@ func TestABlankSystemPromptIsLeftOutAndNoPromptSendsNothing(t *testing.T) {
 }
 
 func TestSkipPermissionsIsKeptForTheWorkersAReloadSpawns(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}}})
 	r, _ := start(t, d, "")
 	if _, err := r.Open(testContext(t), Spec{Cwd: repo, Prompt: "Go.", SkipPermissions: true, DisableInactivityTimeout: true}); err != nil {
@@ -253,6 +256,7 @@ func TestSkipPermissionsIsKeptForTheWorkersAReloadSpawns(t *testing.T) {
 }
 
 func TestLastReplyIsThisTurnsOnly(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"First."}, DelayMs: 300}})
 	r, seen := start(t, d, "")
 	ctx := testContext(t)
@@ -280,6 +284,7 @@ func TestLastReplyIsThisTurnsOnly(t *testing.T) {
 }
 
 func TestTurnEndedCarriesTheTurnsFirstError(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{})
 	r, seen := start(t, d, "")
 	opened, err := r.Open(testContext(t), Spec{Cwd: repo})
@@ -303,6 +308,7 @@ func TestTurnEndedCarriesTheTurnsFirstError(t *testing.T) {
 }
 
 func TestArchiveInterruptsAWorkingSessionFirst(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"a", "b", "c", "d", "e", "f"}, DelayMs: 500}})
 	r, seen := start(t, d, "")
 	ctx := testContext(t)
@@ -328,6 +334,7 @@ func TestArchiveInterruptsAWorkingSessionFirst(t *testing.T) {
 }
 
 func TestCloseClosesAndStopsFollowing(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{})
 	r, _ := start(t, d, "")
 	ctx := testContext(t)
@@ -355,6 +362,7 @@ func TestCloseClosesAndStopsFollowing(t *testing.T) {
 }
 
 func TestSendLoadsASessionTheRunnerDoesNotFollow(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{
 		Sessions: []fakedaemon.SessionSpec{{Title: "Orchestrator", Cwd: repo}},
 		Turn:     &fakedaemon.Turn{Kind: "reply", Deltas: []string{"Noted."}, DelayMs: 20},
@@ -411,6 +419,7 @@ func isUnseenTurn(e Event) bool {
 // with no turn behind it, so the reload after the Daemon comes back finds it
 // idle, as a real Daemon that lost the worker would.
 func TestATurnLostToADaemonRestartEndsOnceWhenTheSessionIsLoadedAgain(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{})
 	r, seen := start(t, d, "")
 	opened, err := r.Open(testContext(t), Spec{Cwd: repo})
@@ -441,6 +450,7 @@ func TestATurnLostToADaemonRestartEndsOnceWhenTheSessionIsLoadedAgain(t *testing
 // schema leaves it out), so the Controller's events are given to the Runner
 // directly.
 func TestATurnWhoseWorkerExitedEndsOnce(t *testing.T) {
+	t.Parallel()
 	r := New(Config{})
 	seen := &events{}
 	r.Subscribe(seen.add)
@@ -463,6 +473,7 @@ func TestATurnWhoseWorkerExitedEndsOnce(t *testing.T) {
 // A followed Session the Daemon no longer has ends its turn, once, and is no
 // longer followed.
 func TestASessionTheDaemonNoLongerHasEnds(t *testing.T) {
+	t.Parallel()
 	r := New(Config{})
 	seen := &events{}
 	r.Subscribe(seen.add)
@@ -528,10 +539,12 @@ func reconnectsAndKeepsFollowing(t *testing.T, mods ...func(*Config)) {
 }
 
 func TestFollowedSessionsAreLoadedAgainAfterTheControllersReconnect(t *testing.T) {
+	t.Parallel()
 	reconnectsAndKeepsFollowing(t)
 }
 
 func TestFollowedSessionsAreLoadedAgainAfterTheRunnersOwnConnect(t *testing.T) {
+	t.Parallel()
 	reconnectsAndKeepsFollowing(t, func(c *Config) { c.maxReconnectAttempts = -1 })
 }
 
@@ -556,6 +569,7 @@ func hiddenOnLoads(t *testing.T, d *fakedaemon.Daemon, id string) [][]string {
 }
 
 func TestTheReloadAfterTheRunnersOwnConnectHidesWhatTheSessionHid(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Agent", Cwd: repo}}})
 	r, _ := start(t, d, "", func(c *Config) { c.maxReconnectAttempts = -1 })
 	ctx := testContext(t)
@@ -589,6 +603,7 @@ func TestTheReloadAfterTheRunnersOwnConnectHidesWhatTheSessionHid(t *testing.T) 
 }
 
 func TestEverySessionTheRunnerOpensOrLoadsHidesTheHostsHiddenTools(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Agent", Cwd: repo}}})
 	r, _ := start(t, d, "", func(c *Config) { c.HiddenTools = func() []string { return []string{"WebSearch", "RunAutomation"} } })
 	ctx := testContext(t)
@@ -618,6 +633,7 @@ func TestEverySessionTheRunnerOpensOrLoadsHidesTheHostsHiddenTools(t *testing.T)
 // it the load's disabledToolIds, as with a Session just handed off: Load
 // gives them to the worker through its settings too.
 func TestLoadHidesToolsThroughTheSessionsSettingsToo(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Agent", Cwd: repo}, {Title: "Other", Cwd: repo}}})
 	r, _ := start(t, d, "")
 	ctx := testContext(t)
@@ -650,6 +666,7 @@ func TestLoadHidesToolsThroughTheSessionsSettingsToo(t *testing.T) {
 }
 
 func TestArchiveLoadsASessionTheRunnerDoesNotFollow(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Agent", Cwd: repo}}})
 	r, _ := start(t, d, "")
 	id := d.Sessions[0].SessionID
@@ -666,6 +683,7 @@ func TestArchiveLoadsASessionTheRunnerDoesNotFollow(t *testing.T) {
 }
 
 func TestNoConnectWithoutACredential(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{})
 	var mu sync.Mutex
 	signedIn := false
@@ -752,6 +770,7 @@ func inTurn(t *testing.T, o *turnOutcomes, turnID string) (*Runner, *events) {
 // A turn a load finds over ends as the Daemon recorded it
 // (daemon.get_session_turn_outcome, droid 1.4.1), with its final output.
 func TestATurnALoadFindsOverEndsAsTheDaemonRecordedIt(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		reason protocol.AgentTurnCompletionReason
 		final  string
@@ -778,6 +797,7 @@ func TestATurnALoadFindsOverEndsAsTheDaemonRecordedIt(t *testing.T) {
 // Without the Daemon's record of the turn (an older droid, or one it could
 // not verify), the turn ends as lost touch.
 func TestATurnALoadFindsOverWithoutARecordIsLostTouch(t *testing.T) {
+	t.Parallel()
 	for name, reply := range map[string]func(t *testing.T, s, turn string) (*protocol.DaemonGetSessionTurnOutcomeResult, error){
 		"refused": func(*testing.T, string, string) (*protocol.DaemonGetSessionTurnOutcomeResult, error) {
 			return nil, &droid.RPCError{Code: -32601, Message: "Method not found"}
@@ -825,6 +845,7 @@ func askedToolMode(t *testing.T, d *fakedaemon.Daemon) (string, bool) {
 // A Session is opened with the tool mode the Host's device default names, and
 // with none when it names none, which leaves the choice to droid.
 func TestOpenAsksForTheDeviceToolModeOnlyWhenThereIsOne(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}}})
 	r, _ := start(t, d, "", func(c *Config) {
 		c.ToolMode = func() protocol.ToolExecutionMode { return protocol.ToolExecutionModeDirectOnly }
@@ -855,6 +876,7 @@ func TestOpenAsksForTheDeviceToolModeOnlyWhenThereIsOne(t *testing.T) {
 // Open sends its prompt with a message id of its own, the turn's id the
 // Daemon records its outcome under.
 func TestOpenNamesItsPromptsTurn(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}}})
 	r, seen := start(t, d, "")
 	if _, err := r.Open(testContext(t), Spec{Cwd: repo, Prompt: "Report."}); err != nil {
@@ -883,6 +905,7 @@ func TestOpenNamesItsPromptsTurn(t *testing.T) {
 // A turn that ends while the Daemon is out of reach ends, once the Runner
 // loads its Session again, as the Daemon recorded it, with its last reply.
 func TestATurnThatEndedOutOfReachEndsAsTheDaemonRecordedIt(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"All", " green."}, DelayMs: 150}})
 	r, seen := start(t, d, "")
 	opened, err := r.Open(testContext(t), Spec{Cwd: repo, Prompt: "Report."})
@@ -910,6 +933,7 @@ func TestATurnThatEndedOutOfReachEndsAsTheDaemonRecordedIt(t *testing.T) {
 // Subscribers hear a gone Session's end while the Runner still follows it,
 // so that one checking Following meanwhile does not end it a second time.
 func TestAGoneSessionIsFollowedUntilItsEndIsHeard(t *testing.T) {
+	t.Parallel()
 	r := New(Config{})
 	var followedThen []bool
 	r.Subscribe(func(e Event) {
@@ -927,6 +951,7 @@ func TestAGoneSessionIsFollowedUntilItsEndIsHeard(t *testing.T) {
 // A Session no longer followed, gone from the Daemon or unfollowed, leaves
 // no hidden tools for a later reload.
 func TestASessionNoLongerFollowedForgetsItsHiddenTools(t *testing.T) {
+	t.Parallel()
 	r := New(Config{})
 	for _, id := range []string{"gone", "unfollowed"} {
 		r.follow(id, true)
@@ -943,6 +968,7 @@ func TestASessionNoLongerFollowedForgetsItsHiddenTools(t *testing.T) {
 
 // A Load that fails stops following only a Session it began to follow.
 func TestAFailedLoadKeepsAFollowItDidNotAdd(t *testing.T) {
+	t.Parallel()
 	r := New(Config{})
 	r.follow("s", true)
 	if err := r.Load(context.Background(), "s"); err == nil {
@@ -959,6 +985,7 @@ func TestAFailedLoadKeepsAFollowItDidNotAdd(t *testing.T) {
 // A reload that keeps failing other than for a Session the Daemon does not
 // have is tried again, and after reloadTries ends the turn as lost touch.
 func TestAReloadThatKeepsFailingEndsTheTurn(t *testing.T) {
+	t.Parallel()
 	r := New(Config{reloadRetry: 10 * time.Millisecond})
 	seen := &events{}
 	r.Subscribe(seen.add)
@@ -977,6 +1004,7 @@ func TestAReloadThatKeepsFailingEndsTheTurn(t *testing.T) {
 }
 
 func TestStopTurnInterruptsAWorkingSessionAndWaitsForItsEnd(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"a", "b", "c", "d", "e", "f"}, DelayMs: 500}})
 	r, seen := start(t, d, "")
 	ctx := testContext(t)
@@ -1008,6 +1036,7 @@ func TestStopTurnInterruptsAWorkingSessionAndWaitsForItsEnd(t *testing.T) {
 }
 
 func TestANewSettingsNotificationIsHeard(t *testing.T) {
+	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{})
 	r, seen := start(t, d, "")
 	ctx := testContext(t)
@@ -1026,6 +1055,7 @@ func TestANewSettingsNotificationIsHeard(t *testing.T) {
 }
 
 func TestASessionTheDaemonDoesNotKnowIsNotFound(t *testing.T) {
+	t.Parallel()
 	for _, err := range []error{controller.ErrSessionNotFound, fmt.Errorf("load: %w", controller.ErrSessionNotFound), &droid.RPCError{Code: -32004, Message: "Session not found"}} {
 		if !IsSessionNotFound(err) {
 			t.Errorf("%v", err)

@@ -72,6 +72,7 @@ func TestTheSpeedUnderTheComposerIsTheKeyPoolsLiveMeasure(t *testing.T) {
 	if r := h.a.Route(); r.Name != "settings" || r.Tab != "usage" {
 		t.Fatalf("the details' link opened %+v, want Settings → Usage", r)
 	}
+	h.assertClean()
 }
 
 // While the Key Pool serves the Daemon, a ring beside Settings shows its
@@ -82,6 +83,7 @@ func TestTheKeyPoolRingBesideSettingsOpensUsage(t *testing.T) {
 	if h.hasButton("Open Usage") {
 		t.Fatal("the ring shows without the Key Pool")
 	}
+	h.assertClean()
 	h0 := keyPoolTestHost(t)
 	h = newHarnessWith(t, oneSession(), "", func(cfg *Config) { cfg.Host = h0 })
 	h.until("the ring beside Settings", func() bool { return h.hasButton("Open Usage") })
@@ -101,6 +103,7 @@ func TestTheKeyPoolRingBesideSettingsOpensUsage(t *testing.T) {
 	if r := h.a.Route(); r.Name != "settings" || r.Tab != "usage" {
 		t.Fatalf("the ring opened %+v, want Settings → Usage", r)
 	}
+	h.assertClean()
 }
 
 func TestSpeedSectionsWaitForTheFirstToken(t *testing.T) {

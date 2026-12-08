@@ -45,6 +45,7 @@ func backgroundScript() []protocol.FactoryDroidMessage {
 }
 
 func TestABackgroundScriptWakesTheSessionWhereItNotified(t *testing.T) {
+	t.Parallel()
 	es := buildShown(backgroundScript())
 	ids := []string{}
 	for _, e := range es {
@@ -74,6 +75,7 @@ func TestABackgroundScriptWakesTheSessionWhereItNotified(t *testing.T) {
 
 // A Script Droid waits on keeps the calls it makes under its row.
 func TestAScriptInItsTurnKeepsItsCalls(t *testing.T) {
+	t.Parallel()
 	es := buildShown([]protocol.FactoryDroidMessage{
 		msg("user", textContent("go"), withID("u1")),
 		msg("assistant", `[{"type":"tool_use","id":"s","name":"Script","input":{"script":"await tools.Read({})"}}]`, withID("a1")),
@@ -99,6 +101,7 @@ func TestAScriptInItsTurnKeepsItsCalls(t *testing.T) {
 }
 
 func TestACommandsEndWakesTheSession(t *testing.T) {
+	t.Parallel()
 	started := "Background process started (PID: 1)\nCommand: make\nOutput: /tmp/o\nStatus: Running in background"
 	base := []protocol.FactoryDroidMessage{
 		msg("user", textContent("build it"), withID("u1")),
@@ -143,6 +146,7 @@ func TestACommandsEndWakesTheSession(t *testing.T) {
 }
 
 func TestAScriptsEndWakesTheSession(t *testing.T) {
+	t.Parallel()
 	b, _ := json.Marshal([]map[string]any{{"type": "text", "text": `Script s2 reached its terminal state with result {"toolCallId":"s2","status":"failed","result":null}. This is a new asynchronous lifecycle event.`}})
 	es := buildShown([]protocol.FactoryDroidMessage{
 		msg("user", textContent("go"), withID("u1")),
@@ -160,6 +164,7 @@ func TestAScriptsEndWakesTheSession(t *testing.T) {
 // A Notice whose message before is not among those shown comes last; one
 // before every shown message comes first.
 func TestNoticesFindTheirPlace(t *testing.T) {
+	t.Parallel()
 	all := []protocol.FactoryDroidMessage{
 		msg("user", textContent("Script notification:\nfirst"), withID("script:notify:s:r:1"), llmOnly),
 		msg("user", textContent("go"), withID("u1")),
@@ -179,6 +184,7 @@ func TestNoticesFindTheirPlace(t *testing.T) {
 }
 
 func TestANoticeReaderReadsEachNoticeOnce(t *testing.T) {
+	t.Parallel()
 	all := backgroundScript()
 	var nr NoticeReader
 	first := append([]Notice{}, nr.Read(all)...)

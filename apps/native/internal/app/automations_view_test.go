@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 
+	"github.com/kkkk2323/droi/apps/native/internal/activity"
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
@@ -328,7 +329,7 @@ func (h *harness) clickConfirm() {
 		h.t.Fatalf("no dialog: %q", h.tt.Texts())
 	}
 	keepTime(h.tt)
-	h.tt.ClickAt(r.X+r.W+30, r.Y+r.H/2)
+	h.tt.ClickAt(ui.Point{X: r.X + r.W + 30, Y: r.Y + r.H/2})
 	h.frame()
 }
 
@@ -362,6 +363,7 @@ func TestARunningAutomationShowsInTheSidebar(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.until("the section gone", func() bool { return !h.hasText("Running automations") })
+	h.assertClean()
 }
 
 // The Host starts a run before the Daemon lists it; the sidebar shows the
@@ -390,6 +392,7 @@ func TestARunListedLateShowsInTheSidebar(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.until("the running run", func() bool { return h.hasText("Running automations") && h.hasText("[Automation] Daily review") })
+	h.assertClean()
 }
 
 // A run's Session leaves the sidebar for the Automations page, which lists
@@ -464,6 +467,7 @@ func TestTheAutomationsPageRunsPausesAndOpensAnAutomation(t *testing.T) {
 	if r := h.a.Route(); r.Name != "session" || r.SessionID != "run-1" {
 		t.Fatalf("went to %+v", r)
 	}
+	h.assertClean()
 }
 
 // A new Automation goes to the Host with its schedule in the Host's time,
@@ -472,7 +476,7 @@ func TestCreatingAnAutomation(t *testing.T) {
 	fake := newFakeAutomations(t)
 	h := automationsHarness(t, fake, nil)
 	// The whole form, the Permissions below the fold too.
-	h.tt.SetSize(refW, 1200)
+	h.tt.Resize(refW, 1200)
 	h.openAutomations()
 	h.click("New automation")
 	h.until("the form", func() bool { _, ok := h.tt.Find("Automation name"); return ok })
@@ -527,6 +531,7 @@ func TestCreatingAnAutomation(t *testing.T) {
 	if !h.hasText("Medium autonomy") {
 		t.Fatalf("no permissions fact: %q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 // A level turned back to Don’t ask saves no autonomy.
@@ -534,7 +539,7 @@ func TestAPermissionTurnedBackToDontAsk(t *testing.T) {
 	fake := newFakeAutomations(t)
 	fake.list[0].Autonomy = "medium"
 	h := automationsHarness(t, fake, nil)
-	h.tt.SetSize(refW, 1200)
+	h.tt.Resize(refW, 1200)
 	h.openDailyReview()
 	h.click("Edit automation")
 	h.until("the editor", func() bool { _, ok := h.tt.Find("Automation prompt"); return ok })
@@ -546,6 +551,7 @@ func TestAPermissionTurnedBackToDontAsk(t *testing.T) {
 	if p, _ := fake.lastSaved(); p.Autonomy != "" {
 		t.Fatalf("saved autonomy %q", p.Autonomy)
 	}
+	h.assertClean()
 }
 
 // Automations in a zone of their own say it in the list, on their page and
@@ -592,6 +598,7 @@ func TestAutomationsInAZoneOfTheirOwn(t *testing.T) {
 	if p, _ := fake.lastSaved(); p.Schedule != "30 8 * * 1-5" || p.Timezone != "" {
 		t.Fatalf("saved %+v", p)
 	}
+	h.assertClean()
 }
 
 // A run asked for while one works is named; another refusal says the
@@ -609,6 +616,7 @@ func TestRunNowRefused(t *testing.T) {
 	fake.mu.Unlock()
 	h.click("Run now")
 	h.until("the reason", func() bool { return slices.Contains(h.tt.Texts(), "The Daemon is not running.") })
+	h.assertClean()
 }
 
 func TestTheHostsAutomationErrorsAreReadInOnePlace(t *testing.T) {
@@ -647,6 +655,7 @@ func TestDeletingAnAutomation(t *testing.T) {
 		t.Fatalf("deleted %q", got)
 	}
 	h.until("no automations", func() bool { return h.hasText("No automations yet") })
+	h.assertClean()
 }
 
 // An Automation the Host does not have says it may have been deleted.
@@ -655,6 +664,7 @@ func TestAnAutomationNotFound(t *testing.T) {
 	h.openAutomations()
 	h.a.Go(Route{Name: "automations", Automation: "gone"})
 	h.until("the page", func() bool { return h.hasText("Automation not found") && h.hasText("It may have been deleted.") })
+	h.assertClean()
 }
 
 func factoryFake(t *testing.T) *fakeAutomations {
@@ -708,6 +718,7 @@ func TestMovingAFactoryAutomationToDroi(t *testing.T) {
 	h.until("both lists read again", func() bool {
 		return !h.hasButton("Move Nightly lint to Droi") && slices.Contains(h.tt.Texts(), "Nightly lint")
 	})
+	h.assertClean()
 }
 
 func TestAMovedPausedFactoryAutomationStaysPaused(t *testing.T) {
@@ -717,6 +728,7 @@ func TestAMovedPausedFactoryAutomationStaysPaused(t *testing.T) {
 	h.openAutomations()
 	h.moveNightlyLint()
 	h.until("the notice", func() bool { return h.hasText("Moved “Nightly lint” to Droi. It stays paused.") })
+	h.assertClean()
 }
 
 // A copy the Daemon did not delete says so, and the move that failed says
@@ -730,6 +742,7 @@ func TestAFactoryMoveThatDidNotDeleteOrFailedSaysSo(t *testing.T) {
 	h.until("the notice", func() bool {
 		return h.hasText("Copied “Nightly lint” to Droi, but it is still in Factory’s automations: the Daemon is busy. Delete it there so it does not run twice.")
 	})
+	h.assertClean()
 
 	failed := factoryFake(t)
 	failed.moveErr = &gateway.RefusedRequest{Reason: "its schedule is not five cron fields"}
@@ -739,6 +752,7 @@ func TestAFactoryMoveThatDidNotDeleteOrFailedSaysSo(t *testing.T) {
 	h.until("the notice", func() bool {
 		return h.hasText("Could not move “Nightly lint”: its schedule is not five cron fields")
 	})
+	h.assertClean()
 }
 
 // The Factory section stays out when only the Factory automations do not
@@ -752,6 +766,7 @@ func TestTheFactorySectionStaysOutWhenItDoesNotLoad(t *testing.T) {
 	if h.hasText("Factory automations") || h.hasText("did not load") {
 		t.Fatalf("a Factory section or an error: %q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 // A Factory automation opens a page of its own with its runs, which the
@@ -778,6 +793,7 @@ func TestAFactoryAutomationsRunsAreOnItsPage(t *testing.T) {
 	if r := h.a.Route(); r.Name != "session" || r.SessionID != "factory-run-1" {
 		t.Fatalf("went to %+v", r)
 	}
+	h.assertClean()
 }
 
 // A Droi Automation moved from Factory lists the Daemon's runs of it below
@@ -788,6 +804,7 @@ func TestAMovedAutomationListsItsEarlierRunsInFactory(t *testing.T) {
 	h := automationsHarness(t, fake, nil)
 	h.openDailyReview()
 	h.until("the earlier runs", func() bool { return h.hasText("Earlier runs in Factory") && h.hasText("Nightly lint run") })
+	h.assertClean()
 }
 
 // The Daemon tags its runs with the automation's folder name and, when it
@@ -814,6 +831,7 @@ func TestAMovedAutomationListsTheRunsOfItsUUID(t *testing.T) {
 	if h.hasText("Deleted lint run") {
 		t.Fatal("listed the run of another automation of the same folder name")
 	}
+	h.assertClean()
 }
 
 // A run whose Session waits for the user's approval says so in the runs.
@@ -826,6 +844,7 @@ func TestARunWaitingForApprovalSaysSo(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.until("the waiting run", func() bool { return h.hasText("Waiting for your approval") })
+	h.assertClean()
 }
 
 // This computer's Host tells the page when its Automations change, also
@@ -851,6 +870,7 @@ func TestThePageReadsTheAutomationsAgainWhenTheHostSaysTheyChanged(t *testing.T)
 	h.frame()
 	h.click("Automations")
 	h.until("the second one", func() bool { return h.hasText("Monthly digest") })
+	h.assertClean()
 }
 
 // A Host without the Automation endpoints is an older Droi on a followed
@@ -859,6 +879,7 @@ func TestAHostWithoutAutomationsSaysWhy(t *testing.T) {
 	h := automationsHarness(t, nil, nil)
 	h.click("Automations")
 	h.until("the failure", func() bool { return h.hasText("Automations did not load:") })
+	h.assertClean()
 
 	elsewhere := newFakeAutomations(t)
 	elsewhere.listErr = gateway.ErrAutomationsElsewhere
@@ -868,6 +889,7 @@ func TestAHostWithoutAutomationsSaysWhy(t *testing.T) {
 		return h.hasText("Another Droi on this computer runs these automations. Quit it to manage them here.")
 	})
 	h.shoot("automations-unavailable")
+	h.assertClean()
 
 	o := startOtherComputer(t, automationsScenario(), "")
 	f := followHarness(t, localSessions(), o.paired(), nil, nil)
@@ -876,19 +898,21 @@ func TestAHostWithoutAutomationsSaysWhy(t *testing.T) {
 	f.until("the text", func() bool {
 		return f.hasText("Ubuntu box runs an older Droi that cannot show its automations here. Update Droi there.")
 	})
+	f.assertClean()
 
 	f = followedAutomations(t, elsewhere)
 	f.click("Automations")
 	f.until("the text", func() bool {
 		return f.hasText("Another Droi on Ubuntu box runs these automations. Quit it to manage them there.")
 	})
+	f.assertClean()
 }
 
 // A followed computer's Automations are read in its time, named by its
 // name.
 func TestAFollowedComputersAutomationsAreInItsTime(t *testing.T) {
 	h := followedAutomations(t, factoryFake(t))
-	h.tt.SetSize(refW, 1200)
+	h.tt.Resize(refW, 1200)
 	h.openAutomations()
 	h.until("the Factory section", func() bool { return h.hasText("Factory automations on Ubuntu box") })
 	h.click("Move Nightly lint to Droi")
@@ -902,6 +926,7 @@ func TestAFollowedComputersAutomationsAreInItsTime(t *testing.T) {
 	if !h.hasText("Five cron fields, in Ubuntu box’s time, such as 0 9 * * 1-5.") {
 		t.Errorf("no custom help: %q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 // A long prompt shows its first lines until it is opened, so the runs
@@ -927,6 +952,7 @@ func TestALongPromptFoldsUntilOpened(t *testing.T) {
 	if again, _ := h.tt.Find(prompt); again.H != folded.H {
 		t.Fatalf("the prompt is %v high folded again, %v at first", again.H, folded.H)
 	}
+	h.assertClean()
 }
 
 // A Factory automation whose schedule never ran in Factory says why on its
@@ -952,6 +978,7 @@ func TestAFactoryAutomationThatCannotMoveForItsScheduleSaysWhy(t *testing.T) {
 	if h.hasButton("Move Odd hours to Droi") {
 		t.Fatal("the page offers a move")
 	}
+	h.assertClean()
 }
 
 // A Factory page reached while the Factory automations did not load says
@@ -966,6 +993,7 @@ func TestAFactoryPageWhoseListDidNotLoadSaysSo(t *testing.T) {
 	if h.hasText("It may have been deleted.") {
 		t.Fatalf("says it is gone: %q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 // A failure after another Droi ran the Automations says the failure.
@@ -985,6 +1013,7 @@ func TestAFailureAfterElsewhereSaysTheFailure(t *testing.T) {
 	h.until("the failure", func() bool {
 		return h.hasText("Automations did not load: disk on fire") && !h.hasText("Another Droi on this computer")
 	})
+	h.assertClean()
 }
 
 // A Factory automation without runs says so on its page.
@@ -994,6 +1023,7 @@ func TestAFactoryPageWithoutRunsSaysSo(t *testing.T) {
 	h.until("the Factory section", func() bool { return h.hasText("Standup notes") })
 	h.click("Standup notes")
 	h.until("its page", func() bool { return h.a.Route().Factory == "standup" && h.hasText("No runs yet.") })
+	h.assertClean()
 }
 
 // Moving a Factory automation from its page opens the copy's page.
@@ -1011,6 +1041,7 @@ func TestMovingFromTheFactoryPageOpensTheCopy(t *testing.T) {
 		r := h.a.Route()
 		return r.Factory == "" && r.Automation == "nightly-lint" && h.hasText("Moved “Nightly lint” to Droi.")
 	})
+	h.assertClean()
 }
 
 // A run and a move under way have named spinners.
@@ -1020,7 +1051,7 @@ func TestTheSpinnersOfARunAndAMoveAreNamed(t *testing.T) {
 	h := automationsHarness(t, fake, nil)
 	h.openAutomations()
 	r, _ := h.tt.Find("Daily review")
-	h.tt.Move(r.X+r.W/2, r.Y+r.H/2)
+	h.tt.MoveTo(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
 	h.frame()
 	h.click("Run Daily review now")
 	h.until("the run's spinner", func() bool { _, ok := h.tt.Find("Starting…"); return ok })
@@ -1033,6 +1064,7 @@ func TestTheSpinnersOfARunAndAMoveAreNamed(t *testing.T) {
 	h.until("the move's spinner", func() bool { _, ok := h.tt.Find("Moving…"); return ok })
 	fake.block <- struct{}{}
 	h.until("the move's notice", func() bool { return h.hasText("Moved “Nightly lint” to Droi.") })
+	h.assertClean()
 }
 
 // On a followed computer, an Automation in a zone of its own can be put in
@@ -1046,6 +1078,7 @@ func TestAFollowedComputersZoneActionNamesIt(t *testing.T) {
 	h.until("the action", func() bool { return h.hasText("Use Ubuntu box’s time") })
 	h.click("Use Ubuntu box’s time")
 	h.until("the preview", func() bool { return h.hasText("Weekdays at 08:30, in Ubuntu box’s time (Asia/Shanghai).") })
+	h.assertClean()
 }
 
 // A followed computer tells of no change: while a run runs, its runs are
@@ -1077,22 +1110,30 @@ func TestAFollowedComputersRunningRunsAreReadAgain(t *testing.T) {
 	now = now.Add(3 * time.Second)
 	mu.Unlock()
 	h.until("the runs read again", func() bool { return fake.runsRead() > read })
+	h.assertClean()
 }
 
-// The Daemon's runs are indexed once per list, not per frame.
+// The Daemon's runs are indexed once per list, not per activity update.
 func TestTheDaemonRunsAreIndexedOncePerList(t *testing.T) {
 	a := New(Config{})
 	run := func(id, automation string) sessions.Summary {
 		return sessions.Summary{SessionID: id, Tags: []sessions.Tag{{Name: sessions.AutomationTag, Metadata: map[string]string{"automationId": automation, "type": "run"}}}}
 	}
-	a.shownRev = 1
-	a.noteLiveRuns([]sessions.Summary{run("s1", "nightly-lint")}, nil)
-	a.noteLiveRuns([]sessions.Summary{run("s1", "nightly-lint"), run("s2", "nightly-lint")}, nil)
-	if got := a.daemonRunsOf("nightly-lint"); len(got) != 1 {
-		t.Fatalf("indexed again for the same list: %v", got)
+	list1 := []sessions.Summary{run("s1", "nightly-lint")}
+	a.noteLiveRuns(list1, nil)
+	rev1 := a.automations.daemonRevSig.Peek()
+	a.noteLiveRuns(list1, map[string]activity.Activity{"s1": activity.Working})
+	if a.automations.daemonRevSig.Peek() != rev1 {
+		t.Fatalf("indexed again for the same list")
 	}
-	a.shownRev = 2
-	a.noteLiveRuns([]sessions.Summary{run("s1", "nightly-lint"), run("s2", "nightly-lint")}, nil)
+	if got := a.daemonRunsOf("nightly-lint"); len(got) != 1 {
+		t.Fatalf("daemon runs: %v", got)
+	}
+	list2 := []sessions.Summary{run("s1", "nightly-lint"), run("s2", "nightly-lint")}
+	a.noteLiveRuns(list2, nil)
+	if a.automations.daemonRevSig.Peek() == rev1 {
+		t.Fatalf("not indexed for a new list")
+	}
 	if got := a.daemonRunsOf("nightly-lint"); len(got) != 2 {
 		t.Fatalf("not indexed for a new list: %v", got)
 	}

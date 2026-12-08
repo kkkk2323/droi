@@ -8,6 +8,7 @@ import (
 
 // The anchor stays while its input is open and ends when the Host closes it.
 func TestTheDaemonAnchorEndsWhenItsInputCloses(t *testing.T) {
+	t.Parallel()
 	r, w := io.Pipe()
 	done := make(chan int)
 	go func() { done <- anchorMain(r) }()

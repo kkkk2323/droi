@@ -44,4 +44,5 @@ func TestGitChangesButton(t *testing.T) {
 	if h.hasText("fix/login") || h.hasText("uncommitted") {
 		t.Errorf("git button outside a repository: %q", h.tt.Texts())
 	}
+	h.assertClean()
 }

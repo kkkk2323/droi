@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/plugins/loading"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/kkkk2323/droid-sdk-go/controller"
@@ -17,118 +19,107 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 	"github.com/kkkk2323/droi/apps/native/pkg/subagents"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
 const resultPreviewLines = 40
 
-// transcriptView is the MessageList: the entries in a list that follows
-// its end, the lead above them (previous messages), the activity row
+// transcriptView is the MessageList: the entries in a keyed virtual list that
+// follows its end, the lead above them (previous messages), the activity row
 // below them, and the button back to the latest.
-func (v *View) transcriptView(c *ui.Context, s *session.Session, listed []sessions.Summary) {
+func (v *View) transcriptView() {
 	k, t := v.look()
-	ws := string(s.WorkingState())
-	if v.compacting {
-		ws = string(protocol.DroidWorkingStateCompactingConversation)
-	}
-	running := ws != string(protocol.DroidWorkingStateIdle)
-	entries := v.entries
-	hasOlder := s.HasOlderMessages()
-	if len(entries) == 0 && !hasOlder {
-		if v.env.Empty != nil && v.env.Empty(c) {
+	empty := ui.NewMemo(func() bool {
+		return !v.hasEntriesSig.Get() && !v.hasOlderSig.Get()
+	})
+	ui.Show(empty, func() {
+		if v.env.Empty != nil && v.env.Empty() {
 			return
 		}
-		ui.Box(c).Fill().Center().Children(func() {
-			k.Text(c, l10n.L("What should Droid work on?"), 14, 20).TextColor(t.MutedForeground)
+		ui.Box().Style(
+			s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			k.Text(l10n.L("What should Droid work on?"), 14, 20).Style(s.TextColor(t.MutedForeground))
 		})
-		return
-	}
-	var streamingID string
-	if ws == string(protocol.DroidWorkingStateStreamingAssistantMessage) && len(entries) > 0 && !entries[len(entries)-1].User {
-		streamingID = entries[len(entries)-1].ID
-	}
-	activity := transcript.WorkingLabel(ws)
-	// The status can outlive a turn that ended without progress, so it only
-	// shows while one runs.
-	if r := s.LLMRetry(); r != nil && running && !v.compacting {
-		activity = transcript.RetryLabel(r.Attempt)
-	}
-	v.links = v.subagentLinks(listed)
-	v.streamingID = streamingID
-	rows := v.cachedRows(entries, streamingID, running)
-	v.frameRows = rows
+	}, func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			list := ui.List(v.listItems, func(sl *rowSlot) string { return sl.key }, func(sl *rowSlot, _ ui.ListRow) {
+				switch sl.kind {
+				case rowLead:
+					v.lead()
+				case rowActivity:
+					v.activityRow()
+				default:
+					v.row(sl)
+				}
+			}).FollowEnd().Label(l10n.L("Transcript")).OnWidth(func(inner float32) {
+				v.listWidthSig.Set(inner + 2*scrollGutter)
+				v.setRoom(inner)
+			}).Style(s.Width(s.Fill), s.Height(s.Fill), s.PaddingX(scrollGutter))
 
-	// Row 0 is the lead, then the entries' rows, then the activity row.
-	n := len(rows) + 2
-	v.list.Key = func(i int) any {
-		switch {
-		case i == 0:
-			return "lead"
-		case i == n-1:
-			return "activity"
-		}
-		return rows[i-1].key
-	}
-	v.setRoom(k)
-	ui.Box(c).Fill().Children(func() {
-		list := ui.List(c, &v.list, n, func(i int) {
-			switch {
-			case i == 0:
-				v.lead(c, s)
-			case i == n-1:
-				v.activityRow(c, ws, activity)
-			default:
-				v.row(c, rows[i-1])
-			}
-		}).Fill().Label(l10n.L("Transcript")).PaddingX(scrollGutter)
-		if w := list.Bounds().W; w > 0 && w != transcriptWidth {
-			// The rows were built for the width before: build them again.
-			transcriptWidth = w
-			c.AnimationFrame()
-		}
-		if v.pendingJump != "" {
-			for i, e := range entries {
-				if e.ID == v.pendingJump {
-					if row := rowOf(rows, entries[i]); row >= 0 {
-						v.hold()
-						v.list.ScrollTo(row, ui.Start)
+			v.listEl = list
+			ui.OnCleanup(func() {
+				if v.listEl == list {
+					v.listEl = nil
+				}
+			})
+
+			ui.Watch(func() string {
+				id := v.pendingJumpSig.Get()
+				if id == "" {
+					return ""
+				}
+				_ = v.entriesSig.Get()
+				return id
+			}, func(id, _ string) {
+				if id == "" {
+					return
+				}
+				for i, e := range v.entries {
+					if e.ID == id {
+						if row := rowOf(v.rowCache.rows, v.entries[i]); row >= 0 {
+							v.hold()
+							list.ScrollTo(row, s.Start)
+						}
 					}
 				}
+				v.pendingJumpSig.Set("")
+			})
+
+			ui.Watch(func() bool {
+				return list.AtEnd() && v.msgCountSig.Get() > keepLoadedAtEnd && !v.compactingSig.Get()
+			}, func(trim, _ bool) {
+				if trim {
+					v.trimAtEnd()
+				}
+			})
+
+			if v.env.Overlay != nil {
+				v.env.Overlay(v.sessionSig, v.listWidthSig)
 			}
-			v.pendingJump = ""
-		}
-		if v.env.Overlay != nil {
-			v.env.Overlay(c, s, list.Bounds().W)
-		}
-		if first, _ := v.list.Visible(); first == 0 && hasOlder {
-			v.loadOlder()
-		}
-		v.trimAtEnd(s)
-		if !v.list.AtEnd() {
-			tip := l10n.L("Scroll to latest")
-			if v.env.ScrollShortcut != "" {
-				tip += " (" + v.env.ScrollShortcut + ")"
-			}
-			b := k.Button(c, kit.Outline, 32, true, l10n.L("Scroll to latest")).Tooltip(tip).Radius(k.Px(16)).Absolute().Bottom(k.Px(12)).
-				Left(0).Right(0).Margin(0, ui.Auto, 0, ui.Auto).Shadow(0, k.Px(4), k.Px(12), 0, t.ShadowSoft)
-			b.Children(func() { k.Icon(c, "arrow-down", 16, t.Foreground) })
-			if b.Clicked() {
-				v.ScrollToLatest()
-			}
-		}
+
+			ui.Show(func() bool { return !list.AtEnd() }, func() {
+				tip := l10n.L("Scroll to latest")
+				if v.env.ScrollShortcut != "" {
+					tip += " (" + v.env.ScrollShortcut + ")"
+				}
+				b := k.Button(kit.Outline, 32, true, l10n.L("Scroll to latest")).Tooltip(tip).Style(
+					s.Radius(k.Px(16)), s.Position(s.Absolute), s.Bottom(k.Px(12)),
+					s.Left(0), s.Right(0), s.Margin(0, s.AutoMargin, 0, s.AutoMargin),
+					s.Shadow(s.BoxShadow{Y: k.Px(4), Blur: k.Px(12), Color: t.ShadowSoft}),
+				).OnClick(func() { v.ScrollToLatest() })
+				b.Children(func() { k.Icon("arrow-down", 16, t.Foreground) })
+			})
+		})
 	})
 }
-
-// transcriptWidth is the transcript list's width in the frame before,
-// shared by the Sessions' views, so that a page just opened lays its rows
-// out for the width the list will have. Only the UI thread reads it.
-var transcriptWidth float32
 
 // setRoom tells the Markdown of the replies how wide the reading column's
 // text is in the transcript list, and how wide a table may grow past it:
 // as the list, but for wideTableMargin on each side, up to wideTableMax.
-func (v *View) setRoom(k *kit.Kit) {
-	inner := transcriptWidth - 2*scrollGutter
+func (v *View) setRoom(inner float32) {
+	k := v.kit()
 	if inner <= 0 {
 		v.md.SetRoom(0, 0)
 		return
@@ -143,87 +134,120 @@ const scrollGutter = 11
 
 // Column is the reading column: max-w-3xl centered, px-6. The transcript's
 // rows, the Prompts and the composer share it.
-func Column(c *ui.Context, k *kit.Kit) ui.Element {
-	return ui.Column(c).FillWidth().MaxWidth(k.Px(ColumnWidth)).AlignSelf(ui.Center).PaddingX(k.Px(24))
+func Column(k *kit.Kit) ui.Element {
+	return ui.Column().BaseStyle(
+		s.Width(s.Fill), s.MaxWidth(k.Px(ColumnWidth)), s.AlignSelf(s.Center), s.PaddingX(k.Px(24)),
+	)
 }
 
-func (v *View) column(c *ui.Context) ui.Element { return Column(c, v.kit()) }
+func (v *View) column() ui.Element { return Column(v.kit()) }
 
 // lead is the ListHeader: 12px of room, then the button for previous
 // messages while there are some.
-func (v *View) lead(c *ui.Context, s *session.Session) {
+func (v *View) lead() {
 	k, t := v.look()
-	ui.Column(c).FillWidth().Children(func() {
-		ui.Box(c).Height(k.Px(12))
-		if !s.HasOlderMessages() {
-			return
+	el := ui.Column().Style(s.Width(s.Fill))
+	inView := el.InView(ui.InViewOptions{})
+	ui.Watch(func() bool {
+		return inView.Get() && v.hasOlderSig.Get()
+	}, func(want, _ bool) {
+		if want {
+			v.loadOlder()
 		}
-		v.mu.Lock()
-		loading, err := v.olderLoading, v.olderErr
-		v.mu.Unlock()
-		v.column(c).Padding(0, k.Px(24), k.Px(8), k.Px(24)).Children(func() {
-			if err != "" {
-				k.Text(c, l10n.L("Previous messages did not load: %s", err), 12, 16).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
-				return
-			}
-			label := l10n.L("Load previous messages")
-			if loading {
-				label = l10n.L("Loading previous messages…")
-			}
-			b := ui.ButtonBase(c).Label(label).AlignSelf(ui.Start).Gap(k.Px(6)).Padding(k.Px(4), k.Px(6)).Radius(k.Px(6)).Disabled(loading).Cursor(ui.CursorPointer)
-			color := t.MutedForeground
-			if b.Hovered() {
-				color = t.Foreground
-			}
-			b.Children(func() {
-				if loading {
-					k.Spinner(c, 14, color)
-				} else {
-					k.Icon(c, "chevron-up", 14, color)
-				}
-				k.Text(c, label, 12, 16).TextColor(color)
+	})
+	el.Children(func() {
+		ui.Box().Style(s.Height(k.Px(12)))
+		ui.Show(v.hasOlderSig, func() {
+			v.column().Style(s.Padding(0, k.Px(24), k.Px(8), k.Px(24))).Children(func() {
+				ui.Show(func() bool { return v.loadSig.Get().olderErr != "" }, func() {
+					kit.TextOf(k, func() string {
+						return l10n.L("Previous messages did not load: %s", v.loadSig.Get().olderErr)
+					}, 12, 16).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+				}, func() {
+					label := func() string {
+						if v.loadSig.Get().olderLoading {
+							return l10n.L("Loading previous messages…")
+						}
+						return l10n.L("Load previous messages")
+					}
+					b := ui.ButtonBase().Label(label).Disabled(func() bool { return v.loadSig.Get().olderLoading }).Style(
+						s.Direction(s.Horizontal), s.Align(s.Center), s.AlignSelf(s.Start),
+						s.Gap(k.Px(6)), s.Padding(k.Px(4), k.Px(6)), s.Radius(k.Px(6)),
+						s.Cursor(s.CursorPointer), s.TextColor(t.MutedForeground),
+						s.Hover(s.TextColor(t.Foreground)),
+					).OnClick(func() { v.loadOlder() })
+					b.Children(func() {
+						ui.Show(func() bool { return v.loadSig.Get().olderLoading }, func() {
+							k.Spinner(14, t.MutedForeground)
+						}, func() {
+							k.Icon("chevron-up", 14, s.Color{})
+						})
+						kit.TextOf(k, label, 12, 16)
+					})
+				})
 			})
-			if b.Clicked() {
-				v.loadOlder()
-			}
 		})
 	})
 }
 
+type activityState struct {
+	ws    string
+	label string
+}
+
 // activityRow is the live turn's closing row: an indicator of the working
 // state and what the Droid is doing, empty while idle.
-func (v *View) activityRow(c *ui.Context, state, label string) {
+func (v *View) activityRow() {
 	k, t := v.look()
-	v.column(c).Row().Role(ui.RoleStatus).Label(l10n.L("Session activity")).Gap(k.Px(8)).Padding(0, k.Px(24), k.Px(16), k.Px(24)).Children(func() {
-		if label == "" {
-			return
+	act := ui.NewMemo(func() activityState {
+		ws := v.workingSig.Get()
+		compacting := v.compactingSig.Get()
+		if compacting {
+			ws = string(protocol.DroidWorkingStateCompactingConversation)
 		}
-		activityIndicator(c, state, k.Px(16), t.MutedForeground)
-		k.Text(c, label, 13, 19.5).TextColor(t.MutedForeground)
+		running := ws != string(protocol.DroidWorkingStateIdle)
+		label := transcript.WorkingLabel(ws)
+		// The status can outlive a turn that ended without progress, so it only
+		// shows while one runs.
+		if attempt := v.retryAttemptSig.Get(); attempt > 0 && running && !compacting {
+			label = transcript.RetryLabel(attempt)
+		}
+		return activityState{ws: ws, label: label}
+	})
+	v.column().Role(ui.RoleStatus).Label(l10n.L("Session activity")).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(k.Px(8)),
+		s.Padding(0, k.Px(24), k.Px(16), k.Px(24)),
+	).Children(func() {
+		ui.Show(func() bool { return act.Get().label != "" }, func() {
+			ui.DynamicOn(func() string { return act.Get().ws }, func(ws string) {
+				activityIndicator(ws, k.Px(16), t.MutedForeground)
+			})
+			kit.TextOf(k, func() string { return act.Get().label }, 13, 19.5).Style(s.TextColor(t.MutedForeground))
+		})
 	})
 }
 
 // activityIndicator draws each working state its own way, so that a glance
 // tells thinking from answering, running a tool or waiting for the user.
-func activityIndicator(c *ui.Context, state string, size float32, color ui.Color) ui.Element {
+func activityIndicator(state string, size float32, color s.Color) ui.Element {
 	o := loading.Options{Size: size, Color: color}
 	switch protocol.DroidWorkingState(state) {
 	case protocol.DroidWorkingStateThinking:
-		return loading.Wave(c, o)
+		return loading.Wave(o)
 	case protocol.DroidWorkingStateStreamingAssistantMessage:
-		return loading.LinearDots(c, o)
+		return loading.LinearDots(o)
 	case protocol.DroidWorkingStateExecutingTool:
 		// The tool rows above turn kit's spinner; this one turns with them.
-		return kit.Arc(c, size, color)
+		return kit.Arc(size, color)
 	case protocol.DroidWorkingStateWaitingForToolConfirmation:
-		return loading.Pulse(c, o)
+		return loading.Pulse(o)
 	case protocol.DroidWorkingStateCompactingConversation:
-		return loading.Cascade(c, o)
+		return loading.Cascade(o)
 	}
-	return loading.BouncingDots(c, o)
+	return loading.BouncingDots(o)
 }
 
-func (v *View) picture(c *ui.Context, id string, img transcript.Image, maxH float32, label string) {
+func (v *View) picture(id string, img transcript.Image, maxH float32, label string) {
 	k := v.kit()
 	bm := v.image(id, img)
 	if bm == nil {
@@ -236,86 +260,167 @@ func (v *View) picture(c *ui.Context, id string, img transcript.Image, maxH floa
 	}
 	// Width and aspect ratio, not a fixed size, so a wide image narrows
 	// to its column as the web Client's max-w-full object-contain does.
-	pic := ui.Image(c, bm).Label(label).Role(ui.RoleButton).Focusable().Tooltip(l10n.L("Click to enlarge")).
-		Width(float32(w)*scale).MaxWidthPercent(100).AspectRatio(float32(w)/float32(h)).
-		Shrink(1).MinWidth(0).Radius(k.Px(12)).Border(1, k.T.Border).Cursor(ui.CursorPointer)
-	if pic.Clicked() {
-		v.zoom, v.zoomLabel, v.zoomOpen = bm, label, true
-	}
+	ui.Image(bm).Label(label).Role(ui.RoleButton).Focusable().Tooltip(l10n.L("Click to enlarge")).Style(
+		s.Width(float32(w)*scale), s.Height(s.Auto), s.MaxWidth(s.Percent(100)), s.AspectRatio(float32(w)/float32(h)),
+		s.Shrink(1), s.MinWidth(0), theme.Border(k.T.Border), s.Radius(k.Px(12)), s.Cursor(s.CursorPointer),
+	).OnClick(func() {
+		v.zoomImgSig.Set(zoomState{bm: bm, label: label})
+		v.zoomOpenSig.Set(true)
+	})
 }
 
 // zoomView shows the picture clicked in the transcript at the size the
 // window holds; a click or Escape closes it.
-func (v *View) zoomView(c *ui.Context) {
-	if v.zoom == nil {
-		v.zoomOpen = false
-		return
-	}
-	k := v.kit()
-	bm := v.zoom
-	ww, wh := c.Size()
-	w, h := bm.Size()
-	maxW, maxH := ww-k.Px(64), wh-k.Px(64)
-	scale := min(float32(1), maxW/float32(w), maxH/float32(h))
-	ui.DialogBase(c, &v.zoomOpen, func(backdrop, panel ui.Element) {
-		backdrop.Background(k.T.ScrimDeep)
-		panel.Label(l10n.L("Enlarged image")).Size(float32(w)*scale, float32(h)*scale).Radius(k.Px(8)).Clip().Cursor(ui.CursorPointer)
-		ui.Image(c, bm).Label(v.zoomLabel).Fill().Fit(ui.Contain)
-		if panel.Clicked() {
-			v.zoomOpen = false
+func (v *View) zoomView() {
+	ui.Watch(v.zoomOpenSig.Get, func(open, _ bool) {
+		if !open {
+			v.zoomImgSig.Set(zoomState{})
 		}
 	})
-	if !v.zoomOpen {
-		v.zoom = nil
-	}
+	ui.DialogBase(v.zoomOpenSig, func(backdrop, panel ui.Element) {
+		k := v.kit()
+		st := v.zoomImgSig.Peek()
+		if st.bm == nil {
+			return
+		}
+		bm := st.bm
+		w, h := bm.Size()
+		sz := ui.Current().Size()
+		dim := ui.NewMemo(func() [2]float32 {
+			win := sz.Get()
+			maxW, maxH := max(win.Width-k.Px(64), 1), max(win.Height-k.Px(64), 1)
+			scale := min(float32(1), maxW/float32(w), maxH/float32(h))
+			return [2]float32{float32(w) * scale, float32(h) * scale}
+		})
+		backdrop.Style(s.Background(k.T.ScrimDeep))
+		panel.Label(l10n.L("Enlarged image")).Style(
+			s.Width(func() s.Length { return s.Px(dim.Get()[0]) }),
+			s.Height(func() s.Length { return s.Px(dim.Get()[1]) }),
+			s.Radius(k.Px(8)), s.Overflow(s.Clip), s.Cursor(s.CursorPointer),
+		).OnClick(func() { v.zoomOpenSig.Set(false) })
+		ui.Image(bm).Fit(ui.Contain).Label(st.label).Style(s.Width(s.Fill), s.Height(s.Fill))
+	})
+}
+
+func (v *View) chevron(open *ui.Signal[bool], size float32, color s.Color) ui.Element {
+	k := v.kit()
+	return k.Icon("chevron-right", size, color).Style(
+		s.Rotate(func() float32 {
+			if open.Get() {
+				return 90
+			}
+			return 0
+		}),
+		ui.Animate(&ui.Transition{
+			Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut},
+			Pose:      true,
+		}),
+	)
+}
+
+func (v *View) quietChevron(open *ui.Signal[bool], size float32) ui.Element {
+	k, t := v.look()
+	return k.Icon("chevron-right", size, t.MutedForeground).Style(
+		s.Rotate(func() float32 {
+			if open.Get() {
+				return 90
+			}
+			return 0
+		}),
+		s.Opacity(func() float32 {
+			if open.Get() {
+				return 1
+			}
+			return 0
+		}),
+		s.GroupHover(s.Opacity(1)),
+		s.GroupFocusWithin(s.Opacity(1)),
+		ui.Animate(&ui.Transition{
+			Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut},
+			Pose:      true,
+		}),
+	)
 }
 
 // disclosure is the trigger of a fold: label and a chevron that turns as
 // it opens; quiet until hovered.
-func (v *View) disclosure(c *ui.Context, open *bool, label string, size, lh float32, weight int, leading func(color ui.Color)) ui.CollapsibleParts {
+func (v *View) disclosure(open *ui.Signal[bool], label func() string, size, lh float32, weight s.Weight) *ui.CollapsibleParts {
 	k, t := v.look()
-	p := ui.CollapsibleBase(c, open)
-	v.holdOnToggle(p.Trigger)
-	tr := p.Trigger.AlignSelf(ui.Start).Gap(k.Px(6)).Radius(k.Px(8)).Margin(0, 0, 0, -k.Px(6)).Cursor(ui.CursorPointer)
-	color := t.MutedForeground
-	if tr.Hovered() {
-		color = t.Foreground
-	}
-	tr.Children(func() {
-		if leading != nil {
-			leading(color)
-		}
-		labelEl := k.Text(c, label, size, lh).TextColor(color)
+	p := ui.CollapsibleBase(open)
+	p.Trigger.Label(label).OnChange(func() { v.hold() }).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.AlignSelf(s.Start),
+		s.Gap(k.Px(6)), s.Radius(k.Px(8)), s.MarginLeft(-k.Px(6)), s.Cursor(s.CursorPointer),
+		s.TextColor(t.MutedForeground), s.Hover(s.TextColor(t.Foreground)),
+	).Children(func() {
+		lbl := kit.TextOf(k, label, size, lh)
 		if weight > 0 {
-			labelEl.FontWeight(weight)
+			lbl.Style(s.FontWeight(weight))
 		}
-		chevron := float32(14)
+		chSize := float32(14)
 		if size < 13 {
-			chevron = 12
+			chSize = 12
 		}
-		k.Icon(c, "chevron-right", chevron, color).Rotate(90 * p.Progress())
+		v.chevron(open, chSize, s.Color{})
 	})
 	return p
 }
 
 // thinking is the ThinkingSection: "Reasoned for 3s", folding the
 // reasoning as muted Markdown behind a rule.
-func (v *View) thinking(c *ui.Context, b transcript.Block, streaming bool) {
+func (v *View) thinking(slot *rowSlot) {
 	k, t := v.look()
-	label := l10n.L("Reasoning")
-	switch {
-	case b.DurationMs != nil && *b.DurationMs > 0:
-		label = l10n.L("Reasoned for %s", transcript.FormatDuration(*b.DurationMs))
-	case streaming:
-		label = l10n.L("Reasoning…")
+	init := slot.data.Peek()
+	if init.block < 0 || init.e == nil || init.block >= len(init.e.Blocks) {
+		return
 	}
-	open := v.flag("thinking:"+b.ID, false)
-	ui.Column(c).Children(func() {
-		p := v.disclosure(c, open, label, 13, 19.5, 0, nil)
-		p.Trigger.Padding(k.Px(4), k.Px(6))
-		p.Panel(func() {
-			ui.Column(c).Margin(k.Px(8), 0, 0, 0).BorderWidth(0, 0, 0, 2).BorderColor(t.Border).Padding(0, 0, 0, k.Px(16)).Selectable().Children(func() {
-				markdownText(c, b.Text, v.md.Options(k, mdThinking), streaming)
+	blockID := init.e.Blocks[init.block].ID
+	open := v.flag("thinking:"+blockID, false)
+	blockOf := func() (transcript.Block, bool) {
+		r := slot.data.Get()
+		if r.e == nil || r.block < 0 || r.block >= len(r.e.Blocks) {
+			return transcript.Block{}, false
+		}
+		return r.e.Blocks[r.block], true
+	}
+	isStreaming := func() bool {
+		r := slot.data.Get()
+		if r.e == nil {
+			return false
+		}
+		ws := v.workingSig.Get()
+		if v.compactingSig.Get() {
+			return false
+		}
+		return ws == string(protocol.DroidWorkingStateStreamingAssistantMessage) &&
+			len(v.entries) > 0 && v.entries[len(v.entries)-1].ID == r.e.ID
+	}
+	label := func() string {
+		b, ok := blockOf()
+		if !ok {
+			return l10n.L("Reasoning")
+		}
+		switch {
+		case b.DurationMs != nil && *b.DurationMs > 0:
+			return l10n.L("Reasoned for %s", transcript.FormatDuration(*b.DurationMs))
+		case isStreaming():
+			return l10n.L("Reasoning…")
+		}
+		return l10n.L("Reasoning")
+	}
+	ui.Column().Children(func() {
+		p := v.disclosure(open, label, 13, 19.5, 0)
+		p.Trigger.Style(s.Padding(k.Px(4), k.Px(6)))
+		p.Panel(func(ui.Element) {
+			ui.Column().Selectable().Style(
+				s.MarginTop(k.Px(8)), s.BorderWidth(0, 0, 0, 2), s.BorderColor(t.Border),
+				s.PaddingLeft(k.Px(16)),
+			).Children(func() {
+				textFn := func() string {
+					b, _ := blockOf()
+					return b.Text
+				}
+				doneFn := func() bool { return !isStreaming() }
+				markdownText(textFn, doneFn, v.md.Options(k, mdThinking), !ui.Untrack(doneFn))
 			})
 		})
 	})
@@ -337,46 +442,65 @@ var toolIcons = map[string]string{
 
 // cluster is a ToolCluster's trigger, "Used Read, Edit"; its calls are
 // rows of their own (see rows), shown while it is open, as by default.
-func (v *View) cluster(c *ui.Context, b transcript.Block) {
+func (v *View) cluster(slot *rowSlot) {
 	k, t := v.look()
-	open := v.flag("cluster:"+b.ID, true)
-	label, pending := transcript.ClusterLabel(b.Calls)
-	ui.Column(c).Children(func() {
-		tr := ui.ButtonBase(c).Label(label).Expanded(*open).AlignSelf(ui.Start).Height(k.Px(24)).Gap(k.Px(6)).PaddingX(k.Px(6)).
-			Margin(0, 0, 0, -k.Px(6)).Radius(k.Px(8)).Cursor(ui.CursorPointer)
-		color := t.MutedForeground
-		if tr.Hovered() {
-			color = t.Foreground
+	blockOf := func(r transcriptRow) transcript.Block {
+		if r.subBlock != nil {
+			return *r.subBlock
 		}
-		tr.Children(func() {
-			if pending {
-				k.Spinner(c, 12, color)
-			}
-			k.Text(c, label, 12, 16).FontWeight(500).TextColor(color)
-			rot := float32(0)
-			if *open {
-				rot = 90
-			}
-			k.Icon(c, "chevron-right", 12, color).Rotate(rot)
-		})
-		if tr.Clicked() {
-			*open = !*open
+		if r.e != nil && r.block >= 0 && r.block < len(r.e.Blocks) {
+			return r.e.Blocks[r.block]
+		}
+		return transcript.Block{}
+	}
+	initBlock := blockOf(slot.data.Peek())
+	open := v.flag("cluster:"+initBlock.ID, true)
+	type clusterMeta struct {
+		label   string
+		pending bool
+	}
+	meta := ui.NewMemo(func() clusterMeta {
+		lbl, pend := transcript.ClusterLabel(blockOf(slot.data.Get()).Calls)
+		return clusterMeta{label: lbl, pending: pend}
+	})
+	ui.Column().Children(func() {
+		tr := ui.ButtonBase().Label(func() string { return meta.Get().label }).Expanded(open).Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.AlignSelf(s.Start),
+			s.Height(k.Px(24)), s.Gap(k.Px(6)), s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)),
+			s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
+			s.TextColor(t.MutedForeground), s.Hover(s.TextColor(t.Foreground)),
+		).OnClick(func() {
+			open.Set(!open.Peek())
 			v.rowsGen++
 			v.hold()
-		}
+			v.syncRows(0, true)
+		})
+		tr.Children(func() {
+			ui.Show(func() bool { return meta.Get().pending }, func() {
+				k.Spinner(12, t.MutedForeground)
+			})
+			kit.TextOf(k, func() string { return meta.Get().label }, 12, 16).Style(s.FontWeight(s.Medium))
+			k.Icon("chevron-right", 12, s.Color{}).Style(s.Rotate(func() float32 {
+				if open.Get() {
+					return 90
+				}
+				return 0
+			}))
+		})
 	})
 }
 
 // rowTrigger is the 28px trigger of a tool row; it lights on hover.
-func (v *View) rowTrigger(c *ui.Context, open *bool, label string) ui.CollapsibleParts {
+func (v *View) rowTrigger(open *ui.Signal[bool], label string) *ui.CollapsibleParts {
 	k, t := v.look()
-	p := ui.CollapsibleBase(c, open)
-	v.holdOnToggle(p.Trigger)
-	tr := p.Trigger.Label(label).FillWidth().Height(k.Px(28)).Gap(k.Px(8)).PaddingX(k.Px(6)).Margin(0, 0, 0, -k.Px(6)).
-		Radius(k.Px(8)).FontSize(k.Px(12.5)).Cursor(ui.CursorPointer)
-	if tr.Hovered() {
-		tr.Background(t.Muted.Alpha(0.7))
-	}
+	p := ui.CollapsibleBase(open)
+	p.Trigger.Group().Label(label).OnChange(func() { v.hold() }).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center),
+		s.Width(s.Fill), s.Height(k.Px(28)), s.Gap(k.Px(8)),
+		s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)), s.Radius(k.Px(8)),
+		s.FontSize(k.Px(12.5)), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(t.Muted.Alpha(0.7))),
+	)
 	return p
 }
 
@@ -384,11 +508,20 @@ func (v *View) rowTrigger(c *ui.Context, open *bool, label string) ui.Collapsibl
 // counts, and whether it ran; it opens to the input and the result. A
 // TaskOutput or TaskStop call shows the subagent it is about, with a button
 // to its Session.
-func (v *View) toolRow(c *ui.Context, call *transcript.ToolCall) {
-	if tool, ok := transcript.WorkstreamTool(call); ok {
-		v.workstreamRow(c, call, tool)
-		return
-	}
+func (v *View) toolRow(slot *rowSlot) {
+	ui.DynamicOn(func() *transcript.ToolCall { return slot.data.Get().call }, func(call *transcript.ToolCall) {
+		if call == nil {
+			return
+		}
+		if tool, ok := transcript.WorkstreamTool(call); ok {
+			v.workstreamRow(call, tool)
+			return
+		}
+		v.renderToolRow(call)
+	})
+}
+
+func (v *View) renderToolRow(call *transcript.ToolCall) {
 	k, t := v.look()
 	server, name := transcript.ToolName(call.Use.Name)
 	custom, hasCustom := toolViewOf(call.Use.Name)
@@ -404,114 +537,166 @@ func (v *View) toolRow(c *ui.Context, call *transcript.ToolCall) {
 	}
 	res := v.result(call)
 	open := v.flag("tool:"+call.Use.ID, hasCustom && custom.Open)
-	target, targetTitle := v.taskTarget(call)
-	parts := transcript.SummaryParts(call)
-	summary := transcript.Summary(call)
-	if targetTitle != "" {
-		parts, summary = []transcript.SummaryPart{{Value: targetTitle}}, targetTitle
-	}
-	ui.Column(c.Key(call.Use.ID)).Children(func() {
-		var p ui.CollapsibleParts
+	wantTarget := subagents.TaskTarget(call)
+	type targetInfo struct{ id, title string }
+	targetMemo := ui.NewMemo(func() targetInfo {
+		if wantTarget == "" || v.env.OpenSession == nil {
+			return targetInfo{}
+		}
+		id, title := v.taskTarget(call, v.linksMemo.Get())
+		return targetInfo{id: id, title: title}
+	})
+	defaultParts := transcript.SummaryParts(call)
+	defaultSummary := transcript.Summary(call)
+	ui.Column().Key(call.Use.ID).Children(func() {
+		var p *ui.CollapsibleParts
 		trigger := func() {
-			p = v.rowTrigger(c, open, call.Use.Name+": "+summary)
-			hover := p.Trigger.Hovered() || p.Trigger.Focused()
+			summary := defaultSummary
+			if tg := ui.Untrack(targetMemo.Get); tg.title != "" {
+				summary = tg.title
+			}
+			p = v.rowTrigger(open, call.Use.Name+": "+summary)
 			p.Trigger.Children(func() {
 				fg, iconColor := t.Foreground, t.MutedForeground
 				if res.IsError {
 					fg, iconColor = t.DestructiveForeground, t.DestructiveForeground
 				}
-				k.Icon(c, icon, 14, iconColor)
+				k.Icon(icon, 14, iconColor)
 				if server != "" {
-					k.Text(c, server, 11.5, 17.25).TextColor(t.MutedForeground.Alpha(0.7)).Shrink(0)
+					k.Text(server, 11.5, 17.25).Style(s.TextColor(t.MutedForeground.Alpha(0.7)), s.NoShrink(true))
 				}
-				k.Text(c, name, 12.5, 18.75).FontWeight(500).TextColor(fg).Shrink(0)
-				spans := make([]ui.Span, 0, 3*len(parts))
-				for i, part := range parts {
-					if i > 0 {
-						spans = append(spans, ui.Span{Text: " · ", Color: t.MutedForeground.Alpha(0.5)})
+				k.Text(name, 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(fg), s.NoShrink(true))
+				spansFn := func() []ui.Span {
+					parts := defaultParts
+					if wantTarget != "" {
+						if tg := targetMemo.Get(); tg.title != "" {
+							parts = []transcript.SummaryPart{{Value: tg.title}}
+						}
 					}
-					if part.Key != "" {
-						spans = append(spans, ui.Span{Text: part.Key + ": ", Color: t.MutedForeground.Alpha(0.6)})
+					spans := make([]ui.Span, 0, 3*len(parts))
+					for i, part := range parts {
+						if i > 0 {
+							spans = append(spans, ui.Span{Text: " · ", Style: s.TextColor(t.MutedForeground.Alpha(0.5))})
+						}
+						if part.Key != "" {
+							spans = append(spans, ui.Span{Text: part.Key + ": ", Style: s.TextColor(t.MutedForeground.Alpha(0.6))})
+						}
+						spans = append(spans, ui.Span{Text: part.Value})
 					}
-					spans = append(spans, ui.Span{Text: part.Value})
+					return spans
 				}
-				ui.RichText(c, spans...).Font(k.Mono).FontSize(k.Px(11.5)).FixedLineHeight(k.Px(17.25)).TextColor(t.MutedForeground).
-					SingleLine().Grow(1).Shrink(1).MinWidth(0)
+				ui.Spans(spansFn).Style(
+					s.Font(k.Mono), s.FontSize(k.Px(11.5)), s.FixedLineHeight(k.Px(17.25)),
+					s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+				)
 				if d := res.Diff; d != nil {
-					ui.RichText(c, ui.Span{Text: "+" + strconv.Itoa(d.Added), Color: t.Added}, ui.Span{Text: " "}, ui.Span{Text: "−" + strconv.Itoa(d.Removed), Color: t.Removed}).
-						Font(k.Mono).FontSize(k.Px(11)).FontFeatures("tnum").Shrink(0)
+					ui.Spans([]ui.Span{
+						{Text: "+" + strconv.Itoa(d.Added), Style: s.TextColor(t.Added)},
+						{Text: " "},
+						{Text: "−" + strconv.Itoa(d.Removed), Style: s.TextColor(t.Removed)},
+					}).Style(s.Font(k.Mono), s.FontSize(k.Px(11)), s.FontFeatures("tnum"), s.NoShrink(true))
 				}
 				if res.Pending {
-					k.Spinner(c, 14, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
+					k.Spinner(14, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
 					return
 				}
-				if j, ok := v.job(call.Use.ID); ok && (j.Done || !j.Script) {
-					v.jobMark(c, j)
-				} else if res.IsError {
-					k.Icon(c, "circle-x", 14, t.DestructiveForeground).Label(l10n.L("Failed"))
-				} else {
-					k.Icon(c, "check", 14, t.Success).Label(l10n.L("Succeeded"))
-				}
-				ch := k.Icon(c, "chevron-right", 14, t.MutedForeground).Rotate(90 * p.Progress())
-				if !hover && !*open && p.Progress() == 0 {
-					ch.Opacity(0)
-				}
+				showJob := ui.NewMemo(func() bool {
+					j, ok := v.job(call.Use.ID)
+					return ok && (j.Done || !j.Script)
+				})
+				ui.Show(showJob, func() {
+					v.jobMark(func() transcript.Job {
+						j, _ := v.job(call.Use.ID)
+						return j
+					})
+				}, func() {
+					if res.IsError {
+						k.Icon("circle-x", 14, t.DestructiveForeground).Label(l10n.L("Failed"))
+					} else {
+						k.Icon("check", 14, t.Success).Label(l10n.L("Succeeded"))
+					}
+				})
+				v.quietChevron(open, 14)
 			})
 		}
-		if target == "" {
+		if wantTarget == "" || v.env.OpenSession == nil {
 			trigger()
 		} else {
-			ui.Row(c).Gap(k.Px(4)).Children(func() {
+			ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
 				trigger()
-				p.Trigger.Shrink(1).MinWidth(0)
-				label := l10n.L("Open subagent session")
-				if targetTitle != "" {
-					label = l10n.L("Open %s", targetTitle)
-				}
-				if k.IconButton(c, "arrow-up-right", label, 28).Clicked() {
-					v.env.OpenSession(target)
-				}
+				p.Trigger.Style(s.Shrink(1), s.MinWidth(0))
+				ui.Show(func() bool { return targetMemo.Get().id != "" }, func() {
+					lbl := func() string {
+						if tt := targetMemo.Get().title; tt != "" {
+							return l10n.L("Open %s", tt)
+						}
+						return l10n.L("Open subagent session")
+					}
+					k.IconButton("arrow-up-right", "", 28).Label(lbl).OnClick(func() {
+						if id := targetMemo.Peek().id; id != "" {
+							v.env.OpenSession(id)
+						}
+					})
+				})
 			})
 		}
-		p.Panel(func() {
+		p.Panel(func(ui.Element) {
 			if hasCustom && custom.Detail != nil {
-				v.customToolDetail(c, custom, call, res)
+				v.customToolDetail(custom, call, res)
 				return
 			}
-			v.toolDetail(c, call, res)
+			v.toolDetail(call, res)
 		})
 	})
 }
 
 // customToolDetail is a row's panel drawn by a registered ToolView, in the
 // card toolDetail draws.
-func (v *View) customToolDetail(c *ui.Context, tv ToolView, call *transcript.ToolCall, res transcript.ToolResultView) {
+func (v *View) customToolDetail(tv ToolView, call *transcript.ToolCall, res transcript.ToolResultView) {
 	k, t := v.look()
-	ui.Column(c).Margin(k.Px(2), 0, k.Px(4), 0).Padding(k.Px(10)).Radius(k.Px(10)).Border(1, t.Border).Background(t.Card.Alpha(0.6)).Clip().Children(func() {
-		tv.Detail(c, ToolContext{Kit: k, Call: call, Result: res})
+	ui.Column().Style(
+		s.Margin(k.Px(2), 0, k.Px(4), 0), s.Padding(k.Px(10)),
+		theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(10)), s.Overflow(s.Clip),
+	).Children(func() {
+		tv.Detail(ToolContext{Kit: k, Call: call, Result: res})
 	})
 }
 
 // toolDetail is a row's panel: the input, then the diff, the status or
 // the result's first lines, and its pictures.
-func (v *View) toolDetail(c *ui.Context, call *transcript.ToolCall, res transcript.ToolResultView) {
+func (v *View) toolDetail(call *transcript.ToolCall, res transcript.ToolResultView) {
 	k, t := v.look()
-	mono := func(text string, color ui.Color) ui.Element {
-		return k.Text(c, text, 11.5, 20).Font(k.Mono).TextColor(color).Selectable()
+	mono := func(text string, color s.Color) ui.Element {
+		return k.Text(text, 11.5, 20).Selectable().Style(s.Font(k.Mono), s.TextColor(color))
 	}
-	ui.Column(c).Margin(k.Px(2), 0, k.Px(4), 0).Radius(k.Px(10)).Border(1, t.Border).Background(t.Card.Alpha(0.6)).Clip().Children(func() {
+	ui.Column().Style(
+		s.Margin(k.Px(2), 0, k.Px(4), 0),
+		theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(10)), s.Overflow(s.Clip),
+	).Children(func() {
 		input := transcript.InputText(call)
 		if res.Diff != nil {
-			ui.Box(c).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Padding(k.Px(6), k.Px(10)).Children(func() { mono(input, t.Foreground) })
-			v.diffView(c, res.Diff)
+			ui.Box().Style(
+				s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border), s.Padding(k.Px(6), k.Px(10)),
+			).Children(func() { mono(input, t.Foreground) })
+			v.diffView(res.Diff)
 		} else {
-			job, isJob := v.job(call.Use.ID)
-			output := isJob && v.ShowsOutput(job)
-			ui.Scroll(c).MaxHeight(k.Px(384)).Children(func() {
-				ui.Column(c).Padding(k.Px(10)).Children(func() {
+			var job transcript.Job
+			isJob := ui.Untrack(func() bool {
+				var ok bool
+				job, ok = v.job(call.Use.ID)
+				return ok
+			})
+			output := isJob && ui.Untrack(func() bool { return v.ShowsOutput(job) })
+			ui.ScrollView().Style(s.MaxHeight(k.Px(384))).Children(func() {
+				ui.Column().Style(s.Padding(k.Px(10))).Children(func() {
 					mono(input, t.Foreground)
 					if isJob {
-						mono(v.JobState(job), t.Foreground)
+						kit.TextOf(k, func() string {
+							if cur, ok := v.job(call.Use.ID); ok {
+								return v.JobState(cur)
+							}
+							return v.JobState(job)
+						}, 11.5, 20).Selectable().Style(s.Font(k.Mono), s.TextColor(t.Foreground))
 					}
 					switch {
 					case output:
@@ -523,8 +708,8 @@ func (v *View) toolDetail(c *ui.Context, call *transcript.ToolCall, res transcri
 						if res.Status.Message != "" {
 							msg = res.Status.Message
 						}
-						ui.Row(c).Gap(k.Px(6)).Margin(k.Px(4), 0, 0, 0).Children(func() {
-							k.Icon(c, icon, 14, color)
+						ui.Row().Style(s.Gap(k.Px(6)), s.MarginTop(k.Px(4)), s.Align(s.Center)).Children(func() {
+							k.Icon(icon, 14, color)
 							mono(msg, color)
 						})
 					case res.Text != "":
@@ -537,13 +722,13 @@ func (v *View) toolDetail(c *ui.Context, call *transcript.ToolCall, res transcri
 				})
 			})
 			if output {
-				ui.Box(c).Height(1).Background(t.Border)
-				v.JobOutput(c, job)
+				ui.Box().Style(theme.Hairline(t.Border))
+				v.JobOutput(job)
 			}
 		}
 		for i, img := range res.Images {
-			ui.Box(c).Padding(0, k.Px(10), k.Px(10), k.Px(10)).Children(func() {
-				v.picture(c, call.Use.ID+":"+strconv.Itoa(i), img, 320, l10n.L("Picture from %s", call.Use.Name))
+			ui.Box().Style(s.Padding(0, k.Px(10), k.Px(10), k.Px(10))).Children(func() {
+				v.picture(call.Use.ID+":"+strconv.Itoa(i), img, 320, l10n.L("Picture from %s", call.Use.Name))
 			})
 		}
 	})
@@ -551,7 +736,7 @@ func (v *View) toolDetail(c *ui.Context, call *transcript.ToolCall, res transcri
 
 // diffView is the DiffView: both line numbers, the sign, the line, tinted
 // green and red.
-func (v *View) diffView(c *ui.Context, d *transcript.Diff) {
+func (v *View) diffView(d *transcript.Diff) {
 	k, t := v.look()
 	width := 1
 	for _, l := range d.Lines {
@@ -564,25 +749,29 @@ func (v *View) diffView(c *ui.Context, d *transcript.Diff) {
 		}
 		return strconv.Itoa(n)
 	}
-	ui.ScrollBoth(c).MaxHeight(k.Px(384)).Label(l10n.L("Diff")).Children(func() {
-		ui.Column(c).PaddingY(k.Px(4)).MinWidthPercent(100).Children(func() {
+	ui.ScrollView().Label(l10n.L("Diff")).Style(s.Overflow(s.ScrollBoth), s.MaxHeight(k.Px(384))).Children(func() {
+		ui.Column().Style(s.PaddingY(k.Px(4)), s.MinWidth(s.Percent(100))).Children(func() {
 			for _, l := range d.Lines {
-				bg, fg, sign := ui.Transparent, t.Foreground, " "
+				bg, fg, sign := s.Transparent, t.Foreground, " "
 				switch l.Type {
 				case "added":
 					bg, fg, sign = t.Added.Alpha(0.1), t.AddedForeground, "+"
 				case "removed":
 					bg, fg, sign = t.Removed.Alpha(0.1), t.RemovedForeground, "−"
 				}
-				ui.Row(c).Background(bg).AlignItems(ui.Start).Children(func() {
-					ui.Row(c).Gap(k.Px(6)).Padding(0, k.Px(8), 0, k.Px(10)).Shrink(0).Children(func() {
+				ui.Row().Style(s.Background(bg), s.Align(s.Start)).Children(func() {
+					ui.Row().Style(s.Gap(k.Px(6)), s.Padding(0, k.Px(8), 0, k.Px(10)), s.NoShrink(true)).Children(func() {
 						for _, n := range []int{l.Old, l.New} {
-							k.Text(c, num(n), 11.5, 20).Font(k.Mono).TextColor(t.MutedForeground.Alpha(0.6)).FontFeatures("tnum").
-								MinWidth(ch * float32(width)).TextAlign(ui.End)
+							k.Text(num(n), 11.5, 20).Style(
+								s.Font(k.Mono), s.TextColor(t.MutedForeground.Alpha(0.6)),
+								s.FontFeatures("tnum"), s.MinWidth(ch*float32(width)), s.TextAlign(s.End),
+							)
 						}
 					})
-					k.Text(c, sign, 11.5, 20).Font(k.Mono).TextColor(fg).Width(k.Px(16)).Shrink(0)
-					k.Text(c, l.Content, 11.5, 20).Font(k.Mono).TextColor(fg).NoWrap().Padding(0, k.Px(12), 0, 0).Selectable()
+					k.Text(sign, 11.5, 20).Style(s.Font(k.Mono), s.TextColor(fg), s.Width(k.Px(16)), s.NoShrink(true))
+					k.Text(l.Content, 11.5, 20).Selectable().Style(
+						s.Font(k.Mono), s.TextColor(fg), s.NoWrap(true), s.PaddingRight(k.Px(12)),
+					)
 				})
 			}
 		})
@@ -591,70 +780,93 @@ func (v *View) diffView(c *ui.Context, d *transcript.Diff) {
 
 // scriptGroup is a ScriptGroup's row, which opens to its program, inputs
 // and output; the calls its run made are rows of their own (see rows).
-func (v *View) scriptGroup(c *ui.Context, call *transcript.ToolCall) {
+func (v *View) scriptGroup(slot *rowSlot) {
+	ui.DynamicOn(func() *transcript.ToolCall { return slot.data.Get().call }, func(call *transcript.ToolCall) {
+		if call == nil {
+			return
+		}
+		v.renderScriptGroup(call)
+	})
+}
+
+func (v *View) renderScriptGroup(call *transcript.ToolCall) {
 	k, t := v.look()
 	run := v.scriptRun(call)
 	summary := v.scriptSummary(call)
 	failed := run.Status == "failed" || run.Status == "cancelled"
 	open := v.flag("script:"+call.Use.ID, false)
-	ui.Column(c.Key(call.Use.ID)).Children(func() {
-		p := v.rowTrigger(c, open, call.Use.Name+": "+summary)
-		hover := p.Trigger.Hovered() || p.Trigger.Focused()
+	ui.Column().Key(call.Use.ID).Children(func() {
+		p := v.rowTrigger(open, call.Use.Name+": "+summary)
 		p.Trigger.Children(func() {
 			fg, iconColor := t.Foreground, t.MutedForeground
 			if failed {
 				fg, iconColor = t.DestructiveForeground, t.DestructiveForeground
 			}
-			k.Icon(c, "braces", 14, iconColor)
-			k.Text(c, l10n.L("Script"), 12.5, 18.75).FontWeight(500).TextColor(fg).Shrink(0)
-			k.Text(c, summary, 11.5, 17.25).Font(k.Mono).TextColor(t.MutedForeground).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+			k.Icon("braces", 14, iconColor)
+			k.Text(l10n.L("Script"), 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(fg), s.NoShrink(true))
+			k.Text(summary, 11.5, 17.25).Style(
+				s.Font(k.Mono), s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+			)
 			switch {
 			case call.Result == nil:
-				k.Spinner(c, 14, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
+				k.Spinner(14, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
 			case run.Status == "running":
-				if j, ok := v.job(call.Use.ID); ok && j.Done {
-					v.jobMark(c, j)
-				} else {
-					k.Icon(c, "clock", 14, t.MutedForeground).Label(l10n.L("Still running"))
-				}
+				doneJob := ui.NewMemo(func() bool {
+					j, ok := v.job(call.Use.ID)
+					return ok && j.Done
+				})
+				ui.Show(doneJob, func() {
+					v.jobMark(func() transcript.Job {
+						j, _ := v.job(call.Use.ID)
+						return j
+					})
+				}, func() {
+					k.Icon("clock", 14, t.MutedForeground).Label(l10n.L("Still running"))
+				})
 			case run.Status == "stalled":
-				k.Icon(c, "circle-alert", 14, t.Attention).Label(l10n.L("Stalled"))
+				k.Icon("circle-alert", 14, t.Attention).Label(l10n.L("Stalled"))
 			case failed:
 				label := l10n.L("Failed")
 				if run.Status == "cancelled" {
 					label = l10n.L("Cancelled")
 				}
-				k.Icon(c, "circle-x", 14, t.DestructiveForeground).Label(label)
+				k.Icon("circle-x", 14, t.DestructiveForeground).Label(label)
 			default:
-				k.Icon(c, "check", 14, t.Success).Label(l10n.L("Succeeded"))
+				k.Icon("check", 14, t.Success).Label(l10n.L("Succeeded"))
 			}
 			if call.Result != nil {
-				ch := k.Icon(c, "chevron-right", 14, t.MutedForeground).Rotate(90 * p.Progress())
-				if !hover && !*open && p.Progress() == 0 {
-					ch.Opacity(0)
-				}
+				v.quietChevron(open, 14)
 			}
 		})
-		p.Panel(func() { v.scriptDetail(c, call, run) })
+		p.Panel(func(ui.Element) { v.scriptDetail(call, run) })
 	})
 }
 
-func (v *View) scriptDetail(c *ui.Context, call *transcript.ToolCall, run transcript.ScriptRun) {
+func (v *View) scriptDetail(call *transcript.ToolCall, run transcript.ScriptRun) {
 	k, t := v.look()
+	c := ui.Current()
 	section := func(label string, fn func()) {
-		ui.Column(c).Role(ui.RoleGroup).Label(label).Children(func() {
-			k.Text(c, strings.ToUpper(label), 10.5, 15.75).FontWeight(500).LetterSpacing(k.Px(0.26)).TextColor(t.MutedForeground.Alpha(0.8)).
-				Padding(k.Px(6), k.Px(10), k.Px(4), k.Px(10))
+		ui.Column().Role(ui.RoleGroup).Label(label).Children(func() {
+			k.Text(strings.ToUpper(label), 10.5, 15.75).Style(
+				s.FontWeight(s.Medium), s.LetterSpacing(k.Px(0.26)),
+				s.TextColor(t.MutedForeground.Alpha(0.8)),
+				s.Padding(k.Px(6), k.Px(10), k.Px(4), k.Px(10)),
+			)
 			fn()
 		})
 	}
-	pre := func(text string, color ui.Color, maxH float32) {
-		ui.Scroll(c).MaxHeight(k.Px(maxH)).Children(func() {
-			k.Text(c, text, 11.5, 20).Font(k.Mono).TextColor(color).Selectable().Padding(0, k.Px(10), k.Px(8), k.Px(10))
+	pre := func(text string, color s.Color, maxH float32) {
+		ui.ScrollView().Style(s.MaxHeight(k.Px(maxH))).Children(func() {
+			k.Text(text, 11.5, 20).Selectable().Style(
+				s.Font(k.Mono), s.TextColor(color), s.Padding(0, k.Px(10), k.Px(8), k.Px(10)),
+			)
 		})
 	}
-	divider := func() { ui.Box(c).Height(1).Background(t.Border) }
-	ui.Column(c).Margin(k.Px(2), 0, k.Px(4), 0).Radius(k.Px(10)).Border(1, t.Border).Background(t.Card.Alpha(0.6)).Clip().Children(func() {
+	divider := func() { ui.Box().Style(theme.Hairline(t.Border)) }
+	ui.Column().Style(
+		s.Margin(k.Px(2), 0, k.Px(4), 0),
+		theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(10)), s.Overflow(s.Clip),
+	).Children(func() {
 		first := true
 		sep := func() {
 			if !first {
@@ -665,7 +877,7 @@ func (v *View) scriptDetail(c *ui.Context, call *transcript.ToolCall, run transc
 		script, inputs, ok := transcript.ScriptSource(call)
 		if ok {
 			sep()
-			section(l10n.L("Source"), func() { sourceView(c, k, script, nil, k.Px(320)) })
+			section(l10n.L("Source"), func() { sourceView(k, script, nil, k.Px(320)) })
 			for _, in := range inputs {
 				sep()
 				section("inputs."+in.Name, func() { pre(transcript.TruncateLines(in.Text, resultPreviewLines), t.MutedForeground, 240) })
@@ -683,49 +895,61 @@ func (v *View) scriptDetail(c *ui.Context, call *transcript.ToolCall, run transc
 					if run.Output != "" {
 						lead = "\n"
 					}
-					spans = append(spans, ui.Span{Text: lead + transcript.TruncateLines(run.Value, resultPreviewLines), Color: t.Foreground})
+					spans = append(spans, ui.Span{Text: lead + transcript.TruncateLines(run.Value, resultPreviewLines), Style: s.TextColor(t.Foreground)})
 				}
 				if run.Error != "" {
 					lead := ""
 					if run.Output != "" || run.Value != "" {
 						lead = "\n"
 					}
-					spans = append(spans, ui.Span{Text: lead + run.Error, Color: t.DestructiveForeground})
+					spans = append(spans, ui.Span{Text: lead + run.Error, Style: s.TextColor(t.DestructiveForeground)})
 				}
-				ui.Scroll(c).MaxHeight(k.Px(384)).Children(func() {
-					ui.RichText(c, spans...).Font(k.Mono).FontSize(k.Px(11.5)).FixedLineHeight(k.Px(20)).TextColor(t.MutedForeground).
-						Selectable().Padding(0, k.Px(10), k.Px(8), k.Px(10))
+				ui.ScrollView().Style(s.MaxHeight(k.Px(384))).Children(func() {
+					ui.Spans(spans).Selectable().Style(
+						s.Font(k.Mono), s.FontSize(k.Px(11.5)), s.FixedLineHeight(k.Px(20)),
+						s.TextColor(t.MutedForeground), s.Padding(0, k.Px(10), k.Px(8), k.Px(10)),
+					)
 				})
 				for i, img := range run.Images {
-					ui.Box(c).Padding(0, k.Px(10), k.Px(10), k.Px(10)).Children(func() {
-						v.picture(c, call.Use.ID+":run:"+strconv.Itoa(i), img, 320, l10n.L("Picture from Script"))
+					ui.Box().Style(s.Padding(0, k.Px(10), k.Px(10), k.Px(10))).Children(func() {
+						v.picture(call.Use.ID+":run:"+strconv.Itoa(i), img, 320, l10n.L("Picture from Script"))
 					})
 				}
 			})
 		}
 		if run.Stats != "" || run.LogPath != "" {
 			sep()
-			ui.Row(c).MinHeight(k.Px(28)).Gap(k.Px(8)).Padding(k.Px(4), k.Px(10)).Children(func() {
+			ui.Row().Style(s.MinHeight(k.Px(28)), s.Gap(k.Px(8)), s.Padding(k.Px(4), k.Px(10)), s.Align(s.Center)).Children(func() {
 				if run.Stats != "" {
-					k.Text(c, run.Stats, 11, 16.5).TextColor(t.MutedForeground).FontFeatures("tnum").Shrink(0)
+					k.Text(run.Stats, 11, 16.5).Style(s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true))
 				}
 				if run.LogPath != "" {
-					k.Text(c, run.LogPath, 10.5, 15.75).Font(k.Mono).TextColor(t.MutedForeground.Alpha(0.7)).Tooltip(run.LogPath).
-						SingleLine().Grow(1).Shrink(1).MinWidth(0)
+					k.Text(run.LogPath, 10.5, 15.75).Tooltip(run.LogPath).Style(
+						s.Font(k.Mono), s.TextColor(t.MutedForeground.Alpha(0.7)),
+						s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+					)
 					copied := v.flag("logcopied:"+call.Use.ID, false)
-					label, icon := l10n.L("Copy log path"), "copy"
-					if *copied {
-						label, icon = l10n.L("Copied log path"), "check"
+					lbl := func() string {
+						if copied.Get() {
+							return l10n.L("Copied log path")
+						}
+						return l10n.L("Copy log path")
 					}
-					b := ui.ButtonBase(c).Label(label).Size(k.Px(20), k.Px(20)).Radius(k.Px(4)).Cursor(ui.CursorPointer)
-					if b.Hovered() {
-						b.Background(t.Muted)
+					iconName := func() string {
+						if copied.Get() {
+							return "check"
+						}
+						return "copy"
 					}
-					b.Children(func() { k.Icon(c, icon, 12, t.MutedForeground) })
-					if b.Clicked() {
+					b := ui.ButtonBase().Label(lbl).Style(
+						s.Width(k.Px(20)), s.Height(k.Px(20)), s.Radius(k.Px(4)),
+						s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(t.Muted)),
+					).OnClick(func() {
 						c.WriteClipboard(run.LogPath)
-						*copied = true
-					}
+						copied.Set(true)
+					})
+					b.Children(func() { k.DynamicIcon(iconName, 12, t.MutedForeground) })
 				}
 			})
 		}
@@ -736,30 +960,34 @@ func (v *View) scriptDetail(c *ui.Context, call *transcript.ToolCall, run transc
 // tinted, as a permission request points at them. When maxH is positive it
 // scrolls both ways up to maxH; otherwise it scrolls horizontally inside an
 // outer vertical scroll container.
-func sourceView(c *ui.Context, k *kit.Kit, script string, marked map[int]bool, maxH float32) {
+func sourceView(k *kit.Kit, script string, marked map[int]bool, maxH float32) {
 	t := k.T
 	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
 	width := float32(len(strconv.Itoa(len(lines))))*k.Px(11.5)*0.6 + k.Px(18)
-	var scroll ui.Element
+	scroll := ui.ScrollView().Label(l10n.L("Script source"))
 	if maxH > 0 {
-		scroll = ui.ScrollBoth(c).MaxHeight(maxH).Label(l10n.L("Script source"))
+		scroll = scroll.Style(s.Overflow(s.ScrollBoth), s.MaxHeight(maxH))
 	} else {
-		scroll = ui.ScrollHorizontal(c).FillWidth().AlignItems(ui.Start).Label(l10n.L("Script source"))
+		scroll = scroll.Style(s.Overflow(s.ScrollX), s.Width(s.Fill), s.Align(s.Start))
 	}
 	scroll.Children(func() {
-		ui.Column(c).Padding(0, 0, k.Px(6), 0).MinWidthPercent(100).Shrink(0).Children(func() {
+		ui.Column().Style(s.PaddingBottom(k.Px(6)), s.MinWidth(s.Percent(100)), s.NoShrink(true)).Children(func() {
 			for i, line := range lines {
 				n := i + 1
-				row := ui.Row(c).AlignItems(ui.Start)
+				rowStyle := s.Of(s.Align(s.Start))
 				numColor := t.MutedForeground.Alpha(0.6)
 				if marked[n] {
-					row.Background(t.Attention.Alpha(0.1))
+					rowStyle = s.Of(rowStyle, s.Background(t.Attention.Alpha(0.1)))
 					numColor = t.Attention
 				}
-				row.Children(func() {
-					k.Text(c, strconv.Itoa(n), 11.5, 20).Font(k.Mono).TextColor(numColor).FontFeatures("tnum").TextAlign(ui.End).
-						Width(width).Padding(0, k.Px(8), 0, k.Px(10)).Shrink(0)
-					k.Text(c, line, 11.5, 20).Font(k.Mono).TextColor(t.Foreground).NoWrap().Padding(0, k.Px(12), 0, 0)
+				ui.Row().Style(rowStyle).Children(func() {
+					k.Text(strconv.Itoa(n), 11.5, 20).Style(
+						s.Font(k.Mono), s.TextColor(numColor), s.FontFeatures("tnum"), s.TextAlign(s.End),
+						s.Width(width), s.Padding(0, k.Px(8), 0, k.Px(10)), s.NoShrink(true),
+					)
+					k.Text(line, 11.5, 20).Style(
+						s.Font(k.Mono), s.TextColor(t.Foreground), s.NoWrap(true), s.PaddingRight(k.Px(12)),
+					)
 				})
 			}
 		})
@@ -791,115 +1019,220 @@ var complexityLabels = map[string]string{
 	"heavy":  l10n.N("Heavy task"),
 }
 
+type subagentSnapshot struct {
+	name      string
+	desc      string
+	sessionID string
+	state     subagents.TaskState
+	running   bool
+	facts     []string
+	tool      string
+	summary   string
+	prompt    string
+	report    string
+}
+
+func sameSubagentSnapshot(a, b subagentSnapshot) bool {
+	return a.name == b.name && a.desc == b.desc && a.sessionID == b.sessionID &&
+		a.state == b.state && a.running == b.running && a.tool == b.tool &&
+		a.summary == b.summary && a.prompt == b.prompt && a.report == b.report &&
+		len(a.facts) == len(b.facts) && strings.Join(a.facts, "\x00") == strings.Join(b.facts, "\x00")
+}
+
 // subagentCard is a SubagentCard: the subagent's name and task, how the
 // run went (live, its latest tool), a button to stop it and one to its
 // Session, and the prompt and report folded.
-func (v *View) subagentCard(c *ui.Context, call *transcript.ToolCall, links *subagents.Links) {
+func (v *View) subagentCard(slot *rowSlot) {
 	k, t := v.look()
-	link := subagents.LinkFor(call, links)
-	name := subagents.SubagentName(link.Request.SubagentType)
-	if link.Request.Resume != "" {
-		name = l10n.L("Resume %s", name)
+	init := slot.data.Peek()
+	if init.e == nil || init.block < 0 || init.block >= len(init.e.Blocks) || init.e.Blocks[init.block].Call == nil {
+		return
 	}
-	desc := link.Request.Description
-	if desc == "" {
-		desc = l10n.L("Task")
-	}
-	running := link.State == subagents.TaskState(subagents.Running) || link.State == subagents.TaskState(subagents.Pending)
-	prog := v.subagentProgress(link.SessionID)
-	var facts []string
-	switch {
-	case link.Run != nil && link.Run.ToolUseCount != nil:
-		facts = append(facts, countL(*link.Run.ToolUseCount, l10n.N("%d tool"), l10n.N("%d tools")))
-	case running && prog != nil && prog.count > 0:
-		facts = append(facts, countL(prog.count, l10n.N("%d tool"), l10n.N("%d tools")))
-	}
-	if link.Run != nil && link.Run.DurationMs != nil {
-		facts = append(facts, subagents.FormatRunDuration(*link.Run.DurationMs))
-	}
-	if tier := complexityLabels[link.Request.Complexity]; tier != "" {
-		facts = append(facts, l10n.T(tier))
-	}
-	if prog != nil && prog.model != "" {
-		facts = append(facts, prog.model)
-	}
-	open := v.flag("subagent:"+call.Use.ID, false)
-	ui.Column(c).Role(ui.RoleGroup).Label(name+": "+desc).Radius(k.Px(12)).Border(1, t.Border).Background(t.Card.Alpha(0.6)).Clip().Children(func() {
-		ui.Row(c).Gap(k.Px(10)).Padding(k.Px(8), k.Px(8), k.Px(8), k.Px(10)).Children(func() {
-			ui.Box(c).Size(k.Px(32), k.Px(32)).Radius(k.Px(8)).Background(t.Muted).Center().Shrink(0).Children(func() {
-				k.Icon(c, "bot", 16, t.MutedForeground)
-			})
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				ui.Row(c).Gap(k.Px(6)).AlignItems(ui.End).Children(func() {
-					k.Text(c, name, 13, 19.5).FontWeight(500).TextColor(t.Foreground).Shrink(0)
-					k.Text(c, link.Request.Description, 13, 19.5).TextColor(t.MutedForeground).SingleLine().Shrink(1)
-				})
-				ui.Row(c).Gap(k.Px(6)).Children(func() {
-					v.stateMark(c, link.State)
-					for _, f := range facts {
-						k.Text(c, "·", 11.5, 17.25).TextColor(t.MutedForeground)
-						k.Text(c, f, 11.5, 17.25).TextColor(t.MutedForeground).FontFeatures("tnum").SingleLine().Shrink(1)
-					}
-				})
-				if running && prog != nil && prog.tool != "" {
-					ui.Row(c).Label(l10n.L("Latest tool")).Gap(k.Px(6)).MinWidth(0).Children(func() {
-						icon := toolIcons[prog.tool]
-						if icon == "" {
-							icon = "wrench"
-						}
-						k.Icon(c, icon, 12, t.MutedForeground.Alpha(0.7))
-						k.Text(c, prog.tool, 11.5, 17.25).FontWeight(500).TextColor(t.MutedForeground).Shrink(0)
-						k.Text(c, prog.summary, 11.5, 17.25).Font(k.Mono).TextColor(t.MutedForeground.Alpha(0.8)).SingleLine().Shrink(1).MinWidth(0)
-					})
-				}
-			})
-			if running && link.SessionID != "" && v.env.Controller != nil && StopSubagentButton(c, k) {
-				StopSubagent(v.env.Ctx, v.env.Controller, link.SessionID)
-			}
-			if link.SessionID != "" && v.env.OpenSession != nil {
-				b := ui.ButtonBase(c).Label(l10n.L("Open subagent session")).Height(k.Px(28)).Gap(k.Px(4)).PaddingX(k.Px(8)).Radius(k.Px(8)).Shrink(0).Cursor(ui.CursorPointer)
-				color := t.MutedForeground
-				if b.Hovered() {
-					b.Background(t.Muted)
-					color = t.Foreground
-				}
-				b.Children(func() {
-					k.Text(c, l10n.L("Open"), 12, 16).FontWeight(500).TextColor(color)
-					k.Icon(c, "arrow-up-right", 14, color)
-				})
-				if b.Clicked() {
-					v.env.OpenSession(link.SessionID)
-				}
-			}
-		})
-		p := ui.CollapsibleBase(c, open)
-		v.holdOnToggle(p.Trigger)
-		tr := p.Trigger.FillWidth().Height(k.Px(28)).Gap(k.Px(4)).PaddingX(k.Px(12)).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Cursor(ui.CursorPointer)
-		color := t.MutedForeground
-		if tr.Hovered() {
-			tr.Background(t.Muted.Alpha(0.6))
-			color = t.Foreground
+	callID := init.e.Blocks[init.block].Call.Use.ID
+	open := v.flag("subagent:"+callID, false)
+
+	sidMemo := ui.NewMemo(func() string {
+		r := slot.data.Get()
+		if r.e == nil || r.block < 0 || r.block >= len(r.e.Blocks) || r.e.Blocks[r.block].Call == nil {
+			return ""
 		}
-		tr.Children(func() {
-			k.Icon(c, "chevron-right", 12, color).Rotate(90 * p.Progress())
-			k.Text(c, l10n.L("Details"), 11.5, 17.25).TextColor(color)
-		})
-		p.Panel(func() {
-			ui.Scroll(c).MaxHeight(k.Px(384)).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Children(func() {
-				ui.Column(c).Padding(k.Px(10), k.Px(12)).Gap(k.Px(8)).Children(func() {
-					heading := func(s string) ui.Element {
-						return k.Text(c, strings.ToUpper(s), 11, 16.5).FontWeight(500).LetterSpacing(k.Px(0.275)).TextColor(t.MutedForeground).Margin(0, 0, k.Px(4), 0)
-					}
-					ui.Column(c).Role(ui.RoleGroup).Label(l10n.L("Prompt")).Children(func() {
-						heading(l10n.L("Prompt"))
-						k.Text(c, link.Request.Prompt, 12.5, 20).TextColor(t.Foreground).Selectable()
+		return subagents.LinkFor(r.e.Blocks[r.block].Call, v.linksMemo.Get()).SessionID
+	})
+
+	ui.DynamicOn(sidMemo.Get, func(sid string) {
+		var subSig *ui.Signal[int64]
+		if sid != "" {
+			subSig = v.subagentSignal(sid)
+		}
+		snap := ui.NewMemoFunc(func() subagentSnapshot {
+			r := slot.data.Get()
+			if r.e == nil || r.block < 0 || r.block >= len(r.e.Blocks) || r.e.Blocks[r.block].Call == nil {
+				return subagentSnapshot{}
+			}
+			call := r.e.Blocks[r.block].Call
+			links := v.linksMemo.Get()
+			if subSig != nil {
+				_ = subSig.Get()
+			}
+			link := subagents.LinkFor(call, links)
+			name := subagents.SubagentName(link.Request.SubagentType)
+			if link.Request.Resume != "" {
+				name = l10n.L("Resume %s", name)
+			}
+			desc := link.Request.Description
+			if desc == "" {
+				desc = l10n.L("Task")
+			}
+			running := link.State == subagents.TaskState(subagents.Running) || link.State == subagents.TaskState(subagents.Pending)
+			prog := v.readSubagentProgress(link.SessionID)
+			var facts []string
+			switch {
+			case link.Run != nil && link.Run.ToolUseCount != nil:
+				facts = append(facts, countL(*link.Run.ToolUseCount, l10n.N("%d tool"), l10n.N("%d tools")))
+			case running && prog != nil && prog.count > 0:
+				facts = append(facts, countL(prog.count, l10n.N("%d tool"), l10n.N("%d tools")))
+			}
+			if link.Run != nil && link.Run.DurationMs != nil {
+				facts = append(facts, subagents.FormatRunDuration(*link.Run.DurationMs))
+			}
+			if tier := complexityLabels[link.Request.Complexity]; tier != "" {
+				facts = append(facts, l10n.T(tier))
+			}
+			if prog != nil && prog.model != "" {
+				facts = append(facts, prog.model)
+			}
+			out := subagentSnapshot{
+				name:      name,
+				desc:      link.Request.Description,
+				sessionID: link.SessionID,
+				state:     link.State,
+				running:   running,
+				facts:     facts,
+				prompt:    link.Request.Prompt,
+				report:    link.Report,
+			}
+			if prog != nil {
+				out.tool, out.summary = prog.tool, prog.summary
+			}
+			if out.desc == "" {
+				out.desc = desc
+			}
+			return out
+		}, sameSubagentSnapshot)
+
+		cardLabel := func() string {
+			st := snap.Get()
+			return st.name + ": " + st.desc
+		}
+		ui.Column().Role(ui.RoleGroup).Label(cardLabel).Style(
+			theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(12)), s.Overflow(s.Clip),
+		).Children(func() {
+			ui.Row().Style(s.Gap(k.Px(10)), s.Padding(k.Px(8), k.Px(8), k.Px(8), k.Px(10)), s.Align(s.Center)).Children(func() {
+				ui.Box().Style(
+					s.Width(k.Px(32)), s.Height(k.Px(32)), s.Radius(k.Px(8)),
+					s.Background(t.Muted), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				).Children(func() {
+					k.Icon("bot", 16, t.MutedForeground)
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.End)).Children(func() {
+						kit.TextOf(k, func() string { return snap.Get().name }, 13, 19.5).Style(
+							s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.NoShrink(true),
+						)
+						kit.TextOf(k, func() string { return snap.Get().desc }, 13, 19.5).Style(
+							s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1),
+						)
 					})
-					if link.Report != "" {
-						ui.Column(c).Role(ui.RoleGroup).Label(l10n.L("Report")).Selectable().Children(func() {
-							heading(l10n.L("Report")).Unselectable()
-							markdown.View(c, link.Report, v.md.Options(k, mdReport))
+					ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+						ui.DynamicOn(func() subagents.TaskState { return snap.Get().state }, func(st subagents.TaskState) {
+							v.stateMark(st)
 						})
-					}
+						ui.DynamicOn(func() string { return strings.Join(snap.Get().facts, "\x00") }, func(_ string) {
+							for _, f := range snap.Peek().facts {
+								k.Text("·", 11.5, 17.25).Style(s.TextColor(t.MutedForeground))
+								k.Text(f, 11.5, 17.25).Style(
+									s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.SingleLine(true), s.Shrink(1),
+								)
+							}
+						})
+					})
+					ui.Show(func() bool { st := snap.Get(); return st.running && st.tool != "" }, func() {
+						ui.Row().Label(l10n.L("Latest tool")).Style(s.Gap(k.Px(6)), s.MinWidth(0), s.Align(s.Center)).Children(func() {
+							k.DynamicIcon(func() string {
+								if icon := toolIcons[snap.Get().tool]; icon != "" {
+									return icon
+								}
+								return "wrench"
+							}, 12, t.MutedForeground.Alpha(0.7))
+							kit.TextOf(k, func() string { return snap.Get().tool }, 11.5, 17.25).Style(
+								s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.NoShrink(true),
+							)
+							kit.TextOf(k, func() string { return snap.Get().summary }, 11.5, 17.25).Style(
+								s.Font(k.Mono), s.TextColor(t.MutedForeground.Alpha(0.8)), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+							)
+						})
+					})
+				})
+				ui.Show(func() bool { st := snap.Get(); return st.running && st.sessionID != "" && v.env.Controller != nil }, func() {
+					StopSubagentButton(k).OnClick(func() {
+						if id := snap.Peek().sessionID; id != "" {
+							StopSubagent(v.env.Ctx, v.env.Controller, id)
+						}
+					})
+				})
+				if v.env.OpenSession != nil {
+					ui.Show(func() bool { return snap.Get().sessionID != "" }, func() {
+						b := ui.ButtonBase().Label(l10n.L("Open subagent session")).Style(
+							s.Direction(s.Horizontal), s.Align(s.Center),
+							s.Height(k.Px(28)), s.Gap(k.Px(4)), s.PaddingX(k.Px(8)),
+							s.Radius(k.Px(8)), s.NoShrink(true), s.Cursor(s.CursorPointer),
+							s.TextColor(t.MutedForeground),
+							s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+						).OnClick(func() {
+							if id := snap.Peek().sessionID; id != "" {
+								v.env.OpenSession(id)
+							}
+						})
+						b.Children(func() {
+							k.Text(l10n.L("Open"), 12, 16).Style(s.FontWeight(s.Medium))
+							k.Icon("arrow-up-right", 14, s.Color{})
+						})
+					})
+				}
+			})
+			p := ui.CollapsibleBase(open)
+			p.Trigger.Label(l10n.L("Details")).OnChange(func() { v.hold() }).Style(
+				s.Direction(s.Horizontal), s.Align(s.Center),
+				s.Width(s.Fill), s.Height(k.Px(28)), s.Gap(k.Px(4)), s.PaddingX(k.Px(12)),
+				s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border), s.Cursor(s.CursorPointer),
+				s.TextColor(t.MutedForeground),
+				s.Hover(s.Background(t.Muted.Alpha(0.6)), s.TextColor(t.Foreground)),
+			).Children(func() {
+				v.chevron(open, 12, s.Color{})
+				k.Text(l10n.L("Details"), 11.5, 17.25)
+			})
+			p.Panel(func(ui.Element) {
+				ui.ScrollView().Style(
+					s.MaxHeight(k.Px(384)), s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border),
+				).Children(func() {
+					ui.Column().Style(s.Padding(k.Px(10), k.Px(12)), s.Gap(k.Px(8))).Children(func() {
+						heading := func(str string) ui.Element {
+							return k.Text(strings.ToUpper(str), 11, 16.5).Style(
+								s.FontWeight(s.Medium), s.LetterSpacing(k.Px(0.275)),
+								s.TextColor(t.MutedForeground), s.MarginBottom(k.Px(4)),
+							)
+						}
+						ui.Column().Role(ui.RoleGroup).Label(l10n.L("Prompt")).Children(func() {
+							heading(l10n.L("Prompt"))
+							kit.TextOf(k, func() string { return snap.Get().prompt }, 12.5, 20).Selectable().Style(s.TextColor(t.Foreground))
+						})
+						ui.Show(func() bool { return snap.Get().report != "" }, func() {
+							ui.Column().Role(ui.RoleGroup).Label(l10n.L("Report")).Selectable().Children(func() {
+								heading(l10n.L("Report")).Unselectable()
+								markdown.View(func() string { return snap.Get().report }, v.md.Options(k, mdReport))
+							})
+						})
+					})
 				})
 			})
 		})
@@ -907,18 +1240,21 @@ func (v *View) subagentCard(c *ui.Context, call *transcript.ToolCall, links *sub
 }
 
 // StopSubagentButton is the small square button that stops a running
-// subagent, as the composer's stop is drawn; it reports a click.
-func StopSubagentButton(c *ui.Context, k *kit.Kit) bool {
+// subagent, as the composer's stop is drawn; attach OnClick to handle clicks.
+func StopSubagentButton(k *kit.Kit) ui.Element {
 	t := k.T
-	b := ui.ButtonBase(c).Label(l10n.L("Stop subagent")).Tooltip(l10n.L("Stop subagent")).Size(k.Px(28), k.Px(28)).Radius(k.Px(8)).
-		Center().Shrink(0).Cursor(ui.CursorPointer)
-	color := t.MutedForeground
-	if b.Hovered() {
-		b.Background(t.Muted)
-		color = t.Foreground
-	}
-	b.Children(func() { ui.Box(c).Size(k.Px(8), k.Px(8)).Radius(k.Px(2)).Background(color) })
-	return b.Clicked()
+	b := ui.ButtonBase().Label(l10n.L("Stop subagent")).Tooltip(l10n.L("Stop subagent")).Style(
+		s.Width(k.Px(28)), s.Height(k.Px(28)), s.Radius(k.Px(8)),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(t.Muted)),
+	)
+	b.Group().Children(func() {
+		ui.Box().Style(
+			s.Width(k.Px(8)), s.Height(k.Px(8)), s.Radius(k.Px(2)),
+			s.Background(t.MutedForeground), s.GroupHover(s.Background(t.Foreground)),
+		)
+	})
+	return b
 }
 
 // StopSubagent stops a subagent's running turn, as TaskStop does: the
@@ -928,7 +1264,7 @@ func StopSubagent(ctx context.Context, ctl *controller.Controller, id string) {
 	go func() { _ = ctl.InterruptSession(ctx, id) }()
 }
 
-func (v *View) stateMark(c *ui.Context, state subagents.TaskState) {
+func (v *View) stateMark(state subagents.TaskState) {
 	k, t := v.look()
 	running := state == "running" || state == "pending"
 	color, icon := t.MutedForeground, "circle-dashed"
@@ -942,17 +1278,17 @@ func (v *View) stateMark(c *ui.Context, state subagents.TaskState) {
 	case state == "cancelled":
 		icon = "circle-slash"
 	}
-	row := ui.Row(c).Gap(k.Px(4))
+	row := ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center))
 	if running {
 		row.Role(ui.RoleStatus)
 	}
 	row.Children(func() {
 		if running {
-			k.Spinner(c, 12, color)
+			k.Spinner(12, color)
 		} else {
-			k.Icon(c, icon, 12, color)
+			k.Icon(icon, 12, color)
 		}
-		k.Text(c, l10n.T(taskStateLabels[state]), 11.5, 17.25).TextColor(color)
+		k.Text(l10n.T(taskStateLabels[state]), 11.5, 17.25).Style(s.TextColor(color))
 	})
 }
 
@@ -993,92 +1329,85 @@ func (v *View) subagentRun(id string) (subagents.Run, bool) {
 	return SubagentRun(v.env.Controller.Store(), id)
 }
 
-// linksKey is what a frame's subagent links are built from: the transcript
-// and the list (which the app keeps while it does not change).
-type linksKey struct {
-	built int64
-	list  *sessions.Summary
-	n     int
+func (v *View) subagentSignal(id string) *ui.Signal[int64] {
+	v.subagentMu.Lock()
+	defer v.subagentMu.Unlock()
+	sig := v.subagentSigs[id]
+	if sig == nil {
+		sig = ui.NewSignal[int64](0)
+		v.subagentSigs[id] = sig
+	}
+	return sig
 }
 
-// subagentLinks links the transcript's Task calls to their subagents,
-// built again only when the transcript or the list changed: the list holds
-// every subagent of every Session.
-func (v *View) subagentLinks(listed []sessions.Summary) *subagents.Links {
-	key := linksKey{built: v.built, n: len(listed)}
-	if len(listed) > 0 {
-		key.list = &listed[0]
-	}
-	if v.links != nil && v.linksAt == key {
-		return v.links
-	}
-	by := subagents.ByToolUse(listed)
-	v.linksAt = key
-	return &subagents.Links{ByToolUse: by, RunOf: v.subagentRun, Latest: subagents.LatestCalls(v.entries, by)}
+func (v *View) hasSubagentWatcher(id string) bool {
+	v.subagentMu.Lock()
+	_, ok := v.subagentSigs[id]
+	v.subagentMu.Unlock()
+	return ok
 }
 
-// subagentProgress is what a subagent's Session in the Store shows of its
-// run: its tool calls so far, the latest one, and its model.
+func (v *View) bumpSubagent(id string) {
+	v.subagentMu.Lock()
+	sig := v.subagentSigs[id]
+	v.subagentMu.Unlock()
+	if sig != nil {
+		sig.Set(sig.Peek() + 1)
+	}
+}
+
 type subagentProgress struct {
-	rev     int64
 	count   int
 	tool    string
 	summary string
 	model   string
 }
 
-// subagentProgress reads subagent id's Session again only when it changed;
-// nil while the Store does not have it.
-func (v *View) subagentProgress(id string) *subagentProgress {
+func (v *View) readSubagentProgress(id string) *subagentProgress {
 	ctl := v.env.Controller
 	if id == "" || ctl == nil {
 		return nil
 	}
-	s := ctl.Store().Session(id)
-	if s == nil {
+	sess := ctl.Store().Session(id)
+	if sess == nil {
 		return nil
 	}
-	rev := v.env.Revisions.Load(id)
-	if p := v.progress[id]; p != nil && p.rev == rev {
-		return p
-	}
-	p := &subagentProgress{rev: rev}
+	p := &subagentProgress{}
 	var call *transcript.ToolCall
 	var n int
-	s.ReadMessages(func(msgs []protocol.FactoryDroidMessage) { call, n = transcript.LatestTool(msgs) })
+	sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) { call, n = transcript.LatestTool(msgs) })
 	p.count = n
 	if call != nil {
 		_, p.tool = transcript.ToolName(call.Use.Name)
 		p.summary = transcript.Summary(call)
 	}
-	if model := s.Settings().ModelID; model != "" {
+	if model := sess.Settings().ModelID; model != "" {
 		p.model = model
-		for _, m := range s.AvailableModels() {
+		for _, m := range sess.AvailableModels() {
 			if m.ID == model && m.DisplayName != "" {
 				p.model = m.DisplayName
 			}
 		}
 	}
-	v.progress[id] = p
 	return p
 }
 
 // taskTarget is the subagent a TaskOutput or TaskStop call is about, and
 // its title, when the transcript reaches it and its Session can be opened.
-func (v *View) taskTarget(call *transcript.ToolCall) (id, title string) {
+func (v *View) taskTarget(call *transcript.ToolCall, links *subagents.Links) (id, title string) {
 	want := subagents.TaskTarget(call)
-	if want == "" || v.env.OpenSession == nil || v.links == nil {
+	if want == "" || v.env.OpenSession == nil || links == nil {
 		return "", ""
 	}
-	for sessionID, callID := range v.links.Latest {
+	for sessionID, callID := range links.Latest {
 		// The Daemon takes the start of an id too.
 		if sessionID != want && (len(want) < 8 || !strings.HasPrefix(sessionID, want)) {
 			continue
 		}
-		title = v.links.ByToolUse[callID].Title
+		title = links.ByToolUse[callID].Title
 		if ctl := v.env.Controller; title == "" && ctl != nil {
-			if s := ctl.Store().Session(sessionID); s != nil {
-				title = s.Title()
+			if sess := ctl.Store().Session(sessionID); sess != nil {
+				title = sess.Title()
 			}
 		}
 		return sessionID, title

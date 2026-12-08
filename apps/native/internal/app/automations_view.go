@@ -3,14 +3,16 @@ package app
 import (
 	"cmp"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
-	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/internal/activity"
@@ -21,6 +23,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/models"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 	"github.com/kkkk2323/droi/apps/native/pkg/settingsview"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 // The Host's Automations come through the Gateway (ADR 0035). This
@@ -45,137 +48,201 @@ const noticeFor = 4 * time.Second
 
 // rowMotion slides the rows of the page's lists to their places as one
 // comes or goes, and fades a new one in from just above.
-var rowMotion = ui.ElementTransition{Duration: 180 * time.Millisecond, Position: true, Colors: true, Enter: &ui.Motion{Y: -4}}
+var rowMotion = s.Of(
+	s.Enter(s.Opacity(0), s.Y(-4)),
+	ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut},
+		Position:  true,
+		Colors:    true,
+		Opacity:   true,
+		Pose:      true,
+	}),
+)
 
-// automationsState is the Automations page's, kept between frames.
+type automationNoticeState struct {
+	text string
+	err  bool
+	at   time.Time
+}
+
+// automationsState is the Automations page's reactive state, kept between mounts.
+// Main thread only.
 type automationsState struct {
-	list    []gateway.Automation
-	listErr string
-	// unavailable is why the Host shows no Automations (troubleOlderHost or
-	// troubleElsewhere); troubleNone when it does.
-	unavailable automationTrouble
-	listAt      time.Time
-	loading     bool
-	// listAgain is a forced read asked for while one was under way, which
-	// may answer from before the change that asked for it.
+	// Fetch scheduling bookkeeping.
+	listAt    time.Time
+	loading   bool
 	listAgain bool
 
-	// factory are the Factory automations on the Host's computer, read
-	// with the list; nil when the Host could not list them.
-	factory []gateway.FactoryAutomation
-	// factoryErr is why the Factory automations did not load, "" when they
-	// did.
-	factoryErr string
-	// zone is the time zone of the Host's computer, "" until read.
-	zone    string
-	loadGen uint64
-
-	runs     map[string][]gateway.AutomationRun
-	runsErr  map[string]string
-	runsAt   map[string]time.Time
-	runsBusy map[string]bool
-	runsGen  map[string]uint64
-	// runsAgain is listAgain for the runs of each Automation.
+	runsAt    map[string]time.Time
+	runsBusy  map[string]bool
+	runsGen   map[string]uint64
 	runsAgain map[string]bool
+	loadGen   uint64
+	formGen   uint64
 
-	form    automationForm
-	formGen uint64
-	// formFor is the Automation the form was filled from, newAutomationTab
-	// for a new one.
-	formFor string
-	// acting is the action under way, on the Automation actingOn; notice
-	// is what the last one said, an error when noticeErr.
-	acting, actingOn, notice string
-	noticeErr                bool
-	noticeAt                 time.Time
-	menuOpen, confirmDelete  bool
-	// promptOpen shows all of a long prompt.
-	promptOpen bool
-	// moving is the Factory automation the move dialog asks about, while
-	// confirmMove, and until its move ends.
-	moving      gateway.FactoryAutomation
-	confirmMove bool
+	// Live runs / daemon runs indexing.
+	liveKey       string
+	daemonByID    map[string][]sessions.Summary
+	daemonByUUID  map[string][]sessions.Summary
+	daemonListPtr *sessions.Summary
+	daemonListLen int
+	daemonIndexed bool
 
-	// live are the runs whose Session is busy this frame, newest first;
-	// liveKey names them, to read the list again when one starts or ends.
-	live    []sessions.Summary
-	liveKey string
-	// waiting are the runs, by Session, that wait for the user's approval.
-	waiting map[string]bool
-	// busy is every Session's activity, this frame.
-	busy map[string]activity.Activity
-	// daemonByID and daemonByUUID are the Sessions the Daemon started as
-	// runs of Factory automations, newest first, by the automation's folder
-	// name and uuid; built from the Session list of revision daemonRev.
-	daemonByID, daemonByUUID map[string][]sessions.Summary
-	daemonRev                uint64
-	daemonIndexed            bool
+	// Reactive signals (lazily initialized by init).
+	listSig          *ui.Signal[[]gateway.Automation]
+	listErrSig       *ui.Signal[string]
+	unavailableSig   *ui.Signal[automationTrouble]
+	factorySig       *ui.Signal[[]gateway.FactoryAutomation]
+	factoryErrSig    *ui.Signal[string]
+	zoneSig          *ui.Signal[string]
+	runsSig          *ui.Signal[map[string][]gateway.AutomationRun]
+	runsErrSig       *ui.Signal[map[string]string]
+	actingSig        *ui.Signal[string]
+	actingOnSig      *ui.Signal[string]
+	noticeSig        *ui.Signal[automationNoticeState]
+	menuOpenSig      *ui.Signal[bool]
+	confirmDeleteSig *ui.Signal[bool]
+	promptOpenSig    *ui.Signal[bool]
+	movingSig        *ui.Signal[gateway.FactoryAutomation]
+	confirmMoveSig   *ui.Signal[bool]
+	liveSig          *ui.Signal[[]sessions.Summary]
+	waitingSig       *ui.Signal[map[string]bool]
+	busySig          *ui.Signal[map[string]activity.Activity]
+	daemonRevSig     *ui.Signal[uint64]
+}
+
+func (st *automationsState) init() {
+	if st.listSig == nil {
+		st.listSig = ui.NewSignalFunc[[]gateway.Automation](nil, nil)
+	}
+	if st.listErrSig == nil {
+		st.listErrSig = ui.NewSignal("")
+	}
+	if st.unavailableSig == nil {
+		st.unavailableSig = ui.NewSignal(troubleNone)
+	}
+	if st.factorySig == nil {
+		st.factorySig = ui.NewSignalFunc[[]gateway.FactoryAutomation](nil, nil)
+	}
+	if st.factoryErrSig == nil {
+		st.factoryErrSig = ui.NewSignal("")
+	}
+	if st.zoneSig == nil {
+		st.zoneSig = ui.NewSignal("")
+	}
+	if st.runsSig == nil {
+		st.runsSig = ui.NewSignalFunc(map[string][]gateway.AutomationRun{}, nil)
+	}
+	if st.runsErrSig == nil {
+		st.runsErrSig = ui.NewSignalFunc(map[string]string{}, nil)
+	}
+	if st.actingSig == nil {
+		st.actingSig = ui.NewSignal("")
+	}
+	if st.actingOnSig == nil {
+		st.actingOnSig = ui.NewSignal("")
+	}
+	if st.noticeSig == nil {
+		st.noticeSig = ui.NewSignalFunc(automationNoticeState{}, nil)
+	}
+	if st.menuOpenSig == nil {
+		st.menuOpenSig = ui.NewSignal(false)
+	}
+	if st.confirmDeleteSig == nil {
+		st.confirmDeleteSig = ui.NewSignal(false)
+	}
+	if st.promptOpenSig == nil {
+		st.promptOpenSig = ui.NewSignal(false)
+	}
+	if st.movingSig == nil {
+		st.movingSig = ui.NewSignalFunc(gateway.FactoryAutomation{}, nil)
+	}
+	if st.confirmMoveSig == nil {
+		st.confirmMoveSig = ui.NewSignal(false)
+	}
+	if st.liveSig == nil {
+		st.liveSig = ui.NewSignalFunc[[]sessions.Summary](nil, nil)
+	}
+	if st.waitingSig == nil {
+		st.waitingSig = ui.NewSignalFunc(map[string]bool{}, maps.Equal)
+	}
+	if st.busySig == nil {
+		st.busySig = ui.NewSignalFunc(map[string]activity.Activity{}, maps.Equal)
+	}
+	if st.daemonRevSig == nil {
+		st.daemonRevSig = ui.NewSignal[uint64](0)
+	}
 }
 
 // noteLiveRuns finds the Automations' runs at work among the listed
 // Sessions: the Daemon reports every Session's working state, a run's too.
 func (a *App) noteLiveRuns(listed []sessions.Summary, busy map[string]activity.Activity) {
-	s := &a.automations
-	s.live = s.live[:0]
-	s.busy = busy
-	clear(s.waiting)
+	st := &a.automations
+	st.init()
 	a.indexDaemonRuns(listed)
+	var live []sessions.Summary
 	var ids []string
+	var waiting map[string]bool
 	for _, x := range listed {
 		if x.CallingSessionID != "" || busy[x.SessionID] == "" {
 			continue
 		}
 		if id, _ := sessions.AutomationRun(x.Tags); id != "" && x.ArchivedAt == "" {
-			s.live = append(s.live, x)
+			live = append(live, x)
 			if busy[x.SessionID] == activity.NeedsInput {
-				if s.waiting == nil {
-					s.waiting = map[string]bool{}
+				if waiting == nil {
+					waiting = map[string]bool{}
 				}
-				s.waiting[x.SessionID] = true
+				waiting[x.SessionID] = true
 			}
 		}
 	}
-	slices.SortStableFunc(s.live, newestFirst)
-	for _, x := range s.live {
+	slices.SortStableFunc(live, newestFirst)
+	for _, x := range live {
 		ids = append(ids, x.SessionID)
 	}
+	st.busySig.Set(busy)
+	st.liveSig.Set(live)
+	st.waitingSig.Set(waiting)
 	key := strings.Join(ids, ",")
-	if key == s.liveKey {
+	if key == st.liveKey {
 		return
 	}
-	s.liveKey = key
-	if a.route.Name == "automations" {
-		a.automationsChanged()
+	st.liveKey = key
+	if a.routeSig.Peek().Name == "automations" {
+		a.onAutomationsChanged()
 	}
 }
 
 func newestFirst(p, q sessions.Summary) int { return int(q.UpdatedAt - p.UpdatedAt) }
 
 // indexDaemonRuns indexes the Daemon's runs among the listed Sessions, once
-// per revision of the list (App.shownRev): the frames between read it.
+// per backing list slice: activity-only updates reuse the existing index.
 func (a *App) indexDaemonRuns(listed []sessions.Summary) {
-	s := &a.automations
-	if s.daemonIndexed && s.daemonRev == a.shownRev {
+	st := &a.automations
+	ptr := unsafe.SliceData(listed)
+	if st.daemonIndexed && st.daemonListPtr == ptr && st.daemonListLen == len(listed) {
 		return
 	}
-	s.daemonIndexed, s.daemonRev = true, a.shownRev
-	s.daemonByID, s.daemonByUUID = map[string][]sessions.Summary{}, map[string][]sessions.Summary{}
+	st.daemonIndexed, st.daemonListPtr, st.daemonListLen = true, ptr, len(listed)
+	st.daemonByID, st.daemonByUUID = map[string][]sessions.Summary{}, map[string][]sessions.Summary{}
 	for _, x := range listed {
 		id, uuid := daemonRun(x.Tags)
 		if x.CallingSessionID != "" || id == "" {
 			continue
 		}
-		s.daemonByID[id] = append(s.daemonByID[id], x)
+		st.daemonByID[id] = append(st.daemonByID[id], x)
 		if uuid != "" {
-			s.daemonByUUID[uuid] = append(s.daemonByUUID[uuid], x)
+			st.daemonByUUID[uuid] = append(st.daemonByUUID[uuid], x)
 		}
 	}
-	for _, runs := range s.daemonByID {
+	for _, runs := range st.daemonByID {
 		slices.SortStableFunc(runs, newestFirst)
 	}
-	for _, runs := range s.daemonByUUID {
+	for _, runs := range st.daemonByUUID {
 		slices.SortStableFunc(runs, newestFirst)
 	}
+	st.daemonRevSig.Update(func(n uint64) uint64 { return n + 1 })
 }
 
 // daemonRun is the Factory automation the Daemon started the Session as a
@@ -194,32 +261,40 @@ func daemonRun(tags []sessions.Tag) (id, uuid string) {
 // moved from, newest first. As the Daemon does (local-history.ts), a uuid
 // matches alone: a later automation may take a deleted one's folder name.
 func (a *App) daemonRunsOfMoved(e gateway.Automation) []sessions.Summary {
+	st := &a.automations
+	st.init()
+	_ = st.daemonRevSig.Get()
 	name := cmp.Or(e.ForkedFromName, e.ForkedFrom)
 	if e.ForkedFrom == name {
-		return a.daemonRunsOf(name)
+		return st.daemonByID[name]
 	}
-	return a.automations.daemonByUUID[e.ForkedFrom]
+	return st.daemonByUUID[e.ForkedFrom]
 }
 
 // daemonRunsOf are the Daemon's runs of the Factory automation id, newest
 // first.
 func (a *App) daemonRunsOf(id string) []sessions.Summary {
-	return a.automations.daemonByID[id]
+	st := &a.automations
+	st.init()
+	_ = st.daemonRevSig.Get()
+	return st.daemonByID[id]
 }
 
-// automationsChanged reads the list, and the runs of the Automation shown,
+// onAutomationsChanged reads the list, and the runs of the Automation shown,
 // again.
-func (a *App) automationsChanged() {
+func (a *App) onAutomationsChanged() {
 	a.loadAutomations(true)
-	if id := a.route.Automation; id != "" {
+	if id := a.routeSig.Peek().Automation; id != "" {
 		a.loadRuns(id, true)
 	}
 }
 
-// liveRuns are the busy runs of the Automation id.
+// liveRuns are the busy runs of the Automation id. Reactive.
 func (a *App) liveRuns(id string) int {
+	st := &a.automations
+	st.init()
 	n := 0
-	for _, x := range a.automations.live {
+	for _, x := range st.liveSig.Get() {
 		if aid, _ := sessions.AutomationRun(x.Tags); aid == id {
 			n++
 		}
@@ -227,9 +302,11 @@ func (a *App) liveRuns(id string) int {
 	return n
 }
 
-// runLive is whether the run's Session is busy this frame.
+// runLive is whether the run's Session is busy now. Reactive.
 func (a *App) runLive(sessionID string) bool {
-	for _, x := range a.automations.live {
+	st := &a.automations
+	st.init()
+	for _, x := range st.liveSig.Get() {
 		if x.SessionID == sessionID {
 			return true
 		}
@@ -237,50 +314,103 @@ func (a *App) runLive(sessionID string) bool {
 	return false
 }
 
-// automationForm is what the editor's fields hold.
+// automationForm is the local reactive state of an editor mount.
 type automationForm struct {
-	name, prompt, clock, minute, custom, workdir string
-	repeat                                       automations.Repeat
-	weekday                                      time.Weekday
-	// timezone is the Automation's own zone, kept for a Custom schedule;
-	// "" is the Host's computer's.
-	timezone string
-	// model and effort are "" for the user's defaults.
-	model, effort string
-	// autonomy is "" to run without asking, or low, medium or high.
-	autonomy  string
-	modelOpen bool
-	picker    pickerState
-	// err is what is wrong with the field errOn.
-	err, errOn string
+	nameSig      *ui.Signal[string]
+	promptSig    *ui.Signal[string]
+	clockSig     *ui.Signal[string]
+	minuteSig    *ui.Signal[string]
+	customSig    *ui.Signal[string]
+	workdirSig   *ui.Signal[string]
+	repeatSig    *ui.Signal[automations.Repeat]
+	weekdaySig   *ui.Signal[time.Weekday]
+	timezoneSig  *ui.Signal[string]
+	modelSig     *ui.Signal[string]
+	effortSig    *ui.Signal[string]
+	autonomySig  *ui.Signal[string]
+	modelOpenSig *ui.Signal[bool]
+	picker       pickerState
+	errSig       *ui.Signal[string]
+	errOnSig     *ui.Signal[string]
+}
+
+// newAutomationForm initializes an editor's signals from e, or to a new
+// Automation's defaults when e is nil.
+func newAutomationForm(e *gateway.Automation) *automationForm {
+	f := &automationForm{
+		nameSig:      ui.NewSignal(""),
+		promptSig:    ui.NewSignal(""),
+		clockSig:     ui.NewSignal("09:00"),
+		minuteSig:    ui.NewSignal("00"),
+		customSig:    ui.NewSignal(""),
+		workdirSig:   ui.NewSignal(""),
+		repeatSig:    ui.NewSignal(automations.Daily),
+		weekdaySig:   ui.NewSignal(time.Weekday(0)),
+		timezoneSig:  ui.NewSignal(""),
+		modelSig:     ui.NewSignal(""),
+		effortSig:    ui.NewSignal(""),
+		autonomySig:  ui.NewSignal(""),
+		modelOpenSig: ui.NewSignal(false),
+		errSig:       ui.NewSignal(""),
+		errOnSig:     ui.NewSignal(""),
+	}
+	if e != nil {
+		// A schedule read in a zone of its own stays as it is written.
+		sc := automations.Schedule{Repeat: automations.Custom, Custom: e.Schedule, Hour: 9}
+		if e.Timezone == "" {
+			sc = automations.Parse(e.Schedule, 0)
+		}
+		minute := strconv.Itoa(sc.Minute)
+		if len(minute) < 2 {
+			minute = "0" + minute
+		}
+		f.nameSig = ui.NewSignal(e.Name)
+		f.promptSig = ui.NewSignal(e.Prompt)
+		f.modelSig = ui.NewSignal(e.Model)
+		f.effortSig = ui.NewSignal(e.ReasoningEffort)
+		f.autonomySig = ui.NewSignal(e.Autonomy)
+		f.timezoneSig = ui.NewSignal(e.Timezone)
+		f.repeatSig = ui.NewSignal(sc.Repeat)
+		f.weekdaySig = ui.NewSignal(sc.Weekday)
+		f.customSig = ui.NewSignal(sc.Custom)
+		f.clockSig = ui.NewSignal(automations.Clock(sc.Hour, sc.Minute))
+		f.minuteSig = ui.NewSignal(minute)
+		f.workdirSig = ui.NewSignal(e.WorkingDirectory)
+	}
+	return f
 }
 
 // enterAutomations starts a page of Automations afresh.
 func (a *App) enterAutomations(r Route) {
-	s := &a.automations
-	s.confirmDelete, s.confirmMove, s.menuOpen, s.promptOpen, s.notice = false, false, false, false, ""
+	st := &a.automations
+	st.init()
+	st.confirmDeleteSig.Set(false)
+	st.confirmMoveSig.Set(false)
+	st.menuOpenSig.Set(false)
+	st.promptOpenSig.Set(false)
+	st.noticeSig.Set(automationNoticeState{})
 	if r.Tab != "" {
-		s.formFor = ""
-		s.formGen++
+		st.formGen++
 	}
 }
 
 // loadAutomations reads the Automations and the Factory automations from
-// the Gateway, off the frame.
+// the Gateway, off the UI thread.
 func (a *App) loadAutomations(force bool) {
-	s := &a.automations
-	if s.loading {
-		s.listAgain = s.listAgain || force
+	st := &a.automations
+	st.init()
+	if st.loading {
+		st.listAgain = st.listAgain || force
 		return
 	}
 	gw := a.cfg.Gateway
-	if gw == nil || !force && !s.listAt.IsZero() && a.cfg.Now().Sub(s.listAt) < automationsRefresh {
+	if gw == nil || !force && !st.listAt.IsZero() && a.cfg.Now().Sub(st.listAt) < automationsRefresh {
 		return
 	}
-	s.loading = true
-	s.loadGen++
-	gen := s.loadGen
-	needZone := s.zone == ""
+	st.loading = true
+	st.loadGen++
+	gen := st.loadGen
+	needZone := st.zoneSig.Peek() == ""
 	go func() {
 		list, err := gw.Automations(a.ctx)
 		var factory []gateway.FactoryAutomation
@@ -293,38 +423,45 @@ func (a *App) loadAutomations(force bool) {
 				zone, _ = gw.AutomationZone(a.ctx)
 			}
 		}
-		a.cfg.Update(func() {
-			if gw != a.cfg.Gateway || gen != s.loadGen {
+		a.post(func() {
+			if gw != a.cfg.Gateway || gen != st.loadGen {
 				return
 			}
-			s.loading = false
-			s.listAt = a.cfg.Now()
+			st.loading = false
+			st.listAt = a.cfg.Now()
 			trouble := troubleOf(err)
 			if trouble == troubleOlderHost && !a.following() {
 				// This computer's Host is this Droi: a 404 is no older one.
 				trouble = troubleOther
 			}
 			if zone != "" {
-				s.zone = zone
+				st.zoneSig.Set(zone)
 			}
 			switch {
 			case trouble == troubleOlderHost || trouble == troubleElsewhere:
-				s.unavailable, s.listErr = trouble, ""
+				st.unavailableSig.Set(trouble)
+				st.listErrSig.Set("")
 			case err != nil:
-				s.unavailable, s.listErr = troubleNone, L("Automations did not load: %s", err)
+				st.unavailableSig.Set(troubleNone)
+				st.listErrSig.Set(L("Automations did not load: %s", err))
 				// Soon again: the Host may only be starting.
-				s.listAt = s.listAt.Add(5*time.Second - automationsRefresh)
+				st.listAt = st.listAt.Add(5*time.Second - automationsRefresh)
 			default:
 				if list == nil {
 					list = []gateway.Automation{}
 				}
-				s.unavailable, s.listErr, s.list, s.factory, s.factoryErr = troubleNone, "", list, factory, ""
+				st.unavailableSig.Set(troubleNone)
+				st.listErrSig.Set("")
+				st.listSig.Set(list)
+				st.factorySig.Set(factory)
 				if factoryErr != nil {
-					s.factoryErr = L("Automations did not load: %s", factoryErr)
+					st.factoryErrSig.Set(L("Automations did not load: %s", factoryErr))
+				} else {
+					st.factoryErrSig.Set("")
 				}
 			}
-			if s.listAgain {
-				s.listAgain = false
+			if st.listAgain {
+				st.listAgain = false
 				a.loadAutomations(true)
 			}
 		})
@@ -334,7 +471,7 @@ func (a *App) loadAutomations(force bool) {
 // runsEvery is how often the runs of the Automation id are read again:
 // more often while one is running.
 func (a *App) runsEvery(id string) time.Duration {
-	for _, r := range a.automations.runs[id] {
+	for _, r := range a.automations.runsSig.Peek()[id] {
 		if r.Status == "running" {
 			return runningRefresh
 		}
@@ -343,41 +480,57 @@ func (a *App) runsEvery(id string) time.Duration {
 }
 
 func (a *App) loadRuns(id string, force bool) {
-	s := &a.automations
-	if s.runs == nil {
-		s.runs, s.runsErr, s.runsAt, s.runsBusy = map[string][]gateway.AutomationRun{}, map[string]string{}, map[string]time.Time{}, map[string]bool{}
-		s.runsAgain, s.runsGen = map[string]bool{}, map[string]uint64{}
+	st := &a.automations
+	st.init()
+	if st.runsAt == nil {
+		st.runsAt, st.runsBusy, st.runsAgain, st.runsGen = map[string]time.Time{}, map[string]bool{}, map[string]bool{}, map[string]uint64{}
 	}
 	every := a.runsEvery(id)
-	if s.runsBusy[id] {
-		s.runsAgain[id] = s.runsAgain[id] || force
+	if st.runsBusy[id] {
+		st.runsAgain[id] = st.runsAgain[id] || force
 		return
 	}
 	gw := a.cfg.Gateway
-	if gw == nil || !force && !s.runsAt[id].IsZero() && a.cfg.Now().Sub(s.runsAt[id]) < every {
+	if gw == nil || !force && !st.runsAt[id].IsZero() && a.cfg.Now().Sub(st.runsAt[id]) < every {
 		return
 	}
-	s.runsBusy[id] = true
-	s.runsGen[id]++
-	gen := s.runsGen[id]
+	st.runsBusy[id] = true
+	st.runsGen[id]++
+	gen := st.runsGen[id]
 	go func() {
 		runs, err := gw.AutomationRuns(a.ctx, id)
-		a.cfg.Update(func() {
-			if gw != a.cfg.Gateway || gen != s.runsGen[id] {
+		a.post(func() {
+			if gw != a.cfg.Gateway || gen != st.runsGen[id] {
 				return
 			}
-			s.runsBusy[id] = false
-			s.runsAt[id] = a.cfg.Now()
+			st.runsBusy[id] = false
+			st.runsAt[id] = a.cfg.Now()
 			if err != nil {
-				s.runsErr[id] = err.Error()
+				errs := maps.Clone(st.runsErrSig.Peek())
+				if errs == nil {
+					errs = map[string]string{}
+				}
+				errs[id] = err.Error()
+				st.runsErrSig.Set(errs)
 			} else {
 				if runs == nil {
 					runs = []gateway.AutomationRun{}
 				}
-				s.runsErr[id], s.runs[id] = "", runs
+				errs := maps.Clone(st.runsErrSig.Peek())
+				if errs == nil {
+					errs = map[string]string{}
+				}
+				errs[id] = ""
+				st.runsErrSig.Set(errs)
+				all := maps.Clone(st.runsSig.Peek())
+				if all == nil {
+					all = map[string][]gateway.AutomationRun{}
+				}
+				all[id] = runs
+				st.runsSig.Set(all)
 			}
-			if s.runsAgain[id] {
-				s.runsAgain[id] = false
+			if st.runsAgain[id] {
+				st.runsAgain[id] = false
 				a.loadRuns(id, true)
 			}
 		})
@@ -442,11 +595,11 @@ func (a *App) failure(action, name string, err error) string {
 	return L("Could not %s: %s", l10n.T(action), err)
 }
 
-// act runs one action on an Automation off the frame, then reads the list
+// act runs one action on an Automation off the UI thread, then reads the list
 // and the runs again and says how it went.
 func (a *App) act(id, action, done string, fn func() error, then func()) {
 	name := id
-	if e := a.findAutomation(id); e != nil {
+	if e := a.findAutomationNow(id); e != nil {
 		name = trimOr(e.Name, e.ID)
 	}
 	a.actWith(id, action, func() (string, bool) {
@@ -460,20 +613,24 @@ func (a *App) act(id, action, done string, fn func() error, then func()) {
 // actWith is act with fn saying how it went: the notice, and whether it
 // failed.
 func (a *App) actWith(id, action string, fn func() (notice string, failed bool), then func()) {
-	s := &a.automations
-	if s.acting != "" {
+	st := &a.automations
+	st.init()
+	if st.actingSig.Peek() != "" {
 		return
 	}
-	s.acting, s.actingOn, s.notice = action, id, ""
+	st.actingSig.Set(action)
+	st.actingOnSig.Set(id)
+	st.noticeSig.Set(automationNoticeState{})
 	go func() {
 		notice, failed := fn()
-		a.cfg.Update(func() {
-			s.acting, s.actingOn = "", ""
+		a.post(func() {
+			st.actingSig.Set("")
+			st.actingOnSig.Set("")
 			if !failed && then != nil {
 				// then may go to another page, which drops the notice.
 				then()
 			}
-			s.noticeAt, s.noticeErr, s.notice = a.cfg.Now(), failed, notice
+			st.noticeSig.Set(automationNoticeState{text: notice, err: failed, at: a.cfg.Now()})
 			a.loadAutomations(true)
 			if id != "" {
 				a.loadRuns(id, true)
@@ -483,59 +640,112 @@ func (a *App) actWith(id, action string, fn func() (notice string, failed bool),
 }
 
 // automationsPage lists the Automations, shows one, or edits one.
-func (a *App) automationsPage(c *ui.Context) {
+func (a *App) automationsPage() {
 	k := a.kit
-	s := &a.automations
-	a.loadAutomations(false)
-	if left := automationsRefresh - a.cfg.Now().Sub(s.listAt); !s.listAt.IsZero() && left > 0 {
-		c.After(left)
-	}
-	ui.Column(c).Role(ui.RoleGroup).Label(L("Automations")).Fill().Children(func() {
-		ui.Row(c).Height(k.Px(44)).Shrink(0).PaddingX(k.Px(8)).AlignItems(ui.Center).DragWindow().Children(func() {
-			if a.narrow {
-				a.openSessionsButton(c)
-			}
-		})
-		ui.Scroll(c).Grow(1).MinWidth(0).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(k.Px(720)).AlignSelf(ui.Center).Gap(k.Px(24)).Padding(k.Px(4), k.Px(32), k.Px(48), k.Px(32)).Children(func() {
-				id := a.route.Automation
-				switch {
-				case s.unavailable != troubleNone:
-					a.unavailableAutomations(c)
-				case a.route.Tab == newAutomationTab:
-					a.automationEditor(c, nil)
-				case a.route.Factory != "":
-					a.factoryView(c, a.route.Factory)
-				case id == "":
-					a.automationList(c)
-				case a.findAutomation(id) == nil:
-					a.missingAutomation(c)
-				case a.route.Tab == editAutomationTab:
-					a.automationEditor(c, a.findAutomation(id))
-				default:
-					a.automationView(c, a.findAutomation(id))
-				}
+	st := &a.automations
+	st.init()
+
+	c := ui.Current()
+	c.Post(func() { a.loadAutomations(false) })
+	var cancelRefresh func()
+	ui.OnCleanup(func() {
+		if cancelRefresh != nil {
+			cancelRefresh()
+		}
+	})
+	ui.Effect(func() {
+		_ = st.listSig.Get()
+		_ = st.listErrSig.Get()
+		_ = st.unavailableSig.Get()
+		now := a.now()
+		if cancelRefresh != nil {
+			cancelRefresh()
+			cancelRefresh = nil
+		}
+		if st.listAt.IsZero() {
+			return
+		}
+		left := automationsRefresh - now.Sub(st.listAt)
+		if left <= 0 {
+			c.Post(func() { a.loadAutomations(false) })
+			return
+		}
+		cancelRefresh = c.After(left, func() { a.loadAutomations(false) })
+	})
+
+	ui.Column().Role(ui.RoleGroup).Label(L("Automations")).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Row().DragWindow().Style(
+			s.Height(k.Px(44)), s.NoShrink(true), s.PaddingX(k.Px(8)), s.Align(s.Center),
+		).Children(func() {
+			ui.Show(a.narrowSig, func() {
+				a.openSessionsButton()
 			})
 		})
-		if e := a.findAutomation(a.route.Automation); e != nil && s.confirmDelete {
-			a.deleteDialog(c, e)
-		}
-		if s.confirmMove {
-			a.moveDialog(c)
-		}
+		ui.ScrollView().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+			ui.Column().Style(
+				s.Width(s.Fill), s.MaxWidth(k.Px(720)), s.AlignSelf(s.Center),
+				s.Gap(k.Px(24)), s.Padding(k.Px(4), k.Px(32), k.Px(48), k.Px(32)),
+			).Children(func() {
+				type pageKey struct {
+					kind string
+					id   string
+				}
+				ui.DynamicOn(func() pageKey {
+					r := a.routeSig.Get()
+					if st.unavailableSig.Get() != troubleNone {
+						return pageKey{kind: "unavailable"}
+					}
+					switch {
+					case r.Tab == newAutomationTab:
+						return pageKey{kind: "new"}
+					case r.Factory != "":
+						return pageKey{kind: "factory", id: r.Factory}
+					case r.Automation == "":
+						return pageKey{kind: "list"}
+					case a.findAutomation(r.Automation) == nil:
+						return pageKey{kind: "missing", id: r.Automation}
+					case r.Tab == editAutomationTab:
+						return pageKey{kind: "edit", id: r.Automation}
+					default:
+						return pageKey{kind: "detail", id: r.Automation}
+					}
+				}, func(pk pageKey) {
+					switch pk.kind {
+					case "unavailable":
+						a.unavailableAutomations()
+					case "new":
+						a.automationEditor("")
+					case "factory":
+						a.factoryView(pk.id)
+					case "list":
+						a.automationList()
+					case "missing":
+						a.missingAutomation()
+					case "edit":
+						a.automationEditor(pk.id)
+					case "detail":
+						a.automationView(pk.id)
+					}
+				})
+			})
+		})
+		a.deleteDialog()
+		a.moveDialog()
 	})
 }
 
 // unavailableAutomations says why the Host shows no Automations. On this
 // computer a Host without them is one whose Automations another Droi runs.
-func (a *App) unavailableAutomations(c *ui.Context) {
+func (a *App) unavailableAutomations() {
 	k, t := a.kit, a.kit.T
-	a.automationHeader(c, nil, L("Automations"), nil, nil)
-	msg := a.elsewhereText()
-	if a.following() && a.automations.unavailable == troubleOlderHost {
-		msg = L("%s runs an older Droi that cannot show its automations here. Update Droi there.", a.computerName())
-	}
-	k.Text(c, msg, 13, 20).Role(ui.RoleStatus).TextColor(t.MutedForeground).Margin(-k.Px(16), 0, 0, 0)
+	st := &a.automations
+	a.automationHeader(nil, func() string { return L("Automations") }, nil, nil)
+	kit.TextOf(k, func() string {
+		if a.following() && st.unavailableSig.Get() == troubleOlderHost {
+			return L("%s runs an older Droi that cannot show its automations here. Update Droi there.", a.computerName())
+		}
+		return a.elsewhereText()
+	}, 13, 20).Role(ui.RoleStatus).Style(s.TextColor(t.MutedForeground), s.MarginTop(-k.Px(16)))
 }
 
 // elsewhereText says another Droi on the Host's computer runs its
@@ -549,184 +759,281 @@ func (a *App) elsewhereText() string {
 
 // crumb is a step of the page's breadcrumb; the last is the page itself.
 type crumb struct {
-	label, name string
-	to          Route
+	label func() string
+	name  func() string
+	to    Route
+}
+
+func staticCrumb(label, name string, to Route) crumb {
+	return crumb{
+		label: func() string { return label },
+		name:  func() string { return name },
+		to:    to,
+	}
 }
 
 // automationHeader is the page's breadcrumb, then its title with what
 // goes beside it and its actions on the right.
-func (a *App) automationHeader(c *ui.Context, crumbs []crumb, title string, beside, actions func()) {
+func (a *App) automationHeader(crumbs []crumb, title func() string, beside, actions func()) {
 	k, t := a.kit, a.kit.T
-	ui.Column(c).Gap(k.Px(6)).Children(func() {
+	ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
 		if len(crumbs) > 0 {
-			ui.Row(c).Role(ui.RoleGroup).Label(L("Breadcrumb")).Gap(k.Px(2)).AlignItems(ui.Center).Margin(0, 0, 0, -k.Px(6)).Children(func() {
+			ui.Row().Role(ui.RoleGroup).Label(L("Breadcrumb")).Style(
+				s.Gap(k.Px(2)), s.Align(s.Center), s.MarginLeft(-k.Px(6)),
+			).Children(func() {
 				for i, cr := range crumbs {
+					c := cr
 					if i > 0 {
-						k.Icon(c, "chevron-right", 12, t.MutedForeground.Alpha(0.6))
+						k.Icon("chevron-right", 12, t.MutedForeground.Alpha(0.6))
 					}
 					if i == len(crumbs)-1 {
-						k.Text(c, cr.label, 13, 20).TextColor(t.MutedForeground).SingleLine().Shrink(1).MinWidth(0).PaddingX(k.Px(6))
+						kit.TextOf(k, c.label, 13, 20).Style(
+							s.TextColor(t.MutedForeground), s.SingleLine(true),
+							s.Shrink(1), s.MinWidth(0), s.PaddingX(k.Px(6)),
+						)
 						continue
 					}
-					b := ui.ButtonBase(c).Label(cr.name).Height(k.Px(24)).PaddingX(k.Px(6)).Radius(k.Px(6)).Shrink(1).MinWidth(0).Cursor(ui.CursorPointer)
-					color := t.MutedForeground
-					if b.Hovered() {
-						b.Background(t.Muted)
-						color = t.Foreground
-					}
-					b.Children(func() { k.Text(c, cr.label, 13, 20).TextColor(color).SingleLine() })
-					if b.Clicked() {
-						a.Go(cr.to)
-					}
+					b := ui.ButtonBase().Label(c.name).OnClick(func() {
+						a.Go(c.to)
+					}).Style(
+						s.Direction(s.Horizontal), s.Align(s.Center),
+						s.Height(k.Px(24)), s.PaddingX(k.Px(6)), s.Radius(k.Px(6)),
+						s.Shrink(1), s.MinWidth(0), s.Cursor(s.CursorPointer),
+						s.TextColor(t.MutedForeground),
+						s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+					)
+					b.Children(func() {
+						kit.TextOf(k, c.label, 13, 20).Style(s.SingleLine(true))
+					})
 				}
 			})
 		}
-		ui.Row(c).Gap(k.Px(10)).AlignItems(ui.Center).MinHeight(k.Px(32)).Children(func() {
-			k.Text(c, title, 20, 28).Role(ui.RoleHeading).FontWeight(500).LetterSpacing(-k.Px(0.3)).SingleLine().Shrink(1).MinWidth(0)
+		ui.Row().Style(s.Gap(k.Px(10)), s.Align(s.Center), s.MinHeight(k.Px(32))).Children(func() {
+			kit.TextOf(k, title, 20, 28).Role(ui.RoleHeading).Style(
+				s.FontWeight(s.Medium), s.LetterSpacing(-k.Px(0.3)),
+				s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+			)
 			if beside != nil {
 				beside()
 			}
-			ui.Spacer(c)
+			ui.Spacer()
 			if actions != nil {
-				ui.Row(c).Gap(k.Px(8)).AlignItems(ui.Center).Shrink(0).Children(actions)
+				ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.NoShrink(true)).Children(actions)
 			}
 		})
 	})
 }
 
 func allAutomations() crumb {
-	return crumb{label: L("Automations"), name: L("All automations"), to: Route{Name: "automations"}}
+	return staticCrumb(L("Automations"), L("All automations"), Route{Name: "automations"})
 }
 
 // automationNotice is what the last action said: an error until the next
 // action, a success for a few seconds.
-func (a *App) automationNotice(c *ui.Context) {
+func (a *App) automationNotice() {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	if s.notice == "" {
-		return
-	}
-	icon, color := "circle-check", t.Success
-	if s.noticeErr {
-		icon, color = "circle-alert", t.DestructiveForeground
-	} else {
-		left := noticeFor - a.cfg.Now().Sub(s.noticeAt)
-		if left <= 0 {
+	st := &a.automations
+	c := ui.Current()
+
+	expiredTick := ui.NewSignal(0)
+	var cancelTimer func()
+	ui.OnCleanup(func() {
+		if cancelTimer != nil {
+			cancelTimer()
+		}
+	})
+	ui.Effect(func() {
+		n := st.noticeSig.Get()
+		now := a.now()
+		if cancelTimer != nil {
+			cancelTimer()
+			cancelTimer = nil
+		}
+		if n.text == "" || n.err {
 			return
 		}
-		c.After(left)
-	}
-	ui.Row(c.Key("notice")).Role(ui.RoleStatus).Label(s.notice).Gap(k.Px(8)).AlignItems(ui.Start).
-		Transition(ui.ElementTransition{Duration: 150 * time.Millisecond, Enter: &ui.Motion{Y: -4}, Exit: &ui.Motion{}}).Children(func() {
-		k.Icon(c, icon, 14, color).Margin(k.Px(3), 0, 0, 0)
-		k.Text(c, s.notice, 13, 20).TextColor(t.Foreground).Grow(1).MinWidth(0)
+		if left := noticeFor - now.Sub(n.at); left > 0 {
+			cancelTimer = c.After(left, func() {
+				expiredTick.Update(func(v int) int { return v + 1 })
+			})
+		}
+	})
+
+	shown := ui.NewMemo(func() bool {
+		expiredTick.Get()
+		n := st.noticeSig.Get()
+		if n.text == "" {
+			return false
+		}
+		return n.err || a.now().Sub(n.at) < noticeFor
+	})
+
+	ui.Show(shown, func() {
+		ui.Row().Key("notice").Role(ui.RoleStatus).
+			Label(func() string { return st.noticeSig.Get().text }).
+			Style(
+				s.Gap(k.Px(8)), s.Align(s.Start),
+				s.Enter(s.Opacity(0), s.Y(-4)),
+				s.Exit(s.Opacity(0)),
+				ui.Animate(&ui.Transition{
+					Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut},
+					Opacity:   true,
+					Pose:      true,
+				}),
+			).Children(func() {
+			k.DynamicIcon(func() string {
+				if st.noticeSig.Get().err {
+					return "circle-alert"
+				}
+				return "circle-check"
+			}, 14, s.Color{}).Style(
+				s.MarginTop(k.Px(3)),
+				s.TextColor(func() s.Color {
+					if st.noticeSig.Get().err {
+						return t.DestructiveForeground
+					}
+					return t.Success
+				}),
+			)
+			kit.TextOf(k, func() string { return st.noticeSig.Get().text }, 13, 20).Style(
+				s.TextColor(t.Foreground), s.Grow(1), s.MinWidth(0),
+			)
+		})
 	})
 }
 
-func (a *App) automationList(c *ui.Context) {
+func (a *App) automationList() {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	count := ""
-	if len(s.list) > 0 {
-		count = strconv.Itoa(len(s.list))
-	}
-	ui.Column(c).Gap(k.Px(4)).Children(func() {
-		a.automationHeader(c, nil, L("Automations"), func() {
-			if count != "" {
-				k.Text(c, count, 13, 20).TextColor(t.MutedForeground).FontFeatures("tnum")
-			}
+	st := &a.automations
+	hasList := ui.NewMemo(func() bool { return len(st.listSig.Get()) > 0 })
+	ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+		a.automationHeader(nil, func() string { return L("Automations") }, func() {
+			ui.Show(hasList, func() {
+				kit.TextOf(k, func() string { return strconv.Itoa(len(st.listSig.Get())) }, 13, 20).Style(
+					s.TextColor(t.MutedForeground), s.FontFeatures("tnum"),
+				)
+			})
 		}, func() {
-			if len(s.list) > 0 && a.smallButton(c, kit.Primary, L("New automation"), "plus", false).Clicked() {
-				a.Go(Route{Name: "automations", Tab: newAutomationTab})
-			}
+			ui.Show(hasList, func() {
+				k.SmallButton(kit.Primary, L("New automation"), "plus").OnClick(func() {
+					a.Go(Route{Name: "automations", Tab: newAutomationTab})
+				})
+			})
 		})
-		k.Text(c, L("Prompts Droid runs on a schedule, on this computer, while Droi is open."), 13, 20).TextColor(t.MutedForeground)
+		k.Text(L("Prompts Droid runs on a schedule, on this computer, while Droi is open."), 13, 20).Style(s.TextColor(t.MutedForeground))
 	})
-	a.automationNotice(c)
-	switch {
-	case s.list == nil && s.listErr != "":
-		a.loadFailed(c, s.listErr, func() { a.loadAutomations(true) })
-	case s.list == nil:
-		a.skeletonRows(c, L("Loading automations"), 3, 56)
-	case len(s.list) == 0:
-		a.noAutomations(c)
-	default:
-		if s.listErr != "" {
-			k.Text(c, s.listErr, 13, 20).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
+	a.automationNotice()
+	ui.DynamicOn(func() string {
+		list := st.listSig.Get()
+		listErr := st.listErrSig.Get()
+		switch {
+		case list == nil && listErr != "":
+			return "failed"
+		case list == nil:
+			return "loading"
+		case len(list) == 0:
+			return "empty"
+		default:
+			return "list"
 		}
-		ui.Column(c).Role(ui.RoleList).Label(L("Automations")).Children(func() {
-			a.listHeading(c, L("Automation"), L("Next run"))
-			for _, e := range s.list {
-				a.automationRow(c, e)
-			}
-		})
-	}
-	a.factorySection(c)
+	}, func(state string) {
+		switch state {
+		case "failed":
+			a.loadFailed(st.listErrSig.Get, func() { a.loadAutomations(true) })
+		case "loading":
+			a.skeletonRows(L("Loading automations"), 3, 56)
+		case "empty":
+			a.noAutomations()
+		case "list":
+			ui.Show(func() bool { return st.listErrSig.Get() != "" }, func() {
+				kit.TextOf(k, st.listErrSig, 13, 20).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+			})
+			ui.Column().Role(ui.RoleList).Label(L("Automations")).Children(func() {
+				a.listHeading(L("Automation"), L("Next run"))
+				ui.For(st.listSig, func(e gateway.Automation) string { return e.ID }, func(initial gateway.Automation) {
+					a.automationRow(initial.ID, initial)
+				})
+			})
+		}
+	})
+	a.factorySection()
 }
 
 // listHeading names the columns of a list: the item, and the time on its
 // right.
-func (a *App) listHeading(c *ui.Context, left, right string) {
+func (a *App) listHeading(left, right string) {
 	k, t := a.kit, a.kit.T
-	ui.Row(c).Height(k.Px(28)).PaddingX(k.Px(12)).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-		k.Text(c, left, 12, 16).FontWeight(500).TextColor(t.MutedForeground).Grow(1)
-		k.Text(c, right, 12, 16).FontWeight(500).TextColor(t.MutedForeground).Margin(0, k.Px(36), 0, 0)
+	ui.Row().Style(
+		s.Height(k.Px(28)), s.PaddingX(k.Px(12)), s.Align(s.Center),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border),
+	).Children(func() {
+		k.Text(left, 12, 16).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.Grow(1))
+		k.Text(right, 12, 16).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.MarginRight(k.Px(36)))
 	})
 }
 
 // skeletonRows stand in for the rows of a list until it loads, pulsing
 // softly unless the desktop asks for less motion.
-func (a *App) skeletonRows(c *ui.Context, label string, n int, height float32) {
+func (a *App) skeletonRows(label string, n int, height float32) {
 	k, t := a.kit, a.kit.T
-	col := ui.Column(c).Role(ui.RoleStatus).Label(label)
-	bar := t.Muted
-	if !c.Preferences().ReduceMotion {
-		bar = t.Muted.Alpha(0.6 + 0.4*col.Loop("pulse", 1600*time.Millisecond, ui.Bounce(ui.EaseInOut)))
+	pulse := func(alpha float32) func(float32) s.Color {
+		return func(wave float32) s.Color {
+			return t.Muted.Alpha(alpha * (0.6 + 0.4*wave))
+		}
 	}
-	col.Children(func() {
+	ui.Column().Role(ui.RoleStatus).Label(label).Children(func() {
 		for i := range n {
-			ui.Row(c).Height(k.Px(height)).PaddingX(k.Px(12)).Gap(k.Px(12)).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border.Alpha(0.6)).Children(func() {
-				kit.Dot(c, k.Px(8), bar)
-				ui.Column(c).Grow(1).Gap(k.Px(6)).Children(func() {
-					ui.Box(c).Width(k.Px(float32(180 - i*28))).Height(k.Px(10)).Radius(k.Px(4)).Background(bar)
+			ui.Row().Style(
+				s.Height(k.Px(height)), s.PaddingX(k.Px(12)), s.Gap(k.Px(12)), s.Align(s.Center),
+				s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
+			).Children(func() {
+				kit.PulseDot(k.Px(8), pulse(1))
+				ui.Column().Style(s.Grow(1), s.Gap(k.Px(6))).Children(func() {
+					kit.Pulse(ui.Box().Style(s.Width(k.Px(float32(180-i*28))), s.Height(k.Px(10))), k.Px(4), pulse(1))
 					if height > 44 {
-						ui.Box(c).Width(k.Px(float32(260 - i*36))).Height(k.Px(8)).Radius(k.Px(4)).Background(bar.Alpha(0.6))
+						kit.Pulse(ui.Box().Style(s.Width(k.Px(float32(260-i*36))), s.Height(k.Px(8))), k.Px(4), pulse(0.6))
 					}
 				})
-				ui.Box(c).Width(k.Px(72)).Height(k.Px(8)).Radius(k.Px(4)).Background(bar).Margin(0, k.Px(36), 0, 0)
+				kit.Pulse(ui.Box().Style(s.Width(k.Px(72)), s.Height(k.Px(8)), s.MarginRight(k.Px(36))), k.Px(4), pulse(1))
 			})
 		}
 	})
 }
 
 // loadFailed says a list did not load, with a way to try again.
-func (a *App) loadFailed(c *ui.Context, msg string, retry func()) {
+func (a *App) loadFailed(msg func() string, retry func()) {
 	k, t := a.kit, a.kit.T
-	ui.Row(c).Role(ui.RoleStatus).Label(msg).Gap(k.Px(10)).AlignItems(ui.Center).Padding(k.Px(10), k.Px(12)).Radius(k.Px(8)).
-		Background(t.Destructive.Alpha(0.06)).Children(func() {
-		k.Icon(c, "circle-alert", 14, t.DestructiveForeground)
-		k.Text(c, msg, 13, 20).TextColor(t.Foreground).Grow(1).MinWidth(0)
-		if a.smallButton(c, kit.Outline, L("Try again"), "refresh-cw", false).Clicked() {
-			retry()
-		}
+	ui.Row().Role(ui.RoleStatus).Label(msg).Style(
+		s.Gap(k.Px(10)), s.Align(s.Center), s.Padding(k.Px(10), k.Px(12)),
+		s.Radius(k.Px(8)), s.Background(t.Destructive.Alpha(0.06)),
+	).Children(func() {
+		k.Icon("circle-alert", 14, t.DestructiveForeground)
+		kit.TextOf(k, msg, 13, 20).Style(s.TextColor(t.Foreground), s.Grow(1), s.MinWidth(0))
+		k.SmallButton(kit.Outline, L("Try again"), "refresh-cw").OnClick(retry)
 	})
 }
 
 // noAutomations is the list before the first Automation: what one is for,
 // and the way to make one.
-func (a *App) noAutomations(c *ui.Context) {
+func (a *App) noAutomations() {
 	k, t := a.kit, a.kit.T
-	ui.Column(c).Role(ui.RoleGroup).Label(L("No automations yet")).AlignItems(ui.Center).Gap(k.Px(6)).Padding(k.Px(40), k.Px(24)).
-		Radius(k.Px(12)).Border(1, t.Border).Children(func() {
-		ui.Box(c).Size(k.Px(36), k.Px(36)).Radius(k.Px(10)).Background(t.Muted).Center().Margin(0, 0, k.Px(6), 0).Children(func() {
-			k.Icon(c, "calendar-clock", 18, t.MutedForeground)
+	ui.Column().Role(ui.RoleGroup).Label(L("No automations yet")).Style(
+		s.Align(s.Center), s.Gap(k.Px(6)), s.Padding(k.Px(40), k.Px(24)),
+		s.Radius(k.Px(12)), theme.Border(t.Border),
+	).Children(func() {
+		ui.Box().Style(
+			s.Width(k.Px(36)), s.Height(k.Px(36)), s.Radius(k.Px(10)),
+			s.Background(t.Muted), s.Align(s.Center), s.Justify(s.Center), s.MarginBottom(k.Px(6)),
+		).Children(func() {
+			k.Icon("calendar-clock", 18, t.MutedForeground)
 		})
-		k.Text(c, L("No automations yet"), 14, 20).FontWeight(500)
-		k.Text(c, L("Run a prompt on a schedule, for example a summary of yesterday’s commits every morning."), 13, 20).
-			TextColor(t.MutedForeground).MaxWidth(k.Px(360)).TextAlign(ui.Center)
-		if a.smallButton(c, kit.Primary, L("New automation"), "plus", false).Margin(k.Px(10), 0, 0, 0).Clicked() {
+		k.Text(L("No automations yet"), 14, 20).Style(s.FontWeight(s.Medium))
+		k.Text(L("Run a prompt on a schedule, for example a summary of yesterday’s commits every morning."), 13, 20).Style(
+			s.TextColor(t.MutedForeground), s.MaxWidth(k.Px(360)), s.TextAlign(s.Center),
+		)
+		k.SmallButton(kit.Primary, L("New automation"), "plus").OnClick(func() {
 			a.Go(Route{Name: "automations", Tab: newAutomationTab})
-		}
+		}).Style(s.MarginTop(k.Px(10)))
 	})
 }
 
@@ -763,7 +1070,7 @@ func scheduleWords(expr, ownZone string) string {
 func (a *App) summary(e gateway.Automation) string {
 	parts := []string{scheduleWords(e.Schedule, e.Timezone)}
 	if e.LastRun != nil {
-		if w := automations.When(e.LastRun.StartedAt, a.cfg.Now()); w != "" {
+		if w := automations.When(e.LastRun.StartedAt, a.now()); w != "" {
 			parts = append(parts, listName(L("last run %s", w), strings.ToLower(l10n.T(automations.RunLabel(e.LastRun.Status)))))
 		}
 	}
@@ -775,7 +1082,7 @@ func (a *App) nextRun(e gateway.Automation) string {
 	if st := automationStatus(e); st != "active" {
 		return automations.StatusLabel(st)
 	}
-	if w := automations.When(e.NextRunAt, a.cfg.Now()); w != "" {
+	if w := automations.When(e.NextRunAt, a.now()); w != "" {
 		return w
 	}
 	return L("Not scheduled")
@@ -783,21 +1090,39 @@ func (a *App) nextRun(e gateway.Automation) string {
 
 // automationMark is an Automation's state at a glance: running, active,
 // paused, invalid, or with a failed last run.
-func (a *App) automationMark(c *ui.Context, e gateway.Automation) {
+func (a *App) automationMark(get func() gateway.Automation) {
 	k, t := a.kit, a.kit.T
-	ui.Box(c).Size(k.Px(16), k.Px(16)).Center().Shrink(0).Children(func() {
-		switch {
-		case e.Running || a.liveRuns(e.ID) > 0:
-			k.Spinner(c, 14, t.Info).Role(ui.RoleImage).Label(L("Running"))
-		case e.Invalid != "":
-			k.Icon(c, "circle-alert", 14, t.DestructiveForeground)
-		case e.Paused:
-			k.Icon(c, "circle-pause", 14, t.MutedForeground)
-		case automations.RunLabel(lastRunStatus(e)) == "Failed":
-			kit.Dot(c, k.Px(8), t.Destructive)
-		default:
-			kit.Dot(c, k.Px(8), t.Success)
-		}
+	ui.Box().Style(
+		s.Width(k.Px(16)), s.Height(k.Px(16)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+	).Children(func() {
+		ui.DynamicOn(func() string {
+			e := get()
+			switch {
+			case e.Running || a.liveRuns(e.ID) > 0:
+				return "running"
+			case e.Invalid != "":
+				return "invalid"
+			case e.Paused:
+				return "paused"
+			case automations.RunLabel(lastRunStatus(e)) == "Failed":
+				return "failed"
+			default:
+				return "ok"
+			}
+		}, func(kind string) {
+			switch kind {
+			case "running":
+				k.Spinner(14, t.Info).Role(ui.RoleImage).Label(L("Running"))
+			case "invalid":
+				k.Icon("circle-alert", 14, t.DestructiveForeground)
+			case "paused":
+				k.Icon("circle-pause", 14, t.MutedForeground)
+			case "failed":
+				kit.Dot(k.Px(8), t.Destructive)
+			default:
+				kit.Dot(k.Px(8), t.Success)
+			}
+		})
 	})
 }
 
@@ -813,41 +1138,59 @@ func (a *App) runNow(id string) {
 
 // automationRow opens the Automation, and shows a Run now button while the
 // pointer is over it.
-func (a *App) automationRow(c *ui.Context, e gateway.Automation) {
+func (a *App) automationRow(id string, initial gateway.Automation) {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	name := trimOr(e.Name, e.ID)
-	row := ui.Row(c.Key(e.ID)).Transition(rowMotion).Height(k.Px(56)).PaddingX(k.Px(12)).Gap(k.Px(8)).AlignItems(ui.Center).
-		BorderWidth(0, 0, 1, 0).BorderColor(t.Border.Alpha(0.6))
-	hover := row.Hovered()
-	if hover {
-		row.Background(t.Muted.Alpha(0.5))
-	}
-	row.Children(func() {
-		open := ui.ButtonBase(c).Role(ui.RoleListItem).Label(name).Grow(1).MinWidth(0).AlignSelf(ui.Stretch).Gap(k.Px(12)).Justify(ui.Start).Cursor(ui.CursorPointer)
-		open.Children(func() {
-			a.automationMark(c, e)
-			ui.Column(c).Grow(1).MinWidth(0).Gap(k.Px(2)).Children(func() {
-				k.Text(c, name, 14, 20).FontWeight(500).SingleLine()
-				k.Text(c, a.summary(e), 12, 16).TextColor(t.MutedForeground).SingleLine()
-			})
-			k.Text(c, a.nextRun(e), 12, 16).TextColor(t.MutedForeground).FontFeatures("tnum").SingleLine().Shrink(0)
-		})
-		if open.Clicked() {
-			a.Go(Route{Name: "automations", Automation: e.ID})
+	st := &a.automations
+	cur := func() gateway.Automation {
+		if e := a.findAutomation(id); e != nil {
+			return *e
 		}
-		ui.Box(c).Size(k.Px(28), k.Px(28)).Center().Shrink(0).Children(func() {
-			if s.acting == "run" && s.actingOn == e.ID {
-				k.Spinner(c, 14, t.MutedForeground).Role(ui.RoleImage).Label(L("Starting…"))
-				return
-			}
-			run := k.IconButton(c, "play", L("Run %s now", name), 28).Disabled(s.acting != "")
-			if !hover && !run.Focused() {
-				run.Opacity(0)
-			}
-			if run.Clicked() {
-				a.runNow(e.ID)
-			}
+		return initial
+	}
+	name := func() string {
+		e := cur()
+		return trimOr(e.Name, e.ID)
+	}
+	row := ui.Row().Key(id).Group().Style(
+		rowMotion, s.Height(k.Px(56)), s.PaddingX(k.Px(12)), s.Gap(k.Px(8)), s.Align(s.Center),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
+		s.Hover(s.Background(t.Muted.Alpha(0.5))),
+	)
+	row.Children(func() {
+		open := ui.ButtonBase().Role(ui.RoleListItem).Label(name).OnClick(func() {
+			a.Go(Route{Name: "automations", Automation: id})
+		}).Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start),
+			s.Grow(1), s.MinWidth(0), s.AlignSelf(s.Stretch), s.Gap(k.Px(12)),
+			s.Cursor(s.CursorPointer),
+		)
+		open.Children(func() {
+			a.automationMark(cur)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(k.Px(2))).Children(func() {
+				kit.TextOf(k, name, 14, 20).Style(s.FontWeight(s.Medium), s.SingleLine(true))
+				kit.TextOf(k, func() string { return a.summary(cur()) }, 12, 16).Style(
+					s.TextColor(t.MutedForeground), s.SingleLine(true),
+				)
+			})
+			kit.TextOf(k, func() string { return a.nextRun(cur()) }, 12, 16).Style(
+				s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.SingleLine(true), s.NoShrink(true),
+			)
+		})
+		starting := ui.NewMemo(func() bool {
+			return st.actingSig.Get() == "run" && st.actingOnSig.Get() == id
+		})
+		ui.Box().Style(
+			s.Width(k.Px(28)), s.Height(k.Px(28)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		).Children(func() {
+			ui.Show(starting, func() {
+				k.Spinner(14, t.MutedForeground).Role(ui.RoleImage).Label(L("Starting…"))
+			}, func() {
+				k.IconButton("play", "", 28).
+					Label(func() string { return L("Run %s now", name()) }).
+					Disabled(func() bool { return st.actingSig.Get() != "" }).
+					OnClick(func() { a.runNow(id) }).
+					Style(s.Opacity(0), s.GroupHover(s.Opacity(1)), s.Focused(s.Opacity(1)))
+			})
 		})
 	})
 }
@@ -855,24 +1198,25 @@ func (a *App) automationRow(c *ui.Context, e gateway.Automation) {
 // factorySection lists the Factory automations on the Host's computer,
 // each opening its page, with a way to move it to Droi; nothing when there
 // are none.
-func (a *App) factorySection(c *ui.Context) {
+func (a *App) factorySection() {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	if len(s.factory) == 0 {
-		return
-	}
-	title := L("Factory automations on this computer")
-	if a.following() {
-		title = L("Factory automations on %s", a.computerName())
-	}
-	ui.Column(c).Role(ui.RoleGroup).Label(title).Gap(k.Px(4)).Children(func() {
-		a.sectionTitle(c, title, strconv.Itoa(len(s.factory)))
-		k.Text(c, L("The Daemon runs these and syncs them to Factory, which can pause one it counts as missed. Move one to Droi to run it here without the sync."), 13, 20).
-			TextColor(t.MutedForeground)
-		ui.Column(c).Role(ui.RoleList).Label(title).Margin(k.Px(4), 0, 0, 0).Children(func() {
-			for _, f := range s.factory {
-				a.factoryRow(c, f)
-			}
+	st := &a.automations
+	hasFactory := ui.NewMemo(func() bool { return len(st.factorySig.Get()) > 0 })
+	ui.Show(hasFactory, func() {
+		title := L("Factory automations on this computer")
+		if a.following() {
+			title = L("Factory automations on %s", a.computerName())
+		}
+		ui.Column().Role(ui.RoleGroup).Label(title).Style(s.Gap(k.Px(4))).Children(func() {
+			a.sectionTitle(title, func() string { return strconv.Itoa(len(st.factorySig.Get())) })
+			k.Text(L("The Daemon runs these and syncs them to Factory, which can pause one it counts as missed. Move one to Droi to run it here without the sync."), 13, 20).Style(
+				s.TextColor(t.MutedForeground),
+			)
+			ui.Column().Role(ui.RoleList).Label(title).Style(s.MarginTop(k.Px(4))).Children(func() {
+				ui.For(st.factorySig, func(f gateway.FactoryAutomation) string { return f.ID }, func(initial gateway.FactoryAutomation) {
+					a.factoryRow(initial.ID, initial)
+				})
+			})
 		})
 	})
 }
@@ -888,69 +1232,108 @@ func factorySchedule(f gateway.FactoryAutomation) (expr, ownZone string) {
 }
 
 // factoryMark is a Factory automation's state at a glance: paused or not.
-func (a *App) factoryMark(c *ui.Context, f gateway.FactoryAutomation) {
+func (a *App) factoryMark(get func() gateway.FactoryAutomation) {
 	k, t := a.kit, a.kit.T
-	ui.Box(c).Size(k.Px(16), k.Px(16)).Center().Shrink(0).Children(func() {
-		if f.Paused {
-			k.Icon(c, "circle-pause", 14, t.MutedForeground).Role(ui.RoleImage).Label(L("Paused"))
-		} else {
-			kit.Dot(c, k.Px(8), t.MutedForeground.Alpha(0.6))
-		}
+	paused := ui.NewMemo(func() bool { return get().Paused })
+	ui.Box().Style(
+		s.Width(k.Px(16)), s.Height(k.Px(16)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+	).Children(func() {
+		ui.Show(paused, func() {
+			k.Icon("circle-pause", 14, t.MutedForeground).Role(ui.RoleImage).Label(L("Paused"))
+		}, func() {
+			kit.Dot(k.Px(8), t.MutedForeground.Alpha(0.6))
+		})
 	})
 }
 
 // factoryMove is a Factory automation's Move to Droi button, a spinner
 // while it moves, or why it cannot move.
-func (a *App) factoryMove(c *ui.Context, f gateway.FactoryAutomation, v kit.Variant) {
+func (a *App) factoryMove(get func() gateway.FactoryAutomation, v kit.Variant) {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	name := trimOr(f.Name, f.ID)
-	switch {
-	case f.TargetsSession:
-		k.Text(c, L("Posts into an existing session, so it can’t move to Droi yet"), 12, 16).TextColor(t.MutedForeground).
-			MaxWidth(k.Px(220)).Shrink(1)
-	case f.NotMovable != "":
-		k.Text(c, L("Its schedule never ran in Factory, so it can’t move to Droi"), 12, 16).TextColor(t.MutedForeground).
-			MaxWidth(k.Px(220)).Shrink(1)
-	case s.acting == "move" && s.moving.ID == f.ID:
-		k.Spinner(c, 14, t.MutedForeground).Role(ui.RoleImage).Label(L("Moving…"))
-	default:
-		if a.smallButton(c, v, L("Move to Droi"), "", s.acting != "").Label(L("Move %s to Droi", name)).Clicked() {
-			s.moving, s.confirmMove = f, true
+	st := &a.automations
+	ui.DynamicOn(func() string {
+		f := get()
+		switch {
+		case f.TargetsSession:
+			return "targets"
+		case f.NotMovable != "":
+			return "not-movable"
+		case st.actingSig.Get() == "move" && st.movingSig.Get().ID == f.ID:
+			return "moving"
+		default:
+			return "button"
 		}
-	}
+	}, func(mode string) {
+		switch mode {
+		case "targets":
+			k.Text(L("Posts into an existing session, so it can’t move to Droi yet"), 12, 16).Style(
+				s.TextColor(t.MutedForeground), s.MaxWidth(k.Px(220)), s.Shrink(1),
+			)
+		case "not-movable":
+			k.Text(L("Its schedule never ran in Factory, so it can’t move to Droi"), 12, 16).Style(
+				s.TextColor(t.MutedForeground), s.MaxWidth(k.Px(220)), s.Shrink(1),
+			)
+		case "moving":
+			k.Spinner(14, t.MutedForeground).Role(ui.RoleImage).Label(L("Moving…"))
+		default:
+			k.SmallButton(v, L("Move to Droi"), "").
+				Label(func() string {
+					f := get()
+					return L("Move %s to Droi", trimOr(f.Name, f.ID))
+				}).
+				Disabled(func() bool { return st.actingSig.Get() != "" }).
+				OnClick(func() {
+					st.movingSig.Set(ui.Untrack(get))
+					st.confirmMoveSig.Set(true)
+				})
+		}
+	})
 }
 
 // factoryRow opens the Factory automation's page, with its Move to Droi
 // button beside.
-func (a *App) factoryRow(c *ui.Context, f gateway.FactoryAutomation) {
+func (a *App) factoryRow(id string, initial gateway.FactoryAutomation) {
 	k, t := a.kit, a.kit.T
-	name := trimOr(f.Name, f.ID)
-	row := ui.Row(c.Key(f.ID)).Transition(rowMotion).Height(k.Px(56)).PaddingX(k.Px(12)).Gap(k.Px(12)).AlignItems(ui.Center).
-		BorderWidth(0, 0, 1, 0).BorderColor(t.Border.Alpha(0.6))
-	if row.Hovered() {
-		row.Background(t.Muted.Alpha(0.5))
+	cur := func() gateway.FactoryAutomation {
+		if f := a.findFactory(id); f != nil {
+			return *f
+		}
+		return initial
 	}
-	row.Children(func() {
-		open := ui.ButtonBase(c).Role(ui.RoleListItem).Label(name).Grow(1).MinWidth(0).AlignSelf(ui.Stretch).Gap(k.Px(12)).Justify(ui.Start).Cursor(ui.CursorPointer)
+	name := func() string {
+		f := cur()
+		return trimOr(f.Name, f.ID)
+	}
+	ui.Row().Key(id).Style(
+		rowMotion, s.Height(k.Px(56)), s.PaddingX(k.Px(12)), s.Gap(k.Px(12)), s.Align(s.Center),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
+		s.Hover(s.Background(t.Muted.Alpha(0.5))),
+	).Children(func() {
+		open := ui.ButtonBase().Role(ui.RoleListItem).Label(name).OnClick(func() {
+			a.Go(Route{Name: "automations", Factory: id})
+		}).Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start),
+			s.Grow(1), s.MinWidth(0), s.AlignSelf(s.Stretch), s.Gap(k.Px(12)),
+			s.Cursor(s.CursorPointer),
+		)
 		open.Children(func() {
-			a.factoryMark(c, f)
-			ui.Column(c).Grow(1).MinWidth(0).Gap(k.Px(2)).Children(func() {
-				k.Text(c, name, 14, 20).FontWeight(500).SingleLine()
-				k.Text(c, scheduleWords(factorySchedule(f)), 12, 16).TextColor(t.MutedForeground).SingleLine()
+			a.factoryMark(cur)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(k.Px(2))).Children(func() {
+				kit.TextOf(k, name, 14, 20).Style(s.FontWeight(s.Medium), s.SingleLine(true))
+				kit.TextOf(k, func() string { return scheduleWords(factorySchedule(cur())) }, 12, 16).Style(
+					s.TextColor(t.MutedForeground), s.SingleLine(true),
+				)
 			})
 		})
-		if open.Clicked() {
-			a.Go(Route{Name: "automations", Factory: f.ID})
-		}
-		a.factoryMove(c, f, kit.Outline)
+		a.factoryMove(cur, kit.Outline)
 	})
 }
 
 func (a *App) findFactory(id string) *gateway.FactoryAutomation {
-	for i := range a.automations.factory {
-		if a.automations.factory[i].ID == id {
-			return &a.automations.factory[i]
+	list := a.automations.factorySig.Get()
+	for i := range list {
+		if list[i].ID == id {
+			return &list[i]
 		}
 	}
 	return nil
@@ -958,160 +1341,232 @@ func (a *App) findFactory(id string) *gateway.FactoryAutomation {
 
 // factoryView is a Factory automation's page: what it is, Move to Droi,
 // and its runs, which the Daemon tagged.
-func (a *App) factoryView(c *ui.Context, id string) {
+func (a *App) factoryView(id string) {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	f := a.findFactory(id)
-	if f == nil {
+	st := &a.automations
+	failedMsg := func() string {
+		failed := st.listErrSig.Get()
+		if st.listSig.Get() != nil && failed == "" {
+			failed = st.factoryErrSig.Get()
+		}
+		return failed
+	}
+	ui.DynamicOn(func() string {
+		if a.findFactory(id) != nil {
+			return "loaded"
+		}
 		// The list or the Factory automations did not load: say so, not
 		// that it is gone.
-		failed := s.listErr
-		if s.list != nil && failed == "" {
-			failed = s.factoryErr
+		if failedMsg() != "" {
+			return "failed"
 		}
-		if failed == "" {
-			a.missingAutomation(c)
-			return
+		return "missing"
+	}, func(state string) {
+		switch state {
+		case "missing":
+			a.missingAutomation()
+		case "failed":
+			a.automationHeader(
+				[]crumb{allAutomations(), staticCrumb(L("Factory automation"), "", Route{})},
+				func() string { return L("Factory automation") }, nil, nil,
+			)
+			a.loadFailed(failedMsg, func() { a.loadAutomations(true) })
+		case "loaded":
+			cur := func() gateway.FactoryAutomation {
+				if f := a.findFactory(id); f != nil {
+					return *f
+				}
+				return gateway.FactoryAutomation{ID: id}
+			}
+			name := func() string {
+				f := cur()
+				return trimOr(f.Name, f.ID)
+			}
+			a.automationHeader([]crumb{allAutomations(), {label: name}}, name, func() {
+				k.Text(L("Factory automation"), 12, 16).Style(
+					s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.PaddingX(k.Px(7)),
+					s.Radius(k.Px(10)), s.Background(t.Muted), s.SingleLine(true), s.NoShrink(true),
+				)
+				ui.Show(func() bool { return cur().Paused }, func() {
+					k.StatusPill(false, L("Paused"))
+				})
+			}, func() {
+				ui.Show(func() bool { return cur().NotMovable == "" }, func() {
+					a.factoryMove(cur, kit.Primary)
+				})
+			})
+			a.automationNotice()
+			ui.Show(func() bool {
+				f := cur()
+				return f.NotMovable != "" && !f.TargetsSession
+			}, func() {
+				// The Host's reason is English: it is the tooltip, not the line.
+				msg := L("Its schedule never ran in Factory, so it can’t move to Droi")
+				ui.Row().Role(ui.RoleStatus).Label(msg).Style(s.Gap(k.Px(8)), s.Align(s.Start)).Children(func() {
+					k.Icon("circle-alert", 14, t.MutedForeground).Style(s.MarginTop(k.Px(3)))
+					k.Text(msg, 13, 20).Tooltip(func() string { return cur().NotMovable }).Style(
+						s.TextColor(t.Foreground), s.Grow(1), s.MinWidth(0),
+					)
+				})
+			})
+			ui.Column().Role(ui.RoleGroup).Label(L("Details")).Style(s.Gap(k.Px(8))).Children(func() {
+				a.scheduleFact(func() (string, string) {
+					f := cur()
+					expr, zone := factorySchedule(f)
+					if zone == "" && f.LocalSchedule != "" {
+						zone = st.zoneSig.Get()
+					}
+					return expr, zone
+				})
+				workspace := func() string {
+					f := cur()
+					return trimOr(f.WorkingDirectory, f.Path)
+				}
+				ui.Show(func() bool { return workspace() != "" }, func() {
+					a.fact(L("Workspace"), func() {
+						kit.TextOf(k, workspace, 12, 20).Style(
+							s.Font(k.Mono), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+						)
+					})
+				})
+			})
+			a.promptSection(func() string { return cur().Prompt })
+			runs := func() []sessions.Summary { return a.daemonRunsOf(id) }
+			ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+				a.sectionTitle(L("Runs"), func() string {
+					if n := len(runs()); n > 0 {
+						return strconv.Itoa(n)
+					}
+					return ""
+				})
+				ui.Show(func() bool { return len(runs()) > 0 }, func() {
+					a.daemonRunList(L("Runs"), runs)
+				}, func() {
+					k.Text(L("No runs yet."), 13, 20).Style(s.TextColor(t.MutedForeground), s.Padding(k.Px(8), 0))
+				})
+			})
 		}
-		a.automationHeader(c, []crumb{allAutomations(), {label: L("Factory automation")}}, L("Factory automation"), nil, nil)
-		a.loadFailed(c, failed, func() { a.loadAutomations(true) })
-		return
-	}
-	name := trimOr(f.Name, f.ID)
-	a.automationHeader(c, []crumb{allAutomations(), {label: name}}, name, func() {
-		k.Text(c, L("Factory automation"), 12, 16).FontWeight(500).TextColor(t.MutedForeground).PaddingX(k.Px(7)).Radius(k.Px(10)).
-			Background(t.Muted).SingleLine().Shrink(0)
-		if f.Paused {
-			a.statusPill(c, false, L("Paused"))
-		}
-	}, func() {
-		if f.NotMovable == "" {
-			a.factoryMove(c, *f, kit.Primary)
-		}
-	})
-	a.automationNotice(c)
-	if why := f.NotMovable; why != "" && !f.TargetsSession {
-		// The Host's reason is English: it is the tooltip, not the line.
-		msg := L("Its schedule never ran in Factory, so it can’t move to Droi")
-		ui.Row(c).Role(ui.RoleStatus).Label(msg).Gap(k.Px(8)).AlignItems(ui.Start).Children(func() {
-			k.Icon(c, "circle-alert", 14, t.MutedForeground).Margin(k.Px(3), 0, 0, 0)
-			k.Text(c, msg, 13, 20).TextColor(t.Foreground).Grow(1).MinWidth(0).Tooltip(why)
-		})
-	}
-	ui.Column(c).Role(ui.RoleGroup).Label(L("Details")).Gap(k.Px(8)).Children(func() {
-		expr, zone := factorySchedule(*f)
-		if zone == "" && f.LocalSchedule != "" {
-			zone = s.zone
-		}
-		a.scheduleFact(c, expr, zone)
-		if w := trimOr(f.WorkingDirectory, f.Path); w != "" {
-			a.fact(c, L("Workspace"), func() { k.Text(c, w, 12, 20).Font(k.Mono).SingleLine().Shrink(1).MinWidth(0) })
-		}
-	})
-	a.promptSection(c, f.Prompt)
-	runs := a.daemonRunsOf(id)
-	ui.Column(c).Gap(k.Px(4)).Children(func() {
-		count := ""
-		if len(runs) > 0 {
-			count = strconv.Itoa(len(runs))
-		}
-		a.sectionTitle(c, L("Runs"), count)
-		if len(runs) == 0 {
-			k.Text(c, L("No runs yet."), 13, 20).TextColor(t.MutedForeground).Padding(k.Px(8), 0)
-			return
-		}
-		a.daemonRunList(c, L("Runs"), runs)
 	})
 }
 
 // daemonRunList lists runs the Daemon made, each opening its Session.
-func (a *App) daemonRunList(c *ui.Context, label string, runs []sessions.Summary) {
-	ui.Column(c).Role(ui.RoleList).Label(label).Children(func() {
-		for _, x := range runs {
-			a.daemonRunRow(c, x)
-		}
+func (a *App) daemonRunList(label string, runs func() []sessions.Summary) {
+	ui.Column().Role(ui.RoleList).Label(label).Children(func() {
+		ui.For(runs, func(x sessions.Summary) string { return x.SessionID }, func(initial sessions.Summary) {
+			a.daemonRunRow(runs, initial.SessionID, initial)
+		})
 	})
 }
 
 // daemonRunRow is one of the Daemon's runs: its Session's title, what it
 // is doing, and when it was last at work.
-func (a *App) daemonRunRow(c *ui.Context, x sessions.Summary) {
+func (a *App) daemonRunRow(runs func() []sessions.Summary, sessionID string, initial sessions.Summary) {
 	k, t := a.kit, a.kit.T
-	when := automations.When(time.Unix(x.UpdatedAt, 0).UTC().Format(time.RFC3339), a.cfg.Now())
-	doing := a.automations.busy[x.SessionID]
-	b := ui.ButtonBase(c.Key(x.SessionID)).Transition(rowMotion).Role(ui.RoleListItem).Label(L("Open run from %s", when)).Height(k.Px(40)).Gap(k.Px(10)).
-		PaddingX(k.Px(12)).Justify(ui.Start).BorderWidth(0, 0, 1, 0).BorderColor(t.Border.Alpha(0.6)).Cursor(ui.CursorPointer)
-	hover := b.Hovered()
-	if hover {
-		b.Background(t.Muted.Alpha(0.5))
+	st := &a.automations
+	cur := func() sessions.Summary {
+		for _, x := range runs() {
+			if x.SessionID == sessionID {
+				return x
+			}
+		}
+		return initial
 	}
+	when := func() string {
+		return automations.When(time.Unix(cur().UpdatedAt, 0).UTC().Format(time.RFC3339), a.now())
+	}
+	doing := func() activity.Activity {
+		return st.busySig.Get()[sessionID]
+	}
+	b := ui.ButtonBase().Key(sessionID).Group().Role(ui.RoleListItem).
+		Label(func() string { return L("Open run from %s", when()) }).
+		OnClick(func() { a.Go(Route{Name: "session", SessionID: sessionID}) }).
+		Style(
+			rowMotion, s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start),
+			s.Height(k.Px(40)), s.Gap(k.Px(10)), s.PaddingX(k.Px(12)),
+			s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
+			s.Cursor(s.CursorPointer), s.Hover(s.Background(t.Muted.Alpha(0.5))),
+		)
 	b.Children(func() {
-		ui.Box(c).Size(k.Px(16), k.Px(16)).Center().Shrink(0).Children(func() {
-			switch doing {
+		ui.Box().Style(
+			s.Width(k.Px(16)), s.Height(k.Px(16)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		).Children(func() {
+			ui.DynamicOn(doing, func(d activity.Activity) {
+				switch d {
+				case activity.NeedsInput:
+					k.Icon("circle-alert", 14, t.Attention)
+				case "":
+					k.Icon("circle", 14, t.MutedForeground)
+				default:
+					k.Spinner(14, t.Info)
+				}
+			})
+		})
+		kit.TextOf(k, func() string { return cur().Title }, 13, 20).Style(
+			s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+		)
+		ui.DynamicOn(doing, func(d activity.Activity) {
+			switch d {
 			case activity.NeedsInput:
-				k.Icon(c, "circle-alert", 14, t.Attention)
+				k.Text(L("Waiting for your approval"), 13, 20).Style(
+					s.TextColor(t.MutedForeground), s.SingleLine(true), s.NoShrink(true),
+				)
 			case "":
-				k.Icon(c, "circle", 14, t.MutedForeground)
 			default:
-				k.Spinner(c, 14, t.Info)
+				k.Text(L("Running"), 13, 20).Style(
+					s.TextColor(t.MutedForeground), s.SingleLine(true), s.NoShrink(true),
+				)
 			}
 		})
-		k.Text(c, x.Title, 13, 20).SingleLine().Shrink(1).MinWidth(0)
-		switch doing {
-		case activity.NeedsInput:
-			k.Text(c, L("Waiting for your approval"), 13, 20).TextColor(t.MutedForeground).SingleLine().Shrink(0)
-		case "":
-		default:
-			k.Text(c, L("Running"), 13, 20).TextColor(t.MutedForeground).SingleLine().Shrink(0)
-		}
-		ui.Spacer(c)
-		k.Text(c, when, 12, 16).TextColor(t.MutedForeground).FontFeatures("tnum").Shrink(0)
-		chevron := k.Icon(c, "chevron-right", 14, t.MutedForeground)
-		if !hover {
-			chevron.Opacity(0)
-		}
+		ui.Spacer()
+		kit.TextOf(k, when, 12, 16).Style(
+			s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true),
+		)
+		k.Icon("chevron-right", 14, t.MutedForeground).Style(s.Opacity(0), s.GroupHover(s.Opacity(1)))
 	})
-	if b.Clicked() {
-		a.Go(Route{Name: "session", SessionID: x.SessionID})
-	}
 }
 
-// confirmDialog asks before an action: its title, what it does, Cancel,
-// and the button button draws, whose click closes it and calls confirmed.
-func (a *App) confirmDialog(c *ui.Context, open *bool, title, body string, button func() ui.Element, confirmed func()) {
+// confirmDialogPanel populates a dialog's backdrop and panel: title, body,
+// Cancel, and the confirming button whose click closes it and calls confirmed.
+func (a *App) confirmDialogPanel(backdrop, panel ui.Element, open *ui.Signal[bool], title, body string, button func(onConfirm func()), confirmed func()) {
 	k, t := a.kit, a.kit.T
-	w, _ := c.Size()
-	ui.DialogBase(c, open, func(backdrop, panel ui.Element) {
-		backdrop.Background(t.Scrim)
-		panel.Role(ui.RoleAlertDialog).Label(title).Width(min(k.Px(420), w-k.Px(32))).Padding(k.Px(20)).Radius(k.Px(12)).Border(1, t.Border).
-			Background(t.Popover).TextColor(t.PopoverForeground).Shadow(0, k.Px(20), k.Px(25), -k.Px(5), t.Shadow)
-		ui.Column(c).FillWidth().Gap(k.Px(6)).Children(func() {
-			k.Text(c, title, 15, 22).Role(ui.RoleHeading).FontWeight(600)
-			k.Text(c, body, 13, 20).TextColor(t.MutedForeground)
-			ui.Row(c).Gap(k.Px(8)).Justify(ui.End).Margin(k.Px(14), 0, 0, 0).Children(func() {
-				if a.smallButton(c, kit.Outline, L("Cancel"), "", false).Clicked() {
-					*open = false
-				}
-				if button().Clicked() {
-					*open = false
-					confirmed()
-				}
+	sz := ui.Current().Size()
+	backdrop.Style(s.Background(t.Scrim))
+	panel.Role(ui.RoleAlertDialog).Label(title).Style(
+		s.Width(func() s.Length { return s.Px(min(k.Px(420), sz.Get().Width-k.Px(32))) }),
+		s.Padding(k.Px(20)), theme.Surface(t.Popover, t.Border, k.Px(12)),
+		s.TextColor(t.PopoverForeground),
+		s.Shadow(s.BoxShadow{Y: k.Px(20), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
+	)
+	ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(6))).Children(func() {
+		k.Text(title, 15, 22).Role(ui.RoleHeading).Style(s.FontWeight(s.Semibold))
+		k.Text(body, 13, 20).Style(s.TextColor(t.MutedForeground))
+		ui.Row().Style(s.Gap(k.Px(8)), s.Justify(s.End), s.MarginTop(k.Px(14))).Children(func() {
+			k.SmallButton(kit.Outline, L("Cancel"), "").OnClick(func() { open.Set(false) })
+			button(func() {
+				open.Set(false)
+				confirmed()
 			})
 		})
 	})
 }
 
-// moveDialog asks before the Factory automation s.moving moves to Droi.
-func (a *App) moveDialog(c *ui.Context) {
-	s := &a.automations
-	f := s.moving
-	body := L("Droi copies it, with its schedule in this computer’s time, and deletes it from Factory’s automations. The sessions of its past runs stay.")
-	if a.following() {
-		body = L("Droi copies it, with its schedule in %s’s time, and deletes it from Factory’s automations. The sessions of its past runs stay.", a.computerName())
-	}
-	a.confirmDialog(c, &s.confirmMove, L("Move “%s” to Droi?", trimOr(f.Name, f.ID)), body,
-		func() ui.Element { return a.smallButton(c, kit.Primary, L("Move to Droi"), "", s.acting != "") },
-		func() { a.moveFactory(f) })
+// moveDialog asks before the Factory automation movingSig moves to Droi.
+func (a *App) moveDialog() {
+	st := &a.automations
+	ui.DialogBase(st.confirmMoveSig, func(backdrop, panel ui.Element) {
+		f := st.movingSig.Peek()
+		body := L("Droi copies it, with its schedule in this computer’s time, and deletes it from Factory’s automations. The sessions of its past runs stay.")
+		if a.following() {
+			body = L("Droi copies it, with its schedule in %s’s time, and deletes it from Factory’s automations. The sessions of its past runs stay.", a.computerName())
+		}
+		a.confirmDialogPanel(backdrop, panel, st.confirmMoveSig, L("Move “%s” to Droi?", trimOr(f.Name, f.ID)), body,
+			func(onConfirm func()) {
+				a.kit.SmallButton(kit.Primary, L("Move to Droi"), "").
+					Disabled(func() bool { return st.actingSig.Get() != "" }).
+					OnClick(onConfirm)
+			},
+			func() { a.moveFactory(f) })
+	})
 }
 
 // moveFactory has the Host copy the Factory automation f into Droi's and
@@ -1137,18 +1592,32 @@ func (a *App) moveFactory(f gateway.FactoryAutomation) {
 		}
 		return L("Moved “%s” to Droi.", name), false
 	}, func() {
-		if a.route.Factory == f.ID && moved.Automation.ID != "" {
+		if a.routeSig.Peek().Factory == f.ID && moved.Automation.ID != "" {
 			a.putAutomation(moved.Automation)
 			a.Go(Route{Name: "automations", Automation: moved.Automation.ID})
 		}
 	})
 }
 
-// findAutomation is the listed Automation id, nil when the list has none.
+// findAutomation is the listed Automation id, nil when the list has none. Reactive.
 func (a *App) findAutomation(id string) *gateway.Automation {
-	for i := range a.automations.list {
-		if a.automations.list[i].ID == id {
-			return &a.automations.list[i]
+	list := a.automations.listSig.Get()
+	for i := range list {
+		if list[i].ID == id {
+			return &list[i]
+		}
+	}
+	return nil
+}
+
+// findAutomationNow is the non-tracking lookup of Automation id for handlers.
+func (a *App) findAutomationNow(id string) *gateway.Automation {
+	st := &a.automations
+	st.init()
+	list := st.listSig.Peek()
+	for i := range list {
+		if list[i].ID == id {
+			return &list[i]
 		}
 	}
 	return nil
@@ -1157,49 +1626,72 @@ func (a *App) findAutomation(id string) *gateway.Automation {
 // putAutomation puts e, as the Host saved it, in the list, until the list
 // is read again.
 func (a *App) putAutomation(e gateway.Automation) {
-	s := &a.automations
-	if x := a.findAutomation(e.ID); x != nil {
-		*x = e
-		return
+	st := &a.automations
+	st.init()
+	cur := st.listSig.Peek()
+	next := make([]gateway.Automation, len(cur), len(cur)+1)
+	copy(next, cur)
+	for i := range next {
+		if next[i].ID == e.ID {
+			next[i] = e
+			st.listSig.Set(next)
+			return
+		}
 	}
-	s.list = append(s.list, e)
+	next = append(next, e)
+	st.listSig.Set(next)
 }
 
 // missingAutomation is the page of an Automation the list does not have:
 // not loaded yet, or gone.
-func (a *App) missingAutomation(c *ui.Context) {
+func (a *App) missingAutomation() {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	if s.list == nil && s.listErr == "" {
-		a.automationHeader(c, []crumb{allAutomations(), {label: "…"}}, "", nil, nil)
-		a.skeletonRows(c, L("Loading automation"), 2, 40)
-		return
-	}
-	a.automationHeader(c, []crumb{allAutomations(), {label: L("Not found")}}, L("Automation not found"), nil, nil)
-	k.Text(c, L("It may have been deleted."), 13, 20).TextColor(t.MutedForeground).Margin(-k.Px(16), 0, 0, 0)
-}
-
-// fact is a line of an Automation's facts: a label and its value.
-func (a *App) fact(c *ui.Context, label string, value func()) {
-	k, t := a.kit, a.kit.T
-	ui.Row(c).Gap(k.Px(16)).AlignItems(ui.Start).MinHeight(k.Px(20)).Children(func() {
-		k.Text(c, label, 13, 20).TextColor(t.MutedForeground).Width(k.Px(96)).Shrink(0).SingleLine()
-		ui.Row(c).Grow(1).MinWidth(0).Gap(k.Px(8)).AlignItems(ui.Center).Children(value)
+	st := &a.automations
+	loading := ui.NewMemo(func() bool {
+		return st.listSig.Get() == nil && st.listErrSig.Get() == ""
+	})
+	ui.Show(loading, func() {
+		a.automationHeader(
+			[]crumb{allAutomations(), staticCrumb("…", "", Route{})},
+			func() string { return "" }, nil, nil,
+		)
+		a.skeletonRows(L("Loading automation"), 2, 40)
+	}, func() {
+		a.automationHeader(
+			[]crumb{allAutomations(), staticCrumb(L("Not found"), "", Route{})},
+			func() string { return L("Automation not found") }, nil, nil,
+		)
+		k.Text(L("It may have been deleted."), 13, 20).Style(
+			s.TextColor(t.MutedForeground), s.MarginTop(-k.Px(16)),
+		)
 	})
 }
 
-// sectionTitle heads a part of a page, with a count beside it.
-func (a *App) sectionTitle(c *ui.Context, title, count string) {
+// fact is a line of an Automation's facts: a label and its value.
+func (a *App) fact(label string, value func()) {
 	k, t := a.kit, a.kit.T
-	ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Center).Children(func() {
-		k.Text(c, title, 13, 20).Role(ui.RoleHeading).FontWeight(600)
-		if count != "" {
-			k.Text(c, count, 13, 20).TextColor(t.MutedForeground).FontFeatures("tnum")
+	ui.Row().Style(s.Gap(k.Px(16)), s.Align(s.Start), s.MinHeight(k.Px(20))).Children(func() {
+		k.Text(label, 13, 20).Style(
+			s.TextColor(t.MutedForeground), s.Width(k.Px(96)), s.NoShrink(true), s.SingleLine(true),
+		)
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(k.Px(8)), s.Align(s.Center)).Children(value)
+	})
+}
+
+// sectionTitle heads a part of a page, with an optional reactive count beside it.
+func (a *App) sectionTitle(title string, count func() string) {
+	k, t := a.kit, a.kit.T
+	ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+		k.Text(title, 13, 20).Role(ui.RoleHeading).Style(s.FontWeight(s.Semibold))
+		if count != nil {
+			ui.Show(func() bool { return count() != "" }, func() {
+				kit.TextOf(k, count, 13, 20).Style(s.TextColor(t.MutedForeground), s.FontFeatures("tnum"))
+			})
 		}
 	})
 }
 
-// modelName is the name of the model an Automation's runs use.
+// modelName is the name of the model an Automation's runs use. Reactive.
 func (a *App) modelName(id string) string {
 	if id == "" {
 		return L("Your default model")
@@ -1217,18 +1709,31 @@ func (a *App) modelName(id string) string {
 // scheduleFact is a page's Schedule: the schedule in words, unless the
 // words are the expression itself, then the expression and the zone it is
 // read in.
-func (a *App) scheduleFact(c *ui.Context, expr, zone string) {
+func (a *App) scheduleFact(get func() (expr, zone string)) {
 	k, t := a.kit, a.kit.T
-	expr = strings.TrimSpace(expr)
-	a.fact(c, L("Schedule"), func() {
-		if words := automations.Describe(expr, 0); words != expr {
-			k.Text(c, words, 13, 20).SingleLine().Shrink(0)
+	a.fact(L("Schedule"), func() {
+		words := func() string {
+			expr, _ := get()
+			expr = strings.TrimSpace(expr)
+			w := automations.Describe(expr, 0)
+			if w == expr {
+				return ""
+			}
+			return w
 		}
-		shown := expr
-		if zone != "" {
-			shown += "  " + zone
-		}
-		k.Text(c, shown, 12, 20).Font(k.Mono).TextColor(t.MutedForeground).SingleLine().Shrink(1).MinWidth(0)
+		ui.Show(func() bool { return words() != "" }, func() {
+			kit.TextOf(k, words, 13, 20).Style(s.SingleLine(true), s.NoShrink(true))
+		})
+		kit.TextOf(k, func() string {
+			expr, zone := get()
+			shown := strings.TrimSpace(expr)
+			if zone != "" {
+				shown += "  " + zone
+			}
+			return shown
+		}, 12, 20).Style(
+			s.Font(k.Mono), s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+		)
 	})
 }
 
@@ -1243,112 +1748,186 @@ func permissionsLabel(autonomy string) string {
 	return autonomy
 }
 
-func (a *App) automationView(c *ui.Context, e *gateway.Automation) {
+func (a *App) automationView(id string) {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	id, name := e.ID, trimOr(e.Name, e.ID)
-	a.loadRuns(id, false)
+	st := &a.automations
+	c := ui.Current()
+	c.Post(func() { a.loadRuns(id, false) })
 	if a.following() {
 		// Another computer's Host tells of no change: read the runs again
 		// when due, often while one is running.
-		if left := a.runsEvery(id) - a.cfg.Now().Sub(s.runsAt[id]); left > 0 {
-			c.After(left)
-		}
+		var cancelRuns func()
+		ui.OnCleanup(func() {
+			if cancelRuns != nil {
+				cancelRuns()
+			}
+		})
+		ui.Effect(func() {
+			_ = st.runsSig.Get()
+			_ = st.runsErrSig.Get()
+			now := a.now()
+			if cancelRuns != nil {
+				cancelRuns()
+				cancelRuns = nil
+			}
+			at := st.runsAt[id]
+			if at.IsZero() {
+				return
+			}
+			left := a.runsEvery(id) - now.Sub(at)
+			if left <= 0 {
+				c.Post(func() { a.loadRuns(id, false) })
+				return
+			}
+			cancelRuns = c.After(left, func() { a.loadRuns(id, false) })
+		})
 	}
-	busy := s.acting != ""
-	status := automationStatus(*e)
-	a.automationHeader(c, []crumb{allAutomations(), {label: name}}, name, func() {
-		a.statusPill(c, status == "active", automations.StatusLabel(status))
+
+	cur := func() gateway.Automation {
+		if e := a.findAutomation(id); e != nil {
+			return *e
+		}
+		return gateway.Automation{ID: id}
+	}
+	name := func() string {
+		e := cur()
+		return trimOr(e.Name, e.ID)
+	}
+	busy := func() bool { return st.actingSig.Get() != "" }
+	status := func() string { return automationStatus(cur()) }
+
+	a.automationHeader([]crumb{allAutomations(), {label: name}}, name, func() {
+		k.StatusPillWith(
+			func() bool { return status() == "active" },
+			func() string { return automations.StatusLabel(status()) },
+		)
 	}, func() {
-		runLabel := L("Run now")
-		if s.acting == "run" {
-			runLabel = L("Starting…")
-		}
-		if a.smallButton(c, kit.Primary, runLabel, "play", busy).Label(L("Run now")).Clicked() {
-			a.runNow(id)
-		}
-		if a.smallButton(c, kit.Outline, L("Edit"), "pencil", busy).Label(L("Edit automation")).Clicked() {
-			a.Go(Route{Name: "automations", Automation: id, Tab: editAutomationTab})
-		}
-		more := k.IconButton(c, "ellipsis", L("More actions"), 32).Expanded(s.menuOpen).Disabled(busy)
-		if more.Clicked() {
-			s.menuOpen = !s.menuOpen
-		}
-		k.MenuPopup(c, more, &s.menuOpen, true, L("More actions"), func() {
-			if e.Paused {
-				if k.MenuItem(c, &s.menuOpen, "play", L("Resume")).Clicked() {
-					a.setPaused(id, false)
-				}
-			} else if k.MenuItem(c, &s.menuOpen, "pause", L("Pause")).Clicked() {
-				a.setPaused(id, true)
-			}
-			if k.MenuItem(c, &s.menuOpen, "trash", L("Delete…")).Clicked() {
-				s.confirmDelete = true
-			}
-		})
-	})
-	a.automationNotice(c)
-	if e.Invalid != "" {
-		ui.Row(c).Role(ui.RoleStatus).Label(e.Invalid).Gap(k.Px(8)).AlignItems(ui.Start).Children(func() {
-			k.Icon(c, "circle-alert", 14, t.DestructiveForeground).Margin(k.Px(3), 0, 0, 0)
-			k.Text(c, e.Invalid, 13, 20).TextColor(t.DestructiveForeground).Grow(1).MinWidth(0)
-		})
-	}
-	ui.Column(c).Role(ui.RoleGroup).Label(L("Details")).Gap(k.Px(8)).Children(func() {
-		a.scheduleFact(c, e.Schedule, trimOr(e.Zone, e.Timezone))
-		a.fact(c, L("Next run"), func() { k.Text(c, a.nextRun(*e), 13, 20).FontFeatures("tnum").SingleLine() })
-		if e.LastRun != nil {
-			if w := automations.When(e.LastRun.StartedAt, a.cfg.Now()); w != "" {
-				a.fact(c, L("Last run"), func() {
-					k.Text(c, w, 13, 20).FontFeatures("tnum").SingleLine()
-					k.Text(c, l10n.T(automations.RunLabel(e.LastRun.Status)), 13, 20).TextColor(t.MutedForeground).SingleLine()
-				})
-			}
-		}
-		a.fact(c, L("Model"), func() {
-			k.Text(c, a.modelName(e.Model), 13, 20).SingleLine().Shrink(1).MinWidth(0)
-			if e.ReasoningEffort != "" {
-				k.Text(c, settingsview.EffortLabel(e.ReasoningEffort), 13, 20).TextColor(t.MutedForeground).SingleLine().Shrink(0)
-			}
-		})
-		a.fact(c, L("Permissions"), func() { k.Text(c, permissionsLabel(e.Autonomy), 13, 20).SingleLine() })
-		a.fact(c, L("Workspace"), func() {
-			if w := e.WorkingDirectory; w != "" {
-				k.Text(c, w, 12, 20).Font(k.Mono).SingleLine().Shrink(1).MinWidth(0)
-			} else {
-				k.Text(c, L("Its own folder in Droi’s data"), 13, 20).TextColor(t.MutedForeground).SingleLine().Shrink(1).MinWidth(0).Tooltip(e.Folder)
-			}
-		})
-	})
-	a.promptSection(c, e.Prompt)
-	a.runsList(c, id)
-	if e.ForkedFrom != "" {
-		if runs := a.daemonRunsOfMoved(*e); len(runs) > 0 {
-			ui.Column(c).Gap(k.Px(4)).Children(func() {
-				a.sectionTitle(c, L("Earlier runs in Factory"), strconv.Itoa(len(runs)))
-				a.daemonRunList(c, L("Earlier runs in Factory"), runs)
+		starting := ui.NewMemo(func() bool { return st.actingSig.Get() == "run" })
+		ui.Show(starting, func() {
+			k.SmallButton(kit.Primary, L("Starting…"), "play").Label(L("Run now")).Disabled(busy).OnClick(func() {
+				a.runNow(id)
 			})
+		}, func() {
+			k.SmallButton(kit.Primary, L("Run now"), "play").Label(L("Run now")).Disabled(busy).OnClick(func() {
+				a.runNow(id)
+			})
+		})
+		k.SmallButton(kit.Outline, L("Edit"), "pencil").Label(L("Edit automation")).Disabled(busy).OnClick(func() {
+			a.Go(Route{Name: "automations", Automation: id, Tab: editAutomationTab})
+		})
+		more := k.IconButton("ellipsis", L("More actions"), 32).Expanded(st.menuOpenSig).Disabled(busy).OnClick(func() {
+			st.menuOpenSig.Set(!st.menuOpenSig.Peek())
+		})
+		k.MenuPopup(more, st.menuOpenSig, true, L("More actions"), func() {
+			ui.Show(func() bool { return cur().Paused }, func() {
+				k.MenuItem(st.menuOpenSig, "play", L("Resume"), func() { a.setPaused(id, false) })
+			}, func() {
+				k.MenuItem(st.menuOpenSig, "pause", L("Pause"), func() { a.setPaused(id, true) })
+			})
+			k.MenuItem(st.menuOpenSig, "trash", L("Delete…"), func() { st.confirmDeleteSig.Set(true) })
+		})
+	})
+	a.automationNotice()
+	ui.Show(func() bool { return cur().Invalid != "" }, func() {
+		ui.Row().Role(ui.RoleStatus).Label(func() string { return cur().Invalid }).Style(
+			s.Gap(k.Px(8)), s.Align(s.Start),
+		).Children(func() {
+			k.Icon("circle-alert", 14, t.DestructiveForeground).Style(s.MarginTop(k.Px(3)))
+			kit.TextOf(k, func() string { return cur().Invalid }, 13, 20).Style(
+				s.TextColor(t.DestructiveForeground), s.Grow(1), s.MinWidth(0),
+			)
+		})
+	})
+	ui.Column().Role(ui.RoleGroup).Label(L("Details")).Style(s.Gap(k.Px(8))).Children(func() {
+		a.scheduleFact(func() (string, string) {
+			e := cur()
+			return e.Schedule, trimOr(e.Zone, e.Timezone)
+		})
+		a.fact(L("Next run"), func() {
+			kit.TextOf(k, func() string { return a.nextRun(cur()) }, 13, 20).Style(
+				s.FontFeatures("tnum"), s.SingleLine(true),
+			)
+		})
+		lastRunWhen := func() string {
+			e := cur()
+			if e.LastRun == nil {
+				return ""
+			}
+			return automations.When(e.LastRun.StartedAt, a.now())
 		}
+		ui.Show(func() bool { return lastRunWhen() != "" }, func() {
+			a.fact(L("Last run"), func() {
+				kit.TextOf(k, lastRunWhen, 13, 20).Style(s.FontFeatures("tnum"), s.SingleLine(true))
+				kit.TextOf(k, func() string {
+					if lr := cur().LastRun; lr != nil {
+						return l10n.T(automations.RunLabel(lr.Status))
+					}
+					return ""
+				}, 13, 20).Style(s.TextColor(t.MutedForeground), s.SingleLine(true))
+			})
+		})
+		a.fact(L("Model"), func() {
+			kit.TextOf(k, func() string { return a.modelName(cur().Model) }, 13, 20).Style(
+				s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+			)
+			ui.Show(func() bool { return cur().ReasoningEffort != "" }, func() {
+				kit.TextOf(k, func() string { return settingsview.EffortLabel(cur().ReasoningEffort) }, 13, 20).Style(
+					s.TextColor(t.MutedForeground), s.SingleLine(true), s.NoShrink(true),
+				)
+			})
+		})
+		a.fact(L("Permissions"), func() {
+			kit.TextOf(k, func() string { return permissionsLabel(cur().Autonomy) }, 13, 20).Style(s.SingleLine(true))
+		})
+		a.fact(L("Workspace"), func() {
+			ui.Show(func() bool { return cur().WorkingDirectory != "" }, func() {
+				kit.TextOf(k, func() string { return cur().WorkingDirectory }, 12, 20).Style(
+					s.Font(k.Mono), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+				)
+			}, func() {
+				k.Text(L("Its own folder in Droi’s data"), 13, 20).Tooltip(func() string { return cur().Folder }).Style(
+					s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+				)
+			})
+		})
+	})
+	a.promptSection(func() string { return cur().Prompt })
+	a.runsList(id)
+	earlier := func() []sessions.Summary {
+		e := cur()
+		if e.ForkedFrom == "" {
+			return nil
+		}
+		return a.daemonRunsOfMoved(e)
 	}
+	ui.Show(func() bool { return len(earlier()) > 0 }, func() {
+		ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+			a.sectionTitle(L("Earlier runs in Factory"), func() string { return strconv.Itoa(len(earlier())) })
+			a.daemonRunList(L("Earlier runs in Factory"), earlier)
+		})
+	})
 }
 
 // promptSection is a page's prompt, its first lines while it is long and
 // folded.
-func (a *App) promptSection(c *ui.Context, prompt string) {
+func (a *App) promptSection(prompt func() string) {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	ui.Column(c).Gap(k.Px(8)).Children(func() {
-		a.sectionTitle(c, L("Prompt"), "")
-		long := longPrompt(prompt)
-		ui.Column(c).Padding(k.Px(10), k.Px(12)).Radius(k.Px(8)).Background(t.Muted.Alpha(0.5)).Children(func() {
-			text := k.Text(c, prompt, 13, 20).TextColor(t.Foreground)
-			if long && !s.promptOpen {
-				text.MaxLines(promptLines)
-			}
+	st := &a.automations
+	long := ui.NewMemo(func() bool { return longPrompt(prompt()) })
+	folded := ui.NewMemo(func() bool { return long.Get() && !st.promptOpenSig.Get() })
+	ui.Column().Style(s.Gap(k.Px(8))).Children(func() {
+		a.sectionTitle(L("Prompt"), nil)
+		ui.Column().Style(
+			s.Padding(k.Px(10), k.Px(12)), s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
+		).Children(func() {
+			kit.TextOf(k, prompt, 13, 20).Style(
+				s.TextColor(t.Foreground),
+				s.When(folded, s.MaxLines(promptLines)),
+			)
 		})
-		if long {
-			a.promptToggle(c)
-		}
+		ui.Show(long, func() {
+			a.promptToggle()
+		})
 	})
 }
 
@@ -1364,30 +1943,34 @@ func longPrompt(p string) bool {
 }
 
 // promptToggle shows the whole prompt of the Automation, or its first lines.
-func (a *App) promptToggle(c *ui.Context) {
+func (a *App) promptToggle() {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	label := L("Show full prompt")
-	if s.promptOpen {
-		label = L("Show less")
-	}
-	b := ui.ButtonBase(c).Label(label).Expanded(s.promptOpen).AlignSelf(ui.Start).Height(k.Px(24)).Gap(k.Px(4)).PaddingX(k.Px(6)).
-		Margin(-k.Px(4), 0, 0, -k.Px(6)).Radius(k.Px(8)).Cursor(ui.CursorPointer)
-	color := t.MutedForeground
-	if b.Hovered() {
-		color = t.Foreground
-	}
-	b.Children(func() {
-		k.Text(c, label, 12, 16).TextColor(color)
-		rot := float32(90)
-		if s.promptOpen {
-			rot = -90
+	st := &a.automations
+	label := func() string {
+		if st.promptOpenSig.Get() {
+			return L("Show less")
 		}
-		k.Icon(c, "chevron-right", 12, color).Rotate(rot)
-	})
-	if b.Clicked() {
-		s.promptOpen = !s.promptOpen
+		return L("Show full prompt")
 	}
+	b := ui.ButtonBase().Label(label).Expanded(st.promptOpenSig).OnClick(func() {
+		st.promptOpenSig.Set(!st.promptOpenSig.Peek())
+	}).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.AlignSelf(s.Start),
+		s.Height(k.Px(24)), s.Gap(k.Px(4)), s.PaddingX(k.Px(6)),
+		s.Margin(-k.Px(4), 0, 0, -k.Px(6)), s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
+		s.TextColor(t.MutedForeground), s.Hover(s.TextColor(t.Foreground)),
+	)
+	b.Children(func() {
+		kit.TextOf(k, label, 12, 16)
+		k.Icon("chevron-right", 12, s.Color{}).Style(
+			s.Rotate(func() float32 {
+				if st.promptOpenSig.Get() {
+					return -90
+				}
+				return 90
+			}),
+		)
+	})
 }
 
 // setPaused pauses the Automation id, or resumes it.
@@ -1400,151 +1983,195 @@ func (a *App) setPaused(id string, pause bool) {
 	a.act(id, action, done, func() error { return gw.PauseAutomation(a.ctx, id, pause) }, nil)
 }
 
-// deleteDialog asks before the Automation e goes.
-func (a *App) deleteDialog(c *ui.Context, e *gateway.Automation) {
-	s := &a.automations
-	id, name := e.ID, trimOr(e.Name, e.ID)
-	gw := a.cfg.Gateway
-	a.confirmDialog(c, &s.confirmDelete, L("Delete “%s”?", name),
-		L("It stops running and its folder in Droi’s data is removed. The sessions of its past runs stay."),
-		func() ui.Element { return a.dangerButton(c, L("Delete"), s.acting != "") },
-		func() {
-			a.act("", l10n.N("delete"), L("Deleted “%s”.", name), func() error { return gw.DeleteAutomation(a.ctx, id) },
-				func() { a.Go(Route{Name: "automations"}) })
-		})
-}
-
-func (a *App) runsList(c *ui.Context, id string) {
-	k, t := a.kit, a.kit.T
-	s := &a.automations
-	runs, loaded := s.runs[id]
-	count := ""
-	if len(runs) > 0 {
-		count = strconv.Itoa(len(runs))
-	}
-	ui.Column(c).Gap(k.Px(4)).Children(func() {
-		a.sectionTitle(c, L("Runs"), count)
-		switch {
-		case s.runsErr[id] != "" && !loaded:
-			a.loadFailed(c, L("Runs did not load: %s", s.runsErr[id]), func() { a.loadRuns(id, true) })
-		case !loaded:
-			a.skeletonRows(c, L("Loading runs"), 2, 40)
-		case len(runs) == 0:
-			k.Text(c, L("No runs yet. Run it now, or wait for its schedule."), 13, 20).TextColor(t.MutedForeground).Padding(k.Px(8), 0)
-		default:
-			ui.Column(c).Role(ui.RoleList).Label(L("Runs")).Children(func() {
-				for _, r := range runs {
-					a.runRow(c, r)
-				}
-			})
+// deleteDialog asks before the Automation shown goes.
+func (a *App) deleteDialog() {
+	st := &a.automations
+	ui.DialogBase(st.confirmDeleteSig, func(backdrop, panel ui.Element) {
+		e := a.findAutomationNow(a.routeSig.Peek().Automation)
+		if e == nil {
+			return
 		}
+		id, name := e.ID, trimOr(e.Name, e.ID)
+		gw := a.cfg.Gateway
+		a.confirmDialogPanel(backdrop, panel, st.confirmDeleteSig, L("Delete “%s”?", name),
+			L("It stops running and its folder in Droi’s data is removed. The sessions of its past runs stay."),
+			func(onConfirm func()) {
+				a.dangerButton(L("Delete"), func() bool { return st.actingSig.Get() != "" }, onConfirm)
+			},
+			func() {
+				a.act("", l10n.N("delete"), L("Deleted “%s”.", name), func() error { return gw.DeleteAutomation(a.ctx, id) },
+					func() { a.Go(Route{Name: "automations"}) })
+			})
 	})
 }
 
-func (a *App) runRow(c *ui.Context, r gateway.AutomationRun) {
+func (a *App) runsList(id string) {
 	k, t := a.kit, a.kit.T
-	started := automations.When(r.StartedAt, a.cfg.Now())
-	status := automations.RunLabel(r.Status)
-	if a.runLive(r.SessionID) {
-		status = "Running"
+	st := &a.automations
+	runsOf := func() ([]gateway.AutomationRun, bool) {
+		runs, loaded := st.runsSig.Get()[id]
+		return runs, loaded
 	}
-	label := l10n.T(status)
-	waiting := a.automations.waiting[r.SessionID]
-	if waiting {
-		label = L("Waiting for your approval")
-	}
-	b := ui.ButtonBase(c.Key(r.RunID)).Transition(rowMotion).Role(ui.RoleListItem).Label(L("Open run from %s", started)).Height(k.Px(40)).Gap(k.Px(10)).
-		PaddingX(k.Px(12)).Justify(ui.Start).BorderWidth(0, 0, 1, 0).BorderColor(t.Border.Alpha(0.6)).Cursor(ui.CursorPointer)
-	if r.SessionID == "" {
-		b.Disabled(true)
-	}
-	hover := b.Hovered()
-	if hover {
-		b.Background(t.Muted.Alpha(0.5))
-	}
-	b.Children(func() {
-		ui.Box(c).Size(k.Px(16), k.Px(16)).Center().Shrink(0).Children(func() {
+	ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+		a.sectionTitle(L("Runs"), func() string {
+			runs, _ := runsOf()
+			if len(runs) > 0 {
+				return strconv.Itoa(len(runs))
+			}
+			return ""
+		})
+		ui.DynamicOn(func() string {
+			runs, loaded := runsOf()
+			errMsg := st.runsErrSig.Get()[id]
 			switch {
-			case waiting:
-				k.Icon(c, "circle-alert", 14, t.Attention)
-			case status == "Running":
-				k.Spinner(c, 14, t.Info)
-			case status == "Succeeded":
-				k.Icon(c, "circle-check", 14, t.Success)
-			case status == "Failed":
-				k.Icon(c, "circle-x", 14, t.DestructiveForeground)
-			case status == "Interrupted":
-				k.Icon(c, "circle-slash", 14, t.MutedForeground)
+			case errMsg != "" && !loaded:
+				return "failed"
+			case !loaded:
+				return "loading"
+			case len(runs) == 0:
+				return "empty"
 			default:
-				k.Icon(c, "circle-dashed", 14, t.MutedForeground)
+				return "list"
+			}
+		}, func(state string) {
+			switch state {
+			case "failed":
+				a.loadFailed(func() string { return L("Runs did not load: %s", st.runsErrSig.Get()[id]) }, func() { a.loadRuns(id, true) })
+			case "loading":
+				a.skeletonRows(L("Loading runs"), 2, 40)
+			case "empty":
+				k.Text(L("No runs yet. Run it now, or wait for its schedule."), 13, 20).Style(
+					s.TextColor(t.MutedForeground), s.Padding(k.Px(8), 0),
+				)
+			case "list":
+				ui.Column().Role(ui.RoleList).Label(L("Runs")).Children(func() {
+					ui.For(func() []gateway.AutomationRun {
+						runs, _ := runsOf()
+						return runs
+					}, func(r gateway.AutomationRun) string { return r.RunID }, func(initial gateway.AutomationRun) {
+						a.runRow(id, initial.RunID, initial)
+					})
+				})
 			}
 		})
-		k.Text(c, label, 13, 20).SingleLine().Shrink(0)
-		if r.Trigger == "catch-up" {
-			k.Text(c, L("Catch-up"), 11, 16).TextColor(t.MutedForeground).SingleLine().Shrink(0).PaddingX(k.Px(6)).Radius(k.Px(4)).Background(t.Muted)
-		}
-		if r.Error != "" {
-			k.Text(c, l10n.T(r.Error), 13, 20).TextColor(t.MutedForeground).SingleLine().Shrink(1).MinWidth(0).Tooltip(l10n.T(r.Error))
-		}
-		ui.Spacer(c)
-		k.Text(c, started, 12, 16).TextColor(t.MutedForeground).FontFeatures("tnum").Shrink(0)
-		chevron := k.Icon(c, "chevron-right", 14, t.MutedForeground)
-		if !hover {
-			chevron.Opacity(0)
-		}
 	})
-	if b.Clicked() && r.SessionID != "" {
-		a.Go(Route{Name: "session", SessionID: r.SessionID})
-	}
 }
 
-// fillForm sets the form from an Automation, or to a new one's defaults.
-func (a *App) fillForm(e *gateway.Automation) {
-	f := automationForm{repeat: automations.Daily, clock: "09:00", minute: "00"}
-	if e != nil {
-		// A schedule read in a zone of its own stays as it is written.
-		sc := automations.Schedule{Repeat: automations.Custom, Custom: e.Schedule, Hour: 9}
-		if e.Timezone == "" {
-			sc = automations.Parse(e.Schedule, 0)
+func (a *App) runRow(automationID, runID string, initial gateway.AutomationRun) {
+	k, t := a.kit, a.kit.T
+	st := &a.automations
+	cur := func() gateway.AutomationRun {
+		for _, r := range st.runsSig.Get()[automationID] {
+			if r.RunID == runID {
+				return r
+			}
 		}
-		f.name, f.prompt, f.model, f.effort, f.autonomy, f.timezone = e.Name, e.Prompt, e.Model, e.ReasoningEffort, e.Autonomy, e.Timezone
-		f.repeat, f.weekday, f.custom = sc.Repeat, sc.Weekday, sc.Custom
-		f.clock, f.minute = automations.Clock(sc.Hour, sc.Minute), strconv.Itoa(sc.Minute)
-		if len(f.minute) < 2 {
-			f.minute = "0" + f.minute
-		}
-		f.workdir = e.WorkingDirectory
+		return initial
 	}
-	a.automations.form = f
+	started := func() string { return automations.When(cur().StartedAt, a.now()) }
+	status := func() string {
+		r := cur()
+		if a.runLive(r.SessionID) {
+			return "Running"
+		}
+		return automations.RunLabel(r.Status)
+	}
+	waiting := func() bool { return st.waitingSig.Get()[cur().SessionID] }
+	label := func() string {
+		if waiting() {
+			return L("Waiting for your approval")
+		}
+		return l10n.T(status())
+	}
+	b := ui.ButtonBase().Key(runID).Group().Role(ui.RoleListItem).
+		Label(func() string { return L("Open run from %s", started()) }).
+		Disabled(func() bool { return cur().SessionID == "" }).
+		OnClick(func() {
+			if sid := ui.Untrack(cur).SessionID; sid != "" {
+				a.Go(Route{Name: "session", SessionID: sid})
+			}
+		}).
+		Style(
+			rowMotion, s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start),
+			s.Height(k.Px(40)), s.Gap(k.Px(10)), s.PaddingX(k.Px(12)),
+			s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
+			s.Cursor(s.CursorPointer), s.Hover(s.Background(t.Muted.Alpha(0.5))),
+		)
+	b.Children(func() {
+		ui.Box().Style(
+			s.Width(k.Px(16)), s.Height(k.Px(16)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		).Children(func() {
+			ui.DynamicOn(func() string {
+				if waiting() {
+					return "waiting"
+				}
+				return status()
+			}, func(kind string) {
+				switch kind {
+				case "waiting":
+					k.Icon("circle-alert", 14, t.Attention)
+				case "Running":
+					k.Spinner(14, t.Info)
+				case "Succeeded":
+					k.Icon("circle-check", 14, t.Success)
+				case "Failed":
+					k.Icon("circle-x", 14, t.DestructiveForeground)
+				case "Interrupted":
+					k.Icon("circle-slash", 14, t.MutedForeground)
+				default:
+					k.Icon("circle-dashed", 14, t.MutedForeground)
+				}
+			})
+		})
+		kit.TextOf(k, label, 13, 20).Style(s.SingleLine(true), s.NoShrink(true))
+		ui.Show(func() bool { return cur().Trigger == "catch-up" }, func() {
+			k.Text(L("Catch-up"), 11, 16).Style(
+				s.TextColor(t.MutedForeground), s.SingleLine(true), s.NoShrink(true),
+				s.PaddingX(k.Px(6)), s.Radius(k.Px(4)), s.Background(t.Muted),
+			)
+		})
+		ui.Show(func() bool { return cur().Error != "" }, func() {
+			errText := func() string { return l10n.T(cur().Error) }
+			kit.TextOf(k, errText, 13, 20).Tooltip(errText).Style(
+				s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+			)
+		})
+		ui.Spacer()
+		kit.TextOf(k, started, 12, 16).Style(
+			s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true),
+		)
+		k.Icon("chevron-right", 14, t.MutedForeground).Style(s.Opacity(0), s.GroupHover(s.Opacity(1)))
+	})
 }
 
 // zone is the time zone the form's schedule is saved with: the
-// Automation's own for a Custom one, else "" for the Host's computer's.
+// Automation's own for a Custom one, else "" for the Host's computer's. Reactive.
 func (f *automationForm) zone() string {
-	if f.repeat == automations.Custom {
-		return f.timezone
+	if f.repeatSig.Get() == automations.Custom {
+		return f.timezoneSig.Get()
 	}
 	return ""
 }
 
-// schedule is the form's schedule as five cron fields, read in its zone.
+// schedule is the form's schedule as five cron fields, read in its zone. Reactive.
 func (f *automationForm) schedule() (string, error) {
-	s := automations.Schedule{Repeat: f.repeat, Weekday: f.weekday, Custom: f.custom}
-	switch f.repeat {
+	rep := f.repeatSig.Get()
+	sc := automations.Schedule{Repeat: rep, Weekday: f.weekdaySig.Get(), Custom: f.customSig.Get()}
+	switch rep {
 	case automations.Hourly:
-		m, err := strconv.Atoi(strings.TrimSpace(f.minute))
+		m, err := strconv.Atoi(strings.TrimSpace(f.minuteSig.Get()))
 		if err != nil || m < 0 || m > 59 {
 			return "", errors.New(L("Enter a minute between 0 and 59."))
 		}
-		s.Minute = m
+		sc.Minute = m
 	case automations.Daily, automations.Weekdays, automations.Weekly:
-		h, m, ok := automations.ParseClock(f.clock)
+		h, m, ok := automations.ParseClock(f.clockSig.Get())
 		if !ok {
 			return "", errors.New(L("Enter the time as hours and minutes, for example 09:30."))
 		}
-		s.Hour, s.Minute = h, m
+		sc.Hour, sc.Minute = h, m
 	default:
-		expr := strings.TrimSpace(f.custom)
+		expr := strings.TrimSpace(sc.Custom)
 		if expr == "" {
 			return "", errors.New(L("Enter five cron fields, such as 0 9 * * 1-5."))
 		}
@@ -1552,33 +2179,45 @@ func (f *automationForm) schedule() (string, error) {
 			return "", errors.New(L("Cron expression not understood: %s. Use five fields, such as 0 9 * * 1-5.", err))
 		}
 	}
-	return s.Expression(0), nil
+	return sc.Expression(0), nil
 }
 
 // formField is a field of the editor: its label above it, and under it
 // what is wrong with it, or else help.
-func (a *App) formField(c *ui.Context, label, help, problem string, body func()) {
+func (a *App) formField(label string, help, problem func() string, body func()) {
 	k, t := a.kit, a.kit.T
-	ui.Column(c).Gap(k.Px(6)).Children(func() {
-		k.Text(c, label, 13, 20).FontWeight(500)
+	ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
+		k.Text(label, 13, 20).Style(s.FontWeight(s.Medium))
 		body()
-		switch {
-		case problem != "":
-			ui.Row(c).Role(ui.RoleStatus).Label(problem).Gap(k.Px(6)).AlignItems(ui.Center).Children(func() {
-				k.Icon(c, "circle-alert", 12, t.DestructiveForeground)
-				k.Text(c, problem, 12, 18).TextColor(t.DestructiveForeground).Grow(1).MinWidth(0)
-			})
-		case help != "":
-			k.Text(c, help, 12, 18).TextColor(t.MutedForeground)
-		}
+		ui.DynamicOn(func() string {
+			if problem != nil && problem() != "" {
+				return "problem"
+			}
+			if help != nil && help() != "" {
+				return "help"
+			}
+			return ""
+		}, func(kind string) {
+			switch kind {
+			case "problem":
+				ui.Row().Role(ui.RoleStatus).Label(problem).Style(s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+					k.Icon("circle-alert", 12, t.DestructiveForeground)
+					kit.TextOf(k, problem, 12, 18).Style(
+						s.TextColor(t.DestructiveForeground), s.Grow(1), s.MinWidth(0),
+					)
+				})
+			case "help":
+				kit.TextOf(k, help, 12, 18).Style(s.TextColor(t.MutedForeground))
+			}
+		})
 	})
 }
 
 // hostZone is the time zone of the Host's computer, which a schedule
 // without one of its own is read in: as the Host answered it, else as it
-// gave it with e; "" until known.
+// gave it with e; "" until known. Reactive.
 func (a *App) hostZone(e *gateway.Automation) string {
-	if z := a.automations.zone; z != "" {
+	if z := a.automations.zoneSig.Get(); z != "" {
 		return z
 	}
 	if e != nil && e.Timezone == "" {
@@ -1588,13 +2227,13 @@ func (a *App) hostZone(e *gateway.Automation) string {
 }
 
 // schedulePreview is the form's schedule in words, with the zone it is
-// read in, or the help of a Custom one not yet understood.
+// read in, or the help of a Custom one not yet understood. Reactive.
 func (a *App) schedulePreview(f *automationForm, hostZone string) string {
 	own := f.zone()
 	expr, err := f.schedule()
 	if err != nil {
 		switch {
-		case f.repeat != automations.Custom:
+		case f.repeatSig.Get() != automations.Custom:
 			return ""
 		case own != "":
 			return L("Five cron fields, in the %s time zone, such as 0 9 * * 1-5.", own)
@@ -1624,155 +2263,176 @@ func permissionOptions() []kit.Option {
 	return opts
 }
 
-// automationEditor is the form of a new Automation (e nil) or of e.
-func (a *App) automationEditor(c *ui.Context, e *gateway.Automation) {
+// automationEditor is the form of a new Automation (id == "") or of id.
+func (a *App) automationEditor(id string) {
 	k, t := a.kit, a.kit.T
-	s := &a.automations
-	key := newAutomationTab
-	if e != nil {
-		key = e.ID
-	}
-	if s.formFor != key {
-		a.fillForm(e)
-		s.formFor = key
-		s.formGen++
-	}
-	f := &s.form
-	var choices []models.Choice
-	if dv := a.sessionDefaults(); dv != nil {
-		choices = dv.Models
-	}
-	problem := func(field string) string {
-		if f.errOn == field {
-			return f.err
+	st := &a.automations
+	st.formGen++
+	var initial *gateway.Automation
+	if id != "" {
+		if found := a.findAutomationNow(id); found != nil {
+			cp := *found
+			initial = &cp
 		}
-		return ""
 	}
-	crumbs, title := []crumb{allAutomations(), {label: L("New automation")}}, L("New automation")
+	f := newAutomationForm(initial)
+
+	choices := func() []models.Choice {
+		if dv := a.sessionDefaults(); dv != nil {
+			return dv.Models
+		}
+		return nil
+	}
+	problem := func(field string) func() string {
+		return func() string {
+			if f.errOnSig.Get() == field {
+				return f.errSig.Get()
+			}
+			return ""
+		}
+	}
+	crumbs, title := []crumb{allAutomations(), staticCrumb(L("New automation"), "", Route{})}, L("New automation")
 	back := Route{Name: "automations"}
-	if e != nil {
-		back = Route{Name: "automations", Automation: e.ID}
-		name := trimOr(e.Name, e.ID)
-		crumbs, title = []crumb{allAutomations(), {label: name, name: name, to: back}, {label: L("Edit")}}, L("Edit automation")
+	if initial != nil {
+		back = Route{Name: "automations", Automation: initial.ID}
+		name := trimOr(initial.Name, initial.ID)
+		crumbs = []crumb{allAutomations(), staticCrumb(name, name, back), staticCrumb(L("Edit"), "", Route{})}
+		title = L("Edit automation")
 	}
-	a.automationHeader(c, crumbs, title, nil, func() {
-		if a.smallButton(c, kit.Ghost, L("Cancel"), "", false).Clicked() {
-			a.Go(back)
-		}
+	busy := func() bool { return st.actingSig.Get() != "" }
+	a.automationHeader(crumbs, func() string { return title }, nil, func() {
+		k.SmallButton(kit.Ghost, L("Cancel"), "").OnClick(func() { a.Go(back) })
 		label, busyLabel, action := L("Save changes"), L("Saving…"), "save"
-		if e == nil {
+		if initial == nil {
 			label, busyLabel, action = L("Create automation"), L("Creating…"), "create"
 		}
-		shown := label
-		if s.acting == action {
-			shown = busyLabel
-		}
-		if a.smallButton(c, kit.Primary, shown, "", s.acting != "").Label(label).Clicked() {
-			a.saveAutomation(e)
-		}
+		saving := ui.NewMemo(func() bool { return st.actingSig.Get() == action })
+		ui.Show(saving, func() {
+			k.SmallButton(kit.Primary, busyLabel, "").Label(label).Disabled(busy).OnClick(func() {
+				a.saveAutomation(initial, f)
+			})
+		}, func() {
+			k.SmallButton(kit.Primary, label, "").Label(label).Disabled(busy).OnClick(func() {
+				a.saveAutomation(initial, f)
+			})
+		})
 	})
-	a.automationNotice(c)
+	a.automationNotice()
 	repeats := make([]kit.Option, len(automations.Repeats))
 	for i, r := range automations.Repeats {
 		repeats[i] = kit.Option{Value: string(r), Label: l10n.T(automations.RepeatLabels[r])}
 	}
-	permissionsHelp := L("Runs use every tool without asking.")
-	if f.autonomy != "" {
-		permissionsHelp = L("A run asks before tools above this level and waits until you answer in its session.")
+	days := make([]kit.Option, 7)
+	for i := range 7 {
+		d := time.Weekday((i + 1) % 7)
+		days[i] = kit.Option{Value: strconv.Itoa(int(d)), Label: automations.WeekdayShort(d)}
 	}
-	ui.Column(c).Role(ui.RoleGroup).Label(title).Gap(k.Px(20)).Children(func() {
-		a.formField(c, L("Name"), "", problem("name"), func() {
-			ui.Row(c).Children(func() {
-				in := a.field(c, &f.name, L("Automation name"), L("Daily summary"), false, false)
-				if f.errOn == "name" {
-					in.Border(1, t.Destructive.Alpha(0.6))
-				}
+	permissionsHelp := func() string {
+		if f.autonomySig.Get() != "" {
+			return L("A run asks before tools above this level and waits until you answer in its session.")
+		}
+		return L("Runs use every tool without asking.")
+	}
+	ui.Column().Role(ui.RoleGroup).Label(title).Style(s.Gap(k.Px(20))).Children(func() {
+		a.formField(L("Name"), nil, problem("name"), func() {
+			ui.Row().Children(func() {
+				k.Field(f.nameSig, L("Automation name"), L("Daily summary"), false, false).Style(
+					s.When(func() bool { return f.errOnSig.Get() == "name" }, s.BorderColor(t.Destructive.Alpha(0.6))),
+				)
 			})
 		})
-		a.formField(c, L("Prompt"), L("Each run starts a new session with this prompt."), problem("prompt"), func() {
-			border := t.Border
-			if f.errOn == "prompt" {
-				border = t.Destructive.Alpha(0.6)
-			}
-			ui.Row(c).Radius(k.Px(10)).Border(1, border).Background(t.Background).Children(func() {
-				k.TextArea(c, &f.prompt, L("Automation prompt"), L("Summarize yesterday’s commits in this repository and list anything that looks risky."),
+		a.formField(L("Prompt"), func() string { return L("Each run starts a new session with this prompt.") }, problem("prompt"), func() {
+			ui.Row().Style(
+				s.Radius(k.Px(10)), s.BorderWidth(1),
+				s.BorderColor(func() s.Color {
+					if f.errOnSig.Get() == "prompt" {
+						return t.Destructive.Alpha(0.6)
+					}
+					return t.Border
+				}),
+				s.Background(t.Background),
+			).Children(func() {
+				k.TextArea(f.promptSig, L("Automation prompt"), L("Summarize yesterday’s commits in this repository and list anything that looks risky."),
 					kit.AreaStyle{Pad: [4]float32{8, 12, 8, 12}, Size: 14, Line: 20, MinLines: 5, Color: t.Foreground})
 			})
 		})
-		a.formField(c, L("Schedule"), a.schedulePreview(f, a.hostZone(e)), problem("schedule"), func() {
-			ui.Row(c).Children(func() {
-				if next, ok := k.Segmented(c, L("Repeat"), string(f.repeat), repeats); ok {
-					f.repeat, f.err, f.errOn = automations.Repeat(next), "", ""
-				}
+		a.formField(L("Schedule"), func() string { return a.schedulePreview(f, a.hostZone(initial)) }, problem("schedule"), func() {
+			ui.Row().Children(func() {
+				k.SegmentedWith(L("Repeat"), func() string { return string(f.repeatSig.Get()) }, func() []kit.Option { return repeats }, func(next string) {
+					f.repeatSig.Set(automations.Repeat(next))
+					f.errSig.Set("")
+					f.errOnSig.Set("")
+				})
 			})
-			ui.Row(c).Gap(k.Px(8)).AlignItems(ui.Center).Margin(k.Px(2), 0, 0, 0).Children(func() {
-				switch f.repeat {
-				case automations.Hourly:
-					k.Text(c, L("At minute"), 13, 20).TextColor(t.MutedForeground).Shrink(0)
-					a.field(c, &f.minute, L("Minute past the hour"), "00", true, false).Grow(0).Basis(k.Px(64)).Shrink(0)
-					k.Text(c, L("past each hour"), 13, 20).TextColor(t.MutedForeground).Shrink(0)
-				case automations.Custom:
-					a.field(c, &f.custom, L("Cron expression"), "0 9 * * 1-5", true, false)
-					if f.timezone != "" {
-						label := L("Use this computer’s time")
-						if a.following() {
-							label = L("Use %s’s time", a.computerName())
-						}
-						if a.smallButton(c, kit.Ghost, label, "", false).Height(k.Px(36)).Shrink(0).Clicked() {
-							f.timezone = ""
-						}
-					}
-				default:
-					if f.repeat == automations.Weekly {
-						days := make([]kit.Option, 7)
-						for i := range 7 {
-							d := time.Weekday((i + 1) % 7)
-							days[i] = kit.Option{Value: strconv.Itoa(int(d)), Label: automations.WeekdayShort(d)}
-						}
-						if next, ok := k.Segmented(c, L("Day of the week"), strconv.Itoa(int(f.weekday)), days); ok {
-							d, _ := strconv.Atoi(next)
-							f.weekday = time.Weekday(d)
-						}
-					}
-					k.Text(c, L("At"), 13, 20).TextColor(t.MutedForeground).Shrink(0)
-					a.field(c, &f.clock, L("Time of day"), "09:00", true, false).Grow(0).Basis(k.Px(88)).Shrink(0)
-				}
-			})
-		})
-		a.formField(c, L("Model and reasoning effort"), L("Runs use your default model and reasoning effort unless you pick others."), "", func() {
-			ui.Row(c).Children(func() {
-				settingsview.ModelEffortField(c, k, a.prefs, L("Automation model"), L("Your default model"), false, &f.modelOpen, &f.picker, choices, f.model, f.effort,
-					func(id string) {
-						f.model = id
-						if !modelHasEffort(choices, id, f.effort) {
-							f.effort = ""
-						}
-					}, func(e string) { f.effort = e })
-			})
-		})
-		a.formField(c, L("Permissions"), permissionsHelp, "", func() {
-			ui.Row(c).Children(func() {
-				if next, ok := k.FieldSelect(c, L("Permissions"), f.autonomy, permissionOptions(), false); ok {
-					f.autonomy = next
-				}
-			})
-		})
-		a.formField(c, L("Workspace"), L("Runs work in this folder, with its skills and settings. Leave it empty for the automation’s own folder in Droi’s data."), "", func() {
-			ui.Row(c).Gap(k.Px(8)).Children(func() {
-				a.field(c, &f.workdir, L("Automation workspace"), "/Users/you/project", true, false)
-				if !a.following() && a.smallButton(c, kit.Outline, L("Choose…"), "folder-open", false).Height(k.Px(36)).Label(L("Choose a workspace")).Clicked() {
-					formGen := s.formGen
-					go func() {
-						paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: L("Choose a workspace"), Directory: true})
-						if err != nil || len(paths) == 0 {
-							return
-						}
-						a.cfg.Update(func() {
-							if s.formGen == formGen {
-								f.workdir = paths[0]
+			ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(2))).Children(func() {
+				ui.DynamicOn(f.repeatSig.Get, func(rep automations.Repeat) {
+					switch rep {
+					case automations.Hourly:
+						k.Text(L("At minute"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+						k.Field(f.minuteSig, L("Minute past the hour"), "00", true, false).Style(
+							s.Grow(0), s.Basis(k.Px(64)), s.NoShrink(true),
+						)
+						k.Text(L("past each hour"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+					case automations.Custom:
+						k.Field(f.customSig, L("Cron expression"), "0 9 * * 1-5", true, false)
+						ui.Show(func() bool { return f.timezoneSig.Get() != "" }, func() {
+							label := L("Use this computer’s time")
+							if a.following() {
+								label = L("Use %s’s time", a.computerName())
 							}
+							k.SmallButton(kit.Ghost, label, "").OnClick(func() {
+								f.timezoneSig.Set("")
+							}).Style(s.Height(k.Px(36)), s.NoShrink(true))
 						})
-					}()
+					default:
+						if rep == automations.Weekly {
+							k.SegmentedWith(L("Day of the week"), func() string { return strconv.Itoa(int(f.weekdaySig.Get())) }, func() []kit.Option { return days }, func(next string) {
+								d, _ := strconv.Atoi(next)
+								f.weekdaySig.Set(time.Weekday(d))
+							})
+						}
+						k.Text(L("At"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+						k.Field(f.clockSig, L("Time of day"), "09:00", true, false).Style(
+							s.Grow(0), s.Basis(k.Px(88)), s.NoShrink(true),
+						)
+					}
+				})
+			})
+		})
+		a.formField(L("Model and reasoning effort"), func() string { return L("Runs use your default model and reasoning effort unless you pick others.") }, nil, func() {
+			ui.Row().Children(func() {
+				settingsview.ModelEffortField(k, a.prefs, L("Automation model"), func() string { return L("Your default model") }, nil, f.modelOpenSig, &f.picker, choices, f.modelSig.Get, f.effortSig.Get,
+					func(mid string) {
+						f.modelSig.Set(mid)
+						if !modelHasEffort(ui.Untrack(choices), mid, f.effortSig.Peek()) {
+							f.effortSig.Set("")
+						}
+					}, f.effortSig.Set)
+			})
+		})
+		a.formField(L("Permissions"), permissionsHelp, nil, func() {
+			ui.Row().Children(func() {
+				k.FieldSelect(L("Permissions"), f.autonomySig, permissionOptions())
+			})
+		})
+		a.formField(L("Workspace"), func() string {
+			return L("Runs work in this folder, with its skills and settings. Leave it empty for the automation’s own folder in Droi’s data.")
+		}, nil, func() {
+			ui.Row().Style(s.Gap(k.Px(8))).Children(func() {
+				k.Field(f.workdirSig, L("Automation workspace"), "/Users/you/project", true, false)
+				if !a.following() {
+					k.SmallButton(kit.Outline, L("Choose…"), "folder-open").Label(L("Choose a workspace")).OnClick(func() {
+						formGen := st.formGen
+						go func() {
+							if dir := a.pickFolder(L("Choose a workspace")); dir != "" {
+								a.post(func() {
+									if st.formGen == formGen {
+										f.workdirSig.Set(dir)
+									}
+								})
+							}
+						}()
+					}).Style(s.Height(k.Px(36)))
 				}
 			})
 		})
@@ -1791,30 +2451,44 @@ func modelHasEffort(choices []models.Choice, id, effort string) bool {
 
 // saveAutomation creates one from the form (e nil) or changes e, through
 // the Gateway; the Host names a new one from its name.
-func (a *App) saveAutomation(e *gateway.Automation) {
-	s := &a.automations
-	f := &s.form
-	f.err, f.errOn = "", ""
-	name, prompt, workdir := strings.TrimSpace(f.name), strings.TrimSpace(f.prompt), strings.TrimSpace(f.workdir)
-	expr, err := f.schedule()
+func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
+	f.errSig.Set("")
+	f.errOnSig.Set("")
+	name := strings.TrimSpace(f.nameSig.Peek())
+	prompt := strings.TrimSpace(f.promptSig.Peek())
+	workdir := strings.TrimSpace(f.workdirSig.Peek())
+	var expr string
+	var err error
+	ui.Untrack(func() struct{} {
+		expr, err = f.schedule()
+		return struct{}{}
+	})
 	switch {
 	case name == "":
-		f.err, f.errOn = L("Enter an automation name."), "name"
+		f.errSig.Set(L("Enter an automation name."))
+		f.errOnSig.Set("name")
 	case prompt == "":
-		f.err, f.errOn = L("Enter a prompt for the automation to run."), "prompt"
+		f.errSig.Set(L("Enter a prompt for the automation to run."))
+		f.errOnSig.Set("prompt")
 	case err != nil:
-		f.err, f.errOn = err.Error(), "schedule"
+		f.errSig.Set(err.Error())
+		f.errOnSig.Set("schedule")
 	}
-	if f.err != "" {
+	if f.errSig.Peek() != "" {
 		return
 	}
 	in := gateway.Automation{
-		Name: name, Prompt: prompt, Schedule: expr, Timezone: f.zone(), Model: f.model, ReasoningEffort: f.effort,
-		Autonomy: f.autonomy, WorkingDirectory: workdir,
+		Name: name, Prompt: prompt, Schedule: expr,
+		Timezone:         ui.Untrack(f.zone),
+		Model:            f.modelSig.Peek(),
+		ReasoningEffort:  f.effortSig.Peek(),
+		Autonomy:         f.autonomySig.Peek(),
+		WorkingDirectory: workdir,
 	}
 	gw := a.cfg.Gateway
-	formGen := s.formGen
-	wasRoute := a.route
+	st := &a.automations
+	formGen := st.formGen
+	wasRoute := a.Route()
 	var saved gateway.Automation
 	save := func() (err error) {
 		saved, err = gw.SaveAutomation(a.ctx, in)
@@ -1822,7 +2496,7 @@ func (a *App) saveAutomation(e *gateway.Automation) {
 	}
 	opened := func() {
 		a.putAutomation(saved)
-		if a.route == wasRoute && s.formGen == formGen {
+		if a.Route() == wasRoute && st.formGen == formGen {
 			a.Go(Route{Name: "automations", Automation: saved.ID})
 		}
 	}

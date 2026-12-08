@@ -478,31 +478,31 @@ func TestMonthlyOutlook(t *testing.T) {
 	near := func(a, b float64) bool { return a-b < 1e-9 && b-a < 1e-9 }
 
 	// Five days left: one more week is all that fits.
-	o, ok := MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(120)}}, now, 48*time.Hour)
+	o, ok := MonthlyOutlookForPlan(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(120)}}, "", now, 48*time.Hour)
 	if !ok || o.Left != 90 || !near(o.Usable, week) || !near(o.UsableAfterRest, week) {
 		t.Errorf("five days: %+v", o)
 	}
 	// Fifteen days left: three weeks fit now, two after resting two days.
-	o, _ = MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(360)}}, now, 48*time.Hour)
+	o, _ = MonthlyOutlookForPlan(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(360)}}, "", now, 48*time.Hour)
 	if o.Usable != 90 || !near(o.UsableAfterRest, 2*week) {
 		t.Errorf("fifteen days: %+v", o)
 	}
 	// Eight days left: two weeks fit now, one after resting two days.
-	o, _ = MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(192)}}, now, 48*time.Hour)
+	o, _ = MonthlyOutlookForPlan(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(192)}}, "", now, 48*time.Hour)
 	if !near(o.Usable, 2*week) || !near(o.UsableAfterRest, week) {
 		t.Errorf("eight days: %+v", o)
 	}
 	// The current week has 40% left and resets before the month ends.
-	o, _ = MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(120)}, Weekly: &keys.BucketLimit{UsedPercent: 60, WindowEnd: at(24)}}, now, 48*time.Hour)
+	o, _ = MonthlyOutlookForPlan(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(120)}, Weekly: &keys.BucketLimit{UsedPercent: 60, WindowEnd: at(24)}}, "", now, 48*time.Hour)
 	if !near(o.Usable, 0.4*week+week) || !near(o.UsableAfterRest, week) {
 		t.Errorf("live week: %+v", o)
 	}
 	// Resting past the end leaves nothing.
-	o, _ = MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 70, WindowEnd: at(24)}}, now, 48*time.Hour)
+	o, _ = MonthlyOutlookForPlan(&keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 70, WindowEnd: at(24)}}, "", now, 48*time.Hour)
 	if o.Usable != 30 || o.UsableAfterRest != 0 {
 		t.Errorf("rest past the end: %+v", o)
 	}
-	if _, ok := MonthlyOutlookOf(&keys.PoolLimits{Monthly: &keys.BucketLimit{}}, now, 0); ok {
+	if _, ok := MonthlyOutlookForPlan(&keys.PoolLimits{Monthly: &keys.BucketLimit{}}, "", now, 0); ok {
 		t.Error("a month that has not started has no outlook")
 	}
 }

@@ -7,46 +7,87 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/loading"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/dashkit"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 // accountsState is the Accounts group's: the switch or removal waiting for
 // an answer ("switch:<id>", "remove:<id>"), and the add flow's start.
 type accountsState struct {
-	confirm  string
-	starting bool
-	err      string
+	confirm  *ui.Signal[string]
+	starting *ui.Signal[bool]
+	err      *ui.Signal[string]
 	opened   string
 	// details are the accounts whose usage shows each window in full.
-	details map[string]bool
+	details *ui.Set[string]
+}
+
+func (st *accountsState) init() {
+	if st.confirm == nil {
+		st.confirm = ui.NewSignal("")
+	}
+	if st.starting == nil {
+		st.starting = ui.NewSignal(false)
+	}
+	if st.err == nil {
+		st.err = ui.NewSignal("")
+	}
+	if st.details == nil {
+		st.details = ui.NewSet[string]()
+	}
 }
 
 // accountMotion is how an account row and what opens under it come and go:
 // rare, so they ease in rather than jump.
-var accountMotion = ui.ElementTransition{Duration: 180 * time.Millisecond, Enter: &ui.Motion{Collapse: true}, Exit: &ui.Motion{Collapse: true}}
+var accountMotion = s.Of(
+	ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut},
+		Size:      true,
+	}),
+	s.Enter(s.Collapse(true)),
+	s.Exit(s.Collapse(true)),
+)
 
-// accountsGroup lists the Factory accounts the Daemon can run as (ADR
-// 0017): the one in use, which signs in and out, the others to switch to
-// or remove, and a way to add one.
-func (a *App) accountsGroup(c *ui.Context, login host.LoginState) {
-	h := a.cfg.Host
-	adding := h.AddingAccount()
-	if p := adding.Pending; adding.Status == host.Pending && p != nil && p.VerificationURIComplete != "" && a.accounts.opened != p.UserCode {
-		a.accounts.opened = p.UserCode
-		c.OpenURL(p.VerificationURIComplete)
+func accountsListKey(accounts []host.AccountInfo) string {
+	var b strings.Builder
+	for _, acc := range accounts {
+		b.WriteString(acc.ID)
+		b.WriteByte('\x1f')
+		if acc.Active {
+			b.WriteByte('A')
+		}
+		if acc.Login != nil {
+			b.WriteByte('L')
+		}
+		b.WriteByte('\x1e')
 	}
-	_, _, reported, _, _, _ := a.snapshot()
-	working := len(a.activity(reported))
+	return b.String()
+}
+
+func signedInAccountIDs(accounts []host.AccountInfo) string {
+	var b strings.Builder
+	for _, acc := range accounts {
+		if acc.Login != nil {
+			b.WriteString(acc.ID)
+			b.WriteByte('\x1e')
+		}
+	}
+	return b.String()
+}
+
+func (a *App) accountsWithActiveLogin() ([]host.AccountInfo, host.LoginState, int) {
+	h := a.cfg.Host
+	login := h.LoginState()
 	accounts := h.Accounts()
 	signedIn := 0
 	for _, acc := range accounts {
 		if acc.Login != nil {
 			signedIn++
-			h.RefreshUsage(acc.ID)
 		}
 	}
 	for i, acc := range accounts {
@@ -54,12 +95,60 @@ func (a *App) accountsGroup(c *ui.Context, login host.LoginState) {
 			accounts[i].Login = login.Account
 		}
 	}
-	var rows []func()
-	for _, acc := range accounts {
-		rows = append(rows, func() { a.accountRow(c, acc, accounts, login, working, signedIn > 1) })
-	}
-	rows = append(rows, func() { a.addAccountRow(c, adding) })
-	a.settingGroup(c, L("Accounts"), L("Signing out of the account shared with droid in the terminal signs droid out there too. All accounts share skills, droids, MCP servers, settings and sessions. Switching restarts the Daemon."), rows...)
+	return accounts, login, signedIn
+}
+
+// accountsGroup lists the Factory accounts the Daemon can run as (ADR
+// 0017): the one in use, which signs in and out, the others to switch to
+// or remove, and a way to add one.
+func (a *App) accountsGroup() {
+	h := a.cfg.Host
+	a.accounts.init()
+	a.signIn.init()
+	c := ui.Current()
+
+	// Open the browser once per device-flow code when adding an account.
+	type addPendingURL struct{ code, url string }
+	ui.Watch(func() addPendingURL {
+		a.hostRev()
+		adding := h.AddingAccount()
+		if p := adding.Pending; adding.Status == host.Pending && p != nil {
+			return addPendingURL{code: p.UserCode, url: p.VerificationURIComplete}
+		}
+		return addPendingURL{}
+	}, func(p, _ addPendingURL) {
+		if p.url != "" && p.code != "" && a.accounts.opened != p.code {
+			a.accounts.opened = p.code
+			c.OpenURL(p.url)
+		}
+	})
+
+	// Trigger usage refresh on mount and whenever signed-in accounts change.
+	ui.Watch(func() string {
+		a.hostRev()
+		return signedInAccountIDs(h.Accounts())
+	}, func(_, _ string) {
+		for _, acc := range h.Accounts() {
+			if acc.Login != nil {
+				h.RefreshUsage(acc.ID)
+			}
+		}
+	})
+
+	ui.DynamicOn(func() string {
+		a.hostRev()
+		accounts, _, _ := a.accountsWithActiveLogin()
+		return accountsListKey(accounts)
+	}, func(_ string) {
+		accounts, _, _ := a.accountsWithActiveLogin()
+		rows := make([]func(), 0, len(accounts)+1)
+		for _, acc := range accounts {
+			id := acc.ID
+			rows = append(rows, func() { a.accountRow(id) })
+		}
+		rows = append(rows, a.addAccountRow)
+		a.kit.SettingGroup(L("Accounts"), L("Signing out of the account shared with droid in the terminal signs droid out there too. All accounts share skills, droids, MCP servers, settings and sessions. Switching restarts the Daemon."), rows...)
+	})
 }
 
 // accountWho is who an account is signed in as.
@@ -94,156 +183,247 @@ func accountName(acc host.AccountInfo, accounts []host.AccountInfo) (name, detai
 	return name, strings.Join(parts, " · ")
 }
 
-func (a *App) accountRow(c *ui.Context, acc host.AccountInfo, accounts []host.AccountInfo, login host.LoginState, working int, others bool) {
+type accountRowData struct {
+	acc     host.AccountInfo
+	login   host.LoginState
+	usage   host.UsageState
+	name    string
+	detail  string
+	pending bool
+	others  bool
+}
+
+func (a *App) readAccountRow(id string) accountRowData {
+	a.hostRev()
+	accounts, login, signedIn := a.accountsWithActiveLogin()
+	for _, acc := range accounts {
+		if acc.ID != id {
+			continue
+		}
+		name, detail := accountName(acc, accounts)
+		pending := acc.Active && login.Status == host.Pending && login.Pending != nil
+		var usage host.UsageState
+		if acc.Login != nil {
+			usage = a.cfg.Host.AccountUsage(acc.ID)
+		}
+		return accountRowData{
+			acc:     acc,
+			login:   login,
+			usage:   usage,
+			name:    name,
+			detail:  detail,
+			pending: pending,
+			others:  signedIn > 1,
+		}
+	}
+	return accountRowData{}
+}
+
+func (a *App) accountRow(accID string) {
 	h := a.cfg.Host
 	k, t := a.kit, a.kit.T
-	s := &a.accounts
-	name, detail := accountName(acc, accounts)
-	pending := acc.Active && login.Status == host.Pending && login.Pending != nil
-	var usage host.UsageState
-	if acc.Login != nil {
-		usage = h.AccountUsage(acc.ID)
-	}
-	ui.Column(c.Key("account:"+acc.ID)).Role(ui.RoleGroup).Label(name).Transition(accountMotion).Padding(k.Px(12), k.Px(16)).Children(func() {
-		ui.Row(c).Gap(k.Px(12)).AlignItems(ui.Center).Children(func() {
-			initial := ""
-			if acc.Login != nil {
-				initial = accountInitial(name)
-			}
-			a.accountMark(c, initial, "user-round")
-			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-				color := t.Foreground
-				if acc.Login == nil {
-					color = t.MutedForeground
+	st := &a.accounts
+	read := func() accountRowData { return a.readAccountRow(accID) }
+
+	ui.Column().Key("account:"+accID).Role(ui.RoleGroup).Label(func() string { return read().name }).Style(
+		accountMotion,
+		s.Padding(k.Px(12), k.Px(16)),
+	).Children(func() {
+		ui.Row().Style(s.Gap(k.Px(12)), s.Align(s.Center)).Children(func() {
+			ui.DynamicOn(func() string {
+				d := read()
+				if d.acc.Login != nil {
+					return accountInitial(d.name)
 				}
-				ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Center).MinWidth(0).Children(func() {
-					k.Text(c, name, 14, 20).Role(ui.RoleHeading).FontWeight(500).TextColor(color).SingleLine().Shrink(1).MinWidth(0)
-					if plan := planName(usage.Subscription); plan != "" {
-						a.planBadge(c, plan)
+				return ""
+			}, func(initial string) {
+				a.accountMark(initial, "user-round")
+			})
+			ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+				ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+					kit.TextOf(k, func() string { return read().name }, 14, 20).Role(ui.RoleHeading).Style(
+						s.FontWeight(s.Medium),
+						s.TextColor(func() s.Color {
+							if read().acc.Login == nil {
+								return t.MutedForeground
+							}
+							return t.Foreground
+						}),
+						s.SingleLine(true),
+						s.Shrink(1),
+						s.MinWidth(0),
+					)
+					ui.DynamicOn(func() string { return planName(read().usage.Subscription) }, func(plan string) {
+						if plan != "" {
+							a.planBadge(plan)
+						}
+					})
+				})
+				detailText := func() string {
+					d := read()
+					if d.pending {
+						return L("Your browser opened Factory. Enter this code there if it asks for one.")
+					}
+					return d.detail
+				}
+				ui.Show(func() bool { return detailText() != "" }, func() {
+					kit.TextOf(k, detailText, 12, 16).Style(s.TextColor(t.MutedForeground))
+				})
+				ui.Dynamic(func() {
+					d := read()
+					if d.acc.Login != nil && !d.pending {
+						a.subscriptionLine(d.usage.Subscription)
 					}
 				})
-				if pending {
-					detail = L("Your browser opened Factory. Enter this code there if it asks for one.")
-				}
-				if detail != "" {
-					k.Text(c, detail, 12, 16).TextColor(t.MutedForeground)
-				}
-				if acc.Login != nil && !pending {
-					a.subscriptionLine(c, usage.Subscription)
-				}
 			})
-			ui.Row(c).Gap(k.Px(8)).Shrink(0).AlignItems(ui.Center).Children(func() {
-				if acc.Active {
-					a.activeAccountControls(c, acc, login)
-					return
-				}
-				if a.smallButton(c, kit.Outline, L("Switch"), "", false).Label(L("Switch to %s", name)).Clicked() {
-					if working > 0 {
-						s.confirm = "switch:" + acc.ID
-					} else {
-						a.switchAccount(acc.ID)
+			ui.Row().Style(s.Gap(k.Px(8)), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+				ui.Show(func() bool { return read().acc.Active }, func() {
+					a.activeAccountControls(read)
+				}, func() {
+					k.SmallButton(kit.Outline, L("Switch"), "").
+						Label(func() string { return L("Switch to %s", read().name) }).
+						OnClick(func() {
+							if len(a.activityNow()) > 0 {
+								st.confirm.Set("switch:" + accID)
+							} else {
+								a.switchAccount(accID)
+							}
+						})
+					if accID != "" {
+						k.IconButton("trash", L("Remove %s", ui.Untrack(func() string { return read().name })), 32).
+							Label(func() string { return L("Remove %s", read().name) }).
+							OnClick(func() { st.confirm.Set("remove:" + accID) })
 					}
-				}
-				if acc.ID != "" && k.IconButton(c, "trash", L("Remove %s", name), 32).Clicked() {
-					s.confirm = "remove:" + acc.ID
-				}
+				})
 			})
 		})
-		if pending {
-			a.signInCode(c, login.Pending)
-		}
-		if acc.Active {
-			msg := a.signIn.err
-			if msg == "" && login.Status == host.SignedOut {
-				msg = login.Error
+
+		ui.DynamicOn(func() string {
+			d := read()
+			if d.pending && d.login.Pending != nil {
+				return d.login.Pending.UserCode + "\x1f" + d.login.Pending.VerificationURIComplete
 			}
-			a.accountError(c, msg)
-		}
-		switch s.confirm {
-		case "switch:" + acc.ID:
-			msg := L("%d sessions are working. Switching restarts the Daemon and stops them.", working)
-			if working == 1 {
-				msg = L("A session is working. Switching restarts the Daemon and stops it.")
+			return ""
+		}, func(key string) {
+			if key == "" {
+				return
 			}
-			a.accountQuestion(c, msg, L("Switch anyway"), kit.Primary, func() { a.switchAccount(acc.ID) })
-		case "remove:" + acc.ID:
-			a.accountQuestion(c, L("Droi deletes this account's login from this computer. Skills, settings and sessions stay."), L("Remove"), kit.Destructive, func() {
-				if err := h.RemoveAccount(acc.ID); err != nil {
-					a.settings.err = err.Error()
+			if p := h.LoginState().Pending; p != nil {
+				a.signInCode(p)
+			}
+		})
+
+		errMsg := func() string {
+			d := read()
+			if !d.acc.Active {
+				return ""
+			}
+			msg := a.signIn.err.Get()
+			if msg == "" && d.login.Status == host.SignedOut {
+				msg = d.login.Error
+			}
+			return msg
+		}
+		ui.Show(func() bool { return errMsg() != "" }, func() {
+			a.accountError(errMsg)
+		})
+
+		ui.Show(func() bool { return st.confirm.Get() == "switch:"+accID }, func() {
+			a.accountQuestion(func() string {
+				working := len(a.currentActivity())
+				if working == 1 {
+					return L("A session is working. Switching restarts the Daemon and stops it.")
 				}
-			})
-		}
-		if acc.Login != nil && !pending {
+				return L("%d sessions are working. Switching restarts the Daemon and stops them.", working)
+			}, L("Switch anyway"), kit.Primary, func() { a.switchAccount(accID) })
+		})
+		ui.Show(func() bool { return st.confirm.Get() == "remove:"+accID }, func() {
+			a.accountQuestion(
+				func() string {
+					return L("Droi deletes this account's login from this computer. Skills, settings and sessions stay.")
+				},
+				L("Remove"),
+				kit.Destructive,
+				func() {
+					if err := h.RemoveAccount(accID); err != nil {
+						a.setSettingsErr(err.Error())
+					}
+				},
+			)
+		})
+
+		ui.Show(func() bool {
+			d := read()
+			return d.acc.Login != nil && !d.pending
+		}, func() {
 			// Under the whole row, lined up with its text, so the meters have
 			// the card's width rather than what the buttons leave.
-			ui.Column(c).Gap(k.Px(10)).Margin(k.Px(10), 0, k.Px(2), k.Px(40)).Children(func() {
-				a.usageMeters(c, acc.ID, name, usage)
-				if acc.Active && others && nearLimit(usage) {
-					k.Text(c, L("This account is close to its limit. Switch to one with room left."), 12, 16).Role(ui.RoleStatus).TextColor(t.Attention)
-				}
+			ui.Column().Style(
+				s.Gap(k.Px(10)),
+				s.Margin(k.Px(10), 0, k.Px(2), k.Px(40)),
+			).Children(func() {
+				a.usageMeters(accID, read)
+				ui.Show(func() bool {
+					d := read()
+					return d.acc.Active && d.others && nearLimit(d.usage)
+				}, func() {
+					k.Text(L("This account is close to its limit. Switch to one with room left."), 12, 16).Role(ui.RoleStatus).Style(s.TextColor(t.Attention))
+				})
 			})
-		}
+		})
 	})
 }
 
 // activeAccountControls are the account in use's: that it is in use, and
 // signing it out, in, or back out of a sign-in under way.
-func (a *App) activeAccountControls(c *ui.Context, acc host.AccountInfo, login host.LoginState) {
+func (a *App) activeAccountControls(read func() accountRowData) {
 	h := a.cfg.Host
-	a.statusPill(c, login.Status == host.SignedIn, L("In use"))
-	switch login.Status {
-	case host.SignedIn:
-		if a.smallButton(c, kit.Outline, L("Sign out"), "log-out", false).Clicked() {
-			if err := h.SignOut(); err != nil {
-				a.settings.err = err.Error()
-			}
+	k := a.kit
+	k.StatusPillWith(
+		func() bool { return read().login.Status == host.SignedIn },
+		func() string { return L("In use") },
+	)
+	ui.DynamicOn(func() host.LoginStatus { return read().login.Status }, func(status host.LoginStatus) {
+		switch status {
+		case host.SignedIn:
+			k.SmallButton(kit.Outline, L("Sign out"), "log-out").OnClick(func() {
+				if err := h.SignOut(); err != nil {
+					a.setSettingsErr(err.Error())
+				}
+			})
+		case host.Pending:
+			k.SmallButton(kit.Ghost, L("Cancel"), "").OnClick(func() {
+				h.Auth.CancelSignIn()
+			})
+		default:
+			ui.Show(a.signIn.starting, func() {
+				k.SmallButton(kit.Primary, L("Opening Factory…"), "").Disabled(true)
+			}, func() {
+				k.SmallButton(kit.Primary, L("Sign in"), "").OnClick(a.startSignIn)
+			})
 		}
-	case host.Pending:
-		if a.smallButton(c, kit.Ghost, L("Cancel"), "", false).Clicked() {
-			h.Auth.CancelSignIn()
-		}
-	default:
-		label := L("Sign in")
-		if a.signIn.starting {
-			label = L("Opening Factory…")
-		}
-		if a.smallButton(c, kit.Primary, label, "", a.signIn.starting).Clicked() {
-			a.startSignIn()
-		}
-	}
-}
-
-// usageWindowView is a window of a pool with its name.
-type usageWindowView struct {
-	key, label string
-	w          host.UsageWindow
-}
-
-// usageWindows are a pool's windows, shortest first.
-func usageWindows(p host.UsagePool) []usageWindowView {
-	return []usageWindowView{{"5h", L("5h"), p.FiveHour}, {"week", L("Week"), p.Weekly}, {"month", L("Month"), p.Monthly}}
+	})
 }
 
 // usagePoolView is a billing pool as the Account tab shows it.
 type usagePoolView struct {
 	key, name string
-	pool      host.UsagePool
 }
 
 // windowName is what a window is called on its own: Core's carry the
 // pool's name, Standard's are the account's usage as droid shows it.
-func (p usagePoolView) windowName(w usageWindowView) string {
+func (p usagePoolView) windowName(label string) string {
 	if p.key == "core" {
-		return p.name + " " + w.label
+		return p.name + " " + label
 	}
-	return w.label
+	return label
 }
 
 // drawsOn reports that a pool is in use: one of its windows runs with some
 // of it used.
 func drawsOn(p host.UsagePool, now time.Time) bool {
-	for _, w := range usageWindows(p) {
-		if w.w.Active(now) && w.w.Percent > 0 {
+	for _, w := range [3]host.UsageWindow{p.FiveHour, p.Weekly, p.Monthly} {
+		if w.Active(now) && w.Percent > 0 {
 			return true
 		}
 	}
@@ -261,7 +441,7 @@ func usageLeft(w host.UsageWindow, now time.Time) (left int, reset string) {
 
 // usageColors are a window's bar or ring and its share's text: quiet until
 // a fifth is left, then the attention color, red once none is.
-func (a *App) usageColors(left int) (fill, text ui.Color) {
+func (a *App) usageColors(left int) (fill, text s.Color) {
 	t := a.kit.T
 	switch {
 	case left <= 0:
@@ -275,114 +455,228 @@ func (a *App) usageColors(left int) (fill, text ui.Color) {
 // usageMeters is an account's usage under its row: a ring per window of
 // Standard, and of Core once it is in use, and on "Details" each window's
 // share left and when it resets.
-func (a *App) usageMeters(c *ui.Context, id, name string, st host.UsageState) {
+func (a *App) usageMeters(id string, read func() accountRowData) {
 	k, t := a.kit, a.kit.T
-	s := &a.accounts
-	now := time.Now()
-	u := st.Usage
-	if u == nil {
-		msg := L("Checking usage…")
-		if st.Err != "" {
-			msg = L("Usage unavailable: %s", st.Err)
+	st := &a.accounts
+
+	type metersKey struct {
+		hasUsage bool
+		hasCore  bool
+	}
+	ui.DynamicOn(func() metersKey {
+		u := read().usage.Usage
+		if u == nil {
+			return metersKey{}
 		}
-		k.Text(c, msg, 12, 16).Role(ui.RoleStatus).TextColor(t.MutedForeground)
-		return
-	}
-	pools := []usagePoolView{{"standard", L("Standard"), u.Standard}}
-	if drawsOn(u.Core, now) {
-		pools = append(pools, usagePoolView{"core", L("Core"), u.Core})
-	}
-	open := s.details[id]
-	ui.Row(c).Gap(k.Px(12)).AlignItems(ui.Start).Children(func() {
-		ui.Column(c).Role(ui.RoleGroup).Label(L("Usage")).Grow(1).Basis(0).MinWidth(0).Gap(k.Px(6)).Children(func() {
-			for _, p := range pools {
-				ui.Row(c.Key("rings:" + p.key)).Wrap().GapX(k.Px(12)).GapY(k.Px(4)).MinHeight(k.Px(24)).AlignItems(ui.Center).Children(func() {
-					if len(pools) > 1 {
-						k.Text(c, p.name, 12, 16).FontWeight(500).Width(k.Px(64)).Shrink(0).SingleLine()
-					}
-					for _, w := range usageWindows(p.pool) {
-						a.usageRing(c, w.key, w.label, p.windowName(w), w.w, now)
-					}
+		return metersKey{hasUsage: true, hasCore: drawsOn(u.Core, time.Now())}
+	}, func(mk metersKey) {
+		if !mk.hasUsage {
+			kit.TextOf(k, func() string {
+				if err := read().usage.Err; err != "" {
+					return L("Usage unavailable: %s", err)
+				}
+				return L("Checking usage…")
+			}, 12, 16).Role(ui.RoleStatus).Style(s.TextColor(t.MutedForeground))
+			return
+		}
+
+		poolSpecs := []struct{ key, name string }{{"standard", L("Standard")}}
+		if mk.hasCore {
+			poolSpecs = append(poolSpecs, struct{ key, name string }{"core", L("Core")})
+		}
+		windowSpecs := []struct{ key, label string }{
+			{"5h", L("5h")},
+			{"week", L("Week")},
+			{"month", L("Month")},
+		}
+		windowOf := func(poolKey, winKey string) host.UsageWindow {
+			u := read().usage.Usage
+			if u == nil {
+				return host.UsageWindow{}
+			}
+			pool := u.Standard
+			if poolKey == "core" {
+				pool = u.Core
+			}
+			switch winKey {
+			case "5h":
+				return pool.FiveHour
+			case "week":
+				return pool.Weekly
+			default:
+				return pool.Monthly
+			}
+		}
+
+		open := func() bool { return st.details.Has(id) }
+
+		ui.Row().Style(s.Gap(k.Px(12)), s.Align(s.Start)).Children(func() {
+			ui.Column().Role(ui.RoleGroup).Label(L("Usage")).Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(k.Px(6))).Children(func() {
+				for _, ps := range poolSpecs {
+					p := usagePoolView{key: ps.key, name: ps.name}
+					ui.Row().Key("rings:"+p.key).Style(
+						s.Wrap(true),
+						s.GapX(k.Px(12)),
+						s.GapY(k.Px(4)),
+						s.MinHeight(k.Px(24)),
+						s.Align(s.Center),
+					).Children(func() {
+						if len(poolSpecs) > 1 {
+							k.Text(p.name, 12, 16).Style(s.FontWeight(s.Medium), s.Width(k.Px(64)), s.NoShrink(true), s.SingleLine(true))
+						}
+						for _, ws := range windowSpecs {
+							wKey, wLabel := ws.key, ws.label
+							wName := p.windowName(wLabel)
+							a.usageRing(wKey, wLabel, wName, func() host.UsageWindow { return windowOf(p.key, wKey) })
+						}
+					})
+				}
+			})
+			ui.ButtonBase().
+				Label(func() string { return L("Usage details for %s", read().name) }).
+				Expanded(open).
+				Style(
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Height(k.Px(24)),
+					s.Gap(k.Px(4)),
+					s.PaddingX(k.Px(6)),
+					s.Radius(k.Px(6)),
+					s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.TextColor(t.MutedForeground),
+					s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+				).
+				OnClick(func() { st.details.Toggle(id) }).
+				Children(func() {
+					k.Text(L("Details"), 12, 16)
+					k.Icon("chevron-down", 12, s.Color{}).Style(s.Rotate(func() float32 {
+						if open() {
+							return 180
+						}
+						return 0
+					}))
 				})
-			}
 		})
-		b := ui.ButtonBase(c).Label(L("Usage details for %s", name)).Expanded(open).Height(k.Px(24)).Gap(k.Px(4)).PaddingX(k.Px(6)).
-			Radius(k.Px(6)).Shrink(0).Cursor(ui.CursorPointer)
-		color := t.MutedForeground
-		if b.Hovered() {
-			b.Background(t.Muted)
-			color = t.Foreground
-		}
-		b.Children(func() {
-			k.Text(c, L("Details"), 12, 16).TextColor(color)
-			rot := float32(0)
-			if open {
-				rot = 180
-			}
-			k.Icon(c, "chevron-down", 12, color).Rotate(rot)
+
+		ui.Show(open, func() {
+			ui.Column().Key("details").Style(accountMotion, s.Gap(k.Px(10))).Children(func() {
+				for _, ps := range poolSpecs {
+					p := usagePoolView{key: ps.key, name: ps.name}
+					ui.Column().Key("details:" + p.key).Style(s.Gap(k.Px(10))).Children(func() {
+						if len(poolSpecs) > 1 {
+							k.Text(p.name, 11, 16).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground))
+						}
+						for _, ws := range windowSpecs {
+							wKey, wLabel := ws.key, ws.label
+							wName := p.windowName(wLabel)
+							a.usageMeter(wKey, wLabel, wName, func() host.UsageWindow { return windowOf(p.key, wKey) })
+						}
+					})
+				}
+			})
 		})
-		if b.Clicked() {
-			if s.details == nil {
-				s.details = map[string]bool{}
+
+		usedUpText := func() string {
+			u := read().usage.Usage
+			if u == nil {
+				return ""
 			}
-			s.details[id] = !open
+			now := time.Now()
+			if w, ok := u.Standard.Highest(now); ok && w.Percent >= 100 {
+				return L("Standard usage is used up. It resets %s.", resetsIn(w.Ends.Sub(now)))
+			}
+			return ""
 		}
+		ui.Show(func() bool { return usedUpText() != "" }, func() {
+			kit.TextOf(k, usedUpText, 12, 16).Role(ui.RoleStatus).Style(s.TextColor(t.Destructive))
+		})
 	})
-	if open {
-		ui.Column(c.Key("details")).Transition(accountMotion).Gap(k.Px(10)).Children(func() {
-			for _, p := range pools {
-				ui.Column(c.Key("details:" + p.key)).Gap(k.Px(10)).Children(func() {
-					if len(pools) > 1 {
-						k.Text(c, p.name, 11, 16).FontWeight(500).TextColor(t.MutedForeground)
-					}
-					for _, w := range usageWindows(p.pool) {
-						a.usageMeter(c, w.key, w.label, p.windowName(w), w.w, now)
-					}
-				})
-			}
-		})
-	}
-	if w, ok := u.Standard.Highest(now); ok && w.Percent >= 100 {
-		k.Text(c, L("Standard usage is used up. It resets %s.", resetsIn(w.Ends.Sub(now))), 12, 16).Role(ui.RoleStatus).TextColor(t.Destructive)
-	}
 }
 
 // usageRing is a window in brief: a ring of what is left, its name and
 // the share left; its tooltip says when it resets.
-func (a *App) usageRing(c *ui.Context, key, label, name string, w host.UsageWindow, now time.Time) {
+func (a *App) usageRing(key, label, name string, get func() host.UsageWindow) {
 	k, t := a.kit, a.kit.T
-	left, reset := usageLeft(w, now)
-	fill, pct := a.usageColors(left)
-	ui.Row(c.Key(key)).Role(ui.RoleMeter).Label(L("%s: %d%% left", name, left)).Tooltip(reset).Gap(k.Px(6)).MinWidth(k.Px(108)).AlignItems(ui.Center).Children(func() {
-		ring := ui.Box(c).Size(k.Px(16), k.Px(16)).Shrink(0)
-		ratio := float64(ring.Animate("ring", float32(left), 240*time.Millisecond)) / 100
-		ring.Draw(func(p *ui.Painter, r ui.Rect) {
-			s := r.W / 16
-			dashkit.DrawRing(p, r.X+8*s, r.Y+8*s, 6.5*s, 2.5*s, ratio, t.Foreground.Alpha(0.1), fill)
+	readLeft := func() (int, string) { return usageLeft(get(), time.Now()) }
+	animLeft := ui.AnimateTo(func() float32 {
+		left, _ := readLeft()
+		return float32(left)
+	}, ui.Animation{Duration: 240 * time.Millisecond, Ease: ui.EaseOut})
+
+	ui.Row().Key(key).Role(ui.RoleMeter).
+		Label(func() string { left, _ := readLeft(); return L("%s: %d%% left", name, left) }).
+		Tooltip(func() string { _, reset := readLeft(); return reset }).
+		Style(s.Gap(k.Px(6)), s.MinWidth(k.Px(108)), s.Align(s.Center)).
+		Children(func() {
+			var ring ui.Element
+			var curRatio float64
+			var curFill s.Color
+			ring = ui.Box().Ref(&ring).Style(s.Width(k.Px(16)), s.Height(k.Px(16)), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+				sc := r.W / 16
+				dashkit.DrawRing(p, r.X+8*sc, r.Y+8*sc, 6.5*sc, 2.5*sc, curRatio, t.Foreground.Alpha(0.1), curFill)
+			})
+			ui.Effect(func() {
+				left, _ := readLeft()
+				curFill, _ = a.usageColors(left)
+				curRatio = float64(animLeft.Get()) / 100
+				ring.Repaint()
+			})
+			k.Text(label, 12, 16).Style(s.TextColor(t.MutedForeground))
+			kit.TextOf(k, func() string { left, _ := readLeft(); return strconv.Itoa(left) + "%" }, 12, 16).Style(
+				s.FontWeight(s.Medium),
+				s.TextColor(func() s.Color { left, _ := readLeft(); _, pct := a.usageColors(left); return pct }),
+				s.FontFeatures("tnum"),
+			)
 		})
-		k.Text(c, label, 12, 16).TextColor(t.MutedForeground)
-		k.Text(c, strconv.Itoa(left)+"%", 12, 16).FontWeight(500).TextColor(pct).FontFeatures("tnum")
-	})
 }
 
 // usageMeter is one window in full, as Synara's usage popovers draw it: its
 // name and the share left, when it resets at the end of the line, and a
 // thin bar of what is left under them.
-func (a *App) usageMeter(c *ui.Context, key, label, name string, w host.UsageWindow, now time.Time) {
+func (a *App) usageMeter(key, label, name string, get func() host.UsageWindow) {
 	k, t := a.kit, a.kit.T
-	left, reset := usageLeft(w, now)
-	color, pctColor := a.usageColors(left)
-	ui.Column(c.Key(key)).Role(ui.RoleGroup).Label(L("%s: %d%% left", name, left)).Gap(k.Px(4)).Children(func() {
-		ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Center).Children(func() {
-			k.Text(c, label, 12, 16).FontWeight(500).Shrink(0)
-			k.Text(c, L("%d%% left", left), 12, 16).TextColor(pctColor).FontFeatures("tnum").Grow(1).MinWidth(0).SingleLine()
-			k.Text(c, reset, 12, 16).TextColor(t.MutedForeground).FontFeatures("tnum").Shrink(0)
+	readLeft := func() (int, string) { return usageLeft(get(), time.Now()) }
+	animFill := ui.AnimateTo(func() float32 {
+		left, _ := readLeft()
+		return float32(left)
+	}, ui.Animation{Duration: 240 * time.Millisecond, Ease: ui.EaseOut})
+
+	ui.Column().Key(key).Role(ui.RoleGroup).
+		Label(func() string { left, _ := readLeft(); return L("%s: %d%% left", name, left) }).
+		Style(s.Gap(k.Px(4))).
+		Children(func() {
+			ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+				k.Text(label, 12, 16).Style(s.FontWeight(s.Medium), s.NoShrink(true))
+				kit.TextOf(k, func() string { left, _ := readLeft(); return L("%d%% left", left) }, 12, 16).Style(
+					s.TextColor(func() s.Color { left, _ := readLeft(); _, pct := a.usageColors(left); return pct }),
+					s.FontFeatures("tnum"),
+					s.Grow(1),
+					s.MinWidth(0),
+					s.SingleLine(true),
+				)
+				kit.TextOf(k, func() string { _, reset := readLeft(); return reset }, 12, 16).Style(
+					s.TextColor(t.MutedForeground),
+					s.FontFeatures("tnum"),
+					s.NoShrink(true),
+				)
+			})
+			ui.Box().Style(
+				s.Width(s.Fill),
+				s.Height(k.Px(4)),
+				s.Radius(k.Px(2)),
+				s.Background(t.Foreground.Alpha(0.08)),
+				s.Overflow(s.Clip),
+			).Children(func() {
+				ui.Box().Style(
+					s.Height(s.Fill),
+					s.Radius(k.Px(2)),
+					s.Background(func() s.Color { left, _ := readLeft(); col, _ := a.usageColors(left); return col }),
+					s.Width(func() s.Length { return s.Percent(min(animFill.Get(), 100)) }),
+				)
+			})
 		})
-		ui.Box(c).FillWidth().Height(k.Px(4)).Radius(k.Px(2)).Background(t.Foreground.Alpha(0.08)).Clip().Children(func() {
-			fill := ui.Box(c).FillHeight().Radius(k.Px(2)).Background(color)
-			fill.WidthPercent(min(fill.Animate("fill", float32(left), 240*time.Millisecond), 100))
-		})
-	})
 }
 
 // resetText says when a window resets: hours and minutes within a day,
@@ -403,11 +697,11 @@ func resetText(d time.Duration, now time.Time) string {
 }
 
 // planName is a plan's short name, "Pro" for "Factory Pro Plan".
-func planName(s *host.Subscription) string {
-	if s == nil {
+func planName(sub *host.Subscription) string {
+	if sub == nil {
 		return ""
 	}
-	words := strings.Fields(s.Plan)
+	words := strings.Fields(sub.Plan)
 	if n := len(words); n > 2 && words[0] == "Factory" && words[n-1] == "Plan" {
 		return strings.Join(words[1:n-1], " ")
 	}
@@ -415,21 +709,27 @@ func planName(s *host.Subscription) string {
 }
 
 // planBadge is the plan's name beside the account's.
-func (a *App) planBadge(c *ui.Context, plan string) {
+func (a *App) planBadge(plan string) {
 	k, t := a.kit, a.kit.T
-	ui.Row(c).Height(k.Px(18)).Shrink(0).PaddingX(k.Px(6)).Radius(k.Px(9)).Border(1, t.Border).Background(t.Background).AlignItems(ui.Center).Children(func() {
-		k.Text(c, plan, 11, 14).FontWeight(500).TextColor(t.MutedForeground).SingleLine()
+	ui.Row().Style(
+		s.Height(k.Px(18)),
+		s.NoShrink(true),
+		s.PaddingX(k.Px(6)),
+		theme.Surface(t.Background, t.Border, k.Px(9)),
+		s.Align(s.Center),
+	).Children(func() {
+		k.Text(plan, 11, 14).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.SingleLine(true))
 	})
 }
 
 // subscriptionLine is said only when the plan needs the user: it ends or
 // its trial ends within a week, or it has ended.
-func (a *App) subscriptionLine(c *ui.Context, s *host.Subscription) {
-	if s == nil {
+func (a *App) subscriptionLine(sub *host.Subscription) {
+	if sub == nil {
 		return
 	}
 	k, t := a.kit, a.kit.T
-	line, rest, level := subscriptionText(s, time.Now())
+	line, rest, level := subscriptionText(sub, time.Now())
 	if line == "" {
 		return
 	}
@@ -437,15 +737,20 @@ func (a *App) subscriptionLine(c *ui.Context, s *host.Subscription) {
 	if rest != "" {
 		label += " · " + rest
 	}
-	ui.Row(c.Key("plan")).Role(ui.RoleStatus).Label(label).Wrap().GapX(k.Px(4)).AlignItems(ui.Center).Margin(k.Px(4), 0, 0, 0).Children(func() {
+	ui.Row().Key("plan").Role(ui.RoleStatus).Label(label).Style(
+		s.Wrap(true),
+		s.GapX(k.Px(4)),
+		s.Align(s.Center),
+		s.MarginTop(k.Px(4)),
+	).Children(func() {
 		color := t.MutedForeground
 		if level == planEnded {
 			color = t.Destructive
 		}
-		k.Text(c, line, 12, 16).TextColor(color)
+		k.Text(line, 12, 16).Style(s.TextColor(color))
 		if rest != "" {
-			k.Text(c, "·", 12, 16).TextColor(t.MutedForeground)
-			k.Text(c, rest, 12, 16).FontWeight(500).TextColor(t.Attention)
+			k.Text("·", 12, 16).Style(s.TextColor(t.MutedForeground))
+			k.Text(rest, 12, 16).Style(s.FontWeight(s.Medium), s.TextColor(t.Attention))
 		}
 	})
 }
@@ -460,7 +765,7 @@ const (
 
 // subscriptionText is when the plan or its trial ends, with rest, how many
 // days are left; "" while it renews by itself or ends more than a week on.
-func subscriptionText(s *host.Subscription, now time.Time) (line, rest string, level planLevel) {
+func subscriptionText(sub *host.Subscription, now time.Time) (line, rest string, level planLevel) {
 	date := func(t time.Time) string { return t.Local().Format(L("Jan 2, 2006")) }
 	left := func(end time.Time) (string, planLevel) {
 		d := end.Sub(now)
@@ -473,18 +778,18 @@ func subscriptionText(s *host.Subscription, now time.Time) (line, rest string, l
 		return L("1 day left"), planEnding
 	}
 	switch {
-	case s.Status == "ended" || (!s.Ends.IsZero() && !s.Ends.After(now)):
-		if s.Ends.IsZero() {
+	case sub.Status == "ended" || (!sub.Ends.IsZero() && !sub.Ends.After(now)):
+		if sub.Ends.IsZero() {
 			return L("Ended"), "", planEnded
 		}
-		return L("Ended %s", date(s.Ends)), "", planEnded
-	case !s.Ends.IsZero():
-		if rest, level = left(s.Ends); level == planEnding {
-			return L("Ends %s", date(s.Ends)), rest, level
+		return L("Ended %s", date(sub.Ends)), "", planEnded
+	case !sub.Ends.IsZero():
+		if rest, level = left(sub.Ends); level == planEnding {
+			return L("Ends %s", date(sub.Ends)), rest, level
 		}
-	case !s.TrialEnds.IsZero() && s.TrialEnds.After(now):
-		if rest, level = left(s.TrialEnds); level == planEnding {
-			return L("Trial ends %s", date(s.TrialEnds)), rest, level
+	case !sub.TrialEnds.IsZero() && sub.TrialEnds.After(now):
+		if rest, level = left(sub.TrialEnds); level == planEnding {
+			return L("Trial ends %s", date(sub.TrialEnds)), rest, level
 		}
 	}
 	return "", "", planFine
@@ -514,119 +819,177 @@ func nearLimit(st host.UsageState) bool {
 }
 
 // accountMark is a row's 28 px disc: the account's initial, else an icon.
-func (a *App) accountMark(c *ui.Context, initial, icon string) {
+func (a *App) accountMark(initial, icon string) {
 	k, t := a.kit, a.kit.T
-	ui.Box(c).Size(k.Px(28), k.Px(28)).Shrink(0).Radius(k.Px(14)).Border(1, t.Border).Background(t.Background).Center().Children(func() {
+	ui.Box().Style(
+		s.Width(k.Px(28)),
+		s.Height(k.Px(28)),
+		s.NoShrink(true),
+		theme.Surface(t.Background, t.Border, k.Px(14)),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+	).Children(func() {
 		if initial != "" {
-			k.Text(c, initial, 12, 16).FontWeight(600).TextColor(t.Foreground)
+			k.Text(initial, 12, 16).Style(s.FontWeight(s.Semibold), s.TextColor(t.Foreground))
 		} else {
-			k.Icon(c, icon, 14, t.MutedForeground)
+			k.Icon(icon, 14, t.MutedForeground)
 		}
 	})
 }
 
 // signInCode is the device flow's code under a row, lined up with its text.
-func (a *App) signInCode(c *ui.Context, p *host.LoginPending) {
+func (a *App) signInCode(p *host.LoginPending) {
 	k, t := a.kit, a.kit.T
-	ui.Row(c.Key("code")).Transition(accountMotion).Wrap().Gap(k.Px(12)).AlignItems(ui.Center).Margin(k.Px(10), 0, 0, k.Px(40)).Children(func() {
-		k.Text(c, p.UserCode, 16, 24).Font(k.Mono).LetterSpacing(k.Px(3.2)).Label(L("Sign-in code")).
-			Padding(k.Px(4), k.Px(10)).Radius(k.Px(8)).Border(1, t.Border).Background(t.Background)
-		ui.Row(c).Gap(k.Px(6)).AlignItems(ui.Center).Children(func() {
-			loading.Pulse(c, loading.Options{Size: k.Px(14), Color: t.MutedForeground})
-			k.Text(c, L("Waiting for the browser"), 12, 16).TextColor(t.MutedForeground)
+	ui.Row().Key("code").Style(
+		accountMotion,
+		s.Wrap(true),
+		s.Gap(k.Px(12)),
+		s.Align(s.Center),
+		s.Margin(k.Px(10), 0, 0, k.Px(40)),
+	).Children(func() {
+		k.Text(p.UserCode, 16, 24).Label(L("Sign-in code")).Style(
+			s.Font(k.Mono),
+			s.LetterSpacing(k.Px(3.2)),
+			s.Padding(k.Px(4), k.Px(10)),
+			theme.Surface(t.Background, t.Border, k.Px(8)),
+		)
+		ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+			loading.Pulse(loading.Options{Size: k.Px(14), Color: t.MutedForeground})
+			k.Text(L("Waiting for the browser"), 12, 16).Style(s.TextColor(t.MutedForeground))
 		})
 		if p.VerificationURIComplete != "" {
-			ui.Link(c, L("Open the sign-in page again"), p.VerificationURIComplete).FontSize(k.Px(12)).Underline()
+			ui.Link(L("Open the sign-in page again"), p.VerificationURIComplete).Style(s.FontSize(k.Px(12)), s.Underline(true))
 		}
 	})
 }
 
-func (a *App) accountError(c *ui.Context, msg string) {
-	if msg == "" {
-		return
-	}
+func (a *App) accountError(msg func() string) {
 	k, t := a.kit, a.kit.T
-	k.Text(c, msg, 13, 20).Role(ui.RoleStatus).TextColor(t.DestructiveForeground).Margin(k.Px(10), 0, 0, k.Px(40))
+	kit.TextOf(k, msg, 13, 20).Role(ui.RoleStatus).Style(
+		s.TextColor(t.DestructiveForeground),
+		s.Margin(k.Px(10), 0, 0, k.Px(40)),
+	)
 }
 
 // accountQuestion asks under a row before a switch or removal goes ahead,
 // lined up with the row's text.
-func (a *App) accountQuestion(c *ui.Context, text, action string, v kit.Variant, do func()) {
+func (a *App) accountQuestion(text func() string, action string, v kit.Variant, do func()) {
 	k, t := a.kit, a.kit.T
-	s := &a.accounts
-	ui.Row(c.Key("question")).Transition(accountMotion).Wrap().GapX(k.Px(16)).GapY(k.Px(8)).AlignItems(ui.Center).Margin(k.Px(10), 0, 0, k.Px(40)).Children(func() {
-		k.Text(c, text, 13, 20).Role(ui.RoleStatus).TextColor(t.MutedForeground).Grow(1).Basis(0).MinWidth(k.Px(192))
-		ui.Row(c).Gap(k.Px(8)).Shrink(0).Children(func() {
-			if a.smallButton(c, kit.Ghost, L("Cancel"), "", false).Clicked() {
-				s.confirm = ""
-			}
-			if a.smallButton(c, v, action, "", false).Clicked() {
-				s.confirm = ""
+	st := &a.accounts
+	ui.Row().Key("question").Style(
+		accountMotion,
+		s.Wrap(true),
+		s.GapX(k.Px(16)),
+		s.GapY(k.Px(8)),
+		s.Align(s.Center),
+		s.Margin(k.Px(10), 0, 0, k.Px(40)),
+	).Children(func() {
+		kit.TextOf(k, text, 13, 20).Role(ui.RoleStatus).Style(
+			s.TextColor(t.MutedForeground),
+			s.Grow(1),
+			s.Basis(0),
+			s.MinWidth(k.Px(192)),
+		)
+		ui.Row().Style(s.Gap(k.Px(8)), s.NoShrink(true)).Children(func() {
+			k.SmallButton(kit.Ghost, L("Cancel"), "").OnClick(func() {
+				st.confirm.Set("")
+			})
+			k.SmallButton(v, action, "").OnClick(func() {
+				st.confirm.Set("")
 				do()
-			}
+			})
 		})
 	})
 }
 
 func (a *App) switchAccount(id string) {
 	if err := a.cfg.Host.SwitchAccount(id); err != nil {
-		a.settings.err = err.Error()
+		a.setSettingsErr(err.Error())
 	}
 }
 
 // addAccountRow adds an account with the device flow, as signing in does,
 // and keeps the code in the row while the browser is out.
-func (a *App) addAccountRow(c *ui.Context, adding host.LoginState) {
+func (a *App) addAccountRow() {
 	h := a.cfg.Host
 	k, t := a.kit, a.kit.T
-	s := &a.accounts
-	pending := adding.Status == host.Pending && adding.Pending != nil
-	ui.Column(c.Key("account:add")).Padding(k.Px(12), k.Px(16)).Children(func() {
-		ui.Row(c).Gap(k.Px(12)).AlignItems(ui.Center).Children(func() {
-			a.accountMark(c, "", "plus")
-			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-				title, desc := L("Add an account"), L("Sign in with another Factory account in the browser.")
-				if pending {
-					title, desc = L("Finish signing in"), L("Your browser opened Factory. Sign in there with the account to add.")
-				}
-				k.Text(c, title, 14, 20).Role(ui.RoleHeading).FontWeight(500)
-				k.Text(c, desc, 12, 16).TextColor(t.MutedForeground)
+	st := &a.accounts
+	readAdding := func() host.LoginState {
+		a.hostRev()
+		return h.AddingAccount()
+	}
+	isPending := func() bool {
+		adding := readAdding()
+		return adding.Status == host.Pending && adding.Pending != nil
+	}
+
+	ui.Column().Key("account:add").Style(s.Padding(k.Px(12), k.Px(16))).Children(func() {
+		ui.Row().Style(s.Gap(k.Px(12)), s.Align(s.Center)).Children(func() {
+			a.accountMark("", "plus")
+			ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+				kit.TextOf(k, func() string {
+					if isPending() {
+						return L("Finish signing in")
+					}
+					return L("Add an account")
+				}, 14, 20).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium))
+				kit.TextOf(k, func() string {
+					if isPending() {
+						return L("Your browser opened Factory. Sign in there with the account to add.")
+					}
+					return L("Sign in with another Factory account in the browser.")
+				}, 12, 16).Style(s.TextColor(t.MutedForeground))
 			})
-			if pending {
-				if a.smallButton(c, kit.Ghost, L("Cancel"), "", false).Label(L("Cancel adding")).Clicked() {
-					h.CancelAddAccount()
-				}
+			ui.Show(isPending, func() {
+				k.SmallButton(kit.Ghost, L("Cancel"), "").Label(L("Cancel adding")).OnClick(h.CancelAddAccount)
+			}, func() {
+				ui.Show(st.starting, func() {
+					k.SmallButton(kit.Outline, L("Opening Factory…"), "").Disabled(true)
+				}, func() {
+					k.SmallButton(kit.Outline, L("Add account"), "").OnClick(a.startAddAccount)
+				})
+			})
+		})
+		ui.DynamicOn(func() string {
+			adding := readAdding()
+			if adding.Status == host.Pending && adding.Pending != nil {
+				return adding.Pending.UserCode + "\x1f" + adding.Pending.VerificationURIComplete
+			}
+			return ""
+		}, func(key string) {
+			if key == "" {
 				return
 			}
-			label := L("Add account")
-			if s.starting {
-				label = L("Opening Factory…")
-			}
-			if a.smallButton(c, kit.Outline, label, "", s.starting).Clicked() {
-				a.startAddAccount()
+			if p := h.AddingAccount().Pending; p != nil {
+				a.signInCode(p)
 			}
 		})
-		if pending {
-			a.signInCode(c, adding.Pending)
-			return
+		errMsg := func() string {
+			if isPending() {
+				return ""
+			}
+			if msg := st.err.Get(); msg != "" {
+				return msg
+			}
+			return readAdding().Error
 		}
-		msg := s.err
-		if msg == "" {
-			msg = adding.Error
-		}
-		a.accountError(c, msg)
+		ui.Show(func() bool { return errMsg() != "" }, func() {
+			a.accountError(errMsg)
+		})
 	})
 }
 
 func (a *App) startAddAccount() {
-	s := &a.accounts
-	s.starting, s.err = true, ""
+	st := &a.accounts
+	st.init()
+	st.starting.Set(true)
+	st.err.Set("")
 	go func() {
 		_, err := a.cfg.Host.AddAccount(a.ctx)
-		a.cfg.Update(func() {
-			s.starting = false
+		a.post(func() {
+			st.starting.Set(false)
 			if err != nil {
-				s.err = err.Error()
+				st.err.Set(err.Error())
 			}
 		})
 	}()

@@ -79,15 +79,30 @@ func repositoryOf(ctx context.Context, dir string) (repository, subfolder string
 	return filepath.FromSlash(top), subfolder
 }
 
+// hasRef reports that dir's repository has the full git ref name.
+func hasRef(ctx context.Context, dir, ref string) bool {
+	_, err := git(ctx, dir, "show-ref", "--verify", "--quiet", ref)
+	return err == nil
+}
+
 // hasBranch reports that dir's repository has the local branch name.
 func hasBranch(ctx context.Context, dir, name string) bool {
-	_, err := git(ctx, dir, "show-ref", "--verify", "--quiet", "refs/heads/"+name)
-	return err == nil
+	return hasRef(ctx, dir, "refs/heads/"+name)
+}
+
+// baseRefs returns local refs to compare against base (base itself, plus
+// origin/<base> if present locally).
+func baseRefs(ctx context.Context, dir, base string) []string {
+	refs := []string{base}
+	if !strings.HasPrefix(base, "origin/") && hasRef(ctx, dir, "refs/remotes/origin/"+base) {
+		refs = append(refs, "origin/"+base)
+	}
+	return refs
 }
 
 // unmergedWork says what a worktree holds that its base does not: changes
 // not committed, or commits not in base; "" for nothing, which includes a
-// branch merged into base.
+// branch merged, rebased, or squash-merged into base or origin/<base>.
 func unmergedWork(ctx context.Context, worktree, base string) (string, error) {
 	status, err := git(ctx, worktree, "status", "--porcelain")
 	if err != nil {
@@ -99,14 +114,52 @@ func unmergedWork(ctx context.Context, worktree, base string) (string, error) {
 	if base == "" {
 		return "its base branch is not known", nil
 	}
-	_, err = git(ctx, worktree, "merge-base", "--is-ancestor", "HEAD", base)
-	var exit *exec.ExitError
-	switch {
-	case err == nil:
-		return "", nil
-	case errors.As(err, &exit) && exit.ExitCode() == 1:
-		return "its branch has commits not merged into " + base, nil
-	default:
-		return "", err
+	var lastErr error
+	checkedAny := false
+	for _, ref := range baseRefs(ctx, worktree, base) {
+		_, err = git(ctx, worktree, "merge-base", "--is-ancestor", "HEAD", ref)
+		var exit *exec.ExitError
+		switch {
+		case err == nil:
+			return "", nil
+		case errors.As(err, &exit) && exit.ExitCode() == 1:
+			checkedAny = true
+			if isCherryOrSquashMerged(ctx, worktree, ref) {
+				return "", nil
+			}
+		default:
+			lastErr = err
+		}
 	}
+	if checkedAny {
+		return "its branch has commits not merged into " + base, nil
+	}
+	return "", lastErr
+}
+
+// isCherryOrSquashMerged detects rebased commits (git cherry) or a squash
+// merge commit on ref whose tree matches HEAD against the merge-base.
+func isCherryOrSquashMerged(ctx context.Context, worktree, ref string) bool {
+	if cherry, err := git(ctx, worktree, "cherry", ref, "HEAD"); err == nil && noUnpickedCommits(cherry) {
+		return true
+	}
+	mb, err := git(ctx, worktree, "merge-base", ref, "HEAD")
+	if err != nil || mb == "" {
+		return false
+	}
+	tmp, err := git(ctx, worktree, "-c", "user.name=droi", "-c", "user.email=droi@invalid", "commit-tree", "HEAD^{tree}", "-p", mb, "-m", "squash-check")
+	if err != nil || tmp == "" {
+		return false
+	}
+	cherry, err := git(ctx, worktree, "cherry", ref, tmp)
+	return err == nil && noUnpickedCommits(cherry)
+}
+
+func noUnpickedCommits(cherry string) bool {
+	for line := range strings.SplitSeq(cherry, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "+") {
+			return false
+		}
+	}
+	return true
 }

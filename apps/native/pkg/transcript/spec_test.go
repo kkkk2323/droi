@@ -22,6 +22,7 @@ func specCall(t *testing.T, result string) *ToolCall {
 }
 
 func TestReadSpec(t *testing.T) {
+	t.Parallel()
 	eq(t, ReadSpec(specCall(t, "")), SpecPlan{Title: "Hello", Plan: "1. Add hello.txt"})
 	eq(t, ReadSpec(specCall(t, `[{"type":"tool_result","toolUseId":"spec","isError":true,"content":"Error: Plan not approved - remaining in Spec Mode."}]`)).State, SpecRejected)
 
@@ -39,6 +40,7 @@ func TestReadSpec(t *testing.T) {
 // The first message of a Session a spec handoff started, as droid 1.1's
 // buildSpecHandoffPrompt writes it, with and without the user's note.
 func TestReadSpecHandoff(t *testing.T) {
+	t.Parallel()
 	const details = "If you need specific details from the planning session (like exact code snippets, error messages, or content generated), read the full transcript at: /Users/dev/.factory/sessions/a.jsonl"
 	got, ok := ReadSpecHandoff("Implement the following plan:\n\nUser note: Keep it short\n\n## Steps\n\n1. Add hello.txt\n\n" + details)
 	eq(t, []any{got, ok}, []any{SpecHandoff{Note: "Keep it short", Plan: "## Steps\n\n1. Add hello.txt", Source: "/Users/dev/.factory/sessions/a.jsonl"}, true})

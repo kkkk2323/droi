@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,7 +51,7 @@ func (h *harness) tabMenu(title, item string) {
 	if !ok {
 		h.t.Fatalf("no tab %q in %q", title, h.tt.Texts())
 	}
-	h.tt.RightClickAt(r.X-r.W/2, r.Y+r.H/2)
+	h.tt.RightClickAt(ui.Point{X: r.X - r.W/2, Y: r.Y + r.H/2})
 	h.frame()
 	if err := h.tt.ChooseMenuItem(item); err != nil {
 		h.t.Fatal(err)
@@ -141,7 +142,7 @@ func TestAWorkstreamRowSaysWhatItsAgentsDo(t *testing.T) {
 // With no Workstream the group offers to start one, and so does its title.
 func TestAnEmptyWorkstreamsGroupOffersTheFirst(t *testing.T) {
 	h := workstreamsHarness(t, &fakeWorkstreams{}, func(cfg *Config) {})
-	h.a.workstreams.list = []gateway.Workstream{}
+	h.a.workstreams.setList([]gateway.Workstream{})
 	sc := fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Fix the login race", Cwd: "/Users/dev/acme-web", Messages: []fakedaemon.Message{{Role: "user", Text: "Go on"}}}}}
 	h = workstreamsHarnessOf(t, sc, &fakeWorkstreams{}, nil)
 	h.until("the Session list", func() bool { return h.hasText("Fix the login race") })
@@ -358,14 +359,13 @@ func TestTheOrchestratorPageNotesWhatWaitsAndWorks(t *testing.T) {
 	h.a.showTab("ws-1", "")
 	h.notifyState("agent-1", "idle")
 	h.notifyState("agent-2", "thinking")
-	// The panel lists them: no count over the composer, only the sidebar's
-	// (a name and a text).
+	// The panel lists them: no count over the composer, only the sidebar's.
 	h.until("agent working, the other at rest", func() bool { return h.finds("Client switch, Working") && !h.finds("View Agent") })
-	if h.textCount("1 agent working") != 2 {
+	if h.textCount("1 agent working") != 1 {
 		t.Fatalf("the count shows with the panel open: %q", h.tt.Texts())
 	}
 	h.click("Hide panel")
-	h.until("the count", func() bool { return h.textCount("1 agent working") == 4 })
+	h.until("the count", func() bool { return h.textCount("1 agent working") == 2 })
 	h.shot("workstream-working")
 	// The sidebar's row has the same words: the button is the one that ends
 	// the composer's top edge, at the right.
@@ -373,7 +373,7 @@ func TestTheOrchestratorPageNotesWhatWaitsAndWorks(t *testing.T) {
 	if !ok {
 		t.Fatalf("no composer: %q", h.tt.Texts())
 	}
-	h.tt.ClickAt(box.X+box.W-70, box.Y-20)
+	h.tt.ClickAt(ui.Point{X: box.X + box.W - 70, Y: box.Y - 20})
 	h.frame()
 	h.until("the panel", func() bool { return h.finds("Workstream panel") })
 }
@@ -394,7 +394,7 @@ func TestAnEmptyOrchestratorShowsTheWelcome(t *testing.T) {
 	h.click("Hide panel")
 	h.until("the panel gone", func() bool { return h.finds("Show panel") })
 	h.click("Files")
-	h.until("the panel on Files", func() bool { return h.finds("Workstream panel") && h.hasText("Search files") })
+	h.until("the panel on Files", func() bool { return h.finds("Workstream panel") && h.finds("Search files") })
 }
 
 // The dialog starts a Workstream from a name and a folder: Enter does, and no
@@ -424,7 +424,7 @@ func TestStartingAWorkstreamFromTheDialog(t *testing.T) {
 	if len(created) != 1 || created[0].Title != "Payment migration" || created[0].Goal != "" || created[0].Workspace == "" {
 		t.Fatalf("created %+v", created)
 	}
-	if h.a.workstreams.newOpen {
+	if h.a.workstreams.newOpenSig.Peek() {
 		t.Fatal("the dialog stays")
 	}
 }
@@ -437,13 +437,13 @@ func TestTheDialogKeepsTheNameShortAndNeedsOne(t *testing.T) {
 	h.a.openNewWorkstream()
 	h.frame()
 	h.a.startWorkstream()
-	if h.a.workstreams.form.err == "" {
+	if h.a.workstreams.form.errSig.Peek().msg == "" {
 		t.Fatal("an empty name started")
 	}
-	h.a.workstreams.form.name = strings.Repeat("é", 150)
+	h.a.workstreams.form.nameSig.Set(strings.Repeat("é", 150))
 	h.frame()
 	h.frame()
-	if n := len([]rune(h.a.workstreams.form.name)); n != workstreamNameMax {
+	if n := len([]rune(h.a.workstreams.form.nameSig.Peek())); n != workstreamNameMax {
 		t.Fatalf("name of %d characters", n)
 	}
 	if created, _, _ := fake.calls(); len(created) != 0 {
@@ -462,7 +462,7 @@ func TestArchivingAWorkstreamFromItsMenu(t *testing.T) {
 	h.until("the dialog", func() bool { return h.finds("Archive Workstream") && h.hasText("Its agents stop and are archived") })
 	h.click("Archive Workstream")
 	h.until("archived", func() bool { _, _, archived := fake.calls(); return len(archived) == 1 && archived[0] == "ws-1" })
-	if h.a.workstreams.archiveFor != "" {
+	if h.a.workstreams.archiveForSig.Peek() != "" {
 		t.Fatal("the dialog stays")
 	}
 }
@@ -640,6 +640,7 @@ func TestGoalTabShowsPlanMarkdownAndEmptyState(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.move(2 * time.Second)
+	h.tt.Advance(2 * time.Second)
 	h.until("plan rendered", func() bool {
 		return h.hasText("plan.md") && h.hasText("Migration Plan") && h.hasText("Step one")
 	})
@@ -663,6 +664,7 @@ func TestGoalTabShowsPlanMarkdownAndEmptyState(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.move(2 * time.Second)
+	h.tt.Advance(2 * time.Second)
 	h.until("promise rendered", func() bool {
 		return h.hasText("promise.md") && h.hasText("All tests stay green.")
 	})
@@ -1067,8 +1069,9 @@ func TestPRsIgnoreChatHistoryCodeBlocksAndExternalRepos(t *testing.T) {
 			}
 		}
 	}
-	h.a.listRev++
+	h.a.listVer++
 	h.a.mu.Unlock()
+	h.a.scheduleSync()
 	// Open agent-1 so its session messages (including Assistant history & ToolResult) are loaded.
 	h.until("agent row ready", func() bool { return h.hasText("gRPC endpoints") })
 	h.click("gRPC endpoints")
@@ -1256,8 +1259,9 @@ func TestPRFallbackTightenedOnRPCError(t *testing.T) {
 			}
 		}
 	}
-	h.a.listRev++
+	h.a.listVer++
 	h.a.mu.Unlock()
+	h.a.scheduleSync()
 	h.frame()
 
 	h.until("artifact fallback shown on RPC error", func() bool {
@@ -1392,5 +1396,127 @@ func TestAgentRowLongChineseTitleAndMorePRsButton(t *testing.T) {
 	h.click("Show all 3 pull requests")
 	h.until("switched to PRs tab", func() bool {
 		return h.hasText("#340 Newest") && h.hasText("#338 Second") && h.hasText("#337 Third")
+	})
+}
+
+func TestTasksTabListsGroupedTasksAndOpensOwner(t *testing.T) {
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		tasks: []gateway.WorkstreamTask{
+			{
+				ID:     "TASK-1",
+				Title:  "Implement gRPC server",
+				Status: "in_progress",
+				Stage:  "implement",
+				Links:  []gateway.WorkstreamTaskLink{{Type: "session_id", Value: "agent-1", Label: "gRPC endpoints"}},
+			},
+			{
+				ID:     "TASK-2",
+				Title:  "Verify client switch",
+				Status: "done",
+				Links:  []gateway.WorkstreamTaskLink{{Type: "pr_url", Value: "https://github.com/acme/pay/pull/210", Label: "#210"}},
+			},
+		},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	h.openOrchestrator()
+	h.click("Tasks")
+	h.until("tasks rendered", func() bool {
+		return h.hasText("In progress") && h.hasText("Done") && h.hasText("TASK-1") && h.hasText("Implement gRPC server") && h.hasText("implement") && h.hasText("#210")
+	})
+	h.click("Open agent gRPC endpoints")
+	h.until("agent opened from task", func() bool {
+		return h.a.wsState("ws-1").Active == "agent-1"
+	})
+}
+
+func TestAgentRowContextMenuInterruptRenameAndForceArchive(t *testing.T) {
+	fake := &fakeWorkstreams{
+		list:         []gateway.Workstream{paymentWorkstream()},
+		archConflict: &gateway.ConflictError{Code: "agent_busy", Reason: "agent_busy: running"},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	h.openOrchestrator()
+	h.notifyState("agent-2", "streaming_assistant_message")
+	h.until("working row", func() bool { return h.finds("Client switch, Working") })
+	if err := h.tt.RightClick("Client switch, Working"); err != nil {
+		t.Fatal(err)
+	}
+	h.frame()
+	if got := strings.Join(h.tt.Menu(), "|"); !strings.Contains(got, "Interrupt") || !strings.Contains(got, "Rename…") || !strings.Contains(got, "Archive") {
+		t.Fatalf("unexpected agent menu: %q", h.tt.Menu())
+	}
+	if err := h.tt.ChooseMenuItem("Interrupt"); err != nil {
+		t.Fatal(err)
+	}
+	h.until("interrupted recorded", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return slices.Contains(fake.interrupted, "ws-1/agent-2")
+	})
+
+	// Rename via dialog.
+	if err := h.tt.RightClick("Client switch, Working"); err != nil {
+		t.Fatal(err)
+	}
+	h.frame()
+	if err := h.tt.ChooseMenuItem("Rename…"); err != nil {
+		t.Fatal(err)
+	}
+	h.until("rename dialog", func() bool { return h.finds("Agent name") })
+	h.replaceText("Agent name", "Web client v2")
+	h.click("Save")
+	h.until("renamed in list", func() bool { return h.hasText("Web client v2") })
+
+	// Archive hitting 409 conflict then Force archive.
+	if err := h.tt.RightClick("Web client v2, Working"); err != nil {
+		t.Fatal(err)
+	}
+	h.frame()
+	if err := h.tt.ChooseMenuItem("Archive"); err != nil {
+		t.Fatal(err)
+	}
+	h.until("force archive dialog", func() bool { return h.finds("Force archive") })
+	h.click("Force archive")
+	h.until("force archived", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return len(fake.agentArch) >= 2 && fake.agentArch[len(fake.agentArch)-1].Force
+	})
+}
+
+func TestPRsTabContextMenuOpensAgentAndCachesQueries(t *testing.T) {
+	w := paymentWorkstream()
+	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{w}}, nil)
+	var calls atomic.Int32
+	num219 := float64(219)
+	h.a.workstreams.resolvePRs = func(_ context.Context, _ protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		calls.Add(1)
+		sub1, _ := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectBranch{Kind: protocol.DaemonPullRequestSubjectKindBranch, SessionID: "agent-1"})
+		return &protocol.ResolvePullRequestStatusesResult{
+			Statuses: []protocol.DaemonPullRequestStatusResult{
+				{Subject: sub1, Branch: "droi/grpc-endpoints", Record: &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateOpen, URL: "https://github.com/acme/pay/pull/219", Title: "Migrate gRPC endpoints", Number: &num219}},
+			},
+		}, nil
+	}
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("pr listed", func() bool { return h.finds("#219 Migrate gRPC endpoints, Open") })
+	before := calls.Load()
+	for range 20 {
+		h.tt.Frame()
+	}
+	if calls.Load() != before {
+		t.Fatalf("resolvePRs called again on cached frames: before=%d after=%d", before, calls.Load())
+	}
+	if err := h.tt.RightClick("#219 Migrate gRPC endpoints, Open"); err != nil {
+		t.Fatal(err)
+	}
+	h.frame()
+	if err := h.tt.ChooseMenuItem("Open agent"); err != nil {
+		t.Fatal(err)
+	}
+	h.until("opened agent tab from PR", func() bool {
+		return h.a.wsState("ws-1").Active == "agent-1"
 	})
 }

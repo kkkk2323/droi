@@ -1,6 +1,7 @@
 package app
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
@@ -21,12 +22,25 @@ type pickerState = settingsview.PickerState
 type pickerToolMode = settingsview.ToolModeChoice
 
 // settingsBar is the SessionSettingsBar: the model with its reasoning
-// effort, and the autonomy level.
-func (v *sessionView) settingsBar(c *ui.Context, s *session.Session) {
+// effort, Spec mode toggle, and the autonomy level.
+func (v *sessionView) settingsBar(narrowBar func() bool) {
 	a := v.a
 	cs := &v.composer
-	set := s.Settings()
-	choices := models.ToChoices(s.AvailableModels())
+	settings := func() session.Settings {
+		_ = v.settingsRevSig.Get()
+		if sess := v.Session(); sess != nil {
+			return sess.Settings()
+		}
+		return session.Settings{}
+	}
+	choicesMemo := ui.NewMemoFunc(func() []models.Choice {
+		_ = v.settingsRevSig.Get()
+		if sess := v.Session(); sess != nil {
+			return models.ToChoices(sess.AvailableModels())
+		}
+		return nil
+	}, nil)
+	choices := choicesMemo.Get
 	update := func(p protocol.UpdateSessionSettingsParams) {
 		p.SessionID = v.id
 		go func() {
@@ -39,80 +53,113 @@ func (v *sessionView) settingsBar(c *ui.Context, s *session.Session) {
 			}
 		}()
 	}
-	pick := a.modelPicker
-	if v.narrowBar {
-		pick = a.modelPickerCompact
-	}
-	pick(c, &cs.modelOpen, &cs.picker, choices, set.ModelID, string(set.ReasoningEffort),
-		func(id string) { update(protocol.UpdateSessionSettingsParams{ModelID: id}) },
-		func(e string) {
-			update(protocol.UpdateSessionSettingsParams{ReasoningEffort: protocol.ReasoningEffort(e)})
-		}, nil)
-	// A Mission's Sessions have modes of their own.
-	if mode := set.InteractionMode; mode == "" || mode == protocol.DroidInteractionModeAuto || mode == protocol.DroidInteractionModeSpec {
-		spec := mode == protocol.DroidInteractionModeSpec
-		if specToggleAs(c, a.kit, spec, v.narrowBar) {
-			next := protocol.DroidInteractionModeSpec
-			if spec {
-				next = protocol.DroidInteractionModeAuto
-			}
-			update(protocol.UpdateSessionSettingsParams{InteractionMode: next, AutonomyLevel: set.AutonomyLevel})
-		}
-	}
+
 	opts := make([]kit.Option, len(autonomyLevels))
 	for i, l := range autonomyLevels {
 		opts[i] = kit.Option{Value: l, Label: l10n.T(models.AutonomyLabels[l])}
 	}
-	autonomy := a.kit.QuietSelect
-	if v.narrowBar {
-		autonomy = a.kit.QuietIconSelect
+
+	ui.DynamicOn(narrowBar, func(compact bool) {
+		if compact {
+			a.modelPickerCompact(cs.modelOpenSig, &cs.picker, choices,
+				func() string { return settings().ModelID },
+				func() string { return string(settings().ReasoningEffort) },
+				func(id string) { update(protocol.UpdateSessionSettingsParams{ModelID: id}) },
+				func(e string) {
+					update(protocol.UpdateSessionSettingsParams{ReasoningEffort: protocol.ReasoningEffort(e)})
+				},
+				nil,
+			)
+		} else {
+			a.modelPicker(cs.modelOpenSig, &cs.picker, choices,
+				func() string { return settings().ModelID },
+				func() string { return string(settings().ReasoningEffort) },
+				func(id string) { update(protocol.UpdateSessionSettingsParams{ModelID: id}) },
+				func(e string) {
+					update(protocol.UpdateSessionSettingsParams{ReasoningEffort: protocol.ReasoningEffort(e)})
+				},
+				nil,
+			)
+		}
+	})
+
+	// A Mission's Sessions have modes of their own.
+	showSpec := func() bool {
+		mode := settings().InteractionMode
+		return mode == "" || mode == protocol.DroidInteractionModeAuto || mode == protocol.DroidInteractionModeSpec
 	}
-	if next, ok := autonomy(c, L("Autonomy"), "shield-check", string(set.AutonomyLevel), opts); ok {
-		update(protocol.UpdateSessionSettingsParams{AutonomyLevel: protocol.AutonomyLevel(next)})
-	}
+	ui.Show(showSpec, func() {
+		specOn := func() bool { return settings().InteractionMode == protocol.DroidInteractionModeSpec }
+		specToggleAs(a.kit, specOn, narrowBar, func() {
+			cur := ui.Untrack(settings)
+			next := protocol.DroidInteractionModeSpec
+			if cur.InteractionMode == protocol.DroidInteractionModeSpec {
+				next = protocol.DroidInteractionModeAuto
+			}
+			update(protocol.UpdateSessionSettingsParams{InteractionMode: next, AutonomyLevel: cur.AutonomyLevel})
+		})
+	})
+
+	ui.DynamicOn(narrowBar, func(compact bool) {
+		val := func() string { return string(settings().AutonomyLevel) }
+		optsFn := func() []kit.Option { return opts }
+		onSel := func(next string) {
+			update(protocol.UpdateSessionSettingsParams{AutonomyLevel: protocol.AutonomyLevel(next)})
+		}
+		if compact {
+			a.kit.QuietIconSelectWith(L("Autonomy"), "shield-check", val, optsFn, onSel)
+		} else {
+			a.kit.QuietSelectWith(L("Autonomy"), "shield-check", val, optsFn, onSel)
+		}
+	})
 }
 
 // specToggle is the Spec mode switch beside the composer's settings: in
-// Spec mode Droid plans with the user before it changes anything. It
-// reports a click.
-func specToggle(c *ui.Context, k *kit.Kit, on bool) bool { return specToggleAs(c, k, on, false) }
+// Spec mode Droid plans with the user before it changes anything.
+func specToggle(k *kit.Kit, on func() bool, onClick func()) {
+	specToggleAs(k, on, nil, onClick)
+}
 
-// specToggleAs is specToggle, with only its icon when iconOnly.
-func specToggleAs(c *ui.Context, k *kit.Kit, on, iconOnly bool) bool {
+// specToggleAs is specToggle, with only its icon when iconOnly returns true.
+func specToggleAs(k *kit.Kit, on func() bool, iconOnly func() bool, onClick func()) {
 	t := k.T
-	b := k.QuietTrigger(c, L("Spec mode"), false).Role(ui.RoleToggleButton).Checked(on).Tooltip(L("Plan with Droid before it changes anything"))
-	fg := t.Foreground.Alpha(0.75)
-	if b.Hovered() {
-		fg = t.Foreground
-	}
-	if on {
-		fg = t.InfoForeground
-		b.Background(t.Info.Alpha(0.12))
-	}
+	b := k.QuietTrigger(L("Spec mode"), nil).
+		Role(ui.RoleToggleButton).
+		Checked(on).
+		Tooltip(L("Plan with Droid before it changes anything")).
+		OnClick(onClick).
+		Style(
+			s.TextColor(t.Foreground.Alpha(0.75)),
+			s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+			s.When(on, s.Background(t.Info.Alpha(0.12)), s.TextColor(t.InfoForeground)),
+		)
 	b.Children(func() {
-		k.Icon(c, "list-checks", 14, fg)
-		if !iconOnly {
-			k.Text(c, "Spec", 13, 19.5).TextColor(fg).SingleLine()
+		k.Icon("list-checks", 14, s.Color{})
+		if iconOnly == nil {
+			k.Text("Spec", 13, 19.5).Style(s.SingleLine(true))
+		} else {
+			ui.Show(func() bool { return !iconOnly() }, func() {
+				k.Text("Spec", 13, 19.5).Style(s.SingleLine(true))
+			})
 		}
 	})
-	return b.Clicked()
 }
 
-func (a *App) modelPicker(c *ui.Context, open *bool, st *pickerState, choices []models.Choice, value, effort string, onModel, onEffort func(string), tools *pickerToolMode) {
-	settingsview.ModelPicker(c, a.kit, a.prefs, open, st, choices, value, effort, onModel, onEffort, tools)
+func (a *App) modelPicker(open *ui.Signal[bool], st *pickerState, choices func() []models.Choice, value, effort func() string, onModel, onEffort func(string), tools *pickerToolMode) {
+	settingsview.ModelPicker(a.kit, a.prefs, open, st, choices, value, effort, onModel, onEffort, tools)
 }
 
-func (a *App) modelPickerCompact(c *ui.Context, open *bool, st *pickerState, choices []models.Choice, value, effort string, onModel, onEffort func(string), tools *pickerToolMode) {
-	settingsview.ModelPickerCompact(c, a.kit, a.prefs, open, st, choices, value, effort, onModel, onEffort, tools)
+func (a *App) modelPickerCompact(open *ui.Signal[bool], st *pickerState, choices func() []models.Choice, value, effort func() string, onModel, onEffort func(string), tools *pickerToolMode) {
+	settingsview.ModelPickerCompact(a.kit, a.prefs, open, st, choices, value, effort, onModel, onEffort, tools)
 }
 
-func (a *App) modelField(c *ui.Context, label string, disabled bool, open *bool, st *pickerState, choices []models.Choice, value string, onModel func(string)) {
-	settingsview.ModelField(c, a.kit, a.prefs, label, disabled, open, st, choices, value, onModel)
+func (a *App) modelField(label string, disabled func() bool, open *ui.Signal[bool], st *pickerState, choices func() []models.Choice, value func() string, onModel func(string)) {
+	settingsview.ModelField(a.kit, a.prefs, label, disabled, open, st, choices, value, onModel)
 }
 
-func contains(list []string, s string) bool {
+func contains(list []string, target string) bool {
 	for _, x := range list {
-		if x == s {
+		if x == target {
 			return true
 		}
 	}

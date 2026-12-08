@@ -32,10 +32,6 @@ export interface ScriptRun {
   value: string | null
 }
 
-export function isScriptLifecycle(call: ToolCall): boolean {
-  return call.nested !== undefined
-}
-
 const CLOSING_LINE = /^\[Script (?:completed|failed)[^\n]*\]$/
 
 export function readScriptRun(call: ToolCall): ScriptRun {

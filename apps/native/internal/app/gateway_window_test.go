@@ -234,7 +234,7 @@ func TestACreatedFolderThatTheGatewayRefusesToMakeShowsItsReason(t *testing.T) {
 func TestCopySessionDetailsHasTheTranscriptLocationTheGatewayGives(t *testing.T) {
 	h := newHarness(t, sessionsScenario(), "")
 	h.openSession("Fix the login race")
-	id := h.a.route.SessionID
+	id := h.a.Route().SessionID
 	const file = "/srv/factory/sessions/-Users-dev-acme/transcript.jsonl"
 	h.mu.Lock()
 	h.transcripts[id] = file
@@ -246,16 +246,18 @@ func TestCopySessionDetailsHasTheTranscriptLocationTheGatewayGives(t *testing.T)
 	if got := h.tt.Clipboard(); !strings.Contains(got, id) {
 		t.Fatalf("the details %q do not name the Session", got)
 	}
+	h.assertClean()
 }
 
 func TestCopySessionDetailsWithoutATranscriptStillCopiesTheRest(t *testing.T) {
 	h := newHarness(t, sessionsScenario(), "")
 	h.openSession("Fix the login race")
-	id := h.a.route.SessionID
+	id := h.a.Route().SessionID
 	h.click("Session actions")
 	h.click("Copy session details")
 	h.until("the details", func() bool { return strings.Contains(h.tt.Clipboard(), id) })
 	if got := h.tt.Clipboard(); strings.Contains(got, "Transcript") {
 		t.Fatalf("the details %q name a transcript the Gateway does not have", got)
 	}
+	h.assertClean()
 }

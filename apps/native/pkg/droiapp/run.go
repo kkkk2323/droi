@@ -187,13 +187,17 @@ func Run(o Options) {
 	extCtx, stopExtensions := context.WithCancel(context.Background())
 	localToken := gateway.NewLocalToken()
 	var win *mygo.Window
-	bar := &menuBar{win: func() *mygo.Window { return win }}
+	// shown is the window's insides for the computer it follows, built
+	// again in place of the old when the window switches to another; this
+	// computer's Host, Gateway and Memory run all the same, for its phones
+	// and Automations. Main thread only.
+	shown := ui.NewSignal[*inside](nil)
+	bar := &menuBar{shown: shown, win: func() *mygo.Window { return win }}
 	update := func(fn func()) {
 		if win != nil {
 			win.Update(func() {
 				fn()
 				bar.sync()
-				bar.invalidate()
 			})
 		}
 	}
@@ -223,11 +227,6 @@ func Run(o Options) {
 	}
 
 	var setMenu func()
-	// shown is the window's insides for the computer it follows, built
-	// again in place of the old when the window switches to another; this
-	// computer's Host, Gateway and Memory run all the same, for its phones
-	// and Automations. Main thread only.
-	var shown *inside
 	var switchTo func(to *computer.Paired)
 	open := func(followed *computer.Paired) *inside {
 		via := newRoute(followed)
@@ -288,17 +287,19 @@ func Run(o Options) {
 		})
 		return &inside{ctl: ctl, app: a, following: followed != nil}
 	}
-	shown = open(computer.Load(userPrefs))
+	shown.Set(open(computer.Load(userPrefs)))
 	switchTo = func(to *computer.Paired) {
-		old := shown
-		shown = open(to)
-		shown.app.SetLocale(systemLocale())
-		shown.start(h)
-		old.close()
+		old := shown.Peek()
+		next := open(to)
+		next.app.SetLocale(systemLocale())
+		next.start(h)
+		shown.Set(next)
+		if old != nil {
+			old.close()
+		}
 		update(func() {})
 	}
-	current := func() *app.App { return shown.app }
-	bar.current = current
+	current := func() *app.App { return shown.Peek().app }
 
 	if updater != nil {
 		var waiting sync.Once
@@ -340,7 +341,13 @@ func Run(o Options) {
 			MinHeight:       480,
 			StateKey:        "main",
 			BackgroundColor: "#f3f3f3",
-			Content:         ui.View(func(c *ui.Context) { current().View(c) }),
+			Content: ui.View(func() {
+				ui.DynamicOn(shown.Get, func(cur *inside) {
+					if cur != nil {
+						cur.app.View()
+					}
+				})
+			}),
 		}
 		if mac {
 			// Centres the traffic lights (about 14pt tall) in the Client's 44pt
@@ -355,12 +362,12 @@ func Run(o Options) {
 		win = mygo.NewWindow(opts)
 		h.Start()
 		exts.start(extCtx, h)
-		shown.start(h)
+		shown.Peek().start(h)
 		if updater != nil {
 			go updater.Schedule(context.Background())
 		}
 		update(func() {})
-		go bar.tick(update)
+		go bar.tick(extCtx, update)
 	})
 	mygo.App.OnActivate(func(visible bool) {
 		if win != nil && !visible {
@@ -381,7 +388,9 @@ func Run(o Options) {
 		}
 		mem.Stop()
 		svc.Stop()
-		shown.close()
+		if cur := shown.Peek(); cur != nil {
+			cur.close()
+		}
 		h.Stop()
 	})
 	if err := mygo.App.Run(); err != nil {

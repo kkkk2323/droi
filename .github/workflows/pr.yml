@@ -4,6 +4,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
 
 # A newer push to a pull request's branch cancels the run it replaces;
 # main keeps every run.
@@ -11,13 +16,163 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The suites run side by side.
+# The suites run side by side after a lightweight API-only path filter.
+# Total concurrent macOS runners stay <= 5 even when phone-mygo runs
+# (4 native shards + 1 phone-mygo = 5), avoiding GitHub's 5-macOS queue cap.
 jobs:
-  check:
+  changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      js: ${{ steps.filter.outputs.js }}
+      native: ${{ steps.filter.outputs.native }}
+      windows_keypool: ${{ steps.filter.outputs.windows_keypool }}
+      phone_e2e: ${{ steps.filter.outputs.phone_e2e }}
+      phone_mygo: ${{ steps.filter.outputs.phone_mygo }}
+    steps:
+      - name: Classify changed paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import fnmatch, os, subprocess, sys
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          event = os.environ.get("EVENT_NAME", "")
+
+          def emit(flags):
+              with open(out_path, "a") as f:
+                  for k, v in flags.items():
+                      val = "true" if v else "false"
+                      print(f"{k}={val}")
+                      f.write(f"{k}={val}\n")
+
+          all_true = {
+              "js": True,
+              "native": True,
+              "windows_keypool": True,
+              "phone_e2e": True,
+              "phone_mygo": True,
+          }
+
+          if event != "pull_request":
+              emit(all_true)
+              sys.exit(0)
+
+          pr = os.environ.get("PR_NUMBER", "")
+          repo = os.environ.get("REPO", "")
+          try:
+              raw = subprocess.check_output(
+                  ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/files", "--jq", ".[].filename"],
+                  text=True,
+              )
+              files = [line.strip() for line in raw.splitlines() if line.strip()]
+          except Exception as exc:
+              print(f"::warning::Failed to fetch PR files ({exc}); failing open to run all suites.")
+              emit(all_true)
+              sys.exit(0)
+
+          if not files:
+              emit(all_true)
+              sys.exit(0)
+
+          def matches_any(path, patterns):
+              for pat in patterns:
+                  if pat.endswith("/**"):
+                      prefix = pat[:-3]
+                      if path == prefix or path.startswith(prefix + "/"):
+                          return True
+                  elif fnmatch.fnmatch(path, pat):
+                      return True
+              return False
+
+          rules = {
+              "js": [
+                  "apps/mobile/**",
+                  "packages/**",
+                  "tests/**",
+                  "package.json",
+                  "pnpm-lock.yaml",
+                  "pnpm-workspace.yaml",
+                  "tsconfig.json",
+                  "vitest.config.ts",
+                  ".oxlintrc.json",
+                  ".oxfmtrc.json",
+                  ".github/workflows/pr.yml",
+              ],
+              "native": [
+                  "apps/native/**",
+                  "go.work",
+                  ".github/workflows/pr.yml",
+                  ".github/actions/setup-go-fast/**",
+                  ".github/scripts/shard-go-tests.py",
+              ],
+              # Exact `go list -deps` closure of the 5 Windows-tested packages.
+              "windows_keypool": [
+                  "apps/native/pkg/droidhook/**",
+                  "apps/native/pkg/keypool/**",
+                  "apps/native/pkg/llmproxy/**",
+                  "apps/native/pkg/host/**",
+                  "apps/native/pkg/gateway/**",
+                  "apps/native/pkg/sessions/**",
+                  "apps/native/pkg/sessiontimes/**",
+                  "apps/native/pkg/brand/**",
+                  "apps/native/pkg/dashkit/**",
+                  "apps/native/pkg/icons/**",
+                  "apps/native/pkg/kit/**",
+                  "apps/native/pkg/l10n/**",
+                  "apps/native/pkg/theme/**",
+                  "apps/native/internal/llmusage/**",
+                  "apps/native/internal/relay/**",
+                  "apps/native/assets/**",
+                  "apps/native/go.mod",
+                  "apps/native/go.sum",
+                  "go.work",
+                  ".github/workflows/pr.yml",
+                  ".github/actions/setup-go-fast/**",
+              ],
+              # Includes apps/native/mygo.json because app.config.ts and fixtures.ts assert version parity.
+              "phone_e2e": [
+                  "apps/mobile/**",
+                  "packages/daemon-layer/**",
+                  "tests/**",
+                  "apps/native/mygo.json",
+                  "package.json",
+                  "pnpm-lock.yaml",
+                  "pnpm-workspace.yaml",
+                  ".github/workflows/pr.yml",
+              ],
+              # Go code in apps/native/phone is also type-checked by go-checks (`go vet ./apps/native/...`).
+              "phone_mygo": [
+                  "apps/native/phone/**",
+                  "apps/native/go.mod",
+                  "apps/native/go.sum",
+                  "go.work",
+                  ".github/workflows/pr.yml",
+                  ".github/actions/setup-go-fast/**",
+              ],
+          }
+
+          flags = {
+              key: any(matches_any(f, pats) for f in files)
+              for key, pats in rules.items()
+          }
+          emit(flags)
+          PY
+
+  check:
+    needs: changes
+    if: needs.changes.outputs.js == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@v6
 
@@ -26,138 +181,282 @@ jobs:
           node-version: 24
           cache: 'pnpm'
 
-      - run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile --prefer-offline
 
-      - run: pnpm check
+      - name: Format, lint, typecheck, and unit tests (parallel)
+        run: |
+          set -u
+          tmp="$(mktemp -d)"
+          pids=(); names=()
+          run_bg() {
+            local name="$1"; shift
+            names+=("$name")
+            "$@" >"$tmp/$name.log" 2>&1 &
+            pids+=($!)
+          }
+          run_bg format pnpm format:check
+          run_bg lint pnpm lint
+          run_bg tc-root pnpm typecheck:root
+          run_bg tc-layer pnpm typecheck:layer
+          run_bg tc-mobile pnpm typecheck:mobile
+          run_bg tc-tests pnpm typecheck:tests
+          run_bg test pnpm test
 
-      - run: pnpm test
+          fail=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "::error::${names[$i]} failed"
+              cat "$tmp/${names[$i]}.log"
+              fail=1
+            fi
+          done
+          rm -rf "$tmp"
+          exit "$fail"
 
   # Formatting, vetting and the Linux builds of the native app read the code
-  # only: Ubuntu does them while the macOS runners run the tests. Vet each
-  # GOOS the app ships for, as its files differ between them.
+  # only: Ubuntu runs them all in parallel with a warm rolling GOCACHE.
   go-checks:
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v7
         with:
-          go-version-file: apps/native/go.mod
-          cache-dependency-path: apps/native/go.sum
+          persist-credentials: false
 
-      - name: Format
-        run: |
-          gofmt="$(go env GOROOT)/bin/gofmt"
-          unformatted="$("$gofmt" -l apps/native)"
-          test -z "$unformatted" || { echo "$unformatted"; echo "::error::Not formatted: run \"$(go env GOROOT)/bin/gofmt\" -w apps/native (a gofmt from another Go formats differently)"; exit 1; }
+      - uses: ./.github/actions/setup-go-fast
+        with:
+          cache-scope: gochecks
+          save-gocache: 'true'
 
-      - name: Vet
+      - name: Format, 3-OS vet, and Linux builds (parallel)
         run: |
-          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet ./apps/native/...
-          GOOS=windows CGO_ENABLED=0 go vet ./apps/native/...
-          GOOS=linux CGO_ENABLED=0 go vet ./apps/native/...
+          set -u
+          tmp="$(mktemp -d)"
+          pids=(); names=()
+          run_bg() {
+            local name="$1"; shift
+            names+=("$name")
+            "$@" >"$tmp/$name.log" 2>&1 &
+            pids+=($!)
+          }
 
-      - name: Build for Linux
-        run: |
-          for arch in amd64 arm64; do
-            GOOS=linux GOARCH=$arch CGO_ENABLED=0 go build -o /dev/null ./apps/native
+          run_bg gofmt bash -c '
+            gofmt="$(go env GOROOT)/bin/gofmt"
+            unformatted="$("$gofmt" -l apps/native)"
+            test -z "$unformatted" || { echo "$unformatted"; echo "::error::Not formatted: run \"$(go env GOROOT)/bin/gofmt\" -w apps/native (a gofmt from another Go formats differently)"; exit 1; }
+          '
+          run_bg vet-darwin env GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet ./apps/native/...
+          run_bg vet-windows env GOOS=windows CGO_ENABLED=0 go vet ./apps/native/...
+          run_bg vet-linux env GOOS=linux CGO_ENABLED=0 go vet ./apps/native/...
+          run_bg build-linux-amd64 env GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /dev/null ./apps/native
+          run_bg build-linux-arm64 env GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./apps/native
+
+          fail=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "::error::${names[$i]} failed"
+              cat "$tmp/${names[$i]}.log"
+              fail=1
+            fi
           done
+          rm -rf "$tmp"
+          exit "$fail"
 
-  # The view tests run App.View against the Fake Daemon, which needs Node, and
-  # only macOS draws a frame as a Release does. They take most of the run, so
-  # two shards split them, each in a runner of its own: shards of one runner
-  # only queue behind each other, as each draws its frames on that runner's one
-  # GPU. The same tests also run on one CPU, where one that races the Fake
-  # Daemon's answers fails, not in a Release.
+  # The view tests run App.View against the Fake Daemon on macOS (CoreText
+  # parity with Release). Two runner shards x 4 isolated worker sub-processes
+  # (= 8 LPT-balanced buckets per mode) keep total macOS runners at 4 while
+  # isolating MyGo 1.0's single-threaded reactive runtime per process.
+  # Shard 1 of the normal run also tests the 6 macOS-UI / darwin-only non-app
+  # packages in parallel so every other package can run on Ubuntu.
   native:
     name: native (${{ matrix.run.name }}, shard ${{ matrix.shard }} of 2)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
-      # Every shard must report, whichever goes first.
       fail-fast: false
       matrix:
         run:
           - name: view tests
             args: ''
+            workers: 4
           - name: view tests on one CPU
             args: -test.cpu=1
+            workers: 4
         shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
           node-version: 24
 
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go-fast
         with:
-          go-version-file: apps/native/go.mod
-          cache-dependency-path: apps/native/go.sum
+          cache-scope: native-macos
+          save-gocache: ${{ matrix.run.args == '' && matrix.shard == 1 }}
 
       - name: Build the view tests
         run: go test -c -o "$RUNNER_TEMP/app.test" ./apps/native/internal/app
 
       - name: Run this shard of the view tests
-        working-directory: apps/native/internal/app
         env:
           ARGS: ${{ matrix.run.args }}
           SHARD: ${{ matrix.shard }}
+          WORKERS: ${{ matrix.run.workers }}
+          RUN_MACOS_UI_PKGS: ${{ matrix.run.args == '' && matrix.shard == 1 }}
         run: |
-          tests="$("$RUNNER_TEMP/app.test" -test.list '^Test')"
-          test -n "$tests" || { echo "::error::no view test was listed"; exit 1; }
-          # A name the pattern would read as a regex is refused rather than
-          # silently matched to nothing.
-          odd="$(printf '%s\n' "$tests" | grep -vxE '[A-Za-z0-9_]+' || true)"
-          test -z "$odd" || { echo "::error::unexpected test names: $odd"; exit 1; }
-          pattern="$(printf '%s\n' "$tests" | awk -v shard="$SHARD" -v of=2 'NR % of == shard - 1 { b = b (b ? "|" : "") $0 } END { print "^(" b ")$" }')"
-          count="$(printf '%s\n' "$pattern" | tr '|' '\n' | wc -l | tr -d ' ')"
-          echo "shard $SHARD of 2: $count tests"
-          "$RUNNER_TEMP/app.test" -test.timeout 10m $ARGS -test.run "$pattern"
+          set -euo pipefail
+          ui_pid=""
+          ui_log="$RUNNER_TEMP/macos-ui-pkgs.log"
+          if [ "$RUN_MACOS_UI_PKGS" = "true" ]; then
+            (
+              go test -timeout 3m \
+                ./apps/native/internal/keepawake \
+                ./apps/native/pkg/kit \
+                ./apps/native/pkg/dashkit \
+                ./apps/native/pkg/settingsview \
+                ./apps/native/pkg/sessionview \
+                ./apps/native/phone/...
+            ) >"$ui_log" 2>&1 &
+            ui_pid=$!
+          fi
 
-  # Every other package's tests: they need Node too, where one starts the Fake
-  # Daemon itself, so they stay on macOS beside the view tests.
+          shard_rc=0
+          python3 .github/scripts/shard-go-tests.py \
+            --binary "$RUNNER_TEMP/app.test" \
+            --cwd apps/native/internal/app \
+            --shard "$SHARD" \
+            --of 2 \
+            --workers "$WORKERS" \
+            --timeout 4m \
+            --extra-args="$ARGS" || shard_rc=$?
+
+          ui_rc=0
+          if [ -n "$ui_pid" ]; then
+            wait "$ui_pid" || ui_rc=$?
+            echo "=== macOS UI & darwin packages ==="
+            cat "$ui_log"
+          fi
+
+          if [ "$shard_rc" -ne 0 ] || [ "$ui_rc" -ne 0 ]; then
+            exit 1
+          fi
+
+  # Non-UI Go packages run on Ubuntu (20 concurrent runners, fast Go setup, and
+  # Linux coverage for `droi host`), split into orchestration vs core shards.
+  # Any newly added Go package automatically lands in the `core` shard.
   native-packages:
-    runs-on: macos-latest
-    timeout-minutes: 20
+    name: native-packages (${{ matrix.group }})
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [orchestration, core]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
           node-version: 24
 
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go-fast
         with:
-          go-version-file: apps/native/go.mod
-          cache-dependency-path: apps/native/go.sum
+          cache-scope: native-ubuntu
+          save-gocache: ${{ matrix.group == 'core' }}
 
-      - name: The other packages' tests
-        run: go test $(go list ./apps/native/... | grep -v '/internal/app$')
+      - name: Run package tests (${{ matrix.group }})
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          if [ "$GROUP" = "orchestration" ]; then
+            go test -timeout 3m \
+              ./apps/native/internal/workstream \
+              ./apps/native/internal/hostsession \
+              ./apps/native/internal/automationwork \
+              ./apps/native/internal/hostrun
+          else
+            pkgs="$(go list ./apps/native/... | grep -Ev '/(internal/(app|keepawake|workstream|hostsession|automationwork|hostrun)|pkg/(kit|dashkit|settingsview|sessionview)|phone(/.*)?)$')"
+            echo "$pkgs"
+            go test -timeout 3m $pkgs
+          fi
 
   # Droi's droid and its Key Hook, the Key Pool and its LLM Proxy on Windows,
   # where paths, file locks and process signals differ (ADR 0033).
   key-pool-windows:
+    needs: changes
+    if: needs.changes.outputs.windows_keypool == 'true'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v7
         with:
-          go-version-file: apps/native/go.mod
-          cache-dependency-path: apps/native/go.sum
+          persist-credentials: false
+          sparse-checkout: |
+            apps/native
+            go.work
+            .github/actions/setup-go-fast
 
-      - run: go test ./apps/native/pkg/droidhook/... ./apps/native/pkg/keypool ./apps/native/pkg/llmproxy/... ./apps/native/internal/llmusage
+      - uses: ./.github/actions/setup-go-fast
+        with:
+          cache-scope: win-keypool
+          save-gocache: 'true'
 
-      - run: go test ./apps/native/pkg/host -run 'TestTheDaemonSeesItsAnchorGo|TestTheDaemonAnchorEndsWhenItsInputCloses'
+      - name: Run Windows Key Pool and Host anchor tests (parallel)
+        shell: bash
+        run: |
+          set -u
+          tmp="$(mktemp -d)"
+          (
+            go test -timeout 3m \
+              ./apps/native/pkg/droidhook/... \
+              ./apps/native/pkg/keypool \
+              ./apps/native/pkg/llmproxy/... \
+              ./apps/native/internal/llmusage
+          ) >"$tmp/keypool.log" 2>&1 &
+          p1=$!
+          (
+            go test -timeout 3m \
+              ./apps/native/pkg/host \
+              -run 'TestTheDaemonSeesItsAnchorGo|TestTheDaemonAnchorEndsWhenItsInputCloses'
+          ) >"$tmp/host.log" 2>&1 &
+          p2=$!
+
+          rc1=0; rc2=0
+          wait "$p1" || rc1=$?
+          wait "$p2" || rc2=$?
+          cat "$tmp/keypool.log"
+          cat "$tmp/host.log"
+          rm -rf "$tmp"
+          if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
+            exit 1
+          fi
 
   phone-e2e:
+    name: phone-e2e (shard ${{ matrix.shard }} of 4)
+    needs: changes
+    if: needs.changes.outputs.phone_e2e == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@v6
 
@@ -166,43 +465,118 @@ jobs:
           node-version: 24
           cache: 'pnpm'
 
-      - run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile --prefer-offline
 
       # Chromium is a download of its own, so keep it until Playwright's version
-      # changes; on a hit only its system packages are needed. apt stalls on a
-      # slow mirror now and then, which a retry rides out.
+      # changes; on a hit only its system packages are needed.
       - uses: actions/cache@v6
+        if: matrix.shard == 1
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ hashFiles('pnpm-lock.yaml') }}
 
-      - name: Install Chromium with its system packages
-        run: |
-          sudo sh -c 'echo "Acquire::Retries \"5\";" > /etc/apt/apt.conf.d/99retries'
-          pnpm -C tests exec playwright install --with-deps chromium
+      - uses: actions/cache/restore@v6
+        if: matrix.shard != 1
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ hashFiles('pnpm-lock.yaml') }}
 
-      - name: Phone App web build against the Fake Daemon
-        run: pnpm test:e2e:phone
+      # Prebuilt Expo web export cached by exact app + daemon-layer + version hash.
+      - id: dist-cache-rw
+        if: matrix.shard == 1
+        uses: actions/cache@v6
+        with:
+          path: apps/mobile/dist
+          key: phone-web-dist-${{ hashFiles('apps/mobile/**', 'packages/daemon-layer/**', 'apps/native/mygo.json', 'pnpm-lock.yaml') }}
+
+      - id: dist-cache-ro
+        if: matrix.shard != 1
+        uses: actions/cache/restore@v6
+        with:
+          path: apps/mobile/dist
+          key: phone-web-dist-${{ hashFiles('apps/mobile/**', 'packages/daemon-layer/**', 'apps/native/mygo.json', 'pnpm-lock.yaml') }}
+
+      # Metro transform cache keyed by mygo.json + config + lockfile so release
+      # versions can never go stale across releases.
+      - if: matrix.shard == 1 && steps.dist-cache-rw.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            apps/mobile/node_modules/.cache
+            /tmp/metro-cache
+          key: metro-${{ hashFiles('pnpm-lock.yaml', 'apps/native/mygo.json', 'apps/mobile/app.config.ts', 'apps/mobile/metro.config.js') }}-${{ github.ref == 'refs/heads/main' && format('main-{0}', github.run_id) || format('pr-{0}', github.event.pull_request.number || github.run_id) }}
+          restore-keys: |
+            metro-${{ hashFiles('pnpm-lock.yaml', 'apps/native/mygo.json', 'apps/mobile/app.config.ts', 'apps/mobile/metro.config.js') }}-main-
+            metro-${{ hashFiles('pnpm-lock.yaml', 'apps/native/mygo.json', 'apps/mobile/app.config.ts', 'apps/mobile/metro.config.js') }}-
+
+      - if: matrix.shard != 1 && steps.dist-cache-ro.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            apps/mobile/node_modules/.cache
+            /tmp/metro-cache
+          key: metro-${{ hashFiles('pnpm-lock.yaml', 'apps/native/mygo.json', 'apps/mobile/app.config.ts', 'apps/mobile/metro.config.js') }}-main-${{ github.run_id }}
+          restore-keys: |
+            metro-${{ hashFiles('pnpm-lock.yaml', 'apps/native/mygo.json', 'apps/mobile/app.config.ts', 'apps/mobile/metro.config.js') }}-main-
+            metro-${{ hashFiles('pnpm-lock.yaml', 'apps/native/mygo.json', 'apps/mobile/app.config.ts', 'apps/mobile/metro.config.js') }}-
+
+      - name: Install Chromium deps and export Phone App web bundle (parallel)
+        env:
+          DIST_HIT: ${{ steps.dist-cache-rw.outputs.cache-hit == 'true' || steps.dist-cache-ro.outputs.cache-hit == 'true' }}
+        run: |
+          set -u
+          tmp="$(mktemp -d)"
+          (
+            sudo sh -c 'echo "Acquire::Retries \"5\";" > /etc/apt/apt.conf.d/99retries'
+            pnpm -C tests exec playwright install --with-deps chromium
+          ) >"$tmp/playwright.log" 2>&1 &
+          p_pw=$!
+
+          export_rc=0
+          if [ "$DIST_HIT" != "true" ]; then
+            pnpm --filter @droi/mobile exec expo export --platform web || export_rc=$?
+          fi
+
+          pw_rc=0
+          wait "$p_pw" || pw_rc=$?
+          if [ "$pw_rc" -ne 0 ]; then
+            echo "::error::playwright install --with-deps chromium failed"
+            cat "$tmp/playwright.log"
+          fi
+          rm -rf "$tmp"
+          if [ "$export_rc" -ne 0 ] || [ "$pw_rc" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Run Playwright shard ${{ matrix.shard }} of 4
+        env:
+          DROI_PREBUILT_WEB: '1'
+          PW_WORKERS: '4'
+        run: pnpm -C tests exec playwright test -c mobile/playwright.config.ts --shard=${{ matrix.shard }}/4
 
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: playwright-report-phone
+          name: playwright-report-phone-shard-${{ matrix.shard }}
           path: tests/test-results
           retention-days: 7
 
   # The MyGo Phone App example (apps/native/phone, ADR 0041) builds for the iOS
   # simulator, which links its Go with Xcode's clang and compiles its Swift plugin.
   phone-mygo:
+    needs: changes
+    if: needs.changes.outputs.phone_mygo == 'true'
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v7
         with:
-          go-version-file: apps/native/go.mod
-          cache-dependency-path: apps/native/go.sum
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-go-fast
+        with:
+          cache-scope: phone-ios
+          save-gocache: 'true'
 
       - name: Build the Phone App for the iOS simulator
         working-directory: apps/native

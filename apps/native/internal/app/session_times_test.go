@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
@@ -70,7 +71,7 @@ func TestAnUnseenResultIsSharedByEveryClient(t *testing.T) {
 	h.settle()
 	h.until("the unread mark", func() bool {
 		_, ok := h.tt.Find("Unread")
-		return ok && h.a.sidebar.unread["s-fix"]
+		return ok && h.a.unreadMemo.Peek()["s-fix"]
 	})
 	// A phone shows it.
 	h.times.Viewed("s-fix")
@@ -107,13 +108,13 @@ func TestTheSessionOnScreenIsNeverUnread(t *testing.T) {
 		return h.a.times.times["s-dark"].Unread()
 	})
 	h.settle()
-	if _, ok := h.tt.Find("Unread"); ok || h.a.sidebar.unread["s-dark"] {
+	if _, ok := h.tt.Find("Unread"); ok || h.a.unreadMemo.Peek()["s-dark"] {
 		t.Fatal("the Session on screen is marked unread")
 	}
 	// This window heard nothing of the end, so the mark shows once the
 	// Session is no longer on screen.
 	h.openRow("Fix the login race", "s-fix")
-	h.until("the mark off screen", func() bool { return h.a.sidebar.unread["s-dark"] })
+	h.until("the mark off screen", func() bool { return h.a.unreadMemo.Peek()["s-dark"] })
 }
 
 // While the pointer is over the list, no row moves under it; it settles
@@ -126,7 +127,7 @@ func TestTheRowsHoldStillUnderThePointer(t *testing.T) {
 	if !ok {
 		t.Fatal("no row")
 	}
-	h.tt.Move(r.X+r.W/2, r.Y+r.H/2)
+	h.tt.MoveTo(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
 	h.frame()
 	h.frame()
 	h.times.Sent("s-dark")
@@ -137,7 +138,7 @@ func TestTheRowsHoldStillUnderThePointer(t *testing.T) {
 	if !h.above("Fix the login race", "Add dark mode toggle") {
 		t.Fatal("a row moved under the pointer")
 	}
-	h.tt.Move(refW-1, refH-1)
+	h.tt.MoveTo(ui.Point{X: refW - 1, Y: refH - 1})
 	h.until("the list settled", func() bool { return h.above("Add dark mode toggle", "Fix the login race") })
 }
 

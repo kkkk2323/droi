@@ -8,7 +8,6 @@ package memory
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"io"
 	"os"
@@ -38,28 +37,6 @@ func SessionsDir(lookupEnv func(string) (string, bool)) string {
 }
 
 const firstLineBytes = 64 * 1024
-
-// ReadSessionWorkspace is the cwd on the transcript's session_start line; ""
-// when there is none.
-func ReadSessionWorkspace(file string) string {
-	f, err := os.Open(file)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	buf := make([]byte, firstLineBytes)
-	n, err := io.ReadFull(f, buf)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-		return ""
-	}
-	first, _, _ := bytes.Cut(buf[:n], []byte("\n"))
-	var parsed map[string]any
-	if json.Unmarshal(first, &parsed) != nil || parsed["type"] != "session_start" {
-		return ""
-	}
-	cwd, _ := parsed["cwd"].(string)
-	return cwd
-}
 
 // ReadSessionParent is the Session the transcript's Session was handed off
 // from (/handoff), as its session_start line names it; "" for none. A fork

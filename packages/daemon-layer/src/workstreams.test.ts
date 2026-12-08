@@ -7,7 +7,6 @@ import {
   agentsByWorkstream,
   agentsOf,
   groupAgents,
-  isWorkstreamAgent,
   ledWorkstreams,
   orchestratorOf,
   waitingLabel,
@@ -88,8 +87,6 @@ describe('the Session list', () => {
     const led = ledWorkstreams(sessions, { includeArchived: false })
     expect([...led]).toEqual(['w1'])
     expect(withoutWorkstreamAgents(sessions, led).map((s) => s.sessionId)).toEqual(['o', 'plain'])
-    expect(isWorkstreamAgent(sessions[1]!)).toBe(true)
-    expect(isWorkstreamAgent(sessions[0]!)).toBe(false)
   })
 
   test('an agent whose orchestrator the list lacks stays listed', () => {

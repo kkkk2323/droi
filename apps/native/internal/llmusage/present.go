@@ -208,10 +208,9 @@ type WindowRowView struct {
 	// Even is where Bar would be at an even pace through the window (what
 	// would be left), and HasPace whether it is known; Pace says how far
 	// off it is.
-	HasPace  bool
-	Even     float64
-	Pace     string
-	PaceTone Tone
+	HasPace bool
+	Even    float64
+	Pace    string
 }
 
 // standardCredits renders percent of a Pro key's Standard weekly or monthly
@@ -296,7 +295,7 @@ func buildPoolWindows(key keys.KeyState, p Pool, now time.Time) PoolWindowsView 
 			}
 			if pace, ok := Pace(limit, w, now); ok {
 				row.HasPace, row.Even = true, clamp(remaining+pace)
-				row.Pace, row.PaceTone = paceText(pace)
+				row.Pace, _ = paceText(pace)
 			}
 		} else {
 			row.Bar = Bar{Value: 100, Tone: ToneTrack}

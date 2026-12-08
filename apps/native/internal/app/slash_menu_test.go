@@ -40,7 +40,7 @@ func TestPickingASkillKeepsTheFocusInTheComposer(t *testing.T) {
 	h.frame()
 	h.tt.Type("go")
 	h.frame()
-	if got := h.a.views[h.a.Route().SessionID].composer.text; got != "/wait-what go" {
+	if got := h.a.views[h.a.Route().SessionID].composer.textSig.Peek(); got != "/wait-what go" {
 		t.Fatalf("text after the pick: %q", got)
 	}
 }
@@ -67,7 +67,7 @@ func TestRemovingAPickedSkillKeepsTheFocusInTheComposer(t *testing.T) {
 	}
 	h.tt.Type("go")
 	h.frame()
-	if got := h.a.views[h.a.Route().SessionID].composer.text; got != "go" {
+	if got := h.a.views[h.a.Route().SessionID].composer.textSig.Peek(); got != "go" {
 		t.Fatalf("text after removing the skill: %q", got)
 	}
 }
@@ -88,7 +88,7 @@ func TestTheNewSessionPageShowsAPickedSkillsTag(t *testing.T) {
 		t.Fatalf("no tag for the picked skill: %q", h.tt.Texts())
 	}
 	h.typeInto("go")
-	if got := h.a.newPage.text; got != "/wait-what go" {
+	if got := h.a.newPage.textSig.Peek(); got != "/wait-what go" {
 		t.Fatalf("text after the pick: %q", got)
 	}
 	for range "go" {
@@ -101,7 +101,7 @@ func TestTheNewSessionPageShowsAPickedSkillsTag(t *testing.T) {
 		t.Fatal("Backspace kept the skill's tag")
 	}
 	h.typeInto("go")
-	if got := h.a.newPage.text; got != "go" {
+	if got := h.a.newPage.textSig.Peek(); got != "go" {
 		t.Fatalf("text after removing the skill: %q", got)
 	}
 }

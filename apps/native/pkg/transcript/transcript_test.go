@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -14,12 +15,12 @@ import (
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 )
 
-var seq int
+var seq atomic.Int64
 
 // msg builds a message from a role, its content as JSON and extra fields.
 func msg(role, content string, extra ...func(*protocol.FactoryDroidMessage)) protocol.FactoryDroidMessage {
-	seq++
-	m := protocol.FactoryDroidMessage{ID: fmt.Sprintf("%s-%d", role, seq), Role: protocol.MessageRole(role), CreatedAt: 1, UpdatedAt: 1}
+	id := seq.Add(1)
+	m := protocol.FactoryDroidMessage{ID: fmt.Sprintf("%s-%d", role, id), Role: protocol.MessageRole(role), CreatedAt: 1, UpdatedAt: 1}
 	if err := json.Unmarshal([]byte(content), &m.Content); err != nil {
 		panic(err)
 	}
@@ -82,6 +83,7 @@ func eq(t *testing.T, got, want any) {
 }
 
 func TestAttachesResults(t *testing.T) {
+	t.Parallel()
 	es := Build([]protocol.FactoryDroidMessage{
 		msg("user", `[{"type":"text","text":"run it"}]`),
 		msg("assistant", `[{"type":"thinking","thinking":"plan","signature":"","durationMs":42},{"type":"tool_use","id":"call-1","name":"Execute","input":{"command":"ls"}}]`),
@@ -95,6 +97,7 @@ func TestAttachesResults(t *testing.T) {
 }
 
 func TestLeakedThinking(t *testing.T) {
+	t.Parallel()
 	text := func(s string, streaming bool) string {
 		b, _ := json.Marshal(map[string]any{"type": "text", "text": s, "isStreaming": streaming})
 		return "[" + string(b) + "]"
@@ -151,6 +154,7 @@ func TestLeakedThinking(t *testing.T) {
 }
 
 func TestImagesAndTask(t *testing.T) {
+	t.Parallel()
 	es := Build([]protocol.FactoryDroidMessage{msg("user", `[{"type":"text","text":"see"},{"type":"image","source":{"type":"base64","mediaType":"image/png","data":"AAAA"}}]`)})
 	eq(t, es[0].Blocks[1].Image, Image{"image/png", "AAAA"})
 
@@ -163,6 +167,7 @@ func TestImagesAndTask(t *testing.T) {
 }
 
 func TestScriptCallsNest(t *testing.T) {
+	t.Parallel()
 	nested := func(id, name string) protocol.FactoryDroidMessage {
 		return msg("assistant", `[{"type":"tool_use","id":"`+id+`","name":"`+name+`","input":{},"scriptExecution":{"runId":"run","outerToolUseId":"run"}}]`)
 	}
@@ -191,6 +196,7 @@ func TestScriptCallsNest(t *testing.T) {
 }
 
 func TestMergesAndSkips(t *testing.T) {
+	t.Parallel()
 	es := Build([]protocol.FactoryDroidMessage{
 		msg("assistant", `[{"type":"tool_use","id":"a","name":"Read","input":{}},{"type":"tool_use","id":"b","name":"Grep","input":{}},{"type":"text","text":"found it"},{"type":"tool_use","id":"c","name":"Edit","input":{}}]`),
 	})
@@ -225,6 +231,7 @@ func TestMergesAndSkips(t *testing.T) {
 }
 
 func TestTheDaemonsNoticesShowOnTheDroidsSide(t *testing.T) {
+	t.Parallel()
 	userOnly := func(m *protocol.FactoryDroidMessage) { m.Visibility = protocol.MessageVisibilityUserOnly }
 	notice := `[{"type":"text","text":"You've reached your usage limit."}]`
 	// Live, the Daemon sends a notice as a system message; a loaded Session
@@ -249,6 +256,7 @@ func TestTheDaemonsNoticesShowOnTheDroidsSide(t *testing.T) {
 }
 
 func TestResultTextAndImages(t *testing.T) {
+	t.Parallel()
 	r := &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"Image file: shot.png"},{"type":"image","source":{"type":"base64","mediaType":"image/png","data":"AAAA"}},{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]`)}
 	eq(t, ResultText(r), "Image file: shot.png")
 	eq(t, ResultImages(r), []Image{{"image/png", "AAAA"}})
@@ -258,6 +266,7 @@ func TestResultTextAndImages(t *testing.T) {
 }
 
 func TestTurnEnds(t *testing.T) {
+	t.Parallel()
 	text := func(s string) string { return `[{"type":"text","text":"` + s + `"}]` }
 	tool := func(id string) string { return `[{"type":"tool_use","id":"` + id + `","name":"Read","input":{}}]` }
 	es := Build([]protocol.FactoryDroidMessage{
@@ -289,6 +298,7 @@ func TestTurnEnds(t *testing.T) {
 }
 
 func TestFormat(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 9, 29, 23, 30, 0, 0, time.Local)
 	ended := float64(time.Date(2026, 9, 29, 23, 13, 0, 0, time.Local).UnixMilli())
 	eq(t, FormatTurnEnd(TurnEnd{EndedAt: ended}, now), "11:13 PM")
@@ -301,6 +311,7 @@ func TestFormat(t *testing.T) {
 }
 
 func TestReuseUnchanged(t *testing.T) {
+	t.Parallel()
 	asked := msg("user", `[{"type":"text","text":"look"}]`)
 	reading := msg("assistant", `[{"type":"tool_use","id":"call-1","name":"Read","input":{}}]`)
 	answered := msg("tool", `[{"type":"tool_result","toolUseId":"call-1","content":"x"}]`)
@@ -320,6 +331,7 @@ func TestReuseUnchanged(t *testing.T) {
 // sameEntry tells what reflect.DeepEqual tells, field for field; a field
 // added to Entry or Block has to be compared there too.
 func TestSameEntryIsDeepEqual(t *testing.T) {
+	t.Parallel()
 	eq(t, reflect.TypeFor[Entry]().NumField(), 5)
 	eq(t, reflect.TypeFor[Block]().NumField(), 10)
 	five, six := 5.0, 6.0
@@ -392,6 +404,7 @@ func TestSameEntryIsDeepEqual(t *testing.T) {
 // whose result came is new, and so is the Script whose run called another
 // tool.
 func TestABuilderKeepsAnUnchangedCall(t *testing.T) {
+	t.Parallel()
 	withID := func(id string, m protocol.FactoryDroidMessage) protocol.FactoryDroidMessage { m.ID = id; return m }
 	msgs := []protocol.FactoryDroidMessage{
 		withID("u1", msg("user", `[{"type":"text","text":"go"}]`)),
@@ -428,6 +441,7 @@ func TestABuilderKeepsAnUnchangedCall(t *testing.T) {
 // streams, results come, an older page comes before, a message changes or
 // goes.
 func TestABuilderBuildsWhatBuildDoes(t *testing.T) {
+	t.Parallel()
 	withID := func(id string, m protocol.FactoryDroidMessage) protocol.FactoryDroidMessage { m.ID = id; return m }
 	older := []protocol.FactoryDroidMessage{
 		withID("o1", msg("user", `[{"type":"text","text":"earlier"}]`)),
@@ -509,6 +523,7 @@ func call(name, input string, result ...string) *ToolCall {
 }
 
 func TestToolNameAndSummary(t *testing.T) {
+	t.Parallel()
 	s, n := ToolName("memory___memory_list")
 	eq(t, []string{s, n}, []string{"memory", "memory_list"})
 	for _, name := range []string{"Execute", "___odd", "odd___"} {
@@ -526,6 +541,7 @@ func TestToolNameAndSummary(t *testing.T) {
 }
 
 func TestStatusAndDiff(t *testing.T) {
+	t.Parallel()
 	eq(t, ParseStatus(`{"success":true,"file_path":"/w/a.ts"}`), &Status{Success: true})
 	eq(t, ParseStatus(`{"success":false,"error":"EACCES"}`), &Status{Message: "EACCES"})
 	for _, s := range []string{`{"success":true,"stdout":"hi"}`, `[Process exited with code 0]`, `{"success":"yes"}`, `{"success": not json`} {
@@ -547,6 +563,7 @@ func TestStatusAndDiff(t *testing.T) {
 }
 
 func TestPermissions(t *testing.T) {
+	t.Parallel()
 	j := func(s string) json.RawMessage { return json.RawMessage(s) }
 	eq(t, PermissionDetail(j(`{"fullCommand":"npm test -- --watch"}`), j(`{"command":"npm test"}`)), "$ npm test -- --watch")
 	eq(t, PermissionDetail(j(`{"filePath":"/w/a.ts"}`), j(`{}`)), "/w/a.ts")
@@ -563,6 +580,7 @@ func TestPermissions(t *testing.T) {
 }
 
 func TestClusterLabel(t *testing.T) {
+	t.Parallel()
 	done := func(name string, nested ...*ToolCall) *ToolCall {
 		c := call(name, `{"script":""}`, `"ok"`)
 		c.Nested = nested
@@ -581,6 +599,7 @@ func TestClusterLabel(t *testing.T) {
 const logPath = "/home/dev/.factory/artifacts/scripts/s1/run-1.log"
 
 func TestReadScriptRun(t *testing.T) {
+	t.Parallel()
 	parts := func(ps ...string) string {
 		b, _ := json.Marshal(func() []map[string]string {
 			var out []map[string]string
@@ -612,6 +631,7 @@ func TestReadScriptRun(t *testing.T) {
 }
 
 func TestScriptSource(t *testing.T) {
+	t.Parallel()
 	script, ins, ok := ScriptSource(call("Script", `{"script":"text(inputs.body)","inputs":{"body":"hi","n":3}}`))
 	eq(t, []any{script, ins, ok}, []any{"text(inputs.body)", []ScriptInput{{"body", "hi"}}, true})
 	_, _, ok = ScriptSource(call("WaitForScript", `{"toolCallId":"run-1"}`))
@@ -626,6 +646,7 @@ func TestScriptSource(t *testing.T) {
 }
 
 func TestReplyTextJoinsTheTurnsTextOnly(t *testing.T) {
+	t.Parallel()
 	turn := []*Entry{
 		{User: true, Blocks: []Block{{Kind: Text, Text: "Why?"}}},
 		{Blocks: []Block{{Kind: Thinking, Text: "hmm"}, {Kind: Text, Text: "Let me look.\n"}, {Kind: Tools}}},
@@ -637,6 +658,7 @@ func TestReplyTextJoinsTheTurnsTextOnly(t *testing.T) {
 
 // A subagent's progress is the last tool call it made and how many.
 func TestLatestTool(t *testing.T) {
+	t.Parallel()
 	if call, n := LatestTool(nil); call != nil || n != 0 {
 		t.Fatalf("no messages: %v %d", call, n)
 	}
@@ -655,6 +677,7 @@ func TestLatestTool(t *testing.T) {
 // A decoded call's input and result are the bytes of the Store's JSON, not
 // copies of them.
 func TestDecodedBlocksShareTheirJSON(t *testing.T) {
+	t.Parallel()
 	inside := func(raw, sub []byte) bool {
 		start := uintptr(unsafe.Pointer(unsafe.SliceData(raw)))
 		p := uintptr(unsafe.Pointer(unsafe.SliceData(sub)))

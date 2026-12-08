@@ -51,7 +51,7 @@ func remoteHarness(t *testing.T, g *fakeRemote) (*harness, *host.Host) {
 	h0 := testHost(t)
 	h := newHarnessWith(t, oneSession(), "", func(cfg *Config) { cfg.Host = h0; cfg.Remote = g })
 	// Tall enough for the whole tab, the Relay's steps too.
-	h.tt.SetSize(refW, 1400)
+	h.tt.Resize(refW, 1400)
 	h.a.Go(Route{Name: "settings", Tab: "remote"})
 	h.settle()
 	return h, h0
@@ -93,16 +93,19 @@ func TestRemoteAccessPairsAPhone(t *testing.T) {
 	if h.hasText(token) {
 		t.Error("the old link is still shown")
 	}
+	h.assertClean()
 }
 
 func TestRemoteAccessWithoutANetwork(t *testing.T) {
 	g := &fakeRemote{}
 	h, h0 := remoteHarness(t, g)
 	_ = h0.Settings.Update(func(s *host.Settings) { s.RemoteAccess = true })
+	h0.Changed()
 	h.settle()
 	if !h.hasText("No network address found.") {
 		t.Fatalf("%q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 func TestARelayIsSetUpStepByStep(t *testing.T) {
@@ -208,6 +211,7 @@ func TestARelayIsSetUpStepByStep(t *testing.T) {
 	if !h.hasText("Set up relay") {
 		t.Fatalf("%q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 func TestARelayWaitsForRemoteAccess(t *testing.T) {
@@ -219,6 +223,7 @@ func TestARelayWaitsForRemoteAccess(t *testing.T) {
 	if !h.hasText("Paused") || !h.hasText("Remote Access is off, so this computer does not connect to the relay. Turn on Remote Access above and it connects.") {
 		t.Fatalf("%q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 func TestARelayAddressThatIsNotOneIsRefused(t *testing.T) {
@@ -236,6 +241,7 @@ func TestARelayAddressThatIsNotOneIsRefused(t *testing.T) {
 	if !h.hasText("A relay address starts with https://. Copy the whole address the server printed.") {
 		t.Fatalf("%q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 func hasPrefix(h *harness, prefix string) bool {

@@ -5,6 +5,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/markdown/parser"
@@ -19,7 +20,7 @@ const mathExtensions = parser.Default | parser.ExtDollarMath
 // the text's own font and color; other math shows as its TeX.
 type inlineMath struct {
 	font  string
-	color ui.Color
+	color s.Color
 	made  map[mathKey]markdown.InlineObject
 }
 
@@ -28,8 +29,8 @@ type mathKey struct {
 	size float32
 }
 
-// object is Options.InlineMath. It is asked again each frame a paragraph
-// streams in, so what it makes is kept.
+// object is Options.InlineMath. It is asked again when a paragraph streams
+// in, so shaped objects are kept bounded.
 func (m *inlineMath) object(tex string, size float32) (markdown.InlineObject, bool) {
 	key := mathKey{tex, size}
 	if o, ok := m.made[key]; ok {
@@ -38,14 +39,14 @@ func (m *inlineMath) object(tex string, size float32) (markdown.InlineObject, bo
 	if m.made == nil || len(m.made) >= 512 {
 		m.made = map[mathKey]markdown.InlineObject{}
 	}
-	s, ok := texText(tex)
+	str, ok := texText(tex)
 	if !ok {
 		m.made[key] = markdown.InlineObject{}
 		return markdown.InlineObject{}, false
 	}
-	l := ui.ShapeText(s, ui.Font{Family: m.font, Size: size}, 0)
-	lines := l.Lines()
-	w, _ := l.Size()
+	l := ui.ShapeText(str, s.Of(s.Font(m.font), s.FontSize(size)), 0)
+	lines := l.Lines
+	w := l.Width
 	if len(lines) == 0 || w <= 0 {
 		m.made[key] = markdown.InlineObject{}
 		return markdown.InlineObject{}, false
@@ -55,7 +56,7 @@ func (m *inlineMath) object(tex string, size float32) (markdown.InlineObject, bo
 		Width:  w,
 		Height: line.Ascent,
 		Depth:  line.Descent,
-		Draw:   func(p *ui.Painter, r ui.Rect) { p.TextLayout(l, r.X, r.Y+line.Ascent-line.Baseline, color) },
+		Draw:   func(p *ui.Painter, r ui.Rect) { p.Text(l, r.X, r.Y+line.Ascent-line.Baseline, color) },
 	}
 	m.made[key] = o
 	return o, true
@@ -99,22 +100,22 @@ func (p *texParser) seq(inGroup bool) (string, bool) {
 			}
 			b.WriteString(g)
 		case c == '\\':
-			s, ok := p.command()
+			str, ok := p.command()
 			if !ok {
 				return "", false
 			}
-			b.WriteString(s)
+			b.WriteString(str)
 		case c == '^' || c == '_':
 			p.i++
 			arg, ok := p.arg()
 			if !ok {
 				return "", false
 			}
-			s, ok := script(arg, c == '^')
+			str, ok := script(arg, c == '^')
 			if !ok {
 				return "", false
 			}
-			b.WriteString(s)
+			b.WriteString(str)
 		case c == '&' || c == '#' || c == '%':
 			return "", false
 		case c == '~':
@@ -141,12 +142,12 @@ func (p *texParser) seq(inGroup bool) (string, bool) {
 // group reads {…}.
 func (p *texParser) group() (string, bool) {
 	p.i++
-	s, ok := p.seq(true)
+	str, ok := p.seq(true)
 	if !ok || p.i >= len(p.s) || p.s[p.i] != '}' {
 		return "", false
 	}
 	p.i++
-	return s, true
+	return str, true
 }
 
 // arg reads a command's argument: a group, a command or one character.
@@ -202,8 +203,8 @@ func (p *texParser) command() (string, bool) {
 		return "", false
 	}
 	name := p.s[start:p.i]
-	if s, ok := texSymbols[name]; ok {
-		return s, true
+	if str, ok := texSymbols[name]; ok {
+		return str, true
 	}
 	switch name {
 	case "left", "right", "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr",
@@ -262,21 +263,21 @@ func (p *texParser) command() (string, bool) {
 
 // operand wraps a fraction's or a root's part in parentheses unless it is
 // a single term.
-func operand(s string) string {
-	s = strings.TrimSpace(s)
-	if len([]rune(s)) <= 1 || !strings.ContainsAny(s, " +−=×⋅/±") {
-		return s
+func operand(str string) string {
+	str = strings.TrimSpace(str)
+	if len([]rune(str)) <= 1 || !strings.ContainsAny(str, " +−=×⋅/±") {
+		return str
 	}
-	return "(" + s + ")"
+	return "(" + str + ")"
 }
 
-func script(s string, sup bool) (string, bool) {
+func script(str string, sup bool) (string, bool) {
 	table := subscripts
 	if sup {
 		table = superscripts
 	}
 	var b strings.Builder
-	for _, r := range s {
+	for _, r := range str {
 		if unicode.IsSpace(r) {
 			continue
 		}
@@ -289,7 +290,7 @@ func script(s string, sup bool) (string, bool) {
 	return b.String(), b.Len() > 0
 }
 
-func runeAt(s string, i int) (rune, int) { return utf8.DecodeRuneInString(s[i:]) }
+func runeAt(str string, i int) (rune, int) { return utf8.DecodeRuneInString(str[i:]) }
 
 func isASCIILetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 

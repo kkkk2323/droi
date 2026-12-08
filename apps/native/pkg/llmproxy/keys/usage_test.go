@@ -588,7 +588,7 @@ func TestResolveKeyForRequest_PresentedKeyCooledFallsThrough(t *testing.T) {
 	r.activeKey.Store(str("key-b"))
 
 	// Presented key-a is cooled, so the rotator must fall through to active.
-	result := r.ResolveKeyForRequest("key-a")
+	result, _ := r.SelectKeyForModel("key-a", "", nil)
 	if result != "key-b" {
 		t.Fatalf("expected key-b (presented key-a is cooled), got %s", result)
 	}
@@ -795,7 +795,7 @@ func TestResolveKeyForRequest_PresentedKeyOK(t *testing.T) {
 	}
 	r.activeKey.Store(str("key-a"))
 
-	result := r.ResolveKeyForRequest("key-a")
+	result, _ := r.SelectKeyForModel("key-a", "", nil)
 	if result != "key-a" {
 		t.Fatalf("expected key-a (presented key is valid), got %s", result)
 	}
@@ -822,12 +822,12 @@ func TestResolveKeyForRequest_PresentedKeySpillover(t *testing.T) {
 	}
 	r.activeKey.Store(str("key-ok"))
 
-	if result := r.ResolveKeyForRequest("key-full"); result != "key-full" {
+	if result, _ := r.SelectKeyForModel("key-full", "", nil); result != "key-full" {
 		t.Fatalf("expected key-full at 98%% (< 100%% spillover), got %s", result)
 	}
 
 	used = 100
-	if result := r.ResolveKeyForRequest("key-full"); result != "key-ok" {
+	if result, _ := r.SelectKeyForModel("key-full", "", nil); result != "key-ok" {
 		t.Fatalf("expected key-ok (key-full at 100%% spillover), got %s", result)
 	}
 }

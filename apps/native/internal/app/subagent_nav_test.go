@@ -3,6 +3,7 @@ package app
 import (
 	"testing"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/subagents"
@@ -49,7 +50,7 @@ func TestAnUnlistedSubagentLeadsBackAndRuns(t *testing.T) {
 	h.until("the trail", func() bool { _, ok := h.tt.Find("Session hierarchy"); return ok })
 	h.settle()
 	trail, _ := h.tt.Find("Session hierarchy")
-	h.tt.ClickAt(trail.X+20, trail.Y+trail.H/2)
+	h.tt.ClickAt(ui.Point{X: trail.X + 20, Y: trail.Y + trail.H/2})
 	h.frame()
 	if r := h.a.Route(); r.SessionID != main {
 		t.Fatalf("route after the crumb %+v", r)
@@ -73,7 +74,7 @@ func TestSubagentMenuAndTrail(t *testing.T) {
 	h.until("the trail", func() bool { _, ok := h.tt.Find("Session hierarchy"); return ok })
 	// The title's menu is the trail's last button; the sidebar has a row of the same name.
 	trail, _ := h.tt.Find("Session hierarchy")
-	h.tt.ClickAt(trail.X+trail.W-20, trail.Y+trail.H/2)
+	h.tt.ClickAt(ui.Point{X: trail.X + trail.W - 20, Y: trail.Y + trail.H/2})
 	h.frame()
 	h.until("the siblings", func() bool { return h.hasText("Worker: Write the test") })
 	h.settle()
@@ -84,7 +85,7 @@ func TestSubagentMenuAndTrail(t *testing.T) {
 	h.until("the crumb", func() bool { _, ok := h.tt.Find("Session hierarchy"); return ok })
 	h.settle()
 	trail, _ = h.tt.Find("Session hierarchy")
-	h.tt.ClickAt(trail.X+20, trail.Y+trail.H/2)
+	h.tt.ClickAt(ui.Point{X: trail.X + 20, Y: trail.Y + trail.H/2})
 	h.frame()
 	if r := h.a.Route(); r.SessionID != "11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("route after the crumb %+v", r)
@@ -101,7 +102,7 @@ func TestALoneSubagentsTitleIsNoMenu(t *testing.T) {
 	h.until("the trail", func() bool { _, ok := h.tt.Find("Session hierarchy"); return ok })
 	h.settle()
 	trail, _ := h.tt.Find("Session hierarchy")
-	h.tt.ClickAt(trail.X+trail.W-20, trail.Y+trail.H/2)
+	h.tt.ClickAt(ui.Point{X: trail.X + trail.W - 20, Y: trail.Y + trail.H/2})
 	h.settle()
 	if _, ok := h.tt.Find("Subagents"); ok {
 		t.Fatal("the lone subagent's title opened a menu")

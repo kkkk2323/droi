@@ -72,6 +72,7 @@ func signIn(t *testing.T, s *orgServer) (access, refresh string) {
 }
 
 func TestASignInWithoutAnOrganizationIsRefreshedIntoTheUsersOrganization(t *testing.T) {
+	t.Parallel()
 	s := newOrgServer(t, jwt(map[string]any{"sub": "u", "email": "a@x.dev"}), `{"workosOrgIds":["org_w"]}`)
 	access, refresh := signIn(t, s)
 	if DecodeJWT(access)["external_org_id"] != "fs_w" || refresh != "r2" {
@@ -83,6 +84,7 @@ func TestASignInWithoutAnOrganizationIsRefreshedIntoTheUsersOrganization(t *test
 }
 
 func TestASignInWithoutAnOrganizationIsKeptWhenFactoryNamesNone(t *testing.T) {
+	t.Parallel()
 	device := jwt(map[string]any{"sub": "u", "email": "a@x.dev"})
 	s := newOrgServer(t, device, `{"workosOrgIds":[]}`)
 	access, refresh := signIn(t, s)
@@ -92,6 +94,7 @@ func TestASignInWithoutAnOrganizationIsKeptWhenFactoryNamesNone(t *testing.T) {
 }
 
 func TestASignInWithAnOrganizationIsNotAskedAboutIt(t *testing.T) {
+	t.Parallel()
 	device := jwt(map[string]any{"sub": "u", "org_id": "org_w", "external_org_id": "fs_w"})
 	s := newOrgServer(t, device, `{"workosOrgIds":["org_w"]}`)
 	access, _ := signIn(t, s)

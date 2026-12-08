@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
@@ -21,7 +22,7 @@ func TestRowsCutAClusterIntoItsCalls(t *testing.T) {
 	e := &transcript.Entry{ID: "e", Blocks: []transcript.Block{
 		{Kind: transcript.Tools, ID: "c", Calls: []*transcript.ToolCall{call("a"), script}},
 	}}
-	v := &View{flags: map[string]*bool{}}
+	v := &View{flags: map[string]*ui.Signal[bool]{}}
 
 	kinds := func() []rowKind {
 		var out []rowKind
@@ -41,7 +42,7 @@ func TestRowsCutAClusterIntoItsCalls(t *testing.T) {
 		}
 	}
 
-	*v.flag("cluster:c", true) = false
+	v.flag("cluster:c", true).Set(false)
 	if got := kinds(); len(got) != 1 || got[0] != rowCluster {
 		t.Fatalf("a folded cluster shows %v", got)
 	}
@@ -84,7 +85,7 @@ func cachedRowsAgainstFreshCuts(t *testing.T, seed uint64) {
 		}
 		return &transcript.Entry{ID: id, CreatedAt: float64(n * 1000), Blocks: blocks}
 	}
-	v := &View{flags: map[string]*bool{}, calls: map[*transcript.ToolCall]*callView{}}
+	v := &View{flags: map[string]*ui.Signal[bool]{}, calls: map[*transcript.ToolCall]*callView{}}
 	var entries []*transcript.Entry
 	streaming, running := "", false
 	for step := range 400 {
@@ -106,7 +107,7 @@ func cachedRowsAgainstFreshCuts(t *testing.T, seed uint64) {
 				for _, b := range e.Blocks {
 					if b.Kind == transcript.Tools && rnd.IntN(4) == 0 {
 						open := v.flag("cluster:"+b.ID, true)
-						*open = !*open
+						open.Set(!open.Peek())
 						v.rowsGen++
 					}
 				}
@@ -146,12 +147,12 @@ func TestWorkstreamGroupRowsFoldAndUnfold(t *testing.T) {
 	e := &transcript.Entry{ID: "e1", Blocks: []transcript.Block{
 		{Kind: transcript.Tools, ID: "b1", Calls: []*transcript.ToolCall{spawn("a1", "Alpha"), spawn("a2", "Beta")}},
 	}}
-	v := &View{flags: map[string]*bool{}}
+	v := &View{flags: map[string]*ui.Signal[bool]{}}
 	rows := v.cachedRows([]*transcript.Entry{e}, "", false)
 	if len(rows) != 3 || rows[0].kind != rowGroup || rows[1].kind != rowCall || rows[2].kind != rowCall {
 		t.Fatalf("expanded group rows = %+v", rows)
 	}
-	*v.flag("wsgroup:"+rows[0].groupKey, true) = false
+	v.flag("wsgroup:"+rows[0].groupKey, true).Set(false)
 	v.rowsGen++
 	rows = v.cachedRows([]*transcript.Entry{e}, "", false)
 	if len(rows) != 1 || rows[0].kind != rowGroup {
@@ -175,7 +176,7 @@ func TestFoldActivityCollapsesConsecutiveActivityAndLeavesBoundariesOutside(t *t
 			{Kind: transcript.Text, ID: "a1:4", Text: "Final answer"},
 		}},
 	}
-	v := &View{env: Env{FoldActivity: true}, flags: map[string]*bool{}}
+	v := &View{env: Env{FoldActivity: true}, flags: map[string]*ui.Signal[bool]{}}
 	rows := v.cachedRows(entries, "", false)
 	// Expected: rowUser, rowActivitySegment (3 events, 1 failed), rowCall (spawn lifted), rowBlock (single Thinking, not folded), rowBlock (Text), rowTurnEnd.
 	if len(rows) != 6 {
@@ -191,7 +192,7 @@ func TestFoldActivityCollapsesConsecutiveActivityAndLeavesBoundariesOutside(t *t
 	if rows[3].kind != rowBlock || entries[1].Blocks[rows[3].block].Kind != transcript.Thinking {
 		t.Fatalf("single thinking should not fold: %+v", rows[3])
 	}
-	*v.flag(seg.key, false) = true
+	v.flag(seg.key, false).Set(true)
 	v.rowsGen++
 	expanded := v.cachedRows(entries, "", false)
 	if len(expanded) <= len(rows) || expanded[1].kind != rowActivitySegment || !expanded[2].inSegment {
@@ -245,7 +246,7 @@ func TestCachedRowsAreAFreshCutWhenFoldingActivity(t *testing.T) {
 			}
 			return &transcript.Entry{ID: id, CreatedAt: float64(n * 1000), Blocks: blocks}
 		}
-		v := &View{env: Env{FoldActivity: true}, flags: map[string]*bool{}, calls: map[*transcript.ToolCall]*callView{}}
+		v := &View{env: Env{FoldActivity: true}, flags: map[string]*ui.Signal[bool]{}, calls: map[*transcript.ToolCall]*callView{}}
 		var entries []*transcript.Entry
 		streaming, running := "", false
 		for step := range 300 {
@@ -265,7 +266,7 @@ func TestCachedRowsAreAFreshCutWhenFoldingActivity(t *testing.T) {
 			case op == 5:
 				for k, fl := range v.flags {
 					if rnd.IntN(3) == 0 && (strings.HasPrefix(k, "actseg:") || strings.HasPrefix(k, "wsgroup:") || strings.HasPrefix(k, "cluster:")) {
-						*fl = !*fl
+						fl.Set(!fl.Peek())
 						v.rowsGen++
 					}
 				}
@@ -307,7 +308,7 @@ func TestWakeAdjacentEntriesKeepTightSpacing(t *testing.T) {
 			{Kind: transcript.Text, ID: "a2:1", Text: "done"},
 		}},
 	}
-	v := &View{flags: map[string]*bool{}}
+	v := &View{flags: map[string]*ui.Signal[bool]{}}
 	rows := v.cachedRows(entries, "", false)
 	// rows: [0]=u1, [1]=a1 cluster, [2]=a1 call, [3]=w1, [4]=a2 thinking, [5]=a2 text, [6]=a2 turnEnd
 	if len(rows) != 7 {

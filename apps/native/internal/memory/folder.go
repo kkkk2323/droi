@@ -119,7 +119,6 @@ func Hash(b []byte) string {
 type File struct {
 	// Path is relative to the Memory folder, with forward slashes.
 	Path    string
-	Size    int64
 	ModTime time.Time
 }
 
@@ -128,7 +127,7 @@ type File struct {
 func Files(dir string) ([]File, error) {
 	var out []File
 	if info, err := os.Lstat(filepath.Join(dir, SummaryFile)); err == nil && info.Mode().IsRegular() {
-		out = append(out, File{SummaryFile, info.Size(), info.ModTime()})
+		out = append(out, File{SummaryFile, info.ModTime()})
 	}
 	for _, sub := range []string{SessionSummariesDir, NotesDir} {
 		entries, err := os.ReadDir(filepath.Join(dir, sub))
@@ -146,7 +145,7 @@ func Files(dir string) ([]File, error) {
 			if err != nil {
 				continue
 			}
-			out = append(out, File{sub + "/" + e.Name(), info.Size(), info.ModTime()})
+			out = append(out, File{sub + "/" + e.Name(), info.ModTime()})
 		}
 	}
 	return out, nil

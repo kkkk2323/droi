@@ -13,9 +13,9 @@ import {
 import { GATEWAY_API_KEY_PLACEHOLDER, gatewayDaemonUrl, gatewayPairingCheckUrl } from './gateway'
 import { DIRECT_WAIT_MS, RELAY_WAIT_MS } from './pairing'
 import { createScratchWorkspaces, type ScratchWorkspaces } from './scratch-workspaces'
-import { createSessionFileLookup } from './session-file'
 import { createSessionListOrder, type SessionListOrderSource } from './session-list-order'
 import { createSessionTimes, type SessionTimesSource } from './session-times'
+import { createWorkstreamsGatewayClient, type WorkstreamsGatewayClient } from './workstreams-client'
 
 /** Where a Client reaches the Gateway, and whether it is the Desktop Shell's own window. */
 export interface ClientConfig {
@@ -37,22 +37,17 @@ export type ConnectionState =
   /** `initial`: never connected in this Client's lifetime, so the Daemon may just be starting. */
   | { status: 'unreachable'; detail: string; initial: boolean }
 
-/** Before the first connection: the Desktop Shell is most likely still starting the Daemon. */
-export function isStartingUp(state: ConnectionState): boolean {
-  return state.status === 'connecting' || (state.status === 'unreachable' && state.initial)
-}
-
 export interface DaemonConnection {
   readonly controller: DaemonSessionController
   readonly sessionState: MultiSessionStateManager
   /** The Gateway's Scratch Workspaces on the same computer (ADR 0008). */
   readonly scratch: ScratchWorkspaces
-  /** Where the computer keeps a Session's transcript; null when the Gateway cannot say. */
-  sessionFile(sessionId: string): Promise<string | null>
   /** How the computer's window lists its Sessions (see session-list-order.ts). */
   readonly sessionListOrder: SessionListOrderSource
   /** The computer's Session Times (see session-times.ts). */
   readonly sessionTimes: SessionTimesSource
+  /** The computer's Workstreams endpoints on the Gateway. */
+  readonly workstreams: WorkstreamsGatewayClient
   getState(): ConnectionState
   /** The address the connection goes through now: the network's, or the Relay's. */
   gatewayUrl(): string
@@ -316,9 +311,9 @@ export function createDaemonConnection(
     controller,
     sessionState,
     scratch: createScratchWorkspaces(live, fetchImpl),
-    sessionFile: createSessionFileLookup(live, fetchImpl),
     sessionListOrder: createSessionListOrder(live, fetchImpl),
     sessionTimes: createSessionTimes(live, fetchImpl),
+    workstreams: createWorkstreamsGatewayClient(live, fetchImpl),
     getState: () => state,
     gatewayUrl: () => route,
     subscribe(listener) {

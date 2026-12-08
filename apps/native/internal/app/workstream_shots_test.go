@@ -73,7 +73,7 @@ func TestWorkstreamShotsForTheReview(t *testing.T) {
 	})
 	t.Run("narrow drawer", func(t *testing.T) {
 		h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
-		h.tt.SetSize(700, 700)
+		h.tt.Resize(700, 700)
 		h.frame()
 		h.a.Go(Route{Name: "session", SessionID: "orch-1"})
 		h.until("button", func() bool { return h.finds("Show panel") })
@@ -179,7 +179,7 @@ func TestWorkstreamShotsForTheReview(t *testing.T) {
 				},
 			}, nil
 		}
-		h.tt.SetSize(refW, 820)
+		h.tt.Resize(refW, 820)
 		h.openOrchestrator()
 		h.notifyState("agent-wait", "waiting_for_tool_confirmation")
 		h.notifyState("agent-work", "streaming_assistant_message")
@@ -251,7 +251,7 @@ func TestWorkstreamShotsForTheReview(t *testing.T) {
 	t.Run("sync 06 settings reasoning dropdown", func(t *testing.T) {
 		fake := &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}
 		h := workstreamsHarness(t, fake, nil)
-		h.tt.SetSize(refW, 820)
+		h.tt.Resize(refW, 820)
 		h.openOrchestrator()
 		h.click("Workstream settings")
 		h.until("settings", func() bool { return h.finds("Orchestrator model") && h.finds("Agent reasoning") })
@@ -335,7 +335,7 @@ func TestWorkstreamShotsForTheReview(t *testing.T) {
 				},
 			}, nil
 		}
-		h.tt.SetSize(refW, 820)
+		h.tt.Resize(refW, 820)
 		h.until("the Session list", func() bool { return h.hasText("Payment migration lead") })
 		h.a.Go(Route{Name: "session", SessionID: "orch-1"})
 		h.until("zh workstream page", func() bool { return h.finds("Workstream 标签页") && h.finds("已归档") })
@@ -349,7 +349,7 @@ func TestWorkstreamShotsForTheReview(t *testing.T) {
 		h.shot("workstream-zh-pr-fix-300")
 
 		// Narrow drawer width: min(312*0.9, 360) ~= 280.8px.
-		h.tt.SetSize(312, 720)
+		h.tt.Resize(312, 720)
 		h.until("show panel button", func() bool { return h.finds("显示面板") })
 		h.click("显示面板")
 		h.until("zh 280px drawer", func() bool {

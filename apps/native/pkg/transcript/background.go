@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -87,24 +86,112 @@ func Jobs(messages []protocol.FactoryDroidMessage) []Job {
 	return r.Read(messages)
 }
 
-// JobReader reads a Session's jobs again and again as its messages change,
-// reading each message once: Jobs decoded every tool call of the Session
-// each time a message came, which was most of what a long Session's
-// window spent while its agent worked.
+// JobReader reads a Session's jobs incrementally as its messages change,
+// verifying unchanged prefixes without allocation and processing only the
+// changed or appended suffix.
 type JobReader struct {
-	seen map[string]*jobMessage
-	gen  uint64
-	// last are the messages the last Read read, in order: mostly the same
-	// ones stand in the same places, found without a lookup.
-	last, spare []*jobMessage
+	seen       map[string]*jobMessage
+	maybeEvict []string
+	stamps     []jobStamp
+	last       []*jobMessage
+	undos      []jobMsgUndo
+
+	uses  map[string]*jobStep
+	byID  map[string]*Job
+	order []string
+	ends  map[string]jobEndRec
+}
+
+type jobStamp struct {
+	id        string
+	createdAt float64
+	data0     *byte
+	data1     *byte
+	len0      int32
+	len1      int32
+	nBlocks   int32
+	typ0      uint8
+	typ1      uint8
+}
+
+func makeJobStamp(m *protocol.FactoryDroidMessage) jobStamp {
+	st := jobStamp{
+		id:        m.ID,
+		createdAt: m.CreatedAt,
+		nBlocks:   int32(len(m.Content)),
+	}
+	if len(m.Content) >= 1 {
+		b := &m.Content[0]
+		st.data0 = unsafe.SliceData(b.Raw)
+		st.len0 = int32(len(b.Raw))
+		st.typ0 = blockTypeCode(b.Type)
+	}
+	if len(m.Content) >= 2 {
+		b := &m.Content[1]
+		st.data1 = unsafe.SliceData(b.Raw)
+		st.len1 = int32(len(b.Raw))
+		st.typ1 = blockTypeCode(b.Type)
+	}
+	return st
+}
+
+func jobStampMatchesFast(st *jobStamp, m *protocol.FactoryDroidMessage) bool {
+	if !sameStrFast(m.ID, st.id) || m.CreatedAt != st.createdAt || int32(len(m.Content)) != st.nBlocks {
+		return false
+	}
+	switch st.nBlocks {
+	case 0:
+		return true
+	case 1:
+		b0 := &m.Content[0]
+		return unsafe.SliceData(b0.Raw) == st.data0 && int32(len(b0.Raw)) == st.len0 &&
+			st.typ0 != 0 && blockTypeCode(b0.Type) == st.typ0
+	case 2:
+		b0, b1 := &m.Content[0], &m.Content[1]
+		return unsafe.SliceData(b0.Raw) == st.data0 && int32(len(b0.Raw)) == st.len0 &&
+			unsafe.SliceData(b1.Raw) == st.data1 && int32(len(b1.Raw)) == st.len1 &&
+			st.typ0 != 0 && st.typ1 != 0 &&
+			blockTypeCode(b0.Type) == st.typ0 && blockTypeCode(b1.Type) == st.typ1
+	default:
+		return false
+	}
+}
+
+type jobEndRec struct {
+	at         float64
+	fromRecord bool
+	script     bool
+	exitCode   *int
+	status     string
+}
+
+type jobUseUndo struct {
+	id      string
+	hadPrev bool
+	prev    *jobStep
+}
+
+type jobEndUndo struct {
+	id      string
+	hadPrev bool
+	prev    jobEndRec
+}
+
+type jobMsgUndo struct {
+	ownsSeen  bool
+	prevOrder int
+	addedJobs []string
+	useUndos  []jobUseUndo
+	endUndos  []jobEndUndo
 }
 
 // jobMessage is what one message says about jobs, kept while its blocks
 // stay the same.
 type jobMessage struct {
-	id     string
-	gen    uint64
-	blocks []rawRef
+	id        string
+	createdAt float64
+	refCount  int
+	blocks    []rawRef
 	// end is set for the record of a job's end: the job's id and how it ended.
 	end *jobEnd
 	// steps are its tool calls and the answers that start or end a job, in order.
@@ -194,7 +281,7 @@ func sameBlocks(refs []rawRef, content []protocol.ContentBlock) bool {
 }
 
 func readJobMessage(m protocol.FactoryDroidMessage) *jobMessage {
-	jm := &jobMessage{id: m.ID, blocks: make([]rawRef, len(m.Content))}
+	jm := &jobMessage{id: m.ID, createdAt: m.CreatedAt, blocks: make([]rawRef, len(m.Content))}
 	for i, b := range m.Content {
 		jm.blocks[i] = refOf(b)
 	}
@@ -218,6 +305,12 @@ func readJobMessage(m protocol.FactoryDroidMessage) *jobMessage {
 	for _, b := range m.Content {
 		switch b.Type {
 		case protocol.ContentBlockTypeToolUse:
+			if !bytes.Contains(b.Raw, []byte(`"command"`)) &&
+				!bytes.Contains(b.Raw, []byte(`"summary"`)) &&
+				!bytes.Contains(b.Raw, []byte(ScriptTool)) &&
+				!bytes.Contains(b.Raw, []byte(WaitForScriptTool)) {
+				continue
+			}
 			if use, ok := decode[protocol.ToolUse](b); ok {
 				use = sharedUse(b, use)
 				jm.steps = append(jm.steps, jobStep{use: &use})
@@ -242,109 +335,225 @@ func readJobMessage(m protocol.FactoryDroidMessage) *jobMessage {
 	return jm
 }
 
-// Read is Jobs(messages), reading again only the messages that changed
-// since the last Read.
-func (jr *JobReader) Read(messages []protocol.FactoryDroidMessage) []Job {
-	if jr.seen == nil {
-		jr.seen = map[string]*jobMessage{}
+func (jr *JobReader) ensureInit() {
+	if jr.seen != nil {
+		return
 	}
-	jr.gen++
-	read := slices.Grow(jr.spare[:0], len(messages))[:len(messages)]
-	wanted := map[string]bool{}
-	kept := 0
-	for i, m := range messages {
-		var jm *jobMessage
-		if i < len(jr.last) && jr.last[i].id == m.ID && m.ID != "" {
-			jm = jr.last[i]
-		} else {
-			jm = jr.seen[m.ID]
-		}
-		// A message without an id, or with one twice in a list, is read anew.
-		if m.ID == "" || jm == nil || jm.gen == jr.gen || !sameBlocks(jm.blocks, m.Content) {
-			fresh := readJobMessage(m)
-			if m.ID != "" && (jm == nil || jm.gen != jr.gen) {
-				jr.seen[m.ID] = fresh
-				kept++
-			}
-			jm = fresh
-		} else {
-			kept++
-		}
-		jm.gen = jr.gen
-		read[i] = jm
-		for _, s := range jm.steps {
-			if s.use == nil {
-				wanted[s.toolUseID] = true
-			}
-		}
-	}
-	if len(jr.seen) > kept {
-		for id, jm := range jr.seen {
-			if jm.gen != jr.gen {
-				delete(jr.seen, id)
-			}
-		}
-	}
-	jr.last, jr.spare = read, jr.last
+	jr.seen = map[string]*jobMessage{}
+	jr.uses = map[string]*jobStep{}
+	jr.byID = map[string]*Job{}
+	jr.ends = map[string]jobEndRec{}
+}
 
-	// As Jobs did: an answer finds the calls that came before it.
-	uses := map[string]*jobStep{}
-	byID := map[string]*Job{}
-	var order []string
-	ends := map[string]func(*Job){}
-	for i, jm := range read {
-		at := messages[i].CreatedAt
-		if e := jm.end; e != nil {
-			ends[e.id] = func(j *Job) {
-				j.Done, j.EndedAt = true, at
-				if e.exitCode != nil {
-					j.ExitCode = e.exitCode
-				}
-				if e.script && e.status != "" {
-					j.Status = e.status
-				}
-			}
-			continue
+func (jr *JobReader) popJobMessage() {
+	last := len(jr.last) - 1
+	u := &jr.undos[last]
+	jm := jr.last[last]
+
+	for k := len(u.endUndos) - 1; k >= 0; k-- {
+		eu := u.endUndos[k]
+		if eu.hadPrev {
+			jr.ends[eu.id] = eu.prev
+		} else {
+			delete(jr.ends, eu.id)
 		}
-		for k, s := range jm.steps {
-			switch {
-			case s.use != nil:
-				if wanted[s.use.ID] {
-					uses[s.use.ID] = &jm.steps[k]
-				}
-			case s.started != nil:
-				if byID[s.started.ID] == nil {
-					j := *s.started
-					if use := uses[s.toolUseID]; use != nil {
-						j.withUse(*use.use)
-					}
-					byID[j.ID] = &j
-					order = append(order, j.ID)
-				}
-			default:
-				use := uses[s.toolUseID]
-				name := ""
-				if use != nil {
-					name = use.use.Name
-				}
-				switch {
-				case s.status == "running" && name == ScriptTool && byID[s.run] == nil:
-					byID[s.run] = &Job{ID: s.run, Script: true, Background: use.asksBackground(), Summary: use.scriptTools(), StartedAt: at}
-					order = append(order, s.run)
-				case s.status != "running" && s.status != "stalled" && name == WaitForScriptTool:
-					status := s.status
-					ends[s.run] = func(j *Job) { j.Done, j.EndedAt, j.Status = true, at, status }
-				}
+	}
+	for _, id := range u.addedJobs {
+		delete(jr.byID, id)
+	}
+	if u.prevOrder < len(jr.order) {
+		clear(jr.order[u.prevOrder:])
+		jr.order = jr.order[:u.prevOrder]
+	}
+	for k := len(u.useUndos) - 1; k >= 0; k-- {
+		uu := u.useUndos[k]
+		if uu.hadPrev {
+			jr.uses[uu.id] = uu.prev
+		} else {
+			delete(jr.uses, uu.id)
+		}
+	}
+	if u.ownsSeen && jm.id != "" {
+		if s := jr.seen[jm.id]; s != nil {
+			s.refCount--
+			if s.refCount <= 0 {
+				s.refCount = 0
+				jr.maybeEvict = append(jr.maybeEvict, jm.id)
 			}
 		}
 	}
-	out := make([]Job, 0, len(order))
-	for _, id := range order {
-		j := byID[id]
-		if end := ends[id]; end != nil {
-			end(j)
+
+	*u = jobMsgUndo{}
+	jr.stamps[last] = jobStamp{}
+	jr.last[last] = nil
+	jr.undos = jr.undos[:last]
+	jr.stamps = jr.stamps[:last]
+	jr.last = jr.last[:last]
+}
+
+// Read is Jobs(messages), verifying unchanged prefixes without allocation and
+// processing only the messages that changed or were appended since the last Read.
+func (jr *JobReader) Read(messages []protocol.FactoryDroidMessage) []Job {
+	return jr.ReadFrom(messages, 0)
+}
+
+// ReadFrom is Read when the caller has already verified that messages[:knownPrefix]
+// is unchanged since the previous ReadFrom/Read call on the same snapshot.
+func (jr *JobReader) ReadFrom(messages []protocol.FactoryDroidMessage, knownPrefix int) []Job {
+	if len(messages) == 0 {
+		clear(jr.seen)
+		clear(jr.maybeEvict)
+		jr.maybeEvict = jr.maybeEvict[:0]
+		clear(jr.stamps)
+		jr.stamps = jr.stamps[:0]
+		clear(jr.last)
+		jr.last = jr.last[:0]
+		clear(jr.undos)
+		jr.undos = jr.undos[:0]
+		clear(jr.uses)
+		clear(jr.byID)
+		clear(jr.order)
+		jr.order = jr.order[:0]
+		clear(jr.ends)
+		return []Job{}
+	}
+	jr.ensureInit()
+
+	// Find unchanged prefix without copying FactoryDroidMessage values.
+	n := min(len(messages), len(jr.stamps))
+	p := 0
+	if knownPrefix > 0 && knownPrefix <= n {
+		p = knownPrefix
+	}
+	for p < n {
+		m := &messages[p]
+		st := &jr.stamps[p]
+		if !jobStampMatchesFast(st, m) {
+			if m.ID != st.id || m.CreatedAt != st.createdAt || !sameBlocks(jr.last[p].blocks, m.Content) {
+				break
+			}
 		}
-		out = append(out, *j)
+		p++
+	}
+
+	// Roll back changed/truncated suffix.
+	for len(jr.last) > p {
+		jr.popJobMessage()
+	}
+
+	// Process only dirty/appended suffix messages[p:].
+	for i := p; i < len(messages); i++ {
+		m := &messages[i]
+		var jm *jobMessage
+		ownsSeen := false
+		if m.ID != "" {
+			if s := jr.seen[m.ID]; s != nil && s.refCount == 0 && s.createdAt == m.CreatedAt && sameBlocks(s.blocks, m.Content) {
+				jm = s
+				s.refCount = 1
+				ownsSeen = true
+			} else if s == nil || s.refCount == 0 {
+				jm = readJobMessage(*m)
+				jm.refCount = 1
+				jr.seen[m.ID] = jm
+				ownsSeen = true
+			} else {
+				// Duplicate m.ID in this message list: read anew without touching seen.
+				jm = readJobMessage(*m)
+			}
+		} else {
+			jm = readJobMessage(*m)
+		}
+
+		u := jobMsgUndo{ownsSeen: ownsSeen, prevOrder: len(jr.order)}
+		at := m.CreatedAt
+		if e := jm.end; e != nil {
+			prevEnd, hadPrev := jr.ends[e.id]
+			u.endUndos = append(u.endUndos, jobEndUndo{id: e.id, hadPrev: hadPrev, prev: prevEnd})
+			jr.ends[e.id] = jobEndRec{
+				at:         at,
+				fromRecord: true,
+				script:     e.script,
+				exitCode:   e.exitCode,
+				status:     e.status,
+			}
+		} else {
+			for k := range jm.steps {
+				s := &jm.steps[k]
+				switch {
+				case s.use != nil:
+					prevUse, hadPrev := jr.uses[s.use.ID]
+					u.useUndos = append(u.useUndos, jobUseUndo{id: s.use.ID, hadPrev: hadPrev, prev: prevUse})
+					jr.uses[s.use.ID] = s
+				case s.started != nil:
+					if jr.byID[s.started.ID] == nil {
+						j := *s.started
+						if use := jr.uses[s.toolUseID]; use != nil {
+							j.withUse(*use.use)
+						}
+						jr.byID[j.ID] = &j
+						jr.order = append(jr.order, j.ID)
+						u.addedJobs = append(u.addedJobs, j.ID)
+					}
+				default:
+					use := jr.uses[s.toolUseID]
+					name := ""
+					if use != nil {
+						name = use.use.Name
+					}
+					switch {
+					case s.status == "running" && name == ScriptTool && jr.byID[s.run] == nil:
+						jr.byID[s.run] = &Job{
+							ID:         s.run,
+							Script:     true,
+							Background: use.asksBackground(),
+							Summary:    use.scriptTools(),
+							StartedAt:  at,
+						}
+						jr.order = append(jr.order, s.run)
+						u.addedJobs = append(u.addedJobs, s.run)
+					case s.status != "running" && s.status != "stalled" && name == WaitForScriptTool:
+						prevEnd, hadPrev := jr.ends[s.run]
+						u.endUndos = append(u.endUndos, jobEndUndo{id: s.run, hadPrev: hadPrev, prev: prevEnd})
+						jr.ends[s.run] = jobEndRec{at: at, status: s.status}
+					}
+				}
+			}
+		}
+
+		jr.stamps = append(jr.stamps, makeJobStamp(m))
+		jr.last = append(jr.last, jm)
+		jr.undos = append(jr.undos, u)
+	}
+
+	// Evict any dropped IDs from jr.seen.
+	for _, id := range jr.maybeEvict {
+		if s := jr.seen[id]; s != nil && s.refCount == 0 {
+			delete(jr.seen, id)
+		}
+	}
+	clear(jr.maybeEvict)
+	jr.maybeEvict = jr.maybeEvict[:0]
+
+	if len(jr.order) == 0 {
+		return []Job{}
+	}
+	out := make([]Job, 0, len(jr.order))
+	for _, id := range jr.order {
+		j := *jr.byID[id]
+		if end, ok := jr.ends[id]; ok {
+			if end.fromRecord {
+				j.Done, j.EndedAt = true, end.at
+				if end.exitCode != nil {
+					j.ExitCode = end.exitCode
+				}
+				if end.script && end.status != "" {
+					j.Status = end.status
+				}
+			} else {
+				j.Done, j.EndedAt, j.Status = true, end.at, end.status
+			}
+		}
+		out = append(out, j)
 	}
 	return out
 }

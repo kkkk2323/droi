@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
@@ -15,14 +16,17 @@ import (
 // without building the view again.
 func TestAnimationsMoveWithoutBuildingTheView(t *testing.T) {
 	k := New(theme.Light, "", "", 1)
-	for name, draw := range map[string]func(c *ui.Context){
-		"spinner": func(c *ui.Context) { k.Spinner(c, 16, k.T.Foreground) },
-		"pulse":   func(c *ui.Context) { PulseDot(c, 16, func(w float32) ui.Color { return k.T.Foreground.Alpha(w) }) },
+	for name, draw := range map[string]func(){
+		"spinner": func() { k.Spinner(16, k.T.Foreground) },
+		"pulse":   func() { PulseDot(16, func(w float32) s.Color { return k.T.Foreground.Alpha(w) }) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			builds := 0
-			tt := ui.NewTester(func(c *ui.Context) { builds++; draw(c) }, 32, 32)
+			tt := ui.NewTester(func() { builds++; draw() }, 32, 32)
 			tt.Advance(100 * time.Millisecond)
+			if u := tt.Untracked(); len(u) > 0 {
+				t.Fatalf("untracked reads: %v", u)
+			}
 			built, before := builds, bytes.Clone(tt.Image().Pix)
 			tt.Advance(300 * time.Millisecond)
 			if builds != built {
@@ -43,17 +47,17 @@ func TestAnimationsMoveWithoutBuildingTheView(t *testing.T) {
 // Spinners that appear at different times turn together.
 func TestSpinnersTurnTogether(t *testing.T) {
 	k := New(theme.Light, "", "", 1)
-	second := false
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Row(c).Children(func() {
-			k.Spinner(c, 16, k.T.Foreground)
-			if second {
-				k.Spinner(c, 16, k.T.Foreground)
-			}
+	second := ui.NewSignal(false)
+	tt := ui.NewTester(func() {
+		ui.Row().Children(func() {
+			k.Spinner(16, k.T.Foreground)
+			ui.Show(second, func() {
+				k.Spinner(16, k.T.Foreground)
+			})
 		})
 	}, 32, 16)
 	tt.Advance(300 * time.Millisecond)
-	second = true
+	second.Set(true)
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
 	img := tt.Image()

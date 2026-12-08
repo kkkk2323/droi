@@ -7,16 +7,20 @@ package app
 
 import (
 	"context"
+	"maps"
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/controller"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
 
+	"github.com/kkkk2323/droi/apps/native/internal/activity"
 	"github.com/kkkk2323/droi/apps/native/internal/computer"
 	"github.com/kkkk2323/droi/apps/native/internal/updates"
 	"github.com/kkkk2323/droi/apps/native/pkg/compaction"
@@ -62,8 +66,8 @@ type Route struct {
 type Config struct {
 	Controller *controller.Controller
 	Prefs      *prefs.Store
-	// Invalidate asks the window for a frame after state changed on
-	// another goroutine; Update runs fn on the main thread and draws.
+	// Update runs fn on the main UI thread when the View is not mounted;
+	// while mounted, updates marshal directly through MyGo's Context.Post.
 	Update func(fn func())
 	// Now is the clock, for the sidebar's relative times; time.Now when nil.
 	Now func() time.Time
@@ -144,7 +148,7 @@ type Config struct {
 	SettingsTabs []extension.SettingsTab
 	// SignIn, optional, is an app's own sign-in page, drawn in place of
 	// Droi's (extension.Extension.SignIn).
-	SignIn func(c *ui.Context, env extension.Env)
+	SignIn func(env extension.Env)
 	// HiddenSettings are the ids of Droi's Settings sections the app leaves
 	// out; About stays.
 	HiddenSettings []string
@@ -164,7 +168,7 @@ type Config struct {
 	Alerted func(waiting, sound bool)
 }
 
-// App is the window's state, which lasts from frame to frame.
+// App is the window's reactive state, lasting across mounts and updates.
 type App struct {
 	cfg   Config
 	ctl   *controller.Controller
@@ -175,8 +179,7 @@ type App struct {
 	// unsubscribe are Start's subscriptions, which Close ends.
 	unsubscribe []func()
 
-	kit   *kit.Kit
-	route Route
+	kit *kit.Kit
 	// notesMD shows the release notes.
 	notesMD sessionview.Markdown
 	// locale is the system's (SetLocale); "" keeps the last one told.
@@ -185,22 +188,36 @@ type App struct {
 	// does not draw, such as the menu bar.
 	languageChanged func()
 
-	// Guarded by mu: written by the Controller's goroutines.
-	mu       sync.Mutex
-	status   controller.Status
-	listed   []sessions.Summary
-	listErr  string
-	listDone bool
+	// UI thread posting while App.View is mounted.
+	postMu  sync.Mutex
+	mainCtx *ui.Context
+	postFn  func(func())
+
+	// Coalesced background-to-UI sync counters.
+	bgScheduled  atomic.Bool
+	bgDirty      atomic.Bool
+	prefsVer     atomic.Uint64
+	hostVer      atomic.Uint64
+	storeMetaVer atomic.Uint64
+	updaterVer   atomic.Uint64
+	sessionDirty sync.Map // session ID -> *atomic.Bool
+
+	// Guarded by mu: written by the Controller's / Gateway's goroutines and
+	// copied into reactive UI signals on the main thread by syncBackground.
+	mu            sync.Mutex
+	status        controller.Status
+	everConnected bool
+	listed        []sessions.Summary
+	listErr       string
+	listDone      bool
 	// listGen counts the reads of the first page, so that a slower, older
 	// read does not overwrite a newer one's list.
 	listGen uint64
-	// listRev counts the changes to listed, for what is built from it.
-	listRev uint64
-	// listCopy is listed at listCopyRev, which every frame gets until the
-	// list changes: copying thousands of Sessions per frame was most of
-	// what a frame allocated. Frames and searches only read it.
-	listCopy    []sessions.Summary
-	listCopyRev uint64
+	// listVer/busyVer/timesVer increment under mu whenever listed/busy/times
+	// change, so syncBackground only clones changed snapshots.
+	listVer  uint64
+	busyVer  uint64
+	timesVer uint64
 	// pageIDs are the Sessions of the first page last read.
 	pageIDs map[string]bool
 	// older is how far the pages after the first are read; olderGen counts
@@ -208,7 +225,6 @@ type App struct {
 	older    olderState
 	olderGen uint64
 	busy     map[string]string // working states the Daemon reported
-	dirty    bool
 	// times are the Session Times the window follows.
 	times timesState
 	// unlisted are the Sessions that started working before the list had
@@ -216,11 +232,51 @@ type App struct {
 	// the list for.
 	unlisted map[string]bool
 
+	// Synced versions observed on the main thread by syncBackground.
+	syncedListVer  uint64
+	syncedBusyVer  uint64
+	syncedTimesVer uint64
+
+	// Core reactive signals (main thread only; initialized in New).
+	routeSig                *ui.Signal[Route]
+	statusSig               *ui.Signal[controller.Status]
+	everConnectedSig        *ui.Signal[bool]
+	listedSig               *ui.Signal[[]sessions.Summary]
+	listErrSig              *ui.Signal[string]
+	listDoneSig             *ui.Signal[bool]
+	busySig                 *ui.Signal[map[string]string]
+	unreadSig               *ui.Signal[map[string]bool]
+	timesSig                *ui.Signal[timesSnapshot]
+	narrowSig               *ui.Signal[bool]
+	drawerOpenSig           *ui.Signal[bool]
+	sidebarDragWidthSig     *ui.Signal[float32]
+	shownSessionSig         *ui.Signal[string]
+	langSig                 *ui.Signal[l10n.Language]
+	hostRevSig              *ui.Signal[uint64]
+	prefsRevSig             *ui.Signal[uint64]
+	storeMetaRevSig         *ui.Signal[uint64]
+	updaterRevSig           *ui.Signal[uint64]
+	elsewhereRevSig         *ui.Signal[uint64]
+	viewsRevSig             *ui.Signal[uint64]
+	droidUpdateDismissedSig *ui.Signal[bool]
+	droiUpdateDismissedSig  *ui.Signal[string]
+	updateDismissedSig      *ui.Signal[string]
+	clockSig                *ui.Signal[time.Time]
+	connGenSig              *ui.Signal[uint64]
+
+	// Core derived reactive memos (initialized in New).
+	knownSubagentsMemo   *ui.Memo[[]sessions.Summary]
+	allListedMemo        *ui.Memo[[]sessions.Summary]
+	activityMemo         *ui.Memo[map[string]activity.Activity]
+	timesMemo            *ui.Memo[timesView]
+	unreadMemo           *ui.Memo[map[string]bool]
+	subagentsRunningMemo *ui.Memo[map[string]int]
+	sidebarVisibleMemo   *ui.Memo[bool]
+	sidebarWidthMemo     *ui.Memo[float32]
+	needsSignInMemo      *ui.Memo[bool]
+
 	sidebar sidebarState
 	views   map[string]*sessionView
-	// shown is the Session whose view the last frame showed, and showing
-	// the one this frame shows.
-	shown, showing string
 	// recent are the Sessions whose view is kept, opened last at the end.
 	recent   []string
 	settings settingsState
@@ -230,61 +286,40 @@ type App struct {
 	defaults *settingsview.Defaults
 	// presetting is held while applyPresets saves the Presets.
 	presetting sync.Mutex
-	// shownRev is the listRev of the list this frame shows; listMemo
-	// keeps what is built from it.
-	shownRev uint64
-	// subagentKey, subagentRev, subagentFirstSeen and known are
-	// knownSubagents'.
-	subagentKey       string
-	subagentRev       uint64
+	// subagentFirstSeen records when this window first saw an unlisted subagent.
 	subagentFirstSeen map[string]int64
-	known             knownList
-	listMemo          listMemo
 
 	drafts      *drafts.Drafts
 	pending     drafts.Pending
 	compactions *compaction.Log
-	// unread are the Sessions that finished or started waiting while
-	// another one was open; opening one reads it. The Session Times say
-	// instead, when the Gateway keeps them (unreadSessions). Main thread only.
-	unread map[string]bool
-	// everConnected: the Controller connected once; until then the Daemon
-	// is starting up. Guarded by mu.
-	everConnected bool
-	// droidUpdateDismissed closes the "droid was updated" card until the
-	// next update.
-	droidUpdateDismissed bool
-	// droiUpdateDismissed is the Droi's droid version whose update card
-	// was closed.
-	droiUpdateDismissed string
-	signIn              signInState
-	accounts            accountsState
-	elsewhere           elsewhereState
-	// updateDismissed is the update step whose card was closed.
-	updateDismissed string
-	memory          memoryState
-	automations     automationsState
-	workstreams     workstreamsState
-	usage           usageState
-	// narrow is a window under the web Client's md breakpoint, where the
-	// sidebar is a drawer; drawerOpen whether it is out.
-	narrow, drawerOpen bool
-	// edgeSwipe is how far a finger from a phone's left edge has gone.
-	edgeSwipe float32
-	remote    remoteState
-	// revs counts each Session's changes in the Store, for its view to
-	// build again.
-	revs sessionview.Revisions
+
+	signIn      signInState
+	accounts    accountsState
+	elsewhere   elsewhereState
+	memory      memoryState
+	automations automationsState
+	workstreams workstreamsState
+	usage       usageState
+	remote      remoteState
 	// loops are the Daemon's loops. Guarded by mu.
 	loops loopsState
 	// worktreeAsk asks before a worktree is deleted. Main thread only.
 	worktreeAsk worktreeDialog
 
-	// copyText is what the next frame puts on the clipboard: a copy that had
-	// to ask the Gateway first. Main thread only.
-	copyText string
-
 	listOnce sync.Once
+}
+
+func sameStatus(a, b controller.Status) bool {
+	if a.Connected != b.Connected || a.Reconnecting != b.Reconnecting {
+		return false
+	}
+	if (a.Failure == nil) != (b.Failure == nil) {
+		return false
+	}
+	if a.Failure == nil {
+		return true
+	}
+	return a.Failure.Reason == b.Failure.Reason && a.Failure.Retryable == b.Failure.Retryable && a.Failure.Error() == b.Failure.Error()
 }
 
 // New makes the window's state; Start connects it.
@@ -310,15 +345,42 @@ func New(cfg Config) *App {
 		prefs:  cfg.Prefs,
 		ctx:    ctx,
 		cancel: cancel,
-		route:  Route{Name: "home"},
 		busy:   map[string]string{},
 		views:  map[string]*sessionView{},
+		loops:  loopsState{gen: 1},
+
+		routeSig:                ui.NewSignal(Route{Name: "home"}),
+		statusSig:               ui.NewSignalFunc(controller.Status{}, sameStatus),
+		everConnectedSig:        ui.NewSignal(false),
+		listedSig:               ui.NewSignalFunc[[]sessions.Summary](nil, nil),
+		listErrSig:              ui.NewSignal(""),
+		listDoneSig:             ui.NewSignal(false),
+		busySig:                 ui.NewSignalFunc(map[string]string{}, maps.Equal),
+		unreadSig:               ui.NewSignalFunc(map[string]bool{}, maps.Equal),
+		timesSig:                ui.NewSignalFunc(timesSnapshot{}, nil),
+		narrowSig:               ui.NewSignal(cfg.Phone),
+		drawerOpenSig:           ui.NewSignal(false),
+		sidebarDragWidthSig:     ui.NewSignal[float32](0),
+		shownSessionSig:         ui.NewSignal(""),
+		langSig:                 ui.NewSignal(l10n.Code()),
+		hostRevSig:              ui.NewSignal[uint64](0),
+		prefsRevSig:             ui.NewSignal[uint64](0),
+		storeMetaRevSig:         ui.NewSignal[uint64](0),
+		updaterRevSig:           ui.NewSignal[uint64](0),
+		elsewhereRevSig:         ui.NewSignal[uint64](0),
+		viewsRevSig:             ui.NewSignal[uint64](0),
+		droidUpdateDismissedSig: ui.NewSignal(false),
+		droiUpdateDismissedSig:  ui.NewSignal(""),
+		updateDismissedSig:      ui.NewSignal(""),
+		clockSig:                ui.NewSignal(cfg.Now()),
+		connGenSig:              ui.NewSignal[uint64](1),
 
 		drafts:      drafts.New(cfg.Prefs),
 		notesMD:     sessionview.Markdown{Own: true},
 		compactions: compaction.NewLog(),
 	}
-	a.defaults = &settingsview.Defaults{Controller: cfg.Controller, Ctx: ctx, Update: cfg.Update}
+	a.applyPrefs()
+	a.defaults = &settingsview.Defaults{Controller: cfg.Controller, Ctx: ctx, Update: a.post}
 	pickFolder := a.pickFolder
 	if cfg.Computer != nil {
 		// Another computer's Daemon cannot use a folder picked on this one.
@@ -327,17 +389,46 @@ func New(cfg Config) *App {
 	a.settings.Settings = settingsview.New(settingsview.Env{
 		Kit:        func() *kit.Kit { return a.kit },
 		Prefs:      cfg.Prefs,
-		Update:     cfg.Update,
+		Update:     a.post,
 		Defaults:   a.defaults,
-		Failed:     func(msg string) { a.settings.err = msg },
+		Failed:     func(msg string) { a.setSettingsErr(msg) },
 		PickFolder: pickFolder,
 	})
-	a.applyPrefs()
+	a.initMemos()
 	if cfg.Updater != nil {
 		cfg.Updater.Skip(prefs.SkippedUpdate.Get(cfg.Prefs))
 		cfg.Updater.SetAutomatic(autoUpdate(cfg))
 	}
 	return a
+}
+
+func (a *App) initMemos() {
+	a.knownSubagentsMemo = ui.NewMemoFunc(a.computeKnownSubagents, nil)
+	a.allListedMemo = ui.NewMemoFunc(func() []sessions.Summary {
+		return a.mergeElsewhere(a.knownSubagentsMemo.Get())
+	}, nil)
+	a.activityMemo = ui.NewMemoFunc(a.computeActivity, maps.Equal)
+	a.timesMemo = ui.NewMemoFunc(a.computeSessionTimes, nil)
+	a.unreadMemo = ui.NewMemoFunc(a.computeUnreadSessions, maps.Equal)
+	a.subagentsRunningMemo = ui.NewMemoFunc(a.computeSubagentsRunning, maps.Equal)
+	a.sidebarVisibleMemo = ui.NewMemo(func() bool {
+		a.prefsRevSig.Get()
+		return !a.narrowSig.Get() && prefs.SidebarVisible.Get(a.prefs)
+	})
+	a.sidebarWidthMemo = ui.NewMemo(func() float32 {
+		a.kit.Track()
+		a.prefsRevSig.Get()
+		w := a.sidebarDragWidthSig.Get()
+		if w == 0 {
+			w = float32(prefs.SidebarWidth.Get(a.prefs))
+		}
+		return a.kit.Px(min(max(w, sidebarMinWidth), sidebarMaxWidth))
+	})
+	a.needsSignInMemo = ui.NewMemo(func() bool {
+		a.hostRevSig.Get()
+		h := a.cfg.Host
+		return h != nil && !h.HasCredential()
+	})
 }
 
 // autoUpdate is About's "Install updates automatically": the user's own
@@ -348,13 +439,48 @@ func autoUpdate(cfg Config) bool {
 	return p.Get(cfg.Prefs)
 }
 
+func (a *App) appearance() kit.Appearance {
+	return kit.Appearance{
+		Theme:   theme.Parse(prefs.Theme.Get(a.prefs)),
+		Font:    theme.FontChoice(prefs.Font.Get(a.prefs)),
+		Size:    theme.TextSize(prefs.TextSize.Get(a.prefs)),
+		Density: theme.Density(prefs.Density.Get(a.prefs)),
+		Zoom:    prefs.Zoom.Get(a.prefs),
+		Phone:   a.cfg.Phone,
+	}
+}
+
 func (a *App) applyPrefs() {
-	a.kit = kit.New(theme.Parse(prefs.Theme.Get(a.prefs)), theme.FontChoice(prefs.Font.Get(a.prefs)), theme.TextSize(prefs.TextSize.Get(a.prefs)), prefs.Zoom.Get(a.prefs))
-	a.kit.Compact = theme.Density(prefs.Density.Get(a.prefs)) == theme.DensityCompact
-	a.kit.Phone = a.cfg.Phone
+	app := a.appearance()
+	if a.kit == nil {
+		a.kit = kit.NewAppearance(app)
+	} else {
+		a.kit.Apply(app)
+	}
 	if l10n.Set(prefs.Language.Get(a.prefs), a.locale) && a.languageChanged != nil {
 		a.languageChanged()
 	}
+	if a.langSig != nil {
+		a.langSig.Set(l10n.Code())
+	}
+	if a.prefsRevSig != nil {
+		ver := a.prefsVer.Load()
+		if ver <= a.prefsRevSig.Peek() {
+			ver = a.prefsVer.Add(1)
+		}
+		a.prefsRevSig.Set(ver)
+	}
+}
+
+// syncPrefs pulls preference changes written outside applyPrefs (e.g. from the
+// Gateway or direct prefs writes) into kit, l10n and prefsRevSig on the main thread.
+func (a *App) syncPrefs() {
+	ver := a.prefsVer.Load()
+	if ver == a.prefsRevSig.Peek() {
+		return
+	}
+	a.applyPrefs()
+	a.prefsRevSig.Set(a.prefsVer.Load())
 }
 
 // SetLanguageChanged sets what hears a change of the app's language, on
@@ -368,9 +494,334 @@ func (a *App) SetLocale(locale string) {
 	a.applyPrefs()
 }
 
+// post marshals fn onto the UI thread: via MyGo's Context.Post while App.View
+// is mounted, falling back to Config.Update when unmounted. Safe from any goroutine.
+func (a *App) post(fn func()) {
+	if a.closed() {
+		return
+	}
+	a.postMu.Lock()
+	post := a.postFn
+	a.postMu.Unlock()
+	if post != nil {
+		post(fn)
+		return
+	}
+	if a.cfg.Update != nil {
+		a.cfg.Update(fn)
+	}
+}
+
+// scheduleSync coalesces background state updates onto one main-thread syncBackground call.
+func (a *App) scheduleSync() {
+	a.bgDirty.Store(true)
+	if !a.bgScheduled.CompareAndSwap(false, true) {
+		return
+	}
+	a.post(func() {
+		a.bgScheduled.Store(false)
+		a.syncBackground()
+	})
+}
+
+// syncBackground copies changed mu-guarded background state and atomic version
+// counters into main-thread reactive signals. Main thread only.
+func (a *App) syncBackground() {
+	a.bgDirty.Store(false)
+
+	a.syncPrefs()
+	if hv := a.hostVer.Load(); hv != a.hostRevSig.Peek() {
+		a.hostRevSig.Set(hv)
+	}
+	if sv := a.storeMetaVer.Load(); sv != a.storeMetaRevSig.Peek() {
+		a.storeMetaRevSig.Set(sv)
+	}
+	if uv := a.updaterVer.Load(); uv != a.updaterRevSig.Peek() {
+		a.updaterRevSig.Set(uv)
+	}
+
+	a.mu.Lock()
+	status := a.status
+	ever := a.everConnected
+	listErr := a.listErr
+	listDone := a.listDone
+	listChanged := a.listVer != a.syncedListVer
+	var listed []sessions.Summary
+	if listChanged {
+		listed = slices.Clip(slices.Clone(a.listed))
+		a.syncedListVer = a.listVer
+	}
+	busyChanged := a.busyVer != a.syncedBusyVer
+	var busy map[string]string
+	if busyChanged {
+		busy = maps.Clone(a.busy)
+		a.syncedBusyVer = a.busyVer
+	}
+	connGen := a.loops.gen
+	timesChanged := a.timesVer != a.syncedTimesVer
+	var timesSnap timesSnapshot
+	if timesChanged {
+		timesSnap = timesSnapshot{
+			ok:     a.times.ok,
+			times:  maps.Clone(a.times.times),
+			viewed: maps.Clone(a.times.viewed),
+		}
+		a.syncedTimesVer = a.timesVer
+	}
+	a.mu.Unlock()
+
+	a.statusSig.Set(status)
+	a.everConnectedSig.Set(ever)
+	if connGen != a.connGenSig.Peek() {
+		a.connGenSig.Set(connGen)
+	}
+	if listChanged {
+		a.listedSig.Set(listed)
+	}
+	a.listErrSig.Set(listErr)
+	a.listDoneSig.Set(listDone)
+	if busyChanged {
+		a.busySig.Set(busy)
+	}
+	if timesChanged {
+		a.timesSig.Set(timesSnap)
+	}
+}
+
+func (a *App) bumpStoreMeta() {
+	a.storeMetaVer.Add(1)
+	a.scheduleSync()
+}
+
+const (
+	sessionDirtyMeta uint32 = 1 << iota
+	sessionDirtySettings
+	sessionDirtyStats
+	sessionDirtyTodos
+	sessionDirtyQueued
+	sessionDirtyAll = sessionDirtyMeta | sessionDirtySettings | sessionDirtyStats | sessionDirtyTodos | sessionDirtyQueued
+)
+
+func (a *App) notifySessionView(id string, mask uint32) {
+	if id == "" || mask == 0 {
+		return
+	}
+	v, _ := a.sessionDirty.LoadOrStore(id, new(atomic.Uint32))
+	bits := v.(*atomic.Uint32)
+	if bits.Or(mask) != 0 {
+		return
+	}
+	a.post(func() {
+		dirty := bits.Swap(0)
+		if sv := a.views[id]; sv != nil {
+			sv.bumpDirty(dirty)
+		}
+	})
+}
+
+// notifyElsewhere wakes memos and views that depend on other accounts' session state.
+func (a *App) notifyElsewhere() {
+	a.elsewhereRevSig.Update(func(n uint64) uint64 { return n + 1 })
+}
+
+// hostRev reads the Host change revision reactively.
+func (a *App) hostRev() uint64 { return a.hostRevSig.Get() }
+
+// prefsRev reads the preferences change revision reactively.
+func (a *App) prefsRev() uint64 { return a.prefsRevSig.Get() }
+
+// storeMetaRev reads the Store metadata/activity revision reactively.
+func (a *App) storeMetaRev() uint64 { return a.storeMetaRevSig.Get() }
+
+// updaterRev reads the Updater change revision reactively.
+func (a *App) updaterRev() uint64 { return a.updaterRevSig.Get() }
+
+// copyToClipboard writes text to the window clipboard on the UI thread.
+func (a *App) copyToClipboard(text string) {
+	if text == "" {
+		return
+	}
+	a.postMu.Lock()
+	c := a.mainCtx
+	a.postMu.Unlock()
+	if c != nil {
+		c.WriteClipboard(text)
+	}
+}
+
+// now reads the current clock reactively (updated periodically while mounted).
+func (a *App) now() time.Time {
+	_ = a.clockSig.Get()
+	return a.cfg.Now()
+}
+
+// syncClock pushes cfg.Now() into clockSig so relative times refresh. Main thread only.
+func (a *App) syncClock() {
+	a.clockSig.Set(a.cfg.Now())
+	a.mu.Lock()
+	connGen := a.loops.gen
+	a.mu.Unlock()
+	if connGen != a.connGenSig.Peek() {
+		a.connGenSig.Set(connGen)
+	}
+}
+
+// allListed returns the merged session list (Daemon + Store subagents + elsewhere) reactively.
+func (a *App) allListed() []sessions.Summary { return a.allListedMemo.Get() }
+
+// listedNow returns the merged session list without tracking (for handlers/non-UI code).
+func (a *App) listedNow() []sessions.Summary { return a.allListedMemo.Peek() }
+
+// rawListed returns a thread-safe clone of the Daemon's own listed sessions.
+func (a *App) rawListed() []sessions.Summary {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.listed)
+}
+
+// currentActivity returns the active working states map reactively.
+func (a *App) currentActivity() map[string]activity.Activity { return a.activityMemo.Get() }
+
+// activityNow returns the active working states map without tracking.
+func (a *App) activityNow() map[string]activity.Activity { return a.activityMemo.Peek() }
+
+// subagentsRunning returns running subagent counts per listed session reactively.
+func (a *App) subagentsRunning() map[string]int { return a.subagentsRunningMemo.Get() }
+
+// mergeReportedBusy records Daemon working states learned outside notifications
+// (e.g. from opened-session polls) without overwriting heard states.
+func (a *App) mergeReportedBusy(working map[string]string) {
+	changed := false
+	a.mu.Lock()
+	for id, state := range working {
+		if _, heard := a.busy[id]; !heard {
+			a.busy[id] = state
+			changed = true
+		}
+	}
+	if changed {
+		a.busyVer++
+	}
+	a.mu.Unlock()
+	if changed {
+		a.scheduleSync()
+	}
+}
+
+// markUnread marks Session id unread in the local fallback map. Main thread only.
+func (a *App) markUnread(id string) {
+	if id == "" {
+		return
+	}
+	cur := a.unreadSig.Peek()
+	if cur[id] {
+		return
+	}
+	next := maps.Clone(cur)
+	if next == nil {
+		next = map[string]bool{}
+	}
+	next[id] = true
+	a.unreadSig.Set(next)
+}
+
+// clearUnread clears Session id from the local fallback unread map. Main thread only.
+func (a *App) clearUnread(id string) {
+	cur := a.unreadSig.Peek()
+	if !cur[id] {
+		return
+	}
+	next := maps.Clone(cur)
+	delete(next, id)
+	a.unreadSig.Set(next)
+}
+
+// setShownSession records which Session's transcript is currently shown;
+// switching away releases the previous sessionView's heavy caches while its
+// list element is still mounted so Release() can inspect AtEnd(). Main thread only.
+func (a *App) setShownSession(id string) {
+	prev := a.shownSessionSig.Peek()
+	if prev != "" && prev != id {
+		if v := a.views[prev]; v != nil {
+			v.Release()
+		}
+	}
+	a.shownSessionSig.Set(id)
+}
+
+// setRouteTab updates Route.Tab while keeping the rest of Route unchanged. Main thread only.
+func (a *App) setRouteTab(tab string) {
+	r := a.routeSig.Peek()
+	if r.Tab == tab {
+		return
+	}
+	r.Tab = tab
+	a.routeSig.Set(r)
+}
+
+// isNarrow reports reactively whether the window is below the narrow breakpoint (or a phone).
+func (a *App) isNarrow() bool { return a.narrowSig.Get() }
+
+// narrowNow reports whether the window is narrow without tracking (for handlers).
+func (a *App) narrowNow() bool { return a.narrowSig.Peek() }
+
+// sidebarShown reports reactively whether the desktop sidebar is open beside the page.
+func (a *App) sidebarShown() bool { return a.sidebarVisibleMemo.Get() }
+
+// sidebarWidth reports reactively the scaled sidebar width in DIPs.
+func (a *App) sidebarWidth() float32 { return a.sidebarWidthMemo.Get() }
+
+// startingUp reports reactively whether the Daemon has never connected yet.
+func (a *App) startingUp() bool {
+	return startingUp(a.statusSig.Get(), a.everConnectedSig.Get())
+}
+
+// computeActivity computes what each busy Session is doing, from the Daemon's
+// reports, the Store's loaded sessions, and active compactions.
+func (a *App) computeActivity() map[string]activity.Activity {
+	reported := a.busySig.Get()
+	_ = a.storeMetaRevSig.Get()
+	_ = a.viewsRevSig.Get()
+	loaded := map[string]string{}
+	if a.ctl != nil {
+		store := a.ctl.Store()
+		for _, id := range store.SessionIDs() {
+			if st := store.Session(id); st != nil && st.LoadState() == session.Loaded {
+				loaded[id] = string(a.attentionState(st))
+			}
+		}
+	}
+	compacting := map[string]bool{}
+	for id, v := range a.views {
+		if v.Compacting() {
+			compacting[id] = true
+		}
+	}
+	return activity.Snapshot(reported, loaded, compacting)
+}
+
 // Start subscribes to the Controller and reads the Session list once
 // connected. Call it once the Controller is connecting.
 func (a *App) Start() {
+	a.unsubscribe = append(a.unsubscribe, a.prefs.OnChange(func() {
+		a.prefsVer.Add(1)
+		a.scheduleSync()
+	}))
+	if a.cfg.Host != nil {
+		a.unsubscribe = append(a.unsubscribe, a.cfg.Host.OnChange(func() {
+			a.hostVer.Add(1)
+			a.scheduleSync()
+		}))
+	}
+	if a.cfg.Updater != nil {
+		a.cfg.Updater.OnChange(func(updates.State) {
+			if a.closed() {
+				return
+			}
+			a.updaterVer.Add(1)
+			a.scheduleSync()
+		})
+	}
 	if a.ctl == nil {
 		return
 	}
@@ -378,18 +829,42 @@ func (a *App) Start() {
 	stats := openSessionStats(a.cfg.StatsFile)
 	a.ctl.Store().SetStatsSeed(stats.get)
 	a.unsubscribe = append(a.unsubscribe, a.ctl.Store().Subscribe(func(e session.Event) {
-		a.revs.Note(e)
-		if e.Kind == session.EventStatsUpdated {
-			if s := a.ctl.Store().Session(e.SessionID); s != nil {
-				stats.put(e.SessionID, s.Stats())
+		switch e.Kind {
+		case session.EventStatsUpdated:
+			if st := a.ctl.Store().Session(e.SessionID); st != nil {
+				stats.put(e.SessionID, st.Stats())
 			}
+			a.notifySessionView(e.SessionID, sessionDirtyStats)
+		case session.EventSettingsUpdated:
+			a.notifySessionView(e.SessionID, sessionDirtySettings)
+		case session.EventTodosUpdated:
+			a.notifySessionView(e.SessionID, sessionDirtyTodos)
+		case session.EventQueuedMessagesUpdated:
+			a.notifySessionView(e.SessionID, sessionDirtyQueued)
+		case session.EventRegistered, session.EventRemoved, session.EventLoadStateChanged:
+			a.bumpStoreMeta()
+			a.notifySessionView(e.SessionID, sessionDirtyAll)
+		case session.EventMetadataUpdated:
+			a.bumpStoreMeta()
+			a.notifySessionView(e.SessionID, sessionDirtyMeta|sessionDirtyStats)
+		case session.EventWorkingStateChanged, session.EventSubagentSummaryUpdated:
+			a.bumpStoreMeta()
+			a.notifySessionView(e.SessionID, sessionDirtyMeta)
 		}
-		a.redraw()
 	}))
+	st := a.ctl.Status()
 	a.mu.Lock()
-	a.status = a.ctl.Status()
+	a.status = st
+	a.everConnected = a.everConnected || st.Connected
+	if a.loops.gen == 0 {
+		a.loops.gen = 1
+	}
+	connGen := a.loops.gen
 	a.mu.Unlock()
-	if a.status.Connected {
+	a.statusSig.Set(st)
+	a.connGenSig.Set(connGen)
+	if st.Connected {
+		a.everConnectedSig.Set(true)
 		go a.refreshList()
 		go a.readLoops()
 		go a.applyPresets()
@@ -399,19 +874,12 @@ func (a *App) Start() {
 	}
 	if a.cfg.AutomationsChanged != nil {
 		a.unsubscribe = append(a.unsubscribe, a.cfg.AutomationsChanged(func() {
-			a.cfg.Update(func() {
-				if a.route.Name == "automations" {
-					a.automationsChanged()
-				} else {
-					a.automations.listAt = time.Time{}
-					clear(a.automations.runsAt)
-				}
-			})
+			a.post(func() { a.onAutomationsChanged() })
 		}))
 	}
 	if a.cfg.WorkstreamsChanged != nil {
 		a.unsubscribe = append(a.unsubscribe, a.cfg.WorkstreamsChanged(func() {
-			a.cfg.Update(func() { a.loadWorkstreams(true) })
+			a.post(func() { a.loadWorkstreams(true) })
 		}))
 	}
 }
@@ -421,6 +889,10 @@ func (a *App) Start() {
 // caller's to close, after this. Main thread only.
 func (a *App) Close() {
 	a.dropDraft()
+	if a.workstreams.watchCancel != nil {
+		a.workstreams.watchCancel()
+		a.workstreams.watchCancel = nil
+	}
 	a.cancel()
 	for _, fn := range a.unsubscribe {
 		fn()
@@ -430,9 +902,6 @@ func (a *App) Close() {
 
 // closed reports whether Close was called, for work that ends after it.
 func (a *App) closed() bool { return a.ctx.Err() != nil }
-
-// redraw asks for a frame from any goroutine.
-func (a *App) redraw() { a.cfg.Update(func() {}) }
 
 func (a *App) onEvent(e controller.Event) {
 	switch ev := e.(type) {
@@ -446,8 +915,9 @@ func (a *App) onEvent(e controller.Event) {
 			a.loops.queued = nil
 		}
 		a.mu.Unlock()
+		a.scheduleSync()
 		if ev.Status.Connected {
-			a.cfg.Update(func() {
+			a.post(func() {
 				for _, v := range a.views {
 					v.ClearLoadErr()
 				}
@@ -456,17 +926,21 @@ func (a *App) onEvent(e controller.Event) {
 			go a.readLoops()
 			go a.applyPresets()
 		}
+	case controller.PermissionRequested, controller.PermissionResolved,
+		controller.AskUserRequested, controller.AskUserResolved:
+		a.bumpStoreMeta()
 	case controller.SpecHandoffStarted:
 		// The plan goes on in a new Session: follow it there, unless the
 		// user went elsewhere meanwhile.
 		go a.refreshList()
-		a.cfg.Update(func() {
-			if a.route.Name == "session" && a.route.SessionID == ev.SessionID {
+		a.post(func() {
+			r := a.routeSig.Peek()
+			if r.Name == "session" && r.SessionID == ev.SessionID {
 				a.Go(Route{Name: "session", SessionID: ev.NewSessionID})
 			}
 		})
 	case controller.SpecHandoffFailed:
-		a.cfg.Update(func() {
+		a.post(func() {
 			if v := a.views[ev.SessionID]; v != nil && ev.Err != nil {
 				v.SetErr(L("The new session did not start: %s", ev.Err.Error()))
 			}
@@ -485,7 +959,10 @@ func (a *App) onEvent(e controller.Event) {
 			}
 			_ = jsonUnmarshal(ev.Raw.Raw, &n)
 			a.mu.Lock()
-			a.busy[ev.SessionID] = n.NewState
+			if a.busy[ev.SessionID] != n.NewState {
+				a.busy[ev.SessionID] = n.NewState
+				a.busyVer++
+			}
 			fresh := n.NewState != "idle" && a.listDone && !a.unlisted[ev.SessionID] && findSummary(a.listed, ev.SessionID) == nil
 			if fresh {
 				if a.unlisted == nil {
@@ -494,6 +971,7 @@ func (a *App) onEvent(e controller.Event) {
 				a.unlisted[ev.SessionID] = true
 			}
 			a.mu.Unlock()
+			a.scheduleSync()
 			if fresh {
 				go a.readUntilListed(ev.SessionID)
 			} else if n.NewState == "idle" {
@@ -518,30 +996,30 @@ func (a *App) onEvent(e controller.Event) {
 				if n.DurationMs != nil && *n.DurationMs > 0 {
 					turn.took = time.Duration(*n.DurationMs * float64(time.Millisecond))
 				}
-				a.cfg.Update(func() {
-					if v := a.views[ev.SessionID]; v != nil {
-						v.turnCredits = turn
+				id := ev.SessionID
+				a.post(func() {
+					if v := a.views[id]; v != nil {
+						v.setTurnCredits(turn)
 					}
 				})
 			}
 		case "tool_result":
 			// The Daemon edits files while a turn runs.
 			id := ev.SessionID
-			a.cfg.Update(func() {
+			a.post(func() {
 				if v := a.views[id]; v != nil {
 					v.gitStale()
 				}
 			})
 		case "mcp_status_changed", "mcp_auth_required", "mcp_auth_completed":
 			id := ev.SessionID
-			a.cfg.Update(func() {
+			a.post(func() {
 				if v := a.views[id]; v != nil {
 					v.toolsStale()
 				}
 			})
 		}
 	}
-	a.redraw()
 }
 
 type olderState int
@@ -632,28 +1110,32 @@ func (a *App) startList() uint64 {
 // they are to be read.
 func (a *App) setList(gen uint64, res *protocol.ListAvailableSessionsResult, err error) *olderPages {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if gen != a.listGen {
+		a.mu.Unlock()
 		return nil
 	}
 	a.listDone = true
 	if err != nil {
 		a.listErr = err.Error()
+		a.mu.Unlock()
+		a.scheduleSync()
 		return nil
 	}
 	a.listErr = ""
-	go a.redraw()
 	page := summariesOf(res.Sessions)
 	a.pageIDs = make(map[string]bool, len(page))
 	for _, s := range page {
 		a.pageIDs[s.SessionID] = true
 	}
-	a.listRev++
+	a.listVer++
 	if !res.HasMore || res.NextCursor == nil || len(res.Sessions) == 0 {
 		a.listed = page
 		a.older = olderRead
 		a.olderGen++
-		a.keepList()
+		full := slices.Clone(a.listed)
+		a.mu.Unlock()
+		a.keepList(full)
+		a.scheduleSync()
 		return nil
 	}
 	edge := int64(res.Sessions[0].UpdatedAt)
@@ -667,12 +1149,15 @@ func (a *App) setList(gen uint64, res *protocol.ListAvailableSessionsResult, err
 		}
 	}
 	a.listed = list
-	if a.older != olderUnread {
-		return nil
+	var next *olderPages
+	if a.older == olderUnread {
+		a.older = olderReading
+		a.olderGen++
+		next = &olderPages{gen: a.olderGen, cursor: *res.NextCursor, edge: edge}
 	}
-	a.older = olderReading
-	a.olderGen++
-	return &olderPages{gen: a.olderGen, cursor: *res.NextCursor, edge: edge}
+	a.mu.Unlock()
+	a.scheduleSync()
+	return next
 }
 
 // readOlder reads the pages p leaves, then puts them in place of the
@@ -712,8 +1197,8 @@ func (a *App) readOlder(p olderPages, show bool) {
 	}
 	older := summariesOf(read)
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.olderGen != p.gen {
+		a.mu.Unlock()
 		return
 	}
 	var list []sessions.Summary
@@ -730,10 +1215,12 @@ func (a *App) readOlder(p olderPages, show bool) {
 		}
 	}
 	a.listed = list
-	a.listRev++
+	a.listVer++
 	a.older = olderRead
-	a.keepList()
-	go a.redraw()
+	full := slices.Clone(a.listed)
+	a.mu.Unlock()
+	a.keepList(full)
+	a.scheduleSync()
 }
 
 func summariesOf(list []protocol.DaemonAvailableSessionInfo) []sessions.Summary {
@@ -780,58 +1267,27 @@ func summariesOf(list []protocol.DaemonAvailableSessionInfo) []sessions.Summary 
 	return out
 }
 
-// snapshot copies what other goroutines write, for one frame.
-func (a *App) snapshot() (controller.Status, []sessions.Summary, map[string]string, string, bool, uint64) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	busy := make(map[string]string, len(a.busy))
-	for k, v := range a.busy {
-		busy[k] = v
-	}
-	if a.listCopy == nil || a.listCopyRev != a.listRev {
-		// Clipped, so that a reader's append makes a new array.
-		a.listCopy, a.listCopyRev = slices.Clip(slices.Clone(a.listed)), a.listRev
-	}
-	return a.status, a.listCopy, busy, a.listErr, a.listDone, a.listRev
-}
-
-// noteShown lets the view of the Session the page no longer shows go of
-// what it holds (View.Release), after the frame: a click in its own rows can
-// lead away from it while its list is being built.
-func (a *App) noteShown() {
-	left := a.shown
-	a.shown = a.showing
-	if left == "" || left == a.showing {
-		return
-	}
-	a.cfg.Update(func() {
-		if v := a.views[left]; v != nil && a.shown != left {
-			v.Release()
-		}
-	})
-}
-
-// Go shows another page.
+// Go shows another page. Main thread only.
 func (a *App) Go(r Route) {
-	if r.Name == "settings" && a.route.Name != "settings" {
-		a.settings.back = a.route
+	prev := a.routeSig.Peek()
+	if r.Name == "settings" && prev.Name != "settings" {
+		a.setSettingsBack(prev)
 	}
 	r = a.inWorkstream(r)
-	a.workstreams.paneDrawer = false
-	a.route = r
-	a.usage.shown = false
-	// Picking anything in the drawer is the end of the drawer's job.
-	a.drawerOpen = false
+	a.closeWorkstreamDrawer()
 	if r.Name == "session" {
-		delete(a.unread, r.SessionID)
+		a.setShownSession(r.SessionID)
+	} else if r.Name != "workstream" {
+		a.setShownSession("")
+	}
+	a.routeSig.Set(r)
+	// Picking anything in the drawer is the end of the drawer's job.
+	a.drawerOpenSig.Set(false)
+	if r.Name == "session" {
+		a.clearUnread(r.SessionID)
 		a.viewed(r.SessionID)
 		prefs.LastSessionID.Set(a.prefs, r.SessionID)
-		a.elsewhere.confirm = ""
-		if acc, ok := a.elsewhere.accounts[r.SessionID]; ok {
-			// droid would refuse to load it; it loads once moved here.
-			a.takeSession(r.SessionID, acc)
-		} else {
-			delete(a.elsewhere.unopened, r.SessionID)
+		if !a.openElsewhereSession(r.SessionID) {
 			a.view(r.SessionID).Open()
 			a.remember(r.SessionID)
 		}
@@ -839,10 +1295,12 @@ func (a *App) Go(r Route) {
 	if r.Name == "new" {
 		a.newPage.reset(r)
 	} else {
+		a.newPage.init()
 		a.newPage.mu.Lock()
 		a.newPage.creating = false
 		a.newPage.visitGen++
 		a.newPage.mu.Unlock()
+		a.newPage.creatingSig.Set(false)
 		a.dropDraft()
 	}
 	if r.Name == "automations" {
@@ -850,161 +1308,308 @@ func (a *App) Go(r Route) {
 	}
 }
 
-// Route is the page shown.
-func (a *App) Route() Route { return a.route }
+// Route is the page shown (non-tracking snapshot for callers and tests).
+func (a *App) Route() Route { return a.routeSig.Peek() }
 
-// View builds the window.
-func (a *App) View(c *ui.Context) {
-	a.showing = ""
-	defer a.noteShown()
-	ut := a.kit.UITheme(c.Theme())
-	// A phone's bands past the safe area, under the status bar and the home
-	// indicator, take the root's colour: the page's. The Session list and
-	// Settings' sections are the sidebar's; the other pages have none
-	// beside them.
-	onSidebar := a.route.Name == "home" || a.route.Name == "settings" && a.route.Tab == ""
-	if a.cfg.Phone && !onSidebar {
-		ut.Background = a.kit.T.Background
+// View mounts the retained window tree.
+func (a *App) View() {
+	c := ui.Current()
+	var alive atomic.Bool
+	alive.Store(true)
+	a.postMu.Lock()
+	a.mainCtx = c
+	a.postFn = func(fn func()) {
+		if !alive.Load() {
+			return
+		}
+		c.Post(func() {
+			if alive.Load() {
+				fn()
+			}
+		})
 	}
-	c.SetTheme(ut)
-	if a.copyText != "" {
-		c.WriteClipboard(a.copyText)
-		a.copyText = ""
+	a.postMu.Unlock()
+	ui.OnCleanup(func() {
+		alive.Store(false)
+		a.postMu.Lock()
+		if a.mainCtx == c {
+			a.mainCtx = nil
+			a.postFn = nil
+		}
+		a.postMu.Unlock()
+	})
+	if a.bgDirty.Load() || a.prefsVer.Load() != a.prefsRevSig.Peek() || a.hostVer.Load() != a.hostRevSig.Peek() ||
+		a.storeMetaVer.Load() != a.storeMetaRevSig.Peek() || a.updaterVer.Load() != a.updaterRevSig.Peek() {
+		c.Post(a.syncBackground)
 	}
-	status, listed, busy, listErr, listDone, rev := a.snapshot()
-	listed, rev = a.knownSubagents(listed, rev)
-	listed, rev = a.withElsewhere(listed, rev)
-	a.shownRev = rev
-	a.restoreLast(listed, listDone)
-	doing := a.activity(busy)
-	a.noteLiveRuns(listed, doing)
-	a.noteWorkstreams(c, listed, doing)
-	a.narrow = a.cfg.Phone || a.isNarrow(c)
-	// A drawer only exists on narrow screens; widening the window closes it.
-	// A phone has none: its Session list is a page of its own.
-	if !a.narrow || a.cfg.Phone {
-		a.drawerOpen = false
+
+	// Keep the window's theme synchronized with Kit's Appearance and the phone
+	// root background rule.
+	type themeKey struct {
+		app       kit.Appearance
+		onSidebar bool
 	}
-	a.sidebar.numbered = a.sidebar.numbered[:0]
-	a.worktreeDialogView(c)
-	if a.route.Name == "settings" {
-		a.settingsPage(c, status)
-		return
+	ui.Watch(func() themeKey {
+		r := a.routeSig.Get()
+		onSidebar := r.Name == "home" || (r.Name == "settings" && r.Tab == "")
+		return themeKey{app: a.kit.Appearance(), onSidebar: onSidebar}
+	}, func(tk, _ themeKey) {
+		ut := a.kit.UITheme(c.Theme())
+		if a.cfg.Phone && !tk.onSidebar {
+			ut.Background = a.kit.T.Background
+		}
+		c.SetTheme(ut)
+	})
+
+	// Track window width & zoom -> narrowSig, closing drawer when widened.
+	sizeR := c.Size()
+	ui.Watch(func() bool {
+		w := sizeR.Get().Width
+		a.prefsRevSig.Get()
+		if a.cfg.Phone {
+			return true
+		}
+		zoom := float32(prefs.Zoom.Get(a.prefs))
+		if zoom <= 0 {
+			zoom = 1
+		}
+		return w > 0 && w/zoom < narrowWidth
+	}, func(narrow, _ bool) {
+		a.narrowSig.Set(narrow)
+		if !narrow || a.cfg.Phone {
+			a.drawerOpenSig.Set(false)
+		}
+	})
+
+	// Periodic clock tick for relative timestamps in the sidebar.
+	clock := kit.Clock(30 * time.Second)
+	ui.Watch(clock.Get, func(_, _ time.Time) {
+		a.clockSig.Set(a.cfg.Now())
+	})
+
+	// Restore the last opened Session once the first list arrives.
+	ui.Watch(a.listDoneSig.Get, func(done, _ bool) {
+		if done {
+			a.restoreLast(a.allListedMemo.Peek(), true)
+		}
+	})
+
+	// Keep elsewhere, live automation runs and Workstreams synchronized with the
+	// merged session list and activity map.
+	type listActivity struct {
+		listed []sessions.Summary
+		doing  map[string]activity.Activity
 	}
-	if a.needsSignIn() {
-		a.signInPage(c)
-		return
+	ui.WatchFunc(func() listActivity {
+		return listActivity{
+			listed: a.allListed(),
+			doing:  a.currentActivity(),
+		}
+	}, func(la, _ listActivity) {
+		a.syncElsewhereOpened(la.listed)
+		a.noteLiveRuns(la.listed, la.doing)
+		a.noteWorkstreams(la.listed, la.doing)
+	}, nil)
+
+	// Window-scoped ⌘1…⌘9 shortcuts to jump to sidebar Sessions.
+	for n, key := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9} {
+		cmd := sessionCommand(n + 1)
+		ui.Shortcut(ui.Cmd, key, func() { a.Run(cmd) })
 	}
+
+	// Remount the visual tree only when Appearance (theme/font/size/density/zoom)
+	// or Language changes; all normal interaction stays fine-grained and retained.
+	type visualKey struct {
+		app  kit.Appearance
+		lang l10n.Language
+	}
+	ui.DynamicOn(func() visualKey {
+		return visualKey{app: a.kit.Appearance(), lang: a.langSig.Get()}
+	}, func(_ visualKey) {
+		a.mountShell()
+	})
+}
+
+func (a *App) mountShell() {
+	a.worktreeDialogView()
+
+	type shellKind uint8
+	const (
+		shellMain shellKind = iota
+		shellSettings
+		shellSignIn
+		shellPhoneHome
+	)
+	ui.DynamicOn(func() shellKind {
+		r := a.routeSig.Get()
+		if r.Name == "settings" {
+			return shellSettings
+		}
+		if a.needsSignIn() {
+			return shellSignIn
+		}
+		if a.cfg.Phone && r.Name == "home" {
+			return shellPhoneHome
+		}
+		return shellMain
+	}, func(kind shellKind) {
+		switch kind {
+		case shellSettings:
+			a.settingsPage()
+		case shellSignIn:
+			a.signInPage()
+		case shellPhoneHome:
+			a.phoneList()
+		default:
+			a.mountMainShell()
+		}
+	})
+}
+
+func (a *App) mountMainShell() {
 	t := a.kit.T
-	if a.cfg.Phone && a.route.Name == "home" {
-		a.phoneList(c, status, listed, busy, listErr, listDone)
-		return
-	}
-	shown := a.sidebarShown()
-	// A phone has no sidebar beside the page.
 	root := t.Sidebar
 	if a.cfg.Phone {
 		root = t.Background
 	}
-	ui.Row(c).Fill().AlignItems(ui.Stretch).Background(root).TextColor(t.Foreground).Children(func() {
-		// edge is where the sidebar ends once it has slid all the way open.
-		edge := float32(0)
-		if !a.narrow {
-			target := float32(0)
-			if shown {
-				target = 1
-			}
+
+	open := ui.AnimateTo(func() float32 {
+		if a.sidebarVisibleMemo.Get() {
+			return 1
+		}
+		return 0
+	}, ui.Animation{Duration: 200 * time.Millisecond, Ease: ui.EaseOut})
+
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Align(s.Stretch),
+		s.Background(root),
+		s.TextColor(t.Foreground),
+	).Children(func() {
+		ui.Show(func() bool { return !a.narrowSig.Get() }, func() {
 			// Animated here, not with a Transition: that moves the box after
 			// the layout, so the main panel would jump to its new width. The
 			// share shown animates, not the width, so that the width follows
 			// a drag of the edge at once.
-			side := ui.Column(c).FillHeight().ClipX().Shrink(0)
-			open := side.Animate("open", target, 200*time.Millisecond)
-			width := a.sidebarWidth()
-			side.Width(open * width)
-			// As the web Client's visibility flip: once the slide is done.
-			if open == 0 {
-				side.Invisible()
-			}
-			if open == 1 {
-				edge = width
-			}
-			side.Children(func() {
-				ui.Column(c).Width(width).FillHeight().Children(func() {
-					a.sidebarView(c, listed, busy, listErr, listDone)
+			ui.Column().Style(
+				s.Height(s.Fill),
+				s.Overflow(s.ClipX),
+				s.NoShrink(true),
+				s.Width(func() s.Length { return s.Px(open.Get() * a.sidebarWidth()) }),
+				s.Invisible(func() bool { return open.Get() == 0 }),
+			).Children(func() {
+				ui.Column().Style(
+					s.Width(func() s.Length { return s.Px(a.sidebarWidth()) }),
+					s.Height(s.Fill),
+				).Children(func() {
+					a.sidebarView()
 				})
 			})
-		} else {
-			a.drawer(c, func() { a.sidebarView(c, listed, busy, listErr, listDone) })
-		}
+		}, func() {
+			a.drawer(a.sidebarView)
+		})
+
 		// The web Client keeps the main panel's left border while the sidebar is
 		// hidden; a phone's page has no sidebar beside it, only the screen's edge.
-		main := ui.Column(c).Grow(1).MinWidth(0).FillHeight().Background(t.Background).Clip()
+		mainStyle := []s.Attr{
+			s.Grow(1),
+			s.MinWidth(0),
+			s.Height(s.Fill),
+			s.Background(t.Background),
+			s.Overflow(s.Clip),
+		}
 		if !a.cfg.Phone {
-			main.BorderWidth(0, 0, 0, 1).BorderColor(t.Border)
+			mainStyle = append(mainStyle, s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border))
 		}
-		a.mu.Lock()
-		starting := startingUp(status, a.everConnected)
-		a.mu.Unlock()
-		main.Children(func() {
-			if !starting {
-				a.banner(c, status)
+		ui.Column().Style(mainStyle...).Children(func() {
+			ui.Show(func() bool { return !a.startingUp() }, func() {
+				a.banner()
+			})
+			type pageKey struct {
+				kind      string
+				sessionID string
+				pageID    string
 			}
-			switch {
-			case a.route.Name == "session":
-				id := a.route.SessionID
-				if acc, sel, ok := a.elsewhereOf(id, listed); ok {
-					a.elsewhereView(c, id, sel, acc, len(a.activity(busy)))
-					break
+			ui.DynamicOn(func() pageKey {
+				r := a.routeSig.Get()
+				starting := a.startingUp()
+				switch {
+				case r.Name == "session":
+					if _, _, ok := a.elsewhereOf(r.SessionID, a.allListed()); ok {
+						return pageKey{kind: "elsewhere", sessionID: r.SessionID}
+					}
+					return pageKey{kind: "session", sessionID: r.SessionID}
+				case r.Name == "automations":
+					return pageKey{kind: "automations"}
+				case r.Name == "page" && a.extensionPage(r.Page) != nil:
+					return pageKey{kind: "page", pageID: r.Page}
+				case starting && a.following():
+					return pageKey{kind: "following-start"}
+				case starting && a.cfg.Host != nil && func() bool { a.hostRevSig.Get(); return a.cfg.Host.HasCredential() }():
+					// Home with nothing to show yet; the New session page would flash.
+					return pageKey{kind: "starting-up"}
+				default:
+					return pageKey{kind: "new"}
 				}
-				a.sessionPage(c, id, listed)
-			case a.route.Name == "automations":
-				a.automationsPage(c)
-			case a.route.Name == "page" && a.extensionPage(a.route.Page) != nil:
-				a.extensionPageView(c, a.extensionPage(a.route.Page))
-			case starting && a.following():
-				a.followingStartView(c, status)
-			case starting && a.cfg.Host != nil && a.cfg.Host.HasCredential():
-				// Home with nothing to show yet; the New session page would flash.
-				a.startingUpView(c, status)
-			default:
-				a.newSessionPage(c, listed, status, listDone)
-			}
+			}, func(pk pageKey) {
+				switch pk.kind {
+				case "elsewhere":
+					a.elsewhereView(pk.sessionID)
+				case "session":
+					a.sessionPage(pk.sessionID)
+				case "automations":
+					a.automationsPage()
+				case "page":
+					if p := a.extensionPage(pk.pageID); p != nil {
+						a.extensionPageView(p)
+					}
+				case "following-start":
+					a.followingStartView()
+				case "starting-up":
+					a.startingUpView()
+				default:
+					a.newSessionPage()
+				}
+			})
 		})
-		a.cornerCards(c)
-		if edge > 0 {
-			a.sidebarEdge(c, edge)
-		}
+
+		a.cornerCards()
+
+		ui.Show(func() bool { return !a.narrowSig.Get() && open.Get() == 1 }, func() {
+			a.sidebarEdge()
+		})
 	})
-	a.newWorkstreamDialog(c)
-	a.workstreamSettingsDialog(c)
-	a.archiveWorkstreamDialog(c)
+	a.newWorkstreamDialog()
+	a.workstreamSettingsDialog()
+	a.archiveWorkstreamDialog()
+	a.renameAgentDialog()
+	a.archiveAgentForceDialog()
+	a.remoteFilePreviewDialog()
 	if a.cfg.Phone {
-		a.phoneEdgeBack(c)
+		a.phoneEdgeBack()
 	}
-	// After the sidebar, which numbers this frame's Sessions.
-	for n, key := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9} {
-		if c.Shortcut(ui.Cmd, key) {
-			a.Run(sessionCommand(n + 1))
-		}
-	}
-	if a.narrow {
-		return
-	}
+
 	// The toggle stays put at the window's top left; the sidebar slides under it.
-	ui.Overlay(c, func() {
-		left := float32(8)
-		if a.cfg.InsetTop {
-			left = 76
-		}
-		label := L("Hide sidebar")
-		if !shown {
-			label = L("Show sidebar")
-		}
-		b := a.kit.IconButton(c, "panel-left", label, 32).Tooltip(withShortcut(label, CmdToggleSidebar)).Absolute().Left(left).Top(6).Expanded(shown)
-		if b.Clicked() {
-			a.Run(CmdToggleSidebar)
-		}
+	ui.Show(func() bool { return !a.narrowSig.Get() }, func() {
+		ui.Overlay(func() {
+			left := float32(8)
+			if a.cfg.InsetTop {
+				left = 76
+			}
+			label := func() string {
+				if a.sidebarVisibleMemo.Get() {
+					return L("Hide sidebar")
+				}
+				return L("Show sidebar")
+			}
+			a.kit.IconButton("panel-left", L("Hide sidebar"), 32).
+				Label(label).
+				Tooltip(func() string { return withShortcut(label(), CmdToggleSidebar) }).
+				Expanded(a.sidebarVisibleMemo).
+				OnClick(func() { a.Run(CmdToggleSidebar) }).
+				Style(s.Position(s.Absolute), s.Left(left), s.Top(6))
+		})
 	})
 }
 
@@ -1015,57 +1620,94 @@ const (
 	sidebarMaxWidth = 480
 )
 
-// sidebarWidth is the width of the sidebar and of Settings' list of
-// sections, so going to Settings and back moves nothing: the one its edge
-// is being dragged to, else the one saved.
-func (a *App) sidebarWidth() float32 {
-	w := a.sidebar.width
-	if w == 0 {
-		w = float32(prefs.SidebarWidth.Get(a.prefs))
-	}
-	return a.kit.Px(min(max(w, sidebarMinWidth), sidebarMaxWidth))
-}
-
-// sidebarEdge is the line between the sidebar, w DIPs wide, and the page.
+// sidebarEdge is the line between the sidebar and the page.
 // Dragged, or moved with the arrows once it has the focus, it resizes the
 // sidebar; a double click puts back the default width. A drag is saved as it
 // ends, not at each move: the preferences are one file, written whole.
-func (a *App) sidebarEdge(c *ui.Context, w float32) {
+func (a *App) sidebarEdge() {
 	k, t := a.kit, a.kit.T
 	grip := k.Px(6)
-	px := w * 16 / k.Rem
-	edge := ui.Box(c).Absolute().Left(w-grip/2).Top(0).Bottom(0).Width(grip).Cursor(ui.CursorResizeEW).
-		Role(ui.RoleSplitter).Label(L("Resize sidebar")).Focusable().FocusRing(false).
-		Range(sidebarMinWidth, sidebarMaxWidth, math.Round(float64(px))).Step(16)
-	// The drag adds up unclamped, so the edge comes back only with the
-	// pointer once it was dragged past either end.
-	dx, _, held := edge.Dragged()
-	switch {
-	case held && dx != 0:
-		if a.sidebar.width == 0 {
-			a.sidebar.width = px
-		}
-		a.sidebar.width += dx * 16 / k.Rem
-	case !held && a.sidebar.width != 0:
-		a.saveSidebarWidth(a.sidebar.width)
-		a.sidebar.width = 0
-	}
-	if edge.Shortcut(0, ui.KeyLeft) {
-		a.saveSidebarWidth(px - 16)
-	}
-	if edge.Shortcut(0, ui.KeyRight) {
-		a.saveSidebarWidth(px + 16)
-	}
-	if edge.DoubleClicked() {
-		a.sidebar.width = 0
-		a.prefs.Remove(prefs.SidebarWidth.Key)
-	}
-	if held || edge.Hovered() || edge.FocusVisible() {
-		// Over the main panel's left border, which starts at w.
-		edge.Draw(func(p *ui.Painter, r ui.Rect) {
-			p.Fill(ui.Rect{X: r.X + grip/2 - 0.5, Y: r.Y, W: 2, H: r.H}, t.Tint, 0)
+	px := func() float32 { return a.sidebarWidth() * 16 / k.Rem }
+	heldSig := ui.NewSignal(false)
+	var dragStartX, dragStartPx float32
+	var edge ui.Element
+
+	edge = ui.Box().Ref(&edge).Group().
+		Role(ui.RoleSplitter).
+		Label(L("Resize sidebar")).
+		Focusable().
+		FocusRing(false).
+		Range(sidebarMinWidth, sidebarMaxWidth, func() float64 { return math.Round(float64(px())) }).
+		Step(16).
+		OnPointer(func(ev ui.PointerEvent) {
+			if ev.Button != 0 && (ev.Kind == ui.PointerPress || ev.Kind == ui.PointerMove) {
+				return
+			}
+			switch ev.Kind {
+			case ui.PointerPress:
+				if ev.Clicks == 2 {
+					heldSig.Set(false)
+					a.sidebarDragWidthSig.Set(0)
+					a.prefs.Remove(prefs.SidebarWidth.Key)
+					a.syncPrefs()
+					return
+				}
+				dragStartX = ev.Window.X
+				dragStartPx = a.sidebarWidthMemo.Peek() * 16 / k.Rem
+				heldSig.Set(true)
+			case ui.PointerMove:
+				if heldSig.Peek() {
+					// The drag adds up unclamped, so the edge comes back only with the
+					// pointer once it was dragged past either end.
+					dx := (ev.Window.X - dragStartX) * 16 / k.Rem
+					a.sidebarDragWidthSig.Set(dragStartPx + dx)
+				}
+			case ui.PointerRelease, ui.PointerCancel:
+				if heldSig.Peek() {
+					heldSig.Set(false)
+					if w := a.sidebarDragWidthSig.Peek(); w != 0 {
+						a.saveSidebarWidth(w)
+						a.sidebarDragWidthSig.Set(0)
+					}
+				}
+			}
+		}).
+		OnKey(func(ev ui.KeyEvent) bool {
+			if ev.Mods != 0 {
+				return false
+			}
+			cur := a.sidebarWidthMemo.Peek() * 16 / k.Rem
+			switch ev.Key {
+			case ui.KeyLeft:
+				a.saveSidebarWidth(cur - 16)
+				return true
+			case ui.KeyRight:
+				a.saveSidebarWidth(cur + 16)
+				return true
+			}
+			return false
+		}).
+		Style(
+			s.Position(s.Absolute),
+			s.Left(func() s.Length { return s.Px(a.sidebarWidth() - grip/2) }),
+			s.Top(0),
+			s.Bottom(0),
+			s.Width(grip),
+			s.Cursor(s.CursorResizeEW),
+		).
+		Children(func() {
+			// Over the main panel's left border, which starts at sidebarWidth.
+			ui.Box().PassThrough(true).Style(
+				s.Position(s.Absolute),
+				s.Left(grip/2-0.5),
+				s.Top(0),
+				s.Bottom(0),
+				s.Width(2),
+				s.Background(s.Transparent),
+				s.GroupHover(s.Background(t.Tint)),
+				s.When(func() bool { return heldSig.Get() || edge.FocusVisible() }, s.Background(t.Tint)),
+			)
 		})
-	}
 }
 
 // saveSidebarWidth keeps px, in px of the default text size, as the
@@ -1073,6 +1715,7 @@ func (a *App) sidebarEdge(c *ui.Context, w float32) {
 func (a *App) saveSidebarWidth(px float32) {
 	px = min(max(px, sidebarMinWidth), sidebarMaxWidth)
 	prefs.SidebarWidth.Set(a.prefs, math.Round(float64(px)))
+	a.syncPrefs()
 }
 
 // restoreLast reopens the Session that was open last, once the first list
@@ -1082,7 +1725,7 @@ func (a *App) restoreLast(listed []sessions.Summary, listDone bool) {
 		return
 	}
 	a.listOnce.Do(func() {
-		if a.route.Name != "home" {
+		if a.routeSig.Peek().Name != "home" {
 			return
 		}
 		if last := prefs.LastSessionID.Get(a.prefs); last != "" && findSummary(listed, last) != nil {
@@ -1101,20 +1744,31 @@ func findSummary(list []sessions.Summary, id string) *sessions.Summary {
 }
 
 // banner says the connection dropped, as the web Client's ReconnectingBanner.
-func (a *App) banner(c *ui.Context, status controller.Status) {
-	if status.Connected || (!status.Reconnecting && status.Failure == nil) {
-		return
+func (a *App) banner() {
+	k, t := a.kit, a.kit.T
+	show := func() bool {
+		st := a.statusSig.Get()
+		return !st.Connected && (st.Reconnecting || st.Failure != nil)
 	}
-	t, k := a.kit.T, a.kit
-	text := L("Reconnecting to Droid…")
-	if !status.Reconnecting && status.Failure != nil {
-		text = L("Not connected to Droid: %s", failureText(status.Failure))
-	}
-	ui.Row(c).Role(ui.RoleStatus).Gap(k.Px(8)).Padding(k.Px(6), k.Px(16)).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).
-		Background(t.Attention.Alpha(0.1)).Children(func() {
-		if status.Reconnecting {
-			k.Spinner(c, 14, t.AttentionForeground)
-		}
-		k.Text(c, text, 12, 16).TextColor(t.AttentionForeground)
+	ui.Show(show, func() {
+		ui.Row().Role(ui.RoleStatus).Style(
+			s.Gap(k.Px(8)),
+			s.Padding(k.Px(6), k.Px(16)),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(t.Border),
+			s.Background(t.Attention.Alpha(0.1)),
+			s.Align(s.Center),
+		).Children(func() {
+			ui.Show(func() bool { return a.statusSig.Get().Reconnecting }, func() {
+				k.Spinner(14, t.AttentionForeground)
+			})
+			kit.TextOf(k, func() string {
+				st := a.statusSig.Get()
+				if !st.Reconnecting && st.Failure != nil {
+					return L("Not connected to Droid: %s", failureText(st.Failure))
+				}
+				return L("Reconnecting to Droid…")
+			}, 12, 16).Style(s.TextColor(t.AttentionForeground))
+		})
 	})
 }

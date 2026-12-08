@@ -10,6 +10,7 @@ import (
 )
 
 func TestTheScriptModelListIsDroidsCacheLessWhatSettingsAdded(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	h := New(Config{
 		UserData:     t.TempDir(),

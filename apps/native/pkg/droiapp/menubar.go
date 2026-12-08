@@ -1,6 +1,7 @@
 package droiapp
 
 import (
+	"context"
 	"log"
 	"math"
 	"time"
@@ -18,15 +19,25 @@ import (
 // says so: an icon with the monthly quota left beside it (macOS), and the
 // panel a click opens. Main thread only.
 type menuBar struct {
-	current func() *app.App
-	win     func() *mygo.Window
-	tray    *mygo.Tray
-	panel   *mygo.Window
-	shown   llmusage.MenuBarView
+	shown *ui.Signal[*inside]
+	win   func() *mygo.Window
+	tray  *mygo.Tray
+	panel *mygo.Window
+	item  llmusage.MenuBarView
 	// failed stops retrying an icon the system refused.
 	failed bool
 	// w, h are the panel's size, so that Fit resizes it only when it changed.
 	w, h int
+}
+
+func (m *menuBar) current() *app.App {
+	if m.shown == nil {
+		return nil
+	}
+	if cur := m.shown.Peek(); cur != nil {
+		return cur.app
+	}
+	return nil
 }
 
 // shell is what the App gets to reach the item.
@@ -42,7 +53,7 @@ func (m *menuBar) shell() *app.MenuBar {
 // sync adds, updates or removes the icon as the App says. Main thread only.
 func (m *menuBar) sync() {
 	a := m.current()
-	if !a.MenuBarShown() {
+	if a == nil || !a.MenuBarShown() {
 		m.remove()
 		return
 	}
@@ -63,21 +74,21 @@ func (m *menuBar) sync() {
 			m.failed = true
 			return
 		}
-		m.tray, m.shown = tray, v
+		m.tray, m.item = tray, v
 		tray.OnClick(m.toggle)
 		tray.OnRightClick(m.popUpMenu)
 		return
 	}
-	if v.Title != m.shown.Title {
+	if v.Title != m.item.Title {
 		m.tray.SetTitle(v.Title)
 	}
-	if v.Icon != m.shown.Icon {
+	if v.Icon != m.item.Icon {
 		_ = m.tray.SetIcon(trayicon.For(string(v.Icon)), trayicon.IsTemplate(string(v.Icon)))
 	}
-	if v.ToolTip != m.shown.ToolTip {
+	if v.ToolTip != m.item.ToolTip {
 		m.tray.SetToolTip(v.ToolTip)
 	}
-	m.shown = v
+	m.item = v
 }
 
 func (m *menuBar) remove() {
@@ -107,7 +118,13 @@ func (m *menuBar) toggle() {
 		Focusable: true,
 		Shadow:    true,
 		Popover:   true,
-		Content:   ui.View(func(c *ui.Context) { m.current().MenuBarPanel(c) }),
+		Content: ui.View(func() {
+			ui.DynamicOn(m.shown.Get, func(cur *inside) {
+				if cur != nil {
+					cur.app.MenuBarPanel()
+				}
+			})
+		}),
 	})
 	panel := m.panel
 	panel.OnClosed(func() {
@@ -125,7 +142,11 @@ func (m *menuBar) popUpMenu() {
 		{Label: l10n.L("Open Usage"), Click: func(*mygo.MenuItem, *mygo.Window) { m.openUsage() }},
 		{Label: l10n.L("Refresh"), Click: func(*mygo.MenuItem, *mygo.Window) {
 			if w := m.win(); w != nil {
-				w.Update(func() { m.current().RefreshKeyPool() })
+				w.Update(func() {
+					if a := m.current(); a != nil {
+						a.RefreshKeyPool()
+					}
+				})
 			}
 		}},
 		mygo.Separator(),
@@ -161,20 +182,24 @@ func (m *menuBar) openUsage() {
 	}
 	w.Show()
 	w.Focus()
-	w.Update(func() { m.current().OpenUsage() })
-}
-
-// invalidate redraws the open panel.
-func (m *menuBar) invalidate() {
-	if p := m.panel; p != nil {
-		p.Invalidate()
-	}
+	w.Update(func() {
+		if a := m.current(); a != nil {
+			a.OpenUsage()
+		}
+	})
 }
 
 // tick reads the item again every app.MenuBarRefresh: the quota changes
 // without the window hearing of it.
-func (m *menuBar) tick(update func(func())) {
-	for range time.Tick(app.MenuBarRefresh) {
-		update(func() {})
+func (m *menuBar) tick(ctx context.Context, update func(func())) {
+	t := time.NewTicker(app.MenuBarRefresh)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			update(func() {})
+		}
 	}
 }

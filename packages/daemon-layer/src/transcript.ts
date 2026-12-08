@@ -5,8 +5,6 @@ import type { ContentBlock, FactoryDroidMessage } from '@factory/droid-sdk'
 
 export type ToolUseBlock = Extract<ContentBlock, { type: 'tool_use' }>
 export type ToolResultBlock = Extract<ContentBlock, { type: 'tool_result' }>
-export type TextBlock = Extract<ContentBlock, { type: 'text' }>
-export type ThinkingBlock = Extract<ContentBlock, { type: 'thinking' }>
 
 export interface ToolCall {
   use: ToolUseBlock

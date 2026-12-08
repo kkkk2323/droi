@@ -17,6 +17,7 @@ func wsCall(name string, input map[string]any, result string, failed bool) *Tool
 }
 
 func TestWorkstreamToolsAreOnlyThoseOfItsServer(t *testing.T) {
+	t.Parallel()
 	if tool, ok := WorkstreamTool(wsCall("spawn_agent", nil, "", false)); !ok || tool != ToolSpawnAgent {
 		t.Fatal("spawn_agent is a Workstream tool")
 	}
@@ -30,6 +31,7 @@ func TestWorkstreamToolsAreOnlyThoseOfItsServer(t *testing.T) {
 }
 
 func TestAWorkstreamLineFollowsTheCall(t *testing.T) {
+	t.Parallel()
 	spawn := wsCall("spawn_agent", map[string]any{"title": "Docs"}, "", false)
 	if got := WorkstreamLine(spawn, ToolSpawnAgent, "Docs"); got != "Starting up" {
 		t.Fatalf("running: %q", got)
@@ -63,6 +65,7 @@ func TestAWorkstreamLineFollowsTheCall(t *testing.T) {
 }
 
 func TestTheAgentACallIsAbout(t *testing.T) {
+	t.Parallel()
 	spawn := wsCall("spawn_agent", map[string]any{"title": "Docs"}, `Started agent "Docs" (a1b2). It works in the worktree /x.`, false)
 	if id, title := AgentOf(spawn); id != "a1b2" || title != "Docs" {
 		t.Fatalf("spawn: %q %q", id, title)
@@ -78,6 +81,7 @@ func TestTheAgentACallIsAbout(t *testing.T) {
 }
 
 func TestCallsOfOneToolGroupWhileTheyFollowEachOther(t *testing.T) {
+	t.Parallel()
 	a := wsCall("spawn_agent", map[string]any{"title": "A"}, `Started agent "A" (1).`, false)
 	b := wsCall("spawn_agent", map[string]any{"title": "B"}, `Started agent "B" (2).`, false)
 	c := wsCall("spawn_agent", map[string]any{"title": "C"}, "The agent was not started: no room", true)
@@ -121,6 +125,7 @@ func TestCallsOfOneToolGroupWhileTheyFollowEachOther(t *testing.T) {
 }
 
 func TestReadingAnAgentsMessage(t *testing.T) {
+	t.Parallel()
 	m, ok := ReadAgentMessage("[From agent \"Docs\" (a1b2)] done\nMoved it.\n\nTests pass.")
 	if !ok || m.Title != "Docs" || m.ID != "a1b2" || m.Kind != "done" || m.Body != "Moved it.\n\nTests pass." {
 		t.Fatalf("%+v", m)
@@ -133,5 +138,27 @@ func TestReadingAnAgentsMessage(t *testing.T) {
 		if _, ok := ReadAgentMessage(no); ok {
 			t.Fatalf("%q read", no)
 		}
+	}
+}
+
+func TestNewWorkstreamToolsAndOrchestratorMessage(t *testing.T) {
+	for _, name := range []string{ToolCreateTask, ToolReadTask, ToolListTasks, ToolUpdateTask, ToolDeleteTask, ToolWriteSharedFile} {
+		call := wsCall(name, nil, "ok", false)
+		if got, ok := WorkstreamTool(call); !ok || got != name {
+			t.Fatalf("WorkstreamTool(%s) = %q, %v", name, got, ok)
+		}
+	}
+	if got := WorkstreamLine(wsCall(ToolCreateTask, nil, "ok", false), ToolCreateTask, ""); got != "Created task" {
+		t.Fatalf("create_task line: %q", got)
+	}
+	if got := WorkstreamLine(wsCall(ToolWriteSharedFile, nil, "ok", false), ToolWriteSharedFile, ""); got != "Wrote shared file" {
+		t.Fatalf("write_shared_file line: %q", got)
+	}
+	body, ok := ReadOrchestratorMessage("[From orchestrator]\nBuild /pay.\nKeep tests green.")
+	if !ok || body != "Build /pay.\nKeep tests green." {
+		t.Fatalf("ReadOrchestratorMessage: %q, %v", body, ok)
+	}
+	if _, ok := ReadOrchestratorMessage("[From orchestrator] nope"); ok {
+		t.Fatal("expected rejection without newline")
 	}
 }

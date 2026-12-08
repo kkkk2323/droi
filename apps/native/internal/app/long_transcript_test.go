@@ -12,6 +12,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
@@ -80,6 +81,7 @@ func TestALongTranscriptStaysCheap(t *testing.T) {
 	if perCall > liveCallBudget {
 		t.Errorf("a tool call allocates %d KB, more than %d KB", perCall>>10, liveCallBudget>>10)
 	}
+	h.assertClean()
 }
 
 // A long Session read back to its start lets go of what was read once its
@@ -143,7 +145,7 @@ func (h *harness) openLoaded(id string, messages int) *session.Session {
 	// Up from the end, as the user reads back: a transcript at its end
 	// follows it and lets go of what is loaded above.
 	h.until("the transcript left its end", func() bool {
-		h.tt.Scroll(float32(refW)*0.65, float32(refH)*0.5, 0, -600)
+		h.tt.Scroll(ui.Point{X: float32(refW) * 0.65, Y: float32(refH) * 0.5}, 0, -600)
 		return h.hasText("Scroll to latest")
 	})
 	limit := int64(messages)
@@ -169,7 +171,7 @@ func lastMessageID(ms []protocol.FactoryDroidMessage) string {
 // long one, and returns that Session's id. The Fake Daemon reads its
 // scenario from an environment variable, which exec limits to about 1 MB, so
 // Node gets this one from a file.
-func longTranscriptHarness(t *testing.T, sc fakedaemon.Scenario) (*harness, string) {
+func longTranscriptHarness(t testing.TB, sc fakedaemon.Scenario) (*harness, string) {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {

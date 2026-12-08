@@ -1,15 +1,18 @@
 package app
 
 import (
+	"slices"
 	"strings"
 	"sync"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/pasted"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
@@ -59,33 +62,8 @@ func entryText(e *transcript.Entry) string {
 // loaded ones (unloaded, oldest first), then the loaded ones, each with the
 // start of the reply that follows it.
 func railItems(entries []*transcript.Entry, unloaded []*transcript.Entry) []railItem {
-	prompt := func(e *transcript.Entry) string {
-		if t := entryText(e); t != "" {
-			return t
-		}
-		return L("Attached image")
-	}
-	var items []railItem
-	for _, e := range unloaded {
-		items = append(items, railItem{id: e.ID, entry: -1, prompt: prompt(e)})
-	}
-	for i, e := range entries {
-		// What woke the Session is no one's message.
-		if transcript.IsWake(e) {
-			continue
-		}
-		if e.User {
-			items = append(items, railItem{id: e.ID, entry: i, prompt: prompt(e)})
-			continue
-		}
-		// After the unloaded messages the first rows can be the middle of
-		// a reply, which is no message's.
-		if n := len(items); n > 0 && items[n-1].entry >= 0 && items[n-1].response == "" {
-			r := []rune(entryText(e))
-			items[n-1].response = string(r[:min(len(r), railResponseChars)])
-		}
-	}
-	return items
+	var r railState
+	return r.itemsIncremental(entries, unloaded)
 }
 
 // activeRailItem is the message whose turn holds entry; the last one when
@@ -107,12 +85,22 @@ func activeRailItem(items []railItem, entry int) int {
 // the transcript holds; all of them when it holds none, since a Session
 // loads its latest messages.
 func unloadedUserMessages(all, entries []*transcript.Entry) []*transcript.Entry {
-	loaded := map[string]bool{}
+	if len(all) == 0 {
+		return nil
+	}
+	if len(entries) == 0 {
+		return all
+	}
+	// Find the first user entry in entries; all holds only user messages in
+	// chronological order, so anything before that ID is unloaded.
+	loaded := make(map[string]struct{})
 	for _, e := range entries {
-		loaded[e.ID] = true
+		if e.User {
+			loaded[e.ID] = struct{}{}
+		}
 	}
 	for i, e := range all {
-		if loaded[e.ID] {
+		if _, ok := loaded[e.ID]; ok {
 			return all[:i]
 		}
 	}
@@ -123,25 +111,161 @@ func unloadedUserMessages(all, entries []*transcript.Entry) []*transcript.Entry 
 // mark previewed, and a jump to a message still loading.
 type railState struct {
 	mu      sync.Mutex
-	all     []*transcript.Entry
 	read    bool
 	reading bool
 
-	preview   int
-	jumpingTo string
-	scroll    ui.ScrollState
+	allSig       *ui.Signal[[]*transcript.Entry]
+	previewSig   *ui.Signal[int]
+	jumpingToSig *ui.Signal[string]
+
+	// Incremental cache for railItems: avoids O(N) entryText parsing across
+	// thousands of entries on every live assistant tool call or streaming chunk.
+	cachedEntries  []*transcript.Entry
+	cachedUnloaded []*transcript.Entry
+	cachedItems    []railItem
+	cachedRespAt   []int
 }
 
-// userMessages reads every message the user sent, once: the Daemon filters
+func (r *railState) itemsIncremental(entries, unloaded []*transcript.Entry) []railItem {
+	sameUnloaded := len(unloaded) == len(r.cachedUnloaded)
+	if sameUnloaded && len(unloaded) > 0 {
+		sameUnloaded = unloaded[0] == r.cachedUnloaded[0] && unloaded[len(unloaded)-1] == r.cachedUnloaded[len(unloaded)-1]
+	}
+	if sameUnloaded && len(r.cachedEntries) > 0 {
+		prefix := min(len(entries), len(r.cachedEntries))
+		p := 0
+		for p < prefix && entries[p] == r.cachedEntries[p] {
+			p++
+		}
+		if p > 0 {
+			// Roll back cached items produced or given a response at index >= p.
+			keep := len(r.cachedItems)
+			for keep > len(unloaded) && r.cachedItems[keep-1].entry >= p {
+				keep--
+			}
+			clearLastResp := keep > len(unloaded) && r.cachedRespAt[keep-1] >= p
+			// Fast path: appended/modified suffix contains no user message and
+			// does not affect the last turn's response snippet.
+			if keep == len(r.cachedItems) && !clearLastResp {
+				needUpdate := false
+				hasLast := len(r.cachedItems) > 0 && r.cachedItems[len(r.cachedItems)-1].entry >= 0
+				needResp := hasLast && r.cachedItems[len(r.cachedItems)-1].response == ""
+				for i := p; i < len(entries); i++ {
+					e := entries[i]
+					if transcript.IsWake(e) {
+						continue
+					}
+					if e.User || needResp {
+						needUpdate = true
+						break
+					}
+				}
+				if !needUpdate {
+					r.cachedEntries = entries
+					return r.cachedItems
+				}
+			}
+			items := make([]railItem, keep)
+			copy(items, r.cachedItems[:keep])
+			respAt := make([]int, keep)
+			copy(respAt, r.cachedRespAt[:keep])
+			if clearLastResp {
+				items[keep-1].response = ""
+				respAt[keep-1] = -1
+			}
+			prompt := func(e *transcript.Entry) string {
+				if t := entryText(e); t != "" {
+					return t
+				}
+				return L("Attached image")
+			}
+			for i := p; i < len(entries); i++ {
+				e := entries[i]
+				if transcript.IsWake(e) {
+					continue
+				}
+				if e.User {
+					items = append(items, railItem{id: e.ID, entry: i, prompt: prompt(e)})
+					respAt = append(respAt, -1)
+					continue
+				}
+				if n := len(items); n > 0 && items[n-1].entry >= 0 && items[n-1].response == "" {
+					if txt := entryText(e); txt != "" {
+						rn := []rune(txt)
+						items[n-1].response = string(rn[:min(len(rn), railResponseChars)])
+						respAt[n-1] = i
+					}
+				}
+			}
+			r.cachedEntries = entries
+			r.cachedUnloaded = unloaded
+			r.cachedItems = items
+			r.cachedRespAt = respAt
+			return items
+		}
+	}
+
+	// Cold / full build.
+	prompt := func(e *transcript.Entry) string {
+		if t := entryText(e); t != "" {
+			return t
+		}
+		return L("Attached image")
+	}
+	items := make([]railItem, 0, len(unloaded)+8)
+	respAt := make([]int, 0, len(unloaded)+8)
+	for _, e := range unloaded {
+		items = append(items, railItem{id: e.ID, entry: -1, prompt: prompt(e)})
+		respAt = append(respAt, -1)
+	}
+	for i, e := range entries {
+		if transcript.IsWake(e) {
+			continue
+		}
+		if e.User {
+			items = append(items, railItem{id: e.ID, entry: i, prompt: prompt(e)})
+			respAt = append(respAt, -1)
+			continue
+		}
+		if n := len(items); n > 0 && items[n-1].entry >= 0 && items[n-1].response == "" {
+			if txt := entryText(e); txt != "" {
+				rn := []rune(txt)
+				items[n-1].response = string(rn[:min(len(rn), railResponseChars)])
+				respAt[n-1] = i
+			}
+		}
+	}
+	r.cachedEntries = entries
+	r.cachedUnloaded = unloaded
+	r.cachedItems = items
+	r.cachedRespAt = respAt
+	return items
+}
+
+func (r *railState) init() {
+	if r.allSig == nil {
+		r.allSig = ui.NewSignalFunc[[]*transcript.Entry](nil, nil)
+	}
+	if r.previewSig == nil {
+		r.previewSig = ui.NewSignal(-1)
+	}
+	if r.jumpingToSig == nil {
+		r.jumpingToSig = ui.NewSignal("")
+	}
+}
+
+// fetchUserMessages reads every message the user sent, once: the Daemon filters
 // a page by role, so it costs a request or two even in a long Session.
-func (v *sessionView) userMessages(s *session.Session) []*transcript.Entry {
+func (v *sessionView) fetchUserMessages(sess *session.Session) {
 	r := &v.rail
+	r.init()
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !s.HasOlderMessages() || r.read || r.reading || v.a.ctl == nil {
-		return r.all
+	if sess == nil || !sess.HasOlderMessages() || r.read || r.reading || v.a.ctl == nil {
+		r.mu.Unlock()
+		return
 	}
 	r.reading = true
+	r.mu.Unlock()
 	go func() {
 		var pages [][]protocol.FactoryDroidMessage
 		cl, err := v.a.ctl.Client()
@@ -149,7 +273,12 @@ func (v *sessionView) userMessages(s *session.Session) []*transcript.Entry {
 		for err == nil {
 			limit := float64(olderPage)
 			var res *protocol.GetSessionMessagesResult
-			res, err = cl.GetSessionMessages(v.a.ctx, protocol.GetSessionMessagesParams{SessionID: v.id, Role: protocol.MessageRoleNoSystemUser, Cursor: cursor, Limit: &limit})
+			res, err = cl.GetSessionMessages(v.a.ctx, protocol.GetSessionMessagesParams{
+				SessionID: v.id,
+				Role:      protocol.MessageRoleNoSystemUser,
+				Cursor:    cursor,
+				Limit:     &limit,
+			})
 			if err != nil {
 				break
 			}
@@ -173,13 +302,11 @@ func (v *sessionView) userMessages(s *session.Session) []*transcript.Entry {
 		all := transcript.Build(session.FilterMessagesForUI(msgs))
 		r.mu.Lock()
 		r.reading, r.read = false, err == nil
-		if err == nil {
-			r.all = all
-		}
 		r.mu.Unlock()
-		v.a.redraw()
+		if err == nil {
+			v.a.post(func() { r.allSig.Set(all) })
+		}
 	}()
-	return r.all
 }
 
 // loadUntil pages older messages in until messageID is loaded or none are
@@ -190,24 +317,28 @@ func (v *sessionView) loadUntil(messageID string, done func(ok bool)) {
 		reached := false
 		defer func() {
 			ok := reached
-			v.a.cfg.Update(func() { done(ok) })
+			v.a.post(func() { done(ok) })
 		}()
 		cl, err := ctl.Client()
 		if err != nil {
 			return
 		}
 		for v.a.ctx.Err() == nil {
-			s := ctl.Store().Session(v.id)
-			if s == nil || !s.HasOlderMessages() {
-				reached = s != nil
+			st := ctl.Store().Session(v.id)
+			if st == nil || !st.HasOlderMessages() {
+				reached = st != nil
 				return
 			}
-			cursor, ok := s.OlderMessagesCursor()
+			cursor, ok := st.OlderMessagesCursor()
 			if !ok {
 				return
 			}
 			limit := float64(olderPage)
-			res, err := cl.GetSessionMessages(v.a.ctx, protocol.GetSessionMessagesParams{SessionID: v.id, Cursor: cursor, Limit: &limit})
+			res, err := cl.GetSessionMessages(v.a.ctx, protocol.GetSessionMessagesParams{
+				SessionID: v.id,
+				Cursor:    cursor,
+				Limit:     &limit,
+			})
 			if err != nil {
 				return
 			}
@@ -230,94 +361,238 @@ func (v *sessionView) loadUntil(messageID string, done func(ok bool)) {
 // edge, one per message the user sent. Hovering a mark previews the message
 // and the start of its reply; clicking it jumps there, loading the way
 // first for a message from before the loaded ones.
-func (v *sessionView) turnRail(c *ui.Context, s *session.Session, width float32) {
-	k, t := v.a.kit, v.a.kit.T
-	if width < k.Px(railMinWidth) {
-		return
-	}
-	entries := v.Entries()
-	items := railItems(entries, unloadedUserMessages(v.userMessages(s), entries))
-	if len(items) < 2 {
-		return
-	}
-	// The entry of the first row in view, as the turn being read.
-	reading := -1
-	if e := v.ReadingEntry(); e != nil {
-		reading = v.entryIndex(e)
-	}
-	active := activeRailItem(items, reading)
+func (v *sessionView) turnRail(sessR ui.Reader[*session.Session], widthR ui.Reader[float32]) {
 	r := &v.rail
-	pitch, inset := k.Px(railPitch), k.Px(railInset)
-	_, h := c.Size()
-	maxH := min(k.Px(420), h*0.6)
-	nav := ui.Column(c).Role(ui.RoleGroup).Label(L("Your messages")).Absolute().Top(0).Bottom(0).Right(k.Px(8)).Width(k.Px(28)).Justify(ui.Center)
-	nav.Children(func() {
-		box := ui.Box(c).FillWidth().MaxHeight(maxH)
-		if !box.Hovered() {
-			r.preview = -1
+	r.init()
+	k, t := v.a.kit, v.a.kit.T
+
+	// Fetch older user messages once the session reports HasOlderMessages.
+	ui.Watch(func() bool {
+		_ = v.Entries()
+		sess := sessR.Get()
+		return sess != nil && sess.HasOlderMessages()
+	}, func(hasOlder, _ bool) {
+		if hasOlder {
+			v.fetchUserMessages(sessR.Peek())
 		}
-		box.Children(func() {
-			sc := ui.Scroll(c).TrackScroll(&r.scroll).FillWidth().MaxHeight(maxH)
-			if !box.Hovered() {
-				// Keep the active mark in view, as the web Client does while
-				// no pointer is working the rail.
-				center := inset + float32(active)*pitch + pitch/2
-				if center < r.scroll.Y+k.Px(24) || center > r.scroll.Y+maxH-k.Px(24) {
-					r.scroll.Y = max(0, center-maxH/2)
-				}
+	})
+
+	itemsMemo := ui.NewMemoFunc(func() []railItem {
+		entries := v.Entries()
+		return r.itemsIncremental(entries, unloadedUserMessages(r.allSig.Get(), entries))
+	}, slices.Equal)
+
+	indexByIDMemo := ui.NewMemoFunc(func() map[string]int {
+		items := itemsMemo.Get()
+		m := make(map[string]int, len(items))
+		for i, it := range items {
+			m[it.id] = i
+		}
+		return m
+	}, nil)
+
+	activeMemo := ui.NewMemo(func() int {
+		items := itemsMemo.Get()
+		reading := -1
+		if e := v.ReadingEntry(); e != nil {
+			reading = v.entryIndex(e)
+		}
+		return activeRailItem(items, reading)
+	})
+
+	sizeR := ui.Current().Size()
+	pitch, inset := k.Px(railPitch), k.Px(railInset)
+
+	ui.Show(func() bool {
+		return widthR.Get() >= k.Px(railMinWidth) && len(itemsMemo.Get()) >= 2
+	}, func() {
+		scroll := ui.NewScrollState()
+		hoveredSig := ui.NewSignal(false)
+		maxH := func() float32 { return min(k.Px(420), sizeR.Get().Height*0.6) }
+
+		// Keep the active mark in view while no pointer is working the rail.
+		ui.Effect(func() {
+			active := activeMemo.Get()
+			mh := maxH()
+			if hoveredSig.Get() {
+				return
 			}
-			sc.Children(func() {
-				ui.Column(c).FillWidth().PaddingY(inset).Children(func() {
-					for i, it := range items {
-						current := i == active
-						label := L("Jump to message %d", i+1)
-						if current {
-							label = L("Jump to message %d, current", i+1)
-						}
-						b := ui.ButtonBase(c.Key(it.id)).Label(label).FillWidth().Height(pitch).Shrink(0).
-							Justify(ui.End).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						if b.Hovered() || b.Focused() {
-							r.preview = i
-						}
-						w, color := k.Px(12), t.MutedForeground.Alpha(0.4)
-						jumping := r.jumpingTo == it.id
-						switch {
-						case jumping:
-							w = k.Px(20)
-						case current:
-							w, color = k.Px(20), t.Foreground
-						case r.preview == i:
-							w, color = k.Px(18), t.MutedForeground
-						}
-						b.Children(func() {
-							mark := ui.Box(c).Width(w).Height(k.Px(2))
-							if jumping {
-								kit.Pulse(mark, k.Px(1), func(wave float32) ui.Color { return t.Info.Alpha(0.6 + 0.4*wave) })
-							} else {
-								mark.Radius(k.Px(1)).Background(color)
+			center := inset + float32(active)*pitch + pitch/2
+			sy := scroll.Y()
+			if center < sy+k.Px(24) || center > sy+mh-k.Px(24) {
+				scroll.ScrollTo(0, max(0, center-mh/2))
+			}
+		})
+
+		ui.Column().Role(ui.RoleGroup).Label(L("Your messages")).Style(
+			s.Position(s.Absolute),
+			s.Top(0),
+			s.Bottom(0),
+			s.Right(k.Px(8)),
+			s.Width(k.Px(28)),
+			s.Justify(s.Center),
+		).Children(func() {
+			ui.Box().
+				OnHover(func(in bool) {
+					hoveredSig.Set(in)
+					if !in {
+						r.previewSig.Set(-1)
+					}
+				}).
+				Style(
+					s.Width(s.Fill),
+					s.MaxHeight(func() s.Length { return s.Px(maxH()) }),
+					s.Position(s.Relative),
+				).
+				Children(func() {
+					ui.ScrollView().TrackScroll(scroll).Style(
+						s.Width(s.Fill),
+						s.MaxHeight(func() s.Length { return s.Px(maxH()) }),
+					).Children(func() {
+						ui.Column().Style(s.Width(s.Fill), s.PaddingY(inset)).Children(func() {
+							// Mount keyed marks; index lookups read itemsMemo reactively.
+							type indexedItem struct {
+								index int
+								item  railItem
 							}
+							indexedMemo := ui.NewMemoFunc(func() []indexedItem {
+								list := itemsMemo.Get()
+								out := make([]indexedItem, len(list))
+								for i, it := range list {
+									out[i] = indexedItem{index: i, item: it}
+								}
+								return out
+							}, nil)
+							ui.For(indexedMemo.Get, func(x indexedItem) string { return x.item.id }, func(x indexedItem) {
+								id := x.item.id
+								curIndex := func() int {
+									if idx, ok := indexByIDMemo.Get()[id]; ok {
+										return idx
+									}
+									return x.index
+								}
+								isCurrent := func() bool { return curIndex() == activeMemo.Get() }
+								isPreview := func() bool { return curIndex() == r.previewSig.Get() }
+								isJumping := func() bool { return r.jumpingToSig.Get() == id }
+								label := func() string {
+									idx := curIndex()
+									if isCurrent() {
+										return L("Jump to message %d, current", idx+1)
+									}
+									return L("Jump to message %d", idx+1)
+								}
+								b := ui.ButtonBase().Key(id).Label(label).
+									OnHover(func(in bool) {
+										if in {
+											r.previewSig.Set(ui.Untrack(curIndex))
+										}
+									}).
+									OnFocus(func(focused bool) {
+										if focused {
+											r.previewSig.Set(ui.Untrack(curIndex))
+										}
+									}).
+									OnClick(func() {
+										for _, it := range itemsMemo.Peek() {
+											if it.id == id {
+												v.jumpTo(it)
+												return
+											}
+										}
+									}).
+									BaseStyle(
+										s.Direction(s.Horizontal),
+										s.Width(s.Fill),
+										s.Height(pitch),
+										s.NoShrink(true),
+										s.Justify(s.End),
+										s.Align(s.Center),
+										s.Cursor(s.CursorPointer),
+									)
+								b.Children(func() {
+									ui.Show(isJumping, func() {
+										kit.Pulse(ui.Box().Style(s.Width(k.Px(20)), s.Height(k.Px(2))), k.Px(1), func(wave float32) s.Color {
+											return t.Info.Alpha(0.6 + 0.4*wave)
+										})
+									}, func() {
+										ui.Box().Style(
+											s.Height(k.Px(2)),
+											s.Radius(k.Px(1)),
+											s.Width(func() s.Length {
+												switch {
+												case isCurrent():
+													return s.Px(k.Px(20))
+												case isPreview():
+													return s.Px(k.Px(18))
+												default:
+													return s.Px(k.Px(12))
+												}
+											}),
+											s.Background(func() s.Color {
+												switch {
+												case isCurrent():
+													return t.Foreground
+												case isPreview():
+													return t.MutedForeground
+												default:
+													return t.MutedForeground.Alpha(0.4)
+												}
+											}),
+										)
+									})
+								})
+							})
 						})
-						if b.Clicked() {
-							v.jumpTo(it)
+					})
+
+					// Preview tooltip beside the hovered/focused mark.
+					ui.Show(func() bool {
+						idx := r.previewSig.Get()
+						return idx >= 0 && idx < len(itemsMemo.Get())
+					}, func() {
+						topFn := func() s.Length {
+							return s.Px(inset + float32(r.previewSig.Get())*pitch + pitch/2 - scroll.Y())
 						}
-					}
+						previewItem := func() railItem {
+							items := itemsMemo.Get()
+							idx := r.previewSig.Get()
+							if idx < 0 || idx >= len(items) {
+								return railItem{}
+							}
+							return items[idx]
+						}
+						ui.Column().Role(ui.RoleTooltip).PassThrough(true).Style(
+							s.Position(s.Absolute),
+							s.Right(k.Px(38)),
+							s.Top(topFn),
+							s.Width(k.Px(288)),
+							s.MarginTop(-k.Px(20)),
+							s.Padding(k.Px(10), k.Px(12)),
+							theme.Surface(t.Popover, t.Border, k.Px(12)),
+							s.Shadow(s.BoxShadow{Y: k.Px(4), Blur: k.Px(12), Color: t.ShadowSoft}),
+						).Children(func() {
+							kit.TextOf(k, func() string { return previewItem().prompt }, 13, 19.5).Style(
+								s.FontWeight(s.Medium),
+								s.TextColor(t.PopoverForeground),
+								s.MaxLines(2),
+							)
+							ui.Show(func() bool { return r.jumpingToSig.Get() == previewItem().id && previewItem().id != "" }, func() {
+								k.Text(L("Loading earlier messages…"), 12, 20).Style(
+									s.TextColor(t.MutedForeground),
+									s.MarginTop(k.Px(4)),
+								)
+							}, func() {
+								ui.Show(func() bool { return previewItem().response != "" }, func() {
+									kit.TextOf(k, func() string { return previewItem().response }, 12, 20).Style(
+										s.TextColor(t.MutedForeground),
+										s.MaxLines(3),
+										s.MarginTop(k.Px(4)),
+									)
+								})
+							})
+						})
+					})
 				})
-			})
-			if r.preview >= 0 && r.preview < len(items) {
-				it := items[r.preview]
-				top := inset + float32(r.preview)*pitch + pitch/2 - r.scroll.Y
-				ui.Column(c).Role(ui.RoleTooltip).Absolute().Right(k.Px(38)).Top(top).Width(k.Px(288)).Margin(-k.Px(20), 0, 0, 0).
-					Padding(k.Px(10), k.Px(12)).Radius(k.Px(12)).Border(1, t.Border).Background(t.Popover).PassThrough().
-					Shadow(0, k.Px(4), k.Px(12), 0, t.ShadowSoft).Children(func() {
-					k.Text(c, it.prompt, 13, 19.5).FontWeight(500).TextColor(t.PopoverForeground).MaxLines(2)
-					switch {
-					case r.jumpingTo == it.id:
-						k.Text(c, L("Loading earlier messages…"), 12, 20).TextColor(t.MutedForeground).Margin(k.Px(4), 0, 0, 0)
-					case it.response != "":
-						k.Text(c, it.response, 12, 20).TextColor(t.MutedForeground).MaxLines(3).Margin(k.Px(4), 0, 0, 0)
-					}
-				})
-			}
 		})
 	})
 }
@@ -333,17 +608,21 @@ func (v *sessionView) entryIndex(e *transcript.Entry) int {
 
 func (v *sessionView) jumpTo(it railItem) {
 	r := &v.rail
+	r.init()
 	if it.entry >= 0 {
-		v.ScrollToEntry(v.Entries()[it.entry])
+		entries := v.Entries()
+		if it.entry < len(entries) {
+			v.ScrollToEntry(entries[it.entry])
+		}
 		return
 	}
-	if r.jumpingTo != "" {
+	if r.jumpingToSig.Peek() != "" {
 		return
 	}
-	r.jumpingTo = it.id
+	r.jumpingToSig.Set(it.id)
 	v.SetRailBusy(true)
 	v.loadUntil(it.id, func(ok bool) {
-		r.jumpingTo = ""
+		r.jumpingToSig.Set("")
 		v.SetRailBusy(false)
 		if ok {
 			// The loaded messages reach the transcript at its next build.

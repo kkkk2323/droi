@@ -52,18 +52,21 @@ func (a *App) Run(id string) {
 	case CmdSettings:
 		a.Go(Route{Name: "settings"})
 	case CmdToggleSidebar:
-		if !a.narrow {
+		if !a.narrowNow() {
 			prefs.SidebarVisible.Set(a.prefs, !prefs.SidebarVisible.Get(a.prefs))
+			a.syncPrefs()
 		}
 	case CmdScrollToLatest:
-		if v := a.views[a.route.SessionID]; a.route.Name == "session" && v != nil {
+		r := a.routeSig.Peek()
+		if v := a.views[r.SessionID]; r.Name == "session" && v != nil {
 			v.ScrollToLatest()
 		}
 	}
 	if rest, ok := strings.CutPrefix(id, "session-"); ok {
 		n, _ := strconv.Atoi(rest)
-		if n >= 1 && n <= len(a.sidebar.numbered) {
-			a.Go(Route{Name: "session", SessionID: a.sidebar.numbered[n-1]})
+		numbered := a.numberedSessions()
+		if n >= 1 && n <= len(numbered) {
+			a.Go(Route{Name: "session", SessionID: numbered[n-1]})
 		}
 	}
 }

@@ -10,7 +10,6 @@
 import type { DaemonSessionController } from '@factory/droid-sdk'
 
 export type Skill = Awaited<ReturnType<DaemonSessionController['listSkills']>>['skills'][number]
-export type SkillLocation = Skill['location']
 /** Where a switch is written. */
 export type SkillLevel = 'user' | 'project'
 

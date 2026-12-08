@@ -16,6 +16,22 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 )
 
+func assertTesterClean(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Errorf("Untracked reads: %v", got)
+	}
+	if got := tt.StaticEffects(); len(got) > 0 {
+		t.Errorf("StaticEffects: %v", got)
+	}
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Errorf("OwnedWrites: %v", got)
+	}
+	if got := tt.StoreWrites(); len(got) > 0 {
+		t.Errorf("StoreWrites: %v", got)
+	}
+}
+
 // Advanced's switch puts the Key Pool in the menu bar, whose panel shows
 // the pools and the keys, and opens the Usage tab.
 func TestTheMenuBarItemShowsTheKeyPool(t *testing.T) {
@@ -45,7 +61,7 @@ func TestTheMenuBarItemShowsTheKeyPool(t *testing.T) {
 		t.Fatalf("an empty pool's item = %+v", item)
 	}
 
-	panel := ui.NewTester(h.a.MenuBarPanel, MenuBarPanelWidth, 900)
+	panel := ui.NewTesterWith(h.a.MenuBarPanel, MenuBarPanelWidth, 900, ui.TesterOptions{Now: time.Now()})
 	panel.Frame()
 	if !hasAny(panel.Texts(), "The Key Pool has no key yet. Open Usage to add one.") {
 		t.Fatalf("the empty panel: %q", panel.Texts())
@@ -83,6 +99,8 @@ func TestTheMenuBarItemShowsTheKeyPool(t *testing.T) {
 	// Turning the Key Pool off takes the item away with it.
 	h0.DisableDroiDroid()
 	h.until("the item to go", func() bool { return !h.a.MenuBarShown() })
+	h.assertClean()
+	assertTesterClean(t, panel)
 }
 
 // clickSwitch clicks the switch on the row titled title: the row's title
@@ -94,7 +112,7 @@ func (h *harness) clickSwitch(title string, on func() bool) {
 	h.t.Helper()
 	r, ok := h.tt.Find(title)
 	for i := 0; ok && r.Y+r.H > refH-8 && i < 20; i++ {
-		h.tt.Scroll(refW/2, refH/2, 0, 200)
+		h.tt.Scroll(ui.Point{X: refW / 2, Y: refH / 2}, 0, 200)
 		h.frame()
 		r, ok = h.tt.Find(title)
 	}
@@ -106,7 +124,7 @@ func (h *harness) clickSwitch(title string, on func() bool) {
 	for _, dy := range []float32{r.H / 2, r.H, r.H * 1.5, r.H * 2} {
 		// Clear of the scroll bar, whose track pages the settings.
 		for x := float32(refW - 24); x > r.X+r.W; x -= 4 {
-			h.tt.ClickAt(x, r.Y+dy)
+			h.tt.ClickAt(ui.Point{X: x, Y: r.Y + dy})
 			h.frame()
 			h.frame()
 			if on() {
@@ -131,7 +149,7 @@ func TestTheMenuBarPanelWithData(t *testing.T) {
 			t.Cleanup(func() { l10n.Set("", "") })
 			h.until("the session list", func() bool { return h.hasText("One") })
 			usageSample(h.a, time.Now())
-			panel := ui.NewTester(h.a.MenuBarPanel, MenuBarPanelWidth, 900)
+			panel := ui.NewTesterWith(h.a.MenuBarPanel, MenuBarPanelWidth, 900, ui.TesterOptions{Now: time.Now()})
 			for range 5 {
 				panel.Frame()
 			}
@@ -147,6 +165,8 @@ func TestTheMenuBarPanelWithData(t *testing.T) {
 				_ = os.MkdirAll(dir, 0o755)
 				writePNG(filepath.Join(dir, "menubar-panel-"+theme+".png"), panel.Image())
 			}
+			h.assertClean()
+			assertTesterClean(t, panel)
 		})
 	}
 }

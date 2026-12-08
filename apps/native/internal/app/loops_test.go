@@ -67,6 +67,7 @@ func TestLoopsShowAboveTheComposerAndPause(t *testing.T) {
 	h.click("Pause loop")
 	h.sent(protocol.MethodUpdateCron, func(p map[string]any) bool { return p["status"] == "paused" })
 	h.until("a loop paused", func() bool { return h.hasText("· Paused") })
+	h.assertClean()
 }
 
 // A Session with a loop to run is loaded at start, without the Daemon's
@@ -83,6 +84,7 @@ func TestASessionWithLoopsKeepsItsWorker(t *testing.T) {
 	h.sent(protocol.MethodDeleteCron, func(p map[string]any) bool { return p["cronId"] == "l1" && p["sessionId"] == loopSession })
 	h.sent(protocol.MethodLoadSession, keptAlive(false))
 	h.until("no loop", func() bool { return !h.hasText("Check the build") })
+	h.assertClean()
 }
 
 func TestLoopCommandStartsALoop(t *testing.T) {
@@ -108,6 +110,7 @@ func TestLoopCommandStartsALoop(t *testing.T) {
 	h.send("/loop stop")
 	h.sent(protocol.MethodDeleteCron, func(map[string]any) bool { return true })
 	h.until("the loop gone", func() bool { return !h.hasText("Every 10 minutes") })
+	h.assertClean()
 }
 
 func TestALoopCommandWithoutAnIntervalStaysInTheComposer(t *testing.T) {
@@ -116,13 +119,14 @@ func TestALoopCommandWithoutAnIntervalStaysInTheComposer(t *testing.T) {
 	h.send("/loop 7m tidy")
 	h.until("the interval error", func() bool { return h.hasText("A loop runs every 1, 2, 3") })
 	for _, v := range h.a.views {
-		if v.composer.text != "/loop 7m tidy" {
-			t.Errorf("composer %q", v.composer.text)
+		if got := v.composer.textSig.Peek(); got != "/loop 7m tidy" {
+			t.Errorf("composer %q", got)
 		}
 	}
 	if h.count(protocol.MethodCreateCron)+h.count(protocol.MethodAddUserMessage) != 0 {
 		t.Error("the command was sent")
 	}
+	h.assertClean()
 }
 
 // A loop that ends while the window is not connected to the Daemon, here
@@ -135,7 +139,13 @@ func TestASessionWhoseLoopsEndedWhileDisconnectedGetsTheTimeoutBack(t *testing.T
 	), "")
 	h.sent(protocol.MethodLoadSession, keptAlive(true))
 
-	h.a.unsubscribe[0]()
+	// Start() registers prefs.OnChange first (and Host.OnChange if Host != nil),
+	// then ctl.Subscribe(a.onEvent).
+	ctlSub := 1
+	if h.a.cfg.Host != nil {
+		ctlSub = 2
+	}
+	h.a.unsubscribe[ctlSub]()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	other, err := droid.Dial(ctx, droid.Options{URL: h.d.URL, Credential: &droid.Credential{APIKey: "fk-test"}})
@@ -147,7 +157,7 @@ func TestASessionWhoseLoopsEndedWhileDisconnectedGetsTheTimeoutBack(t *testing.T
 		t.Fatal(err)
 	}
 	h.settle()
-	h.a.unsubscribe[0] = h.ctl.Subscribe(h.a.onEvent)
+	h.a.unsubscribe[ctlSub] = h.ctl.Subscribe(h.a.onEvent)
 
 	if err := h.d.GoDown(); err != nil {
 		t.Fatal(err)
@@ -166,6 +176,7 @@ func TestASessionWhoseLoopsEndedWhileDisconnectedGetsTheTimeoutBack(t *testing.T
 		}
 		return last != nil && keptAlive(false)(last)
 	})
+	h.assertClean()
 }
 
 // Another computer's Daemon outlives the window, so the window never turns
@@ -199,4 +210,5 @@ func TestFollowingAComputerResumesItsLoopsWithoutKeepingTheirWorker(t *testing.T
 			t.Fatalf("the timeout was turned off: %s", r.Params)
 		}
 	}
+	h.assertClean()
 }

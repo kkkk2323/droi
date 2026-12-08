@@ -6,19 +6,21 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
+
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 )
 
 func TestANarrowWindowPutsTheSidebarInADrawer(t *testing.T) {
 	h := newHarness(t, oneSession(), "")
-	h.tt.SetSize(700, 700)
+	h.tt.Resize(700, 700)
 	h.settle()
 	if h.hasText("One") {
 		t.Fatal("the sidebar stands beside the page in a narrow window")
 	}
 	h.click("Open sessions")
 	h.settle()
-	if !h.a.drawerOpen || !h.hasText("One") {
+	if !h.a.drawerOpenSig.Peek() || !h.hasText("One") {
 		t.Fatalf("the drawer did not open: %q", h.tt.Texts())
 	}
 	// The drawer is the sidebar's colour from the left edge to 288, the
@@ -39,14 +41,14 @@ func TestANarrowWindowPutsTheSidebarInADrawer(t *testing.T) {
 	if r := h.a.Route(); r.Name != "session" {
 		t.Fatalf("picking a Session went to %+v", r)
 	}
-	if h.a.drawerOpen {
+	if h.a.drawerOpenSig.Peek() {
 		t.Error("the drawer stayed open after a pick")
 	}
 	h.click("Open sessions")
 	h.settle()
-	h.tt.SetSize(refW, refH)
+	h.tt.Resize(refW, refH)
 	h.settle()
-	if h.a.drawerOpen {
+	if h.a.drawerOpenSig.Peek() {
 		t.Error("widening the window kept the drawer")
 	}
 	if _, ok := h.tt.Find("Open sessions"); ok {
@@ -77,7 +79,7 @@ func TestShortWindowKeepsNewSessionActionsReachable(t *testing.T) {
 			h := newHarnessWith(t, draftScenario(), "", func(cfg *Config) {
 				cfg.ReadImage = pngBytes
 			})
-			h.tt.SetSize(1280, 480)
+			h.tt.Resize(1280, 480)
 			prefs.TextSize.Set(h.a.prefs, size)
 			h.a.applyPrefs()
 			h.until("the Session list", func() bool { return h.hasText("Fix the login race") })
@@ -87,7 +89,7 @@ func TestShortWindowKeepsNewSessionActionsReachable(t *testing.T) {
 			h.frame()
 			h.tt.Type(strings.Repeat("A line in the draft\n", 7) + "Last line")
 			h.frame()
-			h.tt.Scroll(900, 300, 0, 1200)
+			h.tt.Scroll(ui.Point{X: 900, Y: 300}, 0, 1200)
 			h.settle()
 			button, ok := h.tt.Find("Start session")
 			if !ok || button.Y < 44 || button.Y+button.H > 480 {

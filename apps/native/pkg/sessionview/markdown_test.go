@@ -50,7 +50,7 @@ func (h *harness) box(text string) (x, right float32) {
 // on it, while the prose, a narrow table and a table in a list stay in it.
 func TestAWideTableGrowsPastTheReadingColumn(t *testing.T) {
 	h := newHarness(t, wideTableScenario(wideTable))
-	h.tt.SetSize(1400, 900)
+	h.tt.Resize(1400, 900)
 	h.until("the reply", func() bool { return h.hasText("Prose under the tables.") })
 	h.until("the table past the column", func() bool {
 		prose, _ := h.box("Prose above the tables.")
@@ -102,7 +102,7 @@ func TestAWideTableStreamsIn(t *testing.T) {
 		"and with it 0.5 seconds; the log shows each ship asked for twice | The caller gives up after 3 seconds, so its first query always times out |\n",
 		"\nProse under the table.",
 	}}))
-	h.tt.SetSize(1400, 900)
+	h.tt.Resize(1400, 900)
 	h.send("What broke?")
 	h.until("the reply", func() bool {
 		return h.hasText("Prose under the table.") && h.hasText("so its first query always times out")

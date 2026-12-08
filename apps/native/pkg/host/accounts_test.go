@@ -35,6 +35,7 @@ func emailOf(a AccountInfo) string {
 }
 
 func TestAnAddedAccountJoinsTheListUnused(t *testing.T) {
+	t.Parallel()
 	h, _ := accountsHost(t)
 	if err := h.addAccount(jwt(map[string]any{"sub": "ub", "email": "b@y.dev", "org_id": "org_b", "external_org_id": "org_b"}), "rb"); err != nil {
 		t.Fatal(err)
@@ -63,6 +64,7 @@ func TestAnAddedAccountJoinsTheListUnused(t *testing.T) {
 }
 
 func TestSwitchingMovesTheLoginTheHostUses(t *testing.T) {
+	t.Parallel()
 	h, shared := accountsHost(t)
 	bToken := jwt(map[string]any{"sub": "ub", "email": "b@y.dev", "org_id": "org_b", "external_org_id": "org_b"})
 	h.addAccount(bToken, "rb")
@@ -92,6 +94,7 @@ func TestSwitchingMovesTheLoginTheHostUses(t *testing.T) {
 }
 
 func TestTheDaemonOfAnAddedAccountSharesTheCLIsHome(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("needs a shell")
 	}

@@ -24,7 +24,7 @@ func TestSessionTimesClientClockAheadNeverSuppressesFutureUnread(t *testing.T) {
 	// Client clock is 1 hour ahead of Host clock.
 	h.a.cfg.Now = func() time.Time { return time.UnixMilli(hostEnded + 3600_000) }
 	h.until("session times received", func() bool {
-		times, ok, _ := h.a.sessionTimes()
+		times, ok := h.a.sessionTimes()
 		return ok && times[id].EndedAt == hostEnded
 	})
 

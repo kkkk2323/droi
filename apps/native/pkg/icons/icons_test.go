@@ -1,9 +1,13 @@
 package icons
 
 import (
+	"bytes"
 	"io/fs"
 	"strings"
 	"testing"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 func TestEveryIconParses(t *testing.T) {
@@ -34,5 +38,29 @@ func TestRegisterAddsAnIconAndKeepsDrois(t *testing.T) {
 	Register("check", svg)
 	if b, _ := source("check"); string(b) == string(svg) {
 		t.Error("a registered icon replaced Droi's")
+	}
+}
+
+func TestRetainedViewAndDynamicIcon(t *testing.T) {
+	name := ui.NewSignal("check")
+	tt := ui.NewTester(func() {
+		ui.Row().Style(s.Padding(4), s.Gap(4)).Children(func() {
+			View("check", 16, s.Hex("#171717"))
+			Dynamic(name.Get, 16, s.Palette.Text)
+		})
+	}, 64, 32)
+	tt.Frame()
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked reads: %v", u)
+	}
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("owned writes: %v", w)
+	}
+	before := bytes.Clone(tt.Image().Pix)
+
+	name.Set("x")
+	tt.Frame()
+	if bytes.Equal(before, tt.Image().Pix) {
+		t.Error("dynamic icon did not repaint when name changed")
 	}
 }

@@ -77,21 +77,6 @@ func (o *otherComputer) paired() computer.Paired {
 
 func (o *otherComputer) link() string { return o.gw.URL() + "/#pair=" + otherToken }
 
-func (o *otherComputer) initializeRequests(t *testing.T) []string {
-	t.Helper()
-	reqs, err := o.d.Requests()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []string
-	for _, r := range reqs {
-		if r.Method == "daemon.initialize_session" {
-			out = append(out, string(r.Params))
-		}
-	}
-	return out
-}
-
 // relaunches counts the window's relaunches, which switching a computer
 // must not make.
 type relaunches struct{ n int }
@@ -209,6 +194,7 @@ func TestFollowingAnotherComputerHidesWhatBelongsToThisHost(t *testing.T) {
 	if !h.hasText("Account, Memory, Remote Access and Advanced are changed on Ubuntu box.") {
 		t.Fatalf("no line saying where they are changed: %q", h.tt.Texts())
 	}
+	h.assertClean()
 }
 
 func TestThisComputersSettingsTabsAreThereWhenFollowingNothing(t *testing.T) {
@@ -334,6 +320,7 @@ func TestSettingsListsTheRememberedComputersAndSwitchesInOneClick(t *testing.T) 
 	if got := computer.Remembered(h.a.prefs); len(got) != 2 {
 		t.Fatalf("remembered %+v", got)
 	}
+	h.assertClean()
 }
 
 func TestAnOpenSessionOfThePreviousComputerIsGoneAfterASwitch(t *testing.T) {
@@ -417,6 +404,7 @@ func TestARememberedComputerWhoseTokenWasResetOffersANewLinkOrToForgetIt(t *test
 	if got := computer.Remembered(h.a.prefs); len(got) != 1 || got[0] != o.paired() {
 		t.Fatalf("remembered %+v", got)
 	}
+	h.assertClean()
 }
 
 func TestARememberedComputerWhoseTokenWasResetCanBeForgotten(t *testing.T) {
@@ -539,6 +527,7 @@ func TestASavedAddressThatCannotBeUsedShowsTheUnreachableViewNotAStoppedApp(t *t
 	if rl.n != 0 || computer.Load(h.a.prefs) != nil {
 		t.Fatalf("relaunched %d times, following %+v", rl.n, computer.Load(h.a.prefs))
 	}
+	h.assertClean()
 }
 
 func TestTheNewFolderChoiceNamesTheComputerWhoseFolderItMakes(t *testing.T) {

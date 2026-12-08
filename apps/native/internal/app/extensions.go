@@ -3,13 +3,14 @@ package app
 import (
 	"slices"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/extension"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 )
 
-// extensionEnv is what an app's own Page or Settings section draws with.
+// extensionEnv is what an app's own Page or Settings section mounts with.
 func (a *App) extensionEnv() extension.Env {
 	return extension.Env{
 		Kit:         a.kit,
@@ -17,7 +18,6 @@ func (a *App) extensionEnv() extension.Env {
 		Host:        a.cfg.Host,
 		Prefs:       a.prefs,
 		Ctx:         a.ctx,
-		Update:      a.cfg.Update,
 		OpenSession: a.OpenSession,
 	}
 }
@@ -34,27 +34,32 @@ func (a *App) extensionPage(id string) *extension.Page {
 
 // extensionPageView is an app's own Page in the main panel, under the
 // window's top strip.
-func (a *App) extensionPageView(c *ui.Context, p *extension.Page) {
+func (a *App) extensionPageView(p *extension.Page) {
 	k := a.kit
-	ui.Column(c).Role(ui.RoleGroup).Label(l10n.T(p.Label)).Fill().Children(func() {
-		ui.Row(c).Height(k.Px(44)).Shrink(0).PaddingX(k.Px(8)).AlignItems(ui.Center).DragWindow().Children(func() {
-			if a.narrow {
-				a.openSessionsButton(c)
-			}
+	ui.Column().Role(ui.RoleGroup).Label(l10n.T(p.Label)).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Row().DragWindow().Style(
+			s.Height(k.Px(44)),
+			s.NoShrink(true),
+			s.PaddingX(k.Px(8)),
+			s.Align(s.Center),
+		).Children(func() {
+			ui.Show(a.narrowSig, func() {
+				a.openSessionsButton()
+			})
 		})
-		ui.Column(c).Grow(1).MinHeight(0).MinWidth(0).Children(func() {
-			if p.Draw != nil {
-				p.Draw(c, a.extensionEnv())
+		ui.Column().Style(s.Grow(1), s.MinHeight(0), s.MinWidth(0)).Children(func() {
+			if p.View != nil {
+				p.View(a.extensionEnv())
 			}
 		})
 	})
 }
 
-// extensionTab draws the app's own Settings section id.
-func (a *App) extensionTab(c *ui.Context, id string) {
+// extensionTab mounts the app's own Settings section id.
+func (a *App) extensionTab(id string) {
 	for _, m := range a.cfg.SettingsTabs {
-		if m.ID == id && m.Draw != nil {
-			m.Draw(c, a.extensionEnv())
+		if m.ID == id && m.View != nil {
+			m.View(a.extensionEnv())
 			return
 		}
 	}
