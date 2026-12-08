@@ -146,6 +146,26 @@ func (v *View) workstreamRow(c *ui.Context, call *transcript.ToolCall, tool stri
 		if strings.TrimSpace(message) != "" || failure != "" {
 			r.panel = prose(message)
 		}
+	case transcript.ToolCreateTask, transcript.ToolReadTask, transcript.ToolListTasks, transcript.ToolUpdateTask, transcript.ToolDeleteTask:
+		r.icon, r.agent = "list-todo", ""
+		if taskID, _ := call.Input["task_id"].(string); strings.TrimSpace(taskID) != "" {
+			r.title = strings.TrimSpace(taskID)
+		} else if taskTitle, _ := call.Input["title"].(string); strings.TrimSpace(taskTitle) != "" {
+			r.title = strings.TrimSpace(taskTitle)
+		}
+		if text := transcript.ResultText(call.Result); text != "" {
+			r.panel = plain(text)
+		} else if failure != "" {
+			r.panel = plain(failure)
+		}
+	case transcript.ToolWriteSharedFile:
+		r.icon, r.agent = "file-text", ""
+		if p, _ := call.Input["path"].(string); strings.TrimSpace(p) != "" {
+			r.title = strings.TrimSpace(p)
+		}
+		if content, _ := call.Input["content"].(string); strings.TrimSpace(content) != "" || failure != "" {
+			r.panel = prose(content)
+		}
 	}
 	v.wsRow(c, call.Use.ID, r)
 }
@@ -427,6 +447,35 @@ func (v *View) agentMessageCard(c *ui.Context, id string, m transcript.AgentMess
 			p.Panel(func() {
 				ui.Column(c).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)).Selectable().Children(func() {
 					v.reply(c, m.Body, mdReply, false)
+				})
+			})
+		})
+	})
+}
+
+// orchestratorMessageCard renders an instruction sent by the orchestrator to an agent.
+func (v *View) orchestratorMessageCard(c *ui.Context, id, body string) {
+	k, t := v.look()
+	open := v.flag("orchmsg:"+id, true)
+	heading := l10n.L("From orchestrator")
+	v.column(c).Role(ui.RoleGroup).Label(l10n.L("Orchestrator message")).PaddingY(k.Px(12)).Children(func() {
+		ui.Column(c).FillWidth().Radius(k.Px(12)).Border(1, t.Border).Background(t.Card.Alpha(0.6)).Clip().Children(func() {
+			p := ui.CollapsibleBase(c, open)
+			v.holdOnToggle(p.Trigger)
+			tr := p.Trigger.Label(heading).FillWidth().Gap(k.Px(10)).Padding(k.Px(8), k.Px(10)).Cursor(ui.CursorPointer)
+			if tr.Hovered() {
+				tr.Background(t.Muted.Alpha(0.6))
+			}
+			tr.Children(func() {
+				ui.Box(c).Size(k.Px(28), k.Px(28)).Radius(k.Px(8)).Background(t.Muted).Center().Shrink(0).Children(func() {
+					k.Icon(c, "bot", 14, t.MutedForeground)
+				})
+				k.Text(c, heading, 13, 19.5).FontWeight(500).TextColor(t.Foreground).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+				k.Icon(c, "chevron-right", 14, t.MutedForeground).Rotate(90 * p.Progress())
+			})
+			p.Panel(func() {
+				ui.Column(c).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Padding(k.Px(10), k.Px(14), k.Px(12), k.Px(14)).Selectable().Children(func() {
+					v.reply(c, body, mdReply, false)
 				})
 			})
 		})

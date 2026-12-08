@@ -261,3 +261,22 @@ func TestOrchestratorTranscriptFoldsConsecutiveActivity(t *testing.T) {
 	h.click("gRPC endpoints, Idle")
 	h.until("agent transcript", func() bool { return h.hasText("Reasoning") && h.hasText("Used Read") && !h.hasText("Activity ·") })
 }
+
+func TestAgentTranscriptRendersFromOrchestratorAsCollapsibleCard(t *testing.T) {
+	sc := workstreamsScenario()
+	sc.Sessions[2].Messages = []fakedaemon.Message{
+		{Role: "user", Text: "[From orchestrator]\nImplement the gRPC **charges** handler."},
+		{Role: "assistant", Text: "On it."},
+	}
+	h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
+	h.openOrchestrator()
+	h.until("the agent's row", func() bool { return h.finds("gRPC endpoints, Idle") })
+	h.click("gRPC endpoints, Idle")
+	h.until("from orchestrator card", func() bool {
+		return h.finds("From orchestrator") && h.hasText("Implement the gRPC charges handler.") && h.hasText("On it.")
+	})
+	h.click("From orchestrator")
+	h.until("collapsed orchestrator card", func() bool {
+		return h.finds("From orchestrator") && !h.hasText("Implement the gRPC charges handler.")
+	})
+}

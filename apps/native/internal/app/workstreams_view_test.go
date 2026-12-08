@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1392,5 +1393,127 @@ func TestAgentRowLongChineseTitleAndMorePRsButton(t *testing.T) {
 	h.click("Show all 3 pull requests")
 	h.until("switched to PRs tab", func() bool {
 		return h.hasText("#340 Newest") && h.hasText("#338 Second") && h.hasText("#337 Third")
+	})
+}
+
+func TestTasksTabListsGroupedTasksAndOpensOwner(t *testing.T) {
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		tasks: []gateway.WorkstreamTask{
+			{
+				ID:     "TASK-1",
+				Title:  "Implement gRPC server",
+				Status: "in_progress",
+				Stage:  "implement",
+				Links:  []gateway.WorkstreamTaskLink{{Type: "session_id", Value: "agent-1", Label: "gRPC endpoints"}},
+			},
+			{
+				ID:     "TASK-2",
+				Title:  "Verify client switch",
+				Status: "done",
+				Links:  []gateway.WorkstreamTaskLink{{Type: "pr_url", Value: "https://github.com/acme/pay/pull/210", Label: "#210"}},
+			},
+		},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	h.openOrchestrator()
+	h.click("Tasks")
+	h.until("tasks rendered", func() bool {
+		return h.hasText("In progress") && h.hasText("Done") && h.hasText("TASK-1") && h.hasText("Implement gRPC server") && h.hasText("implement") && h.hasText("#210")
+	})
+	h.click("Open agent gRPC endpoints")
+	h.until("agent opened from task", func() bool {
+		return h.a.wsState("ws-1").Active == "agent-1"
+	})
+}
+
+func TestAgentRowContextMenuInterruptRenameAndForceArchive(t *testing.T) {
+	fake := &fakeWorkstreams{
+		list:         []gateway.Workstream{paymentWorkstream()},
+		archConflict: &gateway.ConflictError{Code: "agent_busy", Reason: "agent_busy: running"},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	h.openOrchestrator()
+	h.notifyState("agent-2", "streaming_assistant_message")
+	h.until("working row", func() bool { return h.finds("Client switch, Working") })
+	if err := h.tt.RightClick("Client switch, Working"); err != nil {
+		t.Fatal(err)
+	}
+	h.frame()
+	if got := strings.Join(h.tt.Menu(), "|"); !strings.Contains(got, "Interrupt") || !strings.Contains(got, "Rename…") || !strings.Contains(got, "Archive") {
+		t.Fatalf("unexpected agent menu: %q", h.tt.Menu())
+	}
+	if err := h.tt.ChooseMenuItem("Interrupt"); err != nil {
+		t.Fatal(err)
+	}
+	h.until("interrupted recorded", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return slices.Contains(fake.interrupted, "ws-1/agent-2")
+	})
+
+	// Rename via dialog.
+	if err := h.tt.RightClick("Client switch, Working"); err != nil {
+		t.Fatal(err)
+	}
+	h.frame()
+	if err := h.tt.ChooseMenuItem("Rename…"); err != nil {
+		t.Fatal(err)
+	}
+	h.until("rename dialog", func() bool { return h.finds("Agent name") })
+	h.replaceText("Agent name", "Web client v2")
+	h.click("Save")
+	h.until("renamed in list", func() bool { return h.hasText("Web client v2") })
+
+	// Archive hitting 409 conflict then Force archive.
+	if err := h.tt.RightClick("Web client v2, Working"); err != nil {
+		t.Fatal(err)
+	}
+	h.frame()
+	if err := h.tt.ChooseMenuItem("Archive"); err != nil {
+		t.Fatal(err)
+	}
+	h.until("force archive dialog", func() bool { return h.finds("Force archive") })
+	h.click("Force archive")
+	h.until("force archived", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return len(fake.agentArch) >= 2 && fake.agentArch[len(fake.agentArch)-1].Force
+	})
+}
+
+func TestPRsTabContextMenuOpensAgentAndCachesQueries(t *testing.T) {
+	w := paymentWorkstream()
+	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{w}}, nil)
+	var calls atomic.Int32
+	num219 := float64(219)
+	h.a.workstreams.resolvePRs = func(_ context.Context, _ protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		calls.Add(1)
+		sub1, _ := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectBranch{Kind: protocol.DaemonPullRequestSubjectKindBranch, SessionID: "agent-1"})
+		return &protocol.ResolvePullRequestStatusesResult{
+			Statuses: []protocol.DaemonPullRequestStatusResult{
+				{Subject: sub1, Branch: "droi/grpc-endpoints", Record: &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateOpen, URL: "https://github.com/acme/pay/pull/219", Title: "Migrate gRPC endpoints", Number: &num219}},
+			},
+		}, nil
+	}
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("pr listed", func() bool { return h.finds("#219 Migrate gRPC endpoints, Open") })
+	before := calls.Load()
+	for range 20 {
+		h.tt.Frame()
+	}
+	if calls.Load() != before {
+		t.Fatalf("resolvePRs called again on cached frames: before=%d after=%d", before, calls.Load())
+	}
+	if err := h.tt.RightClick("#219 Migrate gRPC endpoints, Open"); err != nil {
+		t.Fatal(err)
+	}
+	h.frame()
+	if err := h.tt.ChooseMenuItem("Open agent"); err != nil {
+		t.Fatal(err)
+	}
+	h.until("opened agent tab from PR", func() bool {
+		return h.a.wsState("ws-1").Active == "agent-1"
 	})
 }

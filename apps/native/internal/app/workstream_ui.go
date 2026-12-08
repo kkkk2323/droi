@@ -18,6 +18,7 @@ import (
 // The side panel's tabs.
 const (
 	panelAgents = "agents"
+	panelTasks  = "tasks"
 	panelGoal   = "goal"
 	panelPRs    = "prs"
 	panelFiles  = "files"
@@ -77,6 +78,8 @@ func (u *workstreamUI) toggleSubagents(id string) {
 
 func (u workstreamUI) panel() string {
 	switch u.Panel {
+	case panelTasks:
+		return panelTasks
 	case panelFiles:
 		return panelFiles
 	case panelGoal:
@@ -542,11 +545,33 @@ func (a *App) agentTab(c *ui.Context, ctx *wsContext, i int, id string, listed [
 		tab.Background(t.SidebarAccent.Alpha(0.5))
 	}
 	last := i == len(ctx.st.Tabs)-1
+	var dotColor ui.Color
+	var hasDot bool
+	if ctx.w != nil {
+		for _, ag := range ctx.w.Agents {
+			if ag.SessionID == id {
+				group, _ := a.agentStatus(ag)
+				rid := a.resolve(id)
+				switch {
+				case group == "waiting":
+					dotColor, hasDot = t.Attention, true
+				case group == "working":
+					dotColor, hasDot = t.Info, true
+				case a.sidebar.unread[rid]:
+					dotColor, hasDot = t.Primary, true
+				}
+				break
+			}
+		}
+	}
 	tab.Children(func() {
 		b := ui.ButtonBase(c).Role(ui.RoleTab).Label(title).Tooltip(ctx.title() + " › " + title).Grow(1).MinWidth(0).FillHeight().PaddingX(k.Px(8)).Gap(k.Px(6)).
 			Justify(ui.Start).Radius(k.Px(8)).Cursor(ui.CursorPointer)
 		kit.Selected(b, selected)
 		b.Children(func() {
+			if hasDot {
+				kit.Dot(c, k.Px(6), dotColor).Shrink(0)
+			}
 			k.Icon(c, "bot", 14, t.MutedForeground)
 			k.Text(c, title, k.Dense(12, 13), k.Dense(18, 19.5)).TextColor(t.Foreground).SingleLine().Shrink(1).MinWidth(0)
 		})

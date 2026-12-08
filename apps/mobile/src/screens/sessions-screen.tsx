@@ -6,16 +6,19 @@ import { archiveConversation, unarchiveConversation } from '@droi/daemon-layer/a
 import { useDaemonConnection } from '@droi/daemon-layer/connection-context'
 import { usePreference } from '@droi/daemon-layer/local-preference'
 import { runningSubagents } from '@droi/daemon-layer/subagents'
+import { WorkstreamGatewayError } from '@droi/daemon-layer/workstreams-client'
 import { Stack, useFocusEffect, useNavigation, useRouter } from 'expo-router'
-import { Settings, SquarePen } from 'lucide-react-native'
+import { Network, Settings, SquarePen } from 'lucide-react-native'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { StyleSheet, View } from 'react-native'
+import { StyleSheet, TextInput, View } from 'react-native'
 import { lastSessionOf, pairedComputers } from '../computers/store'
 import { ConnectionGate } from '../connection/connection-notices'
 import { ComputerMenu, ComputerTitle } from '../sessions/computer-switch'
 import { sessionPath, useConnectedComputer } from '../sessions/connected-computer'
 import { SessionList } from '../sessions/session-list'
-import { IconButton } from '../ui/primitives'
+import { Button, IconButton, Text } from '../ui/primitives'
+import { Sheet } from '../ui/sheet'
+import { fontSize, fonts, radius, space } from '../ui/theme'
 import { useColors } from '../ui/use-colors'
 
 export function SessionsScreen() {
@@ -34,6 +37,12 @@ function Sessions({
   const connection = useDaemonConnection()
   const [computers] = usePreference(pairedComputers)
   const [switching, setSwitching] = useState(false)
+  const [newWsOpen, setNewWsOpen] = useState(false)
+  const [wsTitle, setWsTitle] = useState('')
+  const [wsWorkspace, setWsWorkspace] = useState('')
+  const [wsGoal, setWsGoal] = useState('')
+  const [wsCreating, setWsCreating] = useState(false)
+  const [wsErr, setWsErr] = useState<string | null>(null)
   const { computer, sessions, unread, runs } = connected
   useReopenLastSession(computer.id, (id) => connected.find(id) !== null)
   const computerTitle = (
@@ -45,6 +54,21 @@ function Sessions({
   )
   const actions = (
     <View style={styles.actions}>
+      <IconButton
+        label="New workstream"
+        icon={Network}
+        onPress={() => {
+          setWsTitle('')
+          setWsGoal('')
+          setWsErr(null)
+          const recentCwd =
+            sessions.sessions.find((s) => s.cwd && !s.cwd.includes('/.factory/scratch/'))?.cwd ??
+            sessions.sessions[0]?.cwd ??
+            ''
+          setWsWorkspace(recentCwd)
+          setNewWsOpen(true)
+        }}
+      />
       <IconButton label="New session" icon={SquarePen} onPress={() => router.push('/new')} />
       <IconButton label="Settings" icon={Settings} onPress={() => router.push('/settings')} />
     </View>
@@ -91,6 +115,129 @@ function Sessions({
           }
         />
       </ConnectionGate>
+      <Sheet
+        visible={newWsOpen}
+        title="New Workstream"
+        onClose={() => {
+          if (!wsCreating) setNewWsOpen(false)
+        }}
+      >
+        <View style={styles.wsForm}>
+          <Text size="xs" weight="medium" tone="muted">
+            Workstream name
+          </Text>
+          <TextInput
+            accessibilityLabel="Workstream name"
+            placeholder="What should this workstream accomplish?"
+            placeholderTextColor={colors.mutedForeground}
+            value={wsTitle}
+            onChangeText={setWsTitle}
+            editable={!wsCreating}
+            style={[
+              styles.wsInput,
+              {
+                color: colors.foreground,
+                backgroundColor: colors.background,
+                borderColor: colors.input,
+              },
+            ]}
+          />
+          <Text size="xs" weight="medium" tone="muted">
+            Working directory
+          </Text>
+          <TextInput
+            accessibilityLabel="Working directory"
+            placeholder="/Users/you/project"
+            placeholderTextColor={colors.mutedForeground}
+            value={wsWorkspace}
+            onChangeText={setWsWorkspace}
+            autoCapitalize="none"
+            autoCorrect={false}
+            editable={!wsCreating}
+            style={[
+              styles.wsInput,
+              {
+                color: colors.foreground,
+                backgroundColor: colors.background,
+                borderColor: colors.input,
+              },
+            ]}
+          />
+          <Text size="xs" weight="medium" tone="muted">
+            Goal (optional)
+          </Text>
+          <TextInput
+            accessibilityLabel="Goal"
+            placeholder="First message for the orchestrator"
+            placeholderTextColor={colors.mutedForeground}
+            value={wsGoal}
+            onChangeText={setWsGoal}
+            editable={!wsCreating}
+            style={[
+              styles.wsInput,
+              {
+                color: colors.foreground,
+                backgroundColor: colors.background,
+                borderColor: colors.input,
+              },
+            ]}
+          />
+          {wsErr ? (
+            <Text role="alert" size="xs" style={{ color: colors.destructiveForeground }}>
+              {wsErr}
+            </Text>
+          ) : null}
+          <View style={styles.wsButtons}>
+            <Button
+              label="Cancel"
+              variant="secondary"
+              disabled={wsCreating}
+              onPress={() => setNewWsOpen(false)}
+            />
+            <Button
+              label={wsCreating ? 'Starting…' : 'Start'}
+              disabled={wsCreating}
+              onPress={() => {
+                const title = wsTitle.trim()
+                const workspace = wsWorkspace.trim()
+                if (!title) {
+                  setWsErr('Workstream name is required.')
+                  return
+                }
+                if (!workspace) {
+                  setWsErr('Working directory is required.')
+                  return
+                }
+                setWsCreating(true)
+                setWsErr(null)
+                void connection.workstreams
+                  .create({
+                    title,
+                    workspace,
+                    ...(wsGoal.trim() ? { goal: wsGoal.trim() } : {}),
+                  })
+                  .then((created) => {
+                    setNewWsOpen(false)
+                    connected.open(created.orchestratorId)
+                  })
+                  .catch((err: unknown) => {
+                    if (err instanceof WorkstreamGatewayError && err.unsupported) {
+                      setWsErr(
+                        'This Droi host is older and cannot create workstreams from the phone.',
+                      )
+                    } else {
+                      setWsErr(err instanceof Error ? err.message : 'Could not create workstream.')
+                    }
+                  })
+                  .finally(() => {
+                    setWsCreating(false)
+                  })
+              }}
+              style={styles.grow}
+            />
+          </View>
+        </View>
+      </Sheet>
     </View>
   )
 }
@@ -124,4 +271,15 @@ function useReopenLastSession(computerId: string, known: (sessionId: string) => 
 const styles = StyleSheet.create({
   fill: { flex: 1 },
   actions: { flexDirection: 'row', alignItems: 'center' },
+  wsForm: { gap: space.sm, paddingHorizontal: space.lg },
+  wsInput: {
+    height: 44,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    paddingHorizontal: space.md,
+    fontFamily: fonts.sans,
+    fontSize: fontSize.base,
+  },
+  wsButtons: { flexDirection: 'row', gap: space.sm },
+  grow: { flex: 1 },
 })

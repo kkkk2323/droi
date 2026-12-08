@@ -198,3 +198,134 @@ export function gatewayPairingCheckUrl(gatewayHttpUrl: string, pairingToken: str
   url.searchParams.set(GATEWAY_TOKEN_QUERY, pairingToken)
   return url.toString()
 }
+
+export const GATEWAY_WORKSTREAMS_PATH = '/workstreams'
+export const GATEWAY_WORKSTREAM_CREATE_PATH = '/workstreams/create'
+export const GATEWAY_WORKSTREAM_ARCHIVE_PATH = '/workstreams/archive'
+export const GATEWAY_WORKSTREAM_AGENT_INTERRUPT_PATH = '/workstreams/agent/interrupt'
+export const GATEWAY_WORKSTREAM_AGENT_RENAME_PATH = '/workstreams/agent/rename'
+export const GATEWAY_WORKSTREAM_AGENT_ARCHIVE_PATH = '/workstreams/agent/archive'
+export const GATEWAY_WORKSTREAM_TASKS_PATH = '/workstreams/tasks'
+export const GATEWAY_WORKSTREAM_FILES_PATH = '/workstreams/files'
+export const GATEWAY_WORKSTREAM_FILE_PATH = '/workstreams/file'
+
+export const GATEWAY_WORKSTREAM_ID_QUERY = 'id'
+export const GATEWAY_WORKSTREAM_STATUS_QUERY = 'status'
+export const GATEWAY_WORKSTREAM_PREFIX_QUERY = 'prefix'
+export const GATEWAY_WORKSTREAM_PATH_QUERY = 'path'
+
+export interface GatewayWorkstreamReport {
+  kind: string
+  text: string
+  at: string
+}
+
+export interface GatewayWorkstreamAgent {
+  sessionId: string
+  title: string
+  worktreePath?: string
+  branch?: string
+  baseBranch?: string
+  createdAt: string
+  archivedAt?: string
+  awaiting: boolean
+  lastReport?: GatewayWorkstreamReport
+  lastActivityAt?: string
+}
+
+export interface GatewayWorkstream {
+  id: string
+  title: string
+  workspace: string
+  symbol?: string
+  sharedFolder: string
+  orchestratorId: string
+  agentModel: string
+  agentReasoningEffort: string
+  createdAt: string
+  archivedAt?: string
+  agents: GatewayWorkstreamAgent[]
+}
+
+export interface CreateWorkstreamRequest {
+  title: string
+  workspace: string
+  goal?: string
+  symbol?: string
+  model?: string
+  reasoningEffort?: string
+  agentModel?: string
+  agentReasoningEffort?: string
+}
+
+export interface WorkstreamCreated {
+  workstreamId: string
+  orchestratorId: string
+}
+
+export interface WorkstreamArchived {
+  keptWorktrees: string[]
+}
+
+export interface WorkstreamAgentArchived {
+  removed: boolean
+  keptWorktree?: string
+  reason?: string
+}
+
+export interface WorkstreamTaskLink {
+  type: string
+  value: string
+  label?: string
+}
+
+export interface WorkstreamTask {
+  id: string
+  title: string
+  notes?: string
+  status: string
+  stage?: string
+  fields?: Record<string, unknown>
+  links?: WorkstreamTaskLink[]
+  version: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SharedFileEntry {
+  path: string
+  isDir: boolean
+  size?: number
+  modifiedAtMs?: number
+}
+
+export interface SharedFileContent {
+  path: string
+  content: string
+  encoding: string
+  size: number
+  fingerprint: string
+  modifiedAtMs: number
+}
+
+export function gatewayWorkstreamUrl(
+  gatewayHttpUrl: string,
+  pairingToken: string,
+  endpoint: string,
+  params?: {
+    id?: string
+    statuses?: readonly string[]
+    prefix?: string
+    path?: string
+  },
+): string {
+  const url = gatewayEndpoint(gatewayHttpUrl, endpoint)
+  url.searchParams.set(GATEWAY_TOKEN_QUERY, pairingToken)
+  if (params?.id) url.searchParams.set(GATEWAY_WORKSTREAM_ID_QUERY, params.id)
+  if (params?.statuses && params.statuses.length > 0) {
+    url.searchParams.set(GATEWAY_WORKSTREAM_STATUS_QUERY, params.statuses.join(','))
+  }
+  if (params?.prefix) url.searchParams.set(GATEWAY_WORKSTREAM_PREFIX_QUERY, params.prefix)
+  if (params?.path) url.searchParams.set(GATEWAY_WORKSTREAM_PATH_QUERY, params.path)
+  return url.toString()
+}

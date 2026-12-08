@@ -2,10 +2,14 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 // The Host's Workstreams (ADR 0036), which every Client lists and starts
@@ -26,7 +30,26 @@ const (
 	// of a WorkstreamEdit; it answers 204. A Host whose Workstreams do not
 	// implement WorkstreamEditor answers 404.
 	WorkstreamEditPath = "/workstreams/edit"
-	WorkstreamIDQuery  = "id"
+	// WorkstreamAgentInterruptPath stops a single agent's turn (POST).
+	WorkstreamAgentInterruptPath = "/workstreams/agent/interrupt"
+	// WorkstreamAgentRenamePath renames a single agent (POST).
+	WorkstreamAgentRenamePath = "/workstreams/agent/rename"
+	// WorkstreamAgentArchivePath archives a single agent (POST).
+	WorkstreamAgentArchivePath = "/workstreams/agent/archive"
+	// WorkstreamTasksPath lists a Workstream's structured tasks (GET).
+	WorkstreamTasksPath = "/workstreams/tasks"
+	// WorkstreamFilesPath lists entries in a Workstream's Shared Folder (GET).
+	WorkstreamFilesPath = "/workstreams/files"
+	// WorkstreamFilePath reads (GET), writes (POST), or deletes (DELETE) one
+	// file in a Workstream's Shared Folder.
+	WorkstreamFilePath = "/workstreams/file"
+	// WorkstreamEventsPath is the WebSocket push stream for Workstream changes.
+	WorkstreamEventsPath = "/workstreams/events"
+
+	WorkstreamIDQuery     = "id"
+	WorkstreamPrefixQuery = "prefix"
+	WorkstreamPathQuery   = "path"
+	WorkstreamStatusQuery = "status"
 )
 
 // MaxWorkstreamTitle is the longest name a Workstream may have, in
@@ -174,6 +197,117 @@ type WorkstreamArchived struct {
 	KeptWorktrees []string `json:"keptWorktrees"`
 }
 
+// ConflictError is a state conflict (HTTP 409), such as archiving a busy
+// agent without force or writing a shared file against a stale fingerprint.
+type ConflictError struct {
+	Code   string `json:"code,omitempty"`
+	Reason string `json:"reason"`
+}
+
+func (e *ConflictError) Error() string { return e.Reason }
+
+// ErrWorkstreamsElsewhere is a Host whose Workstreams another Droi on its
+// computer runs, from the same data folder. The Host answers it 503.
+var ErrWorkstreamsElsewhere = errors.New("another Droi on this computer runs its workstreams")
+
+// WorkstreamAgentAction names a Workstream and one of its agents.
+type WorkstreamAgentAction struct {
+	WorkstreamID string `json:"workstreamId"`
+	AgentID      string `json:"agentId"`
+	Title        string `json:"title,omitempty"`
+	Force        bool   `json:"force,omitempty"`
+}
+
+// WorkstreamAgentArchived is the result of archiving a single agent.
+type WorkstreamAgentArchived struct {
+	Removed      bool   `json:"removed"`
+	KeptWorktree string `json:"keptWorktree,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// WorkstreamTaskLink attaches a session, PR, document, or URL to a task.
+type WorkstreamTaskLink struct {
+	Type  string `json:"type"`
+	Value string `json:"value"`
+	Label string `json:"label,omitempty"`
+}
+
+// WorkstreamTask is a structured task stored in a Workstream's Shared Folder.
+type WorkstreamTask struct {
+	ID        string               `json:"id"`
+	Title     string               `json:"title"`
+	Notes     string               `json:"notes,omitempty"`
+	Status    string               `json:"status"`
+	Stage     string               `json:"stage,omitempty"`
+	Fields    map[string]any       `json:"fields,omitempty"`
+	Links     []WorkstreamTaskLink `json:"links,omitempty"`
+	Version   int                  `json:"version"`
+	CreatedAt string               `json:"createdAt"`
+	UpdatedAt string               `json:"updatedAt"`
+}
+
+// SharedFileEntry is one entry in a Workstream's Shared Folder.
+type SharedFileEntry struct {
+	Path         string `json:"path"`
+	IsDir        bool   `json:"isDir"`
+	Size         int64  `json:"size,omitempty"`
+	ModifiedAtMs int64  `json:"modifiedAtMs,omitempty"`
+}
+
+// SharedFileContent is one Shared Folder file's contents and metadata.
+type SharedFileContent struct {
+	Path         string `json:"path"`
+	Content      string `json:"content"`
+	Encoding     string `json:"encoding"`
+	Size         int64  `json:"size"`
+	Fingerprint  string `json:"fingerprint"`
+	ModifiedAtMs int64  `json:"modifiedAtMs"`
+}
+
+// WriteSharedFileRequest writes a Shared Folder file with optional optimistic
+// concurrency checks.
+type WriteSharedFileRequest struct {
+	ID              string `json:"id"`
+	Path            string `json:"path"`
+	Content         string `json:"content"`
+	Encoding        string `json:"encoding,omitempty"`
+	BaseFingerprint string `json:"baseFingerprint,omitempty"`
+	CreateOnly      bool   `json:"createOnly,omitempty"`
+}
+
+// SharedFileMeta is returned after writing a Shared Folder file.
+type SharedFileMeta struct {
+	Path         string `json:"path"`
+	ByteLength   int64  `json:"byteLength"`
+	Fingerprint  string `json:"fingerprint"`
+	ModifiedAtMs int64  `json:"modifiedAtMs"`
+}
+
+// WorkstreamAgentController handles single-agent control requests.
+type WorkstreamAgentController interface {
+	InterruptAgent(ctx context.Context, workstreamID, agentID string) error
+	RenameAgent(ctx context.Context, workstreamID, agentID, title string) error
+	ArchiveAgent(ctx context.Context, workstreamID, agentID string, force bool) (WorkstreamAgentArchived, error)
+}
+
+// WorkstreamTaskStore lists structured tasks for a Workstream.
+type WorkstreamTaskStore interface {
+	ListTasks(ctx context.Context, workstreamID string, statuses []string) ([]WorkstreamTask, error)
+}
+
+// WorkstreamSharedFolder serves safe Shared Folder file operations.
+type WorkstreamSharedFolder interface {
+	ListSharedFiles(ctx context.Context, workstreamID, prefix string) ([]SharedFileEntry, error)
+	ReadSharedFile(ctx context.Context, workstreamID, relPath string) (SharedFileContent, error)
+	WriteSharedFile(ctx context.Context, req WriteSharedFileRequest) (SharedFileMeta, error)
+	DeleteSharedEntry(ctx context.Context, workstreamID, relPath string) error
+}
+
+// WorkstreamNotifier notifies subscribers when Workstreams change.
+type WorkstreamNotifier interface {
+	OnChange(fn func()) (unsubscribe func())
+}
+
 // Workstreams is the Host's side of the Workstream endpoints. A
 // *RefusedRequest answers 400 with its reason; any other error 500.
 type Workstreams interface {
@@ -197,6 +331,9 @@ var ErrWorkstreamArchiveUnfinished = errors.New("Archiving took too long, and so
 // maxWorkstreamBody bounds a request's JSON.
 const maxWorkstreamBody = 1 << 20
 
+// maxSharedFileBody bounds a Shared Folder file write/read payload (15 MiB raw + base64/JSON overhead).
+const maxSharedFileBody = 24 << 20
+
 func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endpoint string, q url.Values) (int, any) {
 	if g.classify(q.Get(TokenQuery)) == "" {
 		return http.StatusUnauthorized, nil
@@ -205,12 +342,19 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 	if ws == nil {
 		return http.StatusNotFound, nil
 	}
-	want := http.MethodPost
-	if endpoint == WorkstreamsPath {
-		want = http.MethodGet
-	}
-	if r.Method != want {
-		return http.StatusMethodNotAllowed, nil
+	switch endpoint {
+	case WorkstreamsPath, WorkstreamTasksPath, WorkstreamFilesPath:
+		if r.Method != http.MethodGet {
+			return http.StatusMethodNotAllowed, nil
+		}
+	case WorkstreamFilePath:
+		if r.Method != http.MethodGet && r.Method != http.MethodPost && r.Method != http.MethodDelete {
+			return http.StatusMethodNotAllowed, nil
+		}
+	default:
+		if r.Method != http.MethodPost {
+			return http.StatusMethodNotAllowed, nil
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), workstreamTimeout)
 	defer cancel()
@@ -279,19 +423,181 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) && r.Context().Err() == nil {
 			return http.StatusGatewayTimeout, errorBody{Error: ErrWorkstreamArchiveUnfinished.Error()}
 		}
+	case WorkstreamAgentInterruptPath, WorkstreamAgentRenamePath, WorkstreamAgentArchivePath:
+		ctrl, ok := ws.(WorkstreamAgentController)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		var in WorkstreamAgentAction
+		if status, err := readJSON(w, r, &in, maxWorkstreamBody); err != nil {
+			return status, errorBody{Error: err.Error()}
+		}
+		if in.WorkstreamID == "" || in.AgentID == "" {
+			return http.StatusBadRequest, errorBody{Error: "Workstream and agent IDs are required"}
+		}
+		switch endpoint {
+		case WorkstreamAgentInterruptPath:
+			if err = ctrl.InterruptAgent(ctx, in.WorkstreamID, in.AgentID); err == nil {
+				return http.StatusNoContent, nil
+			}
+		case WorkstreamAgentRenamePath:
+			if err = ctrl.RenameAgent(ctx, in.WorkstreamID, in.AgentID, in.Title); err == nil {
+				return http.StatusNoContent, nil
+			}
+		case WorkstreamAgentArchivePath:
+			var res WorkstreamAgentArchived
+			if res, err = ctrl.ArchiveAgent(ctx, in.WorkstreamID, in.AgentID, in.Force); err == nil {
+				return http.StatusOK, res
+			}
+		}
+	case WorkstreamTasksPath:
+		store, ok := ws.(WorkstreamTaskStore)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		id := q.Get(WorkstreamIDQuery)
+		if id == "" {
+			return http.StatusBadRequest, errorBody{Error: "No workstream given"}
+		}
+		var statuses []string
+		for _, s := range q[WorkstreamStatusQuery] {
+			for part := range strings.SplitSeq(s, ",") {
+				if part = strings.TrimSpace(part); part != "" {
+					statuses = append(statuses, part)
+				}
+			}
+		}
+		var tasks []WorkstreamTask
+		if tasks, err = store.ListTasks(ctx, id, statuses); err == nil {
+			if tasks == nil {
+				tasks = []WorkstreamTask{}
+			}
+			return http.StatusOK, tasks
+		}
+	case WorkstreamFilesPath:
+		sf, ok := ws.(WorkstreamSharedFolder)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		id := q.Get(WorkstreamIDQuery)
+		if id == "" {
+			return http.StatusBadRequest, errorBody{Error: "No workstream given"}
+		}
+		var entries []SharedFileEntry
+		if entries, err = sf.ListSharedFiles(ctx, id, q.Get(WorkstreamPrefixQuery)); err == nil {
+			if entries == nil {
+				entries = []SharedFileEntry{}
+			}
+			return http.StatusOK, entries
+		}
+	case WorkstreamFilePath:
+		sf, ok := ws.(WorkstreamSharedFolder)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		switch r.Method {
+		case http.MethodGet:
+			id, p := q.Get(WorkstreamIDQuery), q.Get(WorkstreamPathQuery)
+			if id == "" || p == "" {
+				return http.StatusBadRequest, errorBody{Error: "Workstream ID and path are required"}
+			}
+			var content SharedFileContent
+			if content, err = sf.ReadSharedFile(ctx, id, p); err == nil {
+				return http.StatusOK, content
+			}
+		case http.MethodPost:
+			var in WriteSharedFileRequest
+			if status, err := readJSON(w, r, &in, maxSharedFileBody); err != nil {
+				return status, errorBody{Error: err.Error()}
+			}
+			if in.ID == "" || in.Path == "" {
+				return http.StatusBadRequest, errorBody{Error: "Workstream ID and path are required"}
+			}
+			var meta SharedFileMeta
+			if meta, err = sf.WriteSharedFile(ctx, in); err == nil {
+				return http.StatusOK, meta
+			}
+		case http.MethodDelete:
+			id, p := q.Get(WorkstreamIDQuery), q.Get(WorkstreamPathQuery)
+			if id == "" || p == "" {
+				return http.StatusBadRequest, errorBody{Error: "Workstream ID and path are required"}
+			}
+			if err = sf.DeleteSharedEntry(ctx, id, p); err == nil {
+				return http.StatusNoContent, nil
+			}
+		}
 	}
 	var refused *RefusedRequest
-	if errors.As(err, &refused) {
+	var conflict *ConflictError
+	switch {
+	case errors.As(err, &conflict):
+		return http.StatusConflict, errorBody{Error: err.Error()}
+	case errors.As(err, &refused):
 		return http.StatusBadRequest, errorBody{Error: err.Error()}
+	case errors.Is(err, ErrWorkstreamsElsewhere):
+		return http.StatusServiceUnavailable, errorBody{Error: err.Error()}
 	}
 	return http.StatusInternalServerError, errorBody{Error: err.Error()}
+}
+
+func (g *Gateway) upgradeWorkstreamEvents(w http.ResponseWriter, r *http.Request) {
+	if g.classify(r.URL.Query().Get(TokenQuery)) == "" {
+		rejectUpgrade(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	notifier, ok := g.opts.Workstreams.(WorkstreamNotifier)
+	if !ok {
+		rejectUpgrade(w, http.StatusNotFound, "Not Found")
+		return
+	}
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	notifyCh := make(chan struct{}, 1)
+	unsub := notifier.OnChange(func() {
+		select {
+		case notifyCh <- struct{}{}:
+		default:
+		}
+	})
+	defer unsub()
+
+	go func() {
+		defer cancel()
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
+	}()
+
+	ping := time.NewTicker(30 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-notifyCh:
+			if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"changed"}`)); err != nil {
+				return
+			}
+		case <-ping.C:
+			if err := c.Ping(ctx); err != nil {
+				return
+			}
+		}
+	}
 }
 
 // Workstreams are the Gateway's computer's Workstreams. ErrNotFound is an
 // older Host, without them.
 func (c *Client) Workstreams(ctx context.Context) ([]Workstream, error) {
 	var list []Workstream
-	err := c.call(ctx, http.MethodGet, WorkstreamsPath, nil, &list)
+	err := c.workstreamCall(ctx, requestTimeout, 1<<20, http.MethodGet, WorkstreamsPath, nil, nil, &list)
 	return list, err
 }
 
@@ -327,10 +633,121 @@ func (c *Client) ArchiveWorkstream(ctx context.Context, id string) ([]string, er
 	return done.KeptWorktrees, err
 }
 
+// InterruptWorkstreamAgent ends one agent's turn.
+func (c *Client) InterruptWorkstreamAgent(ctx context.Context, workstreamID, agentID string) error {
+	return c.long(ctx, http.MethodPost, WorkstreamAgentInterruptPath, nil, WorkstreamAgentAction{WorkstreamID: workstreamID, AgentID: agentID}, nil)
+}
+
+// RenameWorkstreamAgent renames one agent.
+func (c *Client) RenameWorkstreamAgent(ctx context.Context, workstreamID, agentID, title string) error {
+	return c.long(ctx, http.MethodPost, WorkstreamAgentRenamePath, nil, WorkstreamAgentAction{WorkstreamID: workstreamID, AgentID: agentID, Title: title}, nil)
+}
+
+// ArchiveWorkstreamAgent archives one agent (HTTP 409 when busy and !force).
+func (c *Client) ArchiveWorkstreamAgent(ctx context.Context, workstreamID, agentID string, force bool) (WorkstreamAgentArchived, error) {
+	var out WorkstreamAgentArchived
+	err := c.long(ctx, http.MethodPost, WorkstreamAgentArchivePath, nil, WorkstreamAgentAction{WorkstreamID: workstreamID, AgentID: agentID, Force: force}, &out)
+	return out, err
+}
+
+// WorkstreamTasks lists structured tasks for workstreamID.
+func (c *Client) WorkstreamTasks(ctx context.Context, workstreamID string, statuses ...string) ([]WorkstreamTask, error) {
+	q := url.Values{WorkstreamIDQuery: {workstreamID}}
+	if len(statuses) > 0 {
+		q.Set(WorkstreamStatusQuery, strings.Join(statuses, ","))
+	}
+	var tasks []WorkstreamTask
+	err := c.workstreamCall(ctx, requestTimeout, 4<<20, http.MethodGet, WorkstreamTasksPath, q, nil, &tasks)
+	return tasks, err
+}
+
+// WorkstreamFiles lists entries in workstreamID's Shared Folder.
+func (c *Client) WorkstreamFiles(ctx context.Context, workstreamID, prefix string) ([]SharedFileEntry, error) {
+	q := url.Values{WorkstreamIDQuery: {workstreamID}}
+	if prefix != "" {
+		q.Set(WorkstreamPrefixQuery, prefix)
+	}
+	var files []SharedFileEntry
+	err := c.workstreamCall(ctx, requestTimeout, 4<<20, http.MethodGet, WorkstreamFilesPath, q, nil, &files)
+	return files, err
+}
+
+// ReadWorkstreamFile reads one file in workstreamID's Shared Folder.
+func (c *Client) ReadWorkstreamFile(ctx context.Context, workstreamID, relPath string) (SharedFileContent, error) {
+	var out SharedFileContent
+	err := c.workstreamCall(ctx, workstreamTimeout+requestTimeout, maxSharedFileBody, http.MethodGet, WorkstreamFilePath, url.Values{WorkstreamIDQuery: {workstreamID}, WorkstreamPathQuery: {relPath}}, nil, &out)
+	return out, err
+}
+
+// WriteWorkstreamFile writes one file in workstreamID's Shared Folder.
+func (c *Client) WriteWorkstreamFile(ctx context.Context, req WriteSharedFileRequest) (SharedFileMeta, error) {
+	var out SharedFileMeta
+	err := c.workstreamCall(ctx, workstreamTimeout+requestTimeout, 1<<20, http.MethodPost, WorkstreamFilePath, nil, req, &out)
+	return out, err
+}
+
+// DeleteWorkstreamFile deletes an entry in workstreamID's Shared Folder.
+func (c *Client) DeleteWorkstreamFile(ctx context.Context, workstreamID, relPath string) error {
+	return c.workstreamCall(ctx, requestTimeout, 1<<20, http.MethodDelete, WorkstreamFilePath, url.Values{WorkstreamIDQuery: {workstreamID}, WorkstreamPathQuery: {relPath}}, nil, nil)
+}
+
+// WatchWorkstreams connects to the Gateway's /workstreams/events WebSocket and
+// calls onChanged whenever the Host signals a workstream update until ctx ends.
+// Returns ErrNotFound if the Host does not serve WorkstreamEventsPath.
+func (c *Client) WatchWorkstreams(ctx context.Context, onChanged func()) error {
+	u, token, err := splitSocketURL(c.socket())
+	if err != nil {
+		return err
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	default:
+		u.Scheme = "ws"
+	}
+	u.Path += WorkstreamEventsPath
+	u.RawQuery = url.Values{TokenQuery: {token}}.Encode()
+	conn, resp, err := websocket.Dial(ctx, u.String(), nil)
+	if err != nil {
+		if resp != nil {
+			if resp.StatusCode == http.StatusNotFound {
+				return ErrNotFound
+			}
+			return &StatusError{Status: resp.StatusCode}
+		}
+		return err
+	}
+	defer conn.CloseNow()
+	for {
+		typ, data, err := conn.Read(ctx)
+		if err != nil {
+			return err
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+		var msg struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(data, &msg) == nil && msg.Type == "changed" && onChanged != nil {
+			onChanged()
+		}
+	}
+}
+
 // long is call for a request the Host may take longer than requestTimeout
 // to carry out, with a JSON body in when it is not nil.
 func (c *Client) long(ctx context.Context, method, path string, query url.Values, in, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, workstreamTimeout+requestTimeout)
+	return c.workstreamCall(ctx, workstreamTimeout+requestTimeout, 1<<20, method, path, query, in, out)
+}
+
+func (c *Client) workstreamCall(ctx context.Context, timeout time.Duration, limit int64, method, path string, query url.Values, in, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return c.sendBody(ctx, c.poll, 1<<20, method, path, query, in, out)
+	err := c.sendBody(ctx, c.poll, limit, method, path, query, in, out)
+	var status *StatusError
+	if errors.As(err, &status) && status.Status == http.StatusServiceUnavailable {
+		return ErrWorkstreamsElsewhere
+	}
+	return err
 }

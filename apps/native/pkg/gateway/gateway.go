@@ -479,6 +479,15 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		g.upgrade(w, r, path)
 		return
 	}
+	if r.Method == http.MethodOptions {
+		h := w.Header()
+		h.Set("Cache-Control", "no-store")
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		h.Set("Access-Control-Allow-Headers", "Content-Type")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	q := r.URL.Query()
 	switch path {
 	case DaemonPath:
@@ -503,7 +512,9 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		AutomationDeletePath, FactoryAutomationsPath, FactoryAutomationMovePath, AutomationZonePath:
 		status, body := g.answerAutomations(w, r, path, q)
 		reply(w, status, body)
-	case WorkstreamsPath, WorkstreamCreatePath, WorkstreamSettingsPath, WorkstreamEditPath, WorkstreamArchivePath:
+	case WorkstreamsPath, WorkstreamCreatePath, WorkstreamSettingsPath, WorkstreamEditPath, WorkstreamArchivePath,
+		WorkstreamAgentInterruptPath, WorkstreamAgentRenamePath, WorkstreamAgentArchivePath,
+		WorkstreamTasksPath, WorkstreamFilesPath, WorkstreamFilePath:
 		status, body := g.answerWorkstreams(w, r, path, q)
 		reply(w, status, body)
 	case ScriptModelsPath:
@@ -622,6 +633,10 @@ func isUpgrade(r *http.Request) bool {
 }
 
 func (g *Gateway) upgrade(w http.ResponseWriter, r *http.Request, path string) {
+	if path == WorkstreamEventsPath {
+		g.upgradeWorkstreamEvents(w, r)
+		return
+	}
 	if path != DaemonPath {
 		rejectUpgrade(w, http.StatusNotFound, "Not Found")
 		return

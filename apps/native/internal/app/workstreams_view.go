@@ -116,13 +116,26 @@ type workstreamsState struct {
 	query, fileQuery string
 	// paneDrawer shows the side panel over the page of a narrow window;
 	// files, expandedDirs, goal and prs hold the side panel's cached reads.
-	paneDrawer   bool
-	files        filesCache
-	expandedDirs map[string]bool
-	goal         goalCache
-	goalMD       sessionview.Markdown
-	prs          prCache
-	resolvePRs   func(context.Context, protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error)
+	paneDrawer     bool
+	files          filesCache
+	expandedDirs   map[string]bool
+	goal           goalCache
+	goalMD         sessionview.Markdown
+	prs            prCache
+	resolvePRs     func(context.Context, protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error)
+	ghView         func(context.Context, string) (prGHMeta, error)
+	subagentBFS    map[string][]sessions.Summary
+	subagentBFSRev uint64
+	subagentBFSSet bool
+	tasks          tasksCache
+	remoteFiles    remoteFilesCache
+	remoteGoal     remoteGoalCache
+	filePreview    *filePreviewState
+	renameAgent    *renameAgentState
+	archiveForce   *archiveAgentForceState
+	watchCancel    context.CancelFunc
+	watchGateway   *gateway.Client
+	watchStopped   bool
 	// renaming, rename and symbolFor drive inline Workstream renaming and
 	// symbol picking in the sidebar.
 	renaming, rename string
@@ -181,6 +194,9 @@ func (a *App) loadWorkstreams(force bool) {
 	if gw == nil {
 		return
 	}
+	if a.following() && !s.watchStopped && s.watchGateway != gw {
+		a.startWorkstreamWatcher(gw)
+	}
 	a.loadPending(force)
 	if s.loading {
 		s.listAgain = s.listAgain || force
@@ -206,6 +222,9 @@ func (a *App) loadWorkstreams(force bool) {
 					list = []gateway.Workstream{}
 				}
 				s.older, s.listErr, s.list = false, "", list
+				s.tasks.at = time.Time{}
+				s.remoteFiles.at = time.Time{}
+				s.remoteGoal.at = time.Time{}
 				a.pruneWsStates()
 			}
 			if s.listAgain {
@@ -213,6 +232,59 @@ func (a *App) loadWorkstreams(force bool) {
 				a.loadWorkstreams(true)
 			}
 		})
+	}()
+}
+
+func (a *App) startWorkstreamWatcher(gw *gateway.Client) {
+	s := &a.workstreams
+	if s.watchCancel != nil {
+		s.watchCancel()
+		s.watchCancel = nil
+	}
+	s.watchGateway = gw
+	parent := a.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	wctx, cancel := context.WithCancel(parent)
+	s.watchCancel = cancel
+	go func() {
+		backoff := time.Second
+		for {
+			err := gw.WatchWorkstreams(wctx, func() {
+				a.cfg.Update(func() {
+					a.workstreams.tasks.at = time.Time{}
+					a.workstreams.remoteFiles.at = time.Time{}
+					a.workstreams.remoteGoal.at = time.Time{}
+					a.workstreams.files.at = time.Time{}
+					a.workstreams.goal.at = time.Time{}
+					a.loadWorkstreams(true)
+				})
+			})
+			if wctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, gateway.ErrNotFound) {
+				a.cfg.Update(func() {
+					if a.workstreams.watchGateway == gw {
+						a.workstreams.watchStopped = true
+					}
+				})
+				return
+			}
+			if err == nil {
+				backoff = time.Second
+			} else {
+				backoff = min(backoff*2, 15*time.Second)
+			}
+			t := time.NewTimer(backoff)
+			select {
+			case <-wctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
 	}()
 }
 
@@ -713,6 +785,115 @@ func (a *App) archiveWorkstream(id string) {
 		kept, err := gw.ArchiveWorkstream(a.ctx, id)
 		return archivedNotice(kept), err
 	}, archiveFailed, func() { go a.reloadList() })
+}
+
+func (a *App) interruptAgent(wsID, agentID string) {
+	gw := a.cfg.Gateway
+	if gw == nil {
+		return
+	}
+	a.wsAct("interrupt-agent", func() (string, error) {
+		return L("Interrupted agent."), gw.InterruptWorkstreamAgent(a.ctx, wsID, agentID)
+	}, func(err error) string { return L("Could not interrupt the agent: %s", err) }, nil)
+}
+
+func (a *App) openRenameAgent(wsID, agentID, current string) {
+	a.workstreams.renameAgent = &renameAgentState{
+		wsID:    wsID,
+		agentID: agentID,
+		title:   current,
+	}
+}
+
+func (a *App) submitRenameAgent() {
+	s := &a.workstreams
+	st := s.renameAgent
+	gw := a.cfg.Gateway
+	if st == nil || st.saving || gw == nil {
+		return
+	}
+	title := strings.TrimSpace(st.title)
+	if title == "" {
+		st.err = L("Enter an agent name.")
+		return
+	}
+	st.saving, st.err = true, ""
+	wsID, agentID := st.wsID, st.agentID
+	go func() {
+		err := gw.RenameWorkstreamAgent(a.ctx, wsID, agentID, title)
+		a.cfg.Update(func() {
+			cur := s.renameAgent
+			if cur == nil || cur.wsID != wsID || cur.agentID != agentID {
+				return
+			}
+			cur.saving = false
+			if err != nil {
+				cur.err = L("Could not rename the agent: %s", err)
+				return
+			}
+			s.renameAgent = nil
+			a.loadWorkstreams(true)
+			go a.reloadList()
+		})
+	}()
+}
+
+func (a *App) archiveAgent(wsID, agentID, title string, force bool) {
+	gw := a.cfg.Gateway
+	if gw == nil {
+		return
+	}
+	s := &a.workstreams
+	if !force && s.acting != "" {
+		return
+	}
+	if force && s.archiveForce != nil {
+		s.archiveForce.archiving = true
+	}
+	s.acting, s.notice = "archive-agent", ""
+	go func() {
+		_, err := gw.ArchiveWorkstreamAgent(a.ctx, wsID, agentID, force)
+		a.cfg.Update(func() {
+			s.acting = ""
+			if err == nil {
+				if s.archiveForce != nil && s.archiveForce.wsID == wsID && s.archiveForce.agentID == agentID {
+					s.archiveForce = nil
+				}
+				s.noticeAt, s.noticeErr, s.notice = a.cfg.Now(), false, L("Archived %s.", title)
+				a.loadWorkstreams(true)
+				go a.reloadList()
+				return
+			}
+			var status *gateway.StatusError
+			if !force && errors.As(err, &status) && status.Status == 409 {
+				s.archiveForce = &archiveAgentForceState{
+					wsID:    wsID,
+					agentID: agentID,
+					title:   title,
+					reason:  archiveConflictMessage(status.Message),
+				}
+				return
+			}
+			if s.archiveForce != nil {
+				s.archiveForce.archiving = false
+			}
+			s.noticeAt, s.noticeErr, s.notice = a.cfg.Now(), true, L("Could not archive the agent: %s", err)
+		})
+	}()
+}
+
+func archiveConflictMessage(body string) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return L("This agent is still running or has unmerged changes.")
+	}
+	if strings.Contains(trimmed, "agent_busy") {
+		return L("This agent is currently running. Archiving now will interrupt it.")
+	}
+	if strings.Contains(trimmed, "unmerged") {
+		return L("This agent has unmerged commits on its worktree branch.")
+	}
+	return trimmed
 }
 
 // archiveFailed is what the window says of an archive that failed: one the

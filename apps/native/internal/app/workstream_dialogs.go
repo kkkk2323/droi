@@ -559,3 +559,136 @@ func (a *App) scriptHint(c *ui.Context, orchModel, agentModel string) {
 		}
 	})
 }
+
+type renameAgentState struct {
+	wsID    string
+	agentID string
+	title   string
+	err     string
+	saving  bool
+	box     ui.Handle
+}
+
+type archiveAgentForceState struct {
+	wsID      string
+	agentID   string
+	title     string
+	reason    string
+	archiving bool
+}
+
+type filePreviewState struct {
+	wsID    string
+	path    string
+	content string
+	err     string
+	loading bool
+	gen     uint64
+}
+
+func (a *App) renameAgentDialog(c *ui.Context) {
+	s := &a.workstreams
+	st := s.renameAgent
+	if st == nil {
+		return
+	}
+	k, t := a.kit, a.kit.T
+	width, _ := c.Size()
+	open := true
+	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
+		backdrop.Background(t.Scrim)
+		panel.Role(ui.RoleDialog).Label(L("Rename agent")).Width(min(k.Px(400), width-k.Px(32))).Padding(k.Px(20)).Radius(k.Px(12)).Border(1, t.Border).
+			Background(t.Popover).TextColor(t.PopoverForeground).Shadow(0, k.Px(20), k.Px(25), -k.Px(5), t.Shadow)
+		ui.Column(c).FillWidth().Gap(k.Px(10)).Children(func() {
+			k.Text(c, L("Rename agent"), k.Dense(14, 15), 22).Role(ui.RoleHeading).FontWeight(600)
+			in := a.field(c, &st.title, L("Agent name"), "", false, false).Bind(&st.box).AutoFocus()
+			if in.Submitted() {
+				a.submitRenameAgent()
+			}
+			if st.err != "" {
+				k.Text(c, st.err, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
+			}
+			ui.Row(c).Gap(k.Px(8)).Justify(ui.End).Margin(k.Px(4), 0, 0, 0).Children(func() {
+				if a.smallButton(c, kit.Outline, L("Cancel"), "", false).Clicked() {
+					open = false
+				}
+				if a.smallButton(c, kit.Primary, L("Save"), "", strings.TrimSpace(st.title) == "" || st.saving).Clicked() {
+					a.submitRenameAgent()
+				}
+			})
+		})
+	})
+	if !open {
+		s.renameAgent = nil
+	}
+}
+
+func (a *App) archiveAgentForceDialog(c *ui.Context) {
+	s := &a.workstreams
+	st := s.archiveForce
+	if st == nil {
+		return
+	}
+	k, t := a.kit, a.kit.T
+	width, _ := c.Size()
+	title := trimOr(st.title, st.agentID)
+	open := true
+	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
+		backdrop.Background(t.Scrim)
+		panel.Role(ui.RoleAlertDialog).Label(L("Force archive “%s”?", title)).Width(min(k.Px(420), width-k.Px(32))).Padding(k.Px(20)).Radius(k.Px(12)).Border(1, t.Border).
+			Background(t.Popover).TextColor(t.PopoverForeground).Shadow(0, k.Px(20), k.Px(25), -k.Px(5), t.Shadow)
+		ui.Column(c).FillWidth().Gap(k.Px(6)).Children(func() {
+			k.Text(c, L("Force archive “%s”?", title), k.Dense(14, 15), 22).Role(ui.RoleHeading).FontWeight(600)
+			k.Text(c, st.reason, k.Dense(12, 13), k.Dense(18, 20)).TextColor(t.MutedForeground)
+			ui.Row(c).Gap(k.Px(8)).Justify(ui.End).Margin(k.Px(14), 0, 0, 0).Children(func() {
+				if a.smallButton(c, kit.Outline, L("Cancel"), "", st.archiving).Clicked() {
+					open = false
+				}
+				if a.dangerButton(c, L("Force archive"), st.archiving).Clicked() {
+					a.archiveAgent(st.wsID, st.agentID, title, true)
+				}
+			})
+		})
+	})
+	if !open && !st.archiving {
+		s.archiveForce = nil
+	}
+}
+
+func (a *App) remoteFilePreviewDialog(c *ui.Context) {
+	s := &a.workstreams
+	st := s.filePreview
+	if st == nil {
+		return
+	}
+	k, t := a.kit, a.kit.T
+	width, height := c.Size()
+	open := true
+	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
+		backdrop.Background(t.Scrim)
+		panel.Role(ui.RoleDialog).Label(st.path).Width(min(k.Px(640), width-k.Px(32))).Height(min(k.Px(520), height-k.Px(48))).Padding(k.Px(16)).Radius(k.Px(12)).Border(1, t.Border).
+			Background(t.Popover).TextColor(t.PopoverForeground).Shadow(0, k.Px(20), k.Px(25), -k.Px(5), t.Shadow)
+		ui.Column(c).Fill().Gap(k.Px(10)).Children(func() {
+			ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(k.Px(8)).Children(func() {
+				k.Icon(c, "file-text", 14, t.MutedForeground)
+				k.Text(c, st.path, k.Dense(13, 14), 20).Font(k.Mono).FontWeight(500).SingleLine().Grow(1).MinWidth(0)
+				if k.IconButton(c, "x", L("Close"), 26).Clicked() {
+					open = false
+				}
+			})
+			switch {
+			case st.loading:
+				k.Text(c, L("Loading file…"), k.Dense(12, 13), 18).Role(ui.RoleStatus).TextColor(t.MutedForeground)
+			case st.err != "":
+				k.Text(c, st.err, k.Dense(12, 13), 18).Role(ui.RoleStatus).TextColor(t.DestructiveForeground)
+			default:
+				ui.Scroll(c).Grow(1).MinHeight(0).Padding(k.Px(10)).Radius(k.Px(8)).Border(1, t.Border).Background(t.Background).Children(func() {
+					k.Text(c, st.content, k.Dense(11, 12), k.Dense(16, 18)).Font(k.Mono).TextColor(t.Foreground)
+				})
+			}
+		})
+	})
+	if !open {
+		s.filePreview = nil
+	}
+}

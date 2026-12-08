@@ -46,6 +46,9 @@ func (a *App) phoneList(c *ui.Context, status controller.Status, listed []sessio
 	a.newWorkstreamDialog(c)
 	a.workstreamSettingsDialog(c)
 	a.archiveWorkstreamDialog(c)
+	a.renameAgentDialog(c)
+	a.archiveAgentForceDialog(c)
+	a.remoteFilePreviewDialog(c)
 }
 
 // pickImages asks for images to attach, off the UI thread: the app's own

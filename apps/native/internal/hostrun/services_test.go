@@ -236,6 +236,51 @@ func TestTheFirstLockedResultIsLogged(t *testing.T) {
 	if !strings.Contains(buf.String(), "droi: automations: another Droi holds the Automations folder "+filepath.Join(dir, "automations")) {
 		t.Fatalf("logged %q", buf.String())
 	}
+	if !strings.Contains(buf.String(), "droi: workstreams: another Droi holds the Workstreams folder "+filepath.Join(dir, "workstreams")) {
+		t.Fatalf("logged workstreams %q", buf.String())
+	}
+}
+
+func TestOneDroiRunsTheWorkstreamsOfAFolderAndSecondTakesOver(t *testing.T) {
+	old := lockRetry
+	lockRetry = 20 * time.Millisecond
+	t.Cleanup(func() { lockRetry = old })
+	dir := t.TempDir()
+	h := host.New(host.Config{UserData: dir, Home: dir, Executable: "/opt/droi/droi", Env: func(string) string { return "" }})
+	first := StartServices(h)
+	second := StartServices(h)
+	defer second.Stop()
+	if first.Workstreams == nil {
+		t.Fatal("first has no Workstreams")
+	}
+	if second.Workstreams != nil {
+		t.Fatal("second should not start Workstreams while locked")
+	}
+	if _, err := second.GatewayWorkstreams().List(context.Background()); !errors.Is(err, gateway.ErrWorkstreamsElsewhere) {
+		t.Fatalf("expected ErrWorkstreamsElsewhere, got %v", err)
+	}
+	if _, err := second.workstreamTools().Call(context.Background(), "list_agents", map[string]any{}, "s1"); err == nil || !strings.Contains(err.Error(), "Another Droi") {
+		t.Fatalf("expected workstream tool refusal on locked second, got %v", err)
+	}
+	changed := make(chan struct{}, 1)
+	second.OnWorkstreamsChanged(func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	})
+	first.Stop()
+	select {
+	case <-changed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second never took over Workstreams")
+	}
+	if second.Workstreams == nil {
+		t.Fatal("second Workstreams still nil after takeover")
+	}
+	if list, err := second.GatewayWorkstreams().List(context.Background()); err != nil || list == nil {
+		t.Fatalf("list after takeover: %v %v", list, err)
+	}
 }
 
 type safeBuffer struct {

@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kkkk2323/droid-sdk-go/protocol"
+
 	"github.com/kkkk2323/droi/apps/native/internal/memory"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 )
@@ -39,6 +41,19 @@ type lineage struct {
 	parents map[string]string
 	// settings are the settings files read, by file, until they change.
 	settings map[string]settingsRead
+	// dirCache caches .jsonl filenames in a session folder by folder ModTime.
+	dirCache map[string]cachedDir
+}
+
+type cachedDir struct {
+	mod       time.Time
+	checkedAt time.Time
+	files     []dirTranscript
+}
+
+type dirTranscript struct {
+	name string
+	mod  time.Time
 }
 
 // settingsRead is what the Host reads of a Session's settings file.
@@ -52,7 +67,13 @@ type settingsRead struct {
 }
 
 func newLineage(dir string) *lineage {
-	return &lineage{dir: dir, folders: map[string]string{}, parents: map[string]string{}, settings: map[string]settingsRead{}}
+	return &lineage{
+		dir:      dir,
+		folders:  map[string]string{},
+		parents:  map[string]string{},
+		settings: map[string]settingsRead{},
+		dirCache: map[string]cachedDir{},
+	}
 }
 
 // sessionSettings reads the Session id's settings file, which the Daemon
@@ -166,21 +187,12 @@ func (l *lineage) successor(id, cwd string) string {
 		newest           time.Time
 	)
 	for _, folder := range folders {
-		entries, err := os.ReadDir(folder)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			name := e.Name()
-			if !strings.HasSuffix(name, ".jsonl") || name == id+".jsonl" || l.parentIn(filepath.Join(folder, name)) != id {
+		for _, dt := range l.listTranscripts(folder) {
+			if dt.name == id+".jsonl" || l.parentIn(filepath.Join(folder, dt.name)) != id {
 				continue
 			}
-			info, err := e.Info()
-			if err != nil {
-				continue
-			}
-			if next == "" || info.ModTime().After(newest) {
-				next, nextFolder, newest = strings.TrimSuffix(name, ".jsonl"), folder, info.ModTime()
+			if next == "" || dt.mod.After(newest) {
+				next, nextFolder, newest = strings.TrimSuffix(dt.name, ".jsonl"), folder, dt.mod
 			}
 		}
 	}
@@ -190,6 +202,43 @@ func (l *lineage) successor(id, cwd string) string {
 		l.mu.Unlock()
 	}
 	return next
+}
+
+// listTranscripts lists .jsonl entries in folder, skipping os.ReadDir when the
+// folder's ModTime has not changed (beyond a 2s coarse-mtime window).
+func (l *lineage) listTranscripts(folder string) []dirTranscript {
+	dinfo, err := os.Stat(folder)
+	if err != nil {
+		return nil
+	}
+	mod := dinfo.ModTime()
+	now := time.Now()
+	l.mu.Lock()
+	c, ok := l.dirCache[folder]
+	l.mu.Unlock()
+	if ok && c.mod.Equal(mod) && c.checkedAt.Sub(c.mod) > 2*time.Second {
+		return c.files
+	}
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return nil
+	}
+	files := make([]dirTranscript, 0, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, dirTranscript{name: name, mod: info.ModTime()})
+	}
+	l.mu.Lock()
+	l.dirCache[folder] = cachedDir{mod: mod, checkedAt: now, files: files}
+	l.mu.Unlock()
+	return files
 }
 
 // newestLink follows the handoffs from the Session id, of the Workstream
@@ -261,8 +310,7 @@ func (c *Coordinator) adopt(ctx context.Context, id, role string) bool {
 			role == sessions.WorkstreamAgent && activeAgent(w, prev) != nil)
 		c.mu.Unlock()
 		if recorded {
-			c.takeOver(ctx, w, prev, id, intermediate...)
-			return true
+			return c.takeOver(ctx, w, prev, id, intermediate...)
 		}
 		intermediate = append(intermediate, prev)
 	}
@@ -279,25 +327,32 @@ func activeAgent(w *Workstream, id string) *Agent {
 // takeOver records the Session next, which prev was handed off to (along with
 // any intermediate hops), in prev's place, and follows it instead, without the
 // tools its role does without: droid hands off with none hidden.
-func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next string, intermediate ...string) {
-	var hidden []string
+func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next string, intermediate ...string) bool {
+	var (
+		hidden []string
+		isOrch bool
+	)
 	c.mu.Lock()
 	switch a := agentIn(w, prev); {
 	case w.OrchestratorID == prev:
 		hidden = orchestratorHidden()
+		isOrch = true
 	case a != nil:
 		hidden = agentHidden()
 	default:
 		c.mu.Unlock()
-		return
+		return false
 	}
 	c.mu.Unlock()
 	c.cfg.Log("following " + prev + ", handed off to " + next)
-	loadErr := c.cfg.Sessions.Load(ctx, next, hidden...)
-	if loadErr != nil {
-		c.cfg.Log("following " + next + ": " + loadErr.Error())
-		if ctx.Err() != nil {
-			return
+	if err := c.cfg.Sessions.Load(ctx, next, hidden...); err != nil {
+		c.cfg.Log("following " + next + ": " + err.Error())
+		return false
+	}
+	if isOrch {
+		limit := orchestratorCompactionTokenLimit
+		if err := c.cfg.Sessions.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: next, CompactionTokenLimit: &limit}); err != nil {
+			c.cfg.Log("setting compaction token limit on handed-off orchestrator " + next + ": " + err.Error())
 		}
 	}
 	c.mu.Lock()
@@ -316,15 +371,14 @@ func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next st
 		a.SessionID = next
 	default:
 		c.mu.Unlock()
-		return
+		return false
 	}
 	c.activity[next] = c.activity[prev]
 	c.save(w)
 	c.mu.Unlock()
-	if loadErr == nil {
-		c.cfg.Sessions.Unfollow(prev)
-		for _, mid := range intermediate {
-			c.cfg.Sessions.Unfollow(mid)
-		}
+	c.cfg.Sessions.Unfollow(prev)
+	for _, mid := range intermediate {
+		c.cfg.Sessions.Unfollow(mid)
 	}
+	return true
 }

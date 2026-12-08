@@ -629,6 +629,10 @@ func (v *View) userEntry(c *ui.Context, e *transcript.Entry) {
 		v.agentMessageCard(c, e.ID, m)
 		return
 	}
+	if body, ok := transcript.ReadOrchestratorMessage(strings.Join(parts, "\n")); ok && len(images) == 0 {
+		v.orchestratorMessageCard(c, e.ID, body)
+		return
+	}
 	text, texts := pasted.Split(strings.Join(parts, "\n"))
 	v.column(c).Role(ui.RoleGroup).Label(l10n.L("You")).AlignItems(ui.End).Gap(k.Px(6)).PaddingY(k.Px(12)).Children(func() {
 		if len(images) > 0 {

@@ -20,6 +20,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/droidhook"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
+	"github.com/kkkk2323/droi/apps/native/pkg/mcpserver"
 )
 
 // Services are the Host's own features beside Memory, which the app and
@@ -34,27 +35,36 @@ type Services struct {
 	Sessions *hostsession.Runner
 	// held answers the Gateway's Automation endpoints.
 	held *heldAutomations
+	// heldWS answers the Gateway's Workstream endpoints.
+	heldWS *heldWorkstreams
 	// Workstreams runs the Host's Workstreams (ADR 0036).
 	Workstreams *workstream.Coordinator
 
 	// lockTried is whether takeAutomations ran before; it runs first at
 	// start, then on the one goroutine that retries.
-	lockTried bool
+	lockTried   bool
+	wsLockTried bool
 
 	mu        sync.Mutex
 	sched     *automationwork.Scheduler
 	hidden    []string
 	changed   map[int]func()
+	wsChanged map[int]func()
 	nextSub   int
 	stop      context.CancelFunc
 	stopAutos func()
+	stopWS    func()
 }
 
 // StartServices starts h's Services, after host.New and before h.Start;
 // h's Config reads their Overlay and ClientHiddenTools. Stop them before
 // h.Stop.
 func StartServices(h *host.Host) *Services {
-	s := &Services{held: &heldAutomations{err: gateway.ErrAutomationsElsewhere}}
+	s := &Services{
+		held:   &heldAutomations{err: gateway.ErrAutomationsElsewhere},
+		heldWS: &heldWorkstreams{err: gateway.ErrWorkstreamsElsewhere},
+	}
+	s.heldWS.onChange = s.OnWorkstreamsChanged
 	if b, err := hosttools.New(h.Executable()); err != nil {
 		log.Println("droi: host tools:", err)
 	} else {
@@ -79,17 +89,7 @@ func StartServices(h *host.Host) *Services {
 	s.stop = cancel
 	s.Sessions.Start(ctx)
 	s.startAutomations(ctx, h, filepath.Join(h.UserData(), "automations"))
-	s.Workstreams = workstream.New(workstream.Config{
-		Dir:          filepath.Join(h.UserData(), "workstreams"),
-		SessionsDir:  filepath.Join(h.SharedFactoryHome(), "sessions"),
-		Sessions:     s.Sessions,
-		ScriptModels: h.ScriptModelList,
-		Log:          func(m string) { log.Println("[workstreams]", m) },
-	})
-	if s.Tools != nil {
-		s.Tools.Register(workstream.ServerName, s.Workstreams.Server())
-	}
-	s.Workstreams.Start(ctx)
+	s.startWorkstreams(ctx, h, filepath.Join(h.UserData(), "workstreams"))
 	return s
 }
 
@@ -262,10 +262,121 @@ func (s *Services) automationsChanged() {
 // what the Gateway lists of them changes; the returned function
 // unsubscribes.
 func (s *Services) OnWorkstreamsChanged(fn func()) (unsubscribe func()) {
-	if s == nil || s.Workstreams == nil {
+	if s == nil {
 		return func() {}
 	}
-	return s.Workstreams.OnChange(fn)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.wsChanged == nil {
+		s.wsChanged = map[int]func(){}
+	}
+	id := s.nextSub
+	s.nextSub++
+	s.wsChanged[id] = fn
+	return func() {
+		s.mu.Lock()
+		delete(s.wsChanged, id)
+		s.mu.Unlock()
+	}
+}
+
+func (s *Services) workstreamsChanged() {
+	s.mu.Lock()
+	fns := make([]func(), 0, len(s.wsChanged))
+	for _, fn := range s.wsChanged {
+		fns = append(fns, fn)
+	}
+	s.mu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
+func (s *Services) startWorkstreams(ctx context.Context, h *host.Host, dir string) {
+	if s.Tools != nil {
+		s.Tools.Register(workstream.ServerName, s.workstreamTools())
+	}
+	if s.takeWorkstreams(ctx, h, dir) {
+		return
+	}
+	every := lockRetry
+	go func() {
+		tick := time.NewTicker(every)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if s.takeWorkstreams(ctx, h, dir) {
+					s.workstreamsChanged()
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (s *Services) workstreamTools() hosttools.Server {
+	srv := (&workstream.Coordinator{}).Server()
+	return hosttools.Server{
+		Tools:    srv.Tools,
+		Autonomy: srv.Autonomy,
+		Call: func(ctx context.Context, tool string, args map[string]any, sessionID string) (mcpserver.Result, error) {
+			s.mu.Lock()
+			ws := s.Workstreams
+			s.mu.Unlock()
+			if ws == nil {
+				return mcpserver.Result{}, errors.New("Another Droi on this computer runs the workstreams.")
+			}
+			return ws.Call(ctx, tool, args, sessionID)
+		},
+	}
+}
+
+func (s *Services) takeWorkstreams(ctx context.Context, h *host.Host, dir string) bool {
+	release, err := workstream.Lock(dir)
+	if err != nil {
+		why := gateway.ErrWorkstreamsElsewhere
+		if !errors.Is(err, workstream.ErrLocked) {
+			why = fmt.Errorf("Droi could not open its workstreams: %w", err)
+		}
+		if s.heldWS.set(nil, why) || !s.wsLockTried {
+			if errors.Is(err, workstream.ErrLocked) {
+				log.Println("droi: workstreams: another Droi holds the Workstreams folder", dir)
+			} else {
+				log.Println("droi: workstreams:", err)
+			}
+		}
+		s.wsLockTried = true
+		return false
+	}
+	c := workstream.New(workstream.Config{
+		Dir:          dir,
+		SessionsDir:  filepath.Join(h.SharedFactoryHome(), "sessions"),
+		Sessions:     s.Sessions,
+		ScriptModels: h.ScriptModelList,
+		Log:          func(m string) { log.Println("[workstreams]", m) },
+	})
+	unsub := c.OnChange(s.workstreamsChanged)
+	s.mu.Lock()
+	if ctx.Err() != nil {
+		s.mu.Unlock()
+		unsub()
+		c.Close()
+		release()
+		return true
+	}
+	s.Workstreams = c
+	s.stopWS = func() {
+		unsub()
+		c.Close()
+		release()
+	}
+	s.mu.Unlock()
+	s.heldWS.set(c, nil)
+	c.Start(ctx)
+	return true
 }
 
 // GatewayAutomations is gateway.Options.Automations: the Automations once
@@ -378,10 +489,149 @@ func (h *heldAutomations) Zone(ctx context.Context) (string, error) {
 
 // GatewayWorkstreams is gateway.Options.Workstreams: nil without Services.
 func (s *Services) GatewayWorkstreams() gateway.Workstreams {
-	if s == nil || s.Workstreams == nil {
+	if s == nil {
 		return nil
 	}
-	return s.Workstreams
+	return s.heldWS
+}
+
+type heldWorkstreams struct {
+	mu       sync.Mutex
+	ws       *workstream.Coordinator
+	err      error
+	onChange func(func()) func()
+}
+
+func (h *heldWorkstreams) set(ws *workstream.Coordinator, err error) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	same := h.ws == ws && (h.err == nil) == (err == nil) && (err == nil || h.err.Error() == err.Error())
+	h.ws, h.err = ws, err
+	return !same
+}
+
+func (h *heldWorkstreams) get() (*workstream.Coordinator, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ws == nil {
+		return nil, h.err
+	}
+	return h.ws, nil
+}
+
+func (h *heldWorkstreams) List(ctx context.Context) ([]gateway.Workstream, error) {
+	ws, err := h.get()
+	if err != nil {
+		return nil, err
+	}
+	return ws.List(ctx)
+}
+
+func (h *heldWorkstreams) Create(ctx context.Context, w gateway.NewWorkstream) (gateway.WorkstreamCreated, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.WorkstreamCreated{}, err
+	}
+	return ws.Create(ctx, w)
+}
+
+func (h *heldWorkstreams) SetAgentSettings(ctx context.Context, s gateway.WorkstreamSettings) error {
+	ws, err := h.get()
+	if err != nil {
+		return err
+	}
+	return ws.SetAgentSettings(ctx, s)
+}
+
+func (h *heldWorkstreams) Archive(ctx context.Context, id string) ([]string, error) {
+	ws, err := h.get()
+	if err != nil {
+		return nil, err
+	}
+	return ws.Archive(ctx, id)
+}
+
+func (h *heldWorkstreams) Edit(ctx context.Context, e gateway.WorkstreamEdit) error {
+	ws, err := h.get()
+	if err != nil {
+		return err
+	}
+	return ws.Edit(ctx, e)
+}
+
+func (h *heldWorkstreams) InterruptAgent(ctx context.Context, wsID, agentID string) error {
+	ws, err := h.get()
+	if err != nil {
+		return err
+	}
+	return ws.InterruptAgent(ctx, wsID, agentID)
+}
+
+func (h *heldWorkstreams) RenameAgent(ctx context.Context, wsID, agentID, title string) error {
+	ws, err := h.get()
+	if err != nil {
+		return err
+	}
+	return ws.RenameAgent(ctx, wsID, agentID, title)
+}
+
+func (h *heldWorkstreams) ArchiveAgent(ctx context.Context, wsID, agentID string, force bool) (gateway.WorkstreamAgentArchived, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.WorkstreamAgentArchived{}, err
+	}
+	return ws.ArchiveAgent(ctx, wsID, agentID, force)
+}
+
+func (h *heldWorkstreams) ListTasks(ctx context.Context, wsID string, statuses []string) ([]gateway.WorkstreamTask, error) {
+	ws, err := h.get()
+	if err != nil {
+		return nil, err
+	}
+	return ws.ListTasks(ctx, wsID, statuses)
+}
+
+func (h *heldWorkstreams) ListSharedFiles(ctx context.Context, wsID, prefix string) ([]gateway.SharedFileEntry, error) {
+	ws, err := h.get()
+	if err != nil {
+		return nil, err
+	}
+	return ws.ListSharedFiles(ctx, wsID, prefix)
+}
+
+func (h *heldWorkstreams) ReadSharedFile(ctx context.Context, wsID, relPath string) (gateway.SharedFileContent, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.SharedFileContent{}, err
+	}
+	return ws.ReadSharedFile(ctx, wsID, relPath)
+}
+
+func (h *heldWorkstreams) WriteSharedFile(ctx context.Context, req gateway.WriteSharedFileRequest) (gateway.SharedFileMeta, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.SharedFileMeta{}, err
+	}
+	return ws.WriteSharedFile(ctx, req)
+}
+
+func (h *heldWorkstreams) DeleteSharedEntry(ctx context.Context, wsID, relPath string) error {
+	ws, err := h.get()
+	if err != nil {
+		return err
+	}
+	return ws.DeleteSharedEntry(ctx, wsID, relPath)
+}
+
+func (h *heldWorkstreams) OnChange(fn func()) (unsubscribe func()) {
+	if h.onChange != nil {
+		return h.onChange(fn)
+	}
+	ws, err := h.get()
+	if err != nil {
+		return func() {}
+	}
+	return ws.OnChange(fn)
 }
 
 // Overlay is the Runtime Overlay's additions: the Services' tool servers,
@@ -423,14 +673,17 @@ func (s *Services) Stop() {
 	if s == nil {
 		return
 	}
-	if s.Workstreams != nil {
-		s.Workstreams.Close()
-	}
 	s.stop()
 	s.mu.Lock()
+	stopWS := s.stopWS
+	s.stopWS = nil
+	s.Workstreams = nil
 	stopAutos := s.stopAutos
 	s.stopAutos = nil
 	s.mu.Unlock()
+	if stopWS != nil {
+		stopWS()
+	}
 	if stopAutos != nil {
 		stopAutos()
 	}

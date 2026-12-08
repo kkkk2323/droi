@@ -979,6 +979,9 @@ func (a *App) View(c *ui.Context) {
 	a.newWorkstreamDialog(c)
 	a.workstreamSettingsDialog(c)
 	a.archiveWorkstreamDialog(c)
+	a.renameAgentDialog(c)
+	a.archiveAgentForceDialog(c)
+	a.remoteFilePreviewDialog(c)
 	if a.cfg.Phone {
 		a.phoneEdgeBack(c)
 	}

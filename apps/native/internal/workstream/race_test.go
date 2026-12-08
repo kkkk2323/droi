@@ -133,7 +133,10 @@ func TestArchivePreventsConcurrentSpawnAndSendMessage(t *testing.T) {
 }
 
 func TestAdoptMultiHopRetainsIntermediateHopsForArchive(t *testing.T) {
-	f := newFixture(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}}})
+	f := newFixture(t, fakedaemon.Scenario{
+		Sessions: []fakedaemon.SessionSpec{{Title: "Worker", Cwd: "/w"}},
+		Turn:     &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}},
+	})
 	made := f.create("", "")
 
 	if _, err := f.call(ToolSpawnAgent, map[string]any{"title": "Worker", "prompt": "Go."}, made.OrchestratorID); err != nil {
@@ -147,7 +150,7 @@ func TestAdoptMultiHopRetainsIntermediateHopsForArchive(t *testing.T) {
 	s1 := a.SessionID
 
 	// Write a 2-hop handoff chain S1 -> S2 -> S3 in SessionsDir.
-	s2, s3 := "handoff-s2", "handoff-s3"
+	s2, s3 := "handoff-s2", f.d.Sessions[0].SessionID
 	tag := agentTag(w.ID, made.OrchestratorID, a.Model, a.ReasoningEffort)
 	f.writeTranscript(s2, s1, []protocol.SessionTag{tag})
 	f.writeTranscript(s3, s2, []protocol.SessionTag{tag})
