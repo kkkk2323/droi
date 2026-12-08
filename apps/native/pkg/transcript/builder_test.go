@@ -237,11 +237,15 @@ func (s *randomSession) random() protocol.FactoryDroidMessage {
 		return s.message("tool", []map[string]any{{"type": "tool_result", "toolUseId": s.pick(s.uses), "content": fmt.Sprintf("out %d", s.r.IntN(3))}})
 	case 9:
 		call := s.pick(s.asks)
-		head := "Answered"
-		if s.r.IntN(2) == 0 {
-			head = "Dismissed"
+		heads := []string{"Answered", "Dismissed", "Withdrawn", "Superseded"}
+		head := heads[s.r.IntN(len(heads))]
+		rec := head + " queued questions (AskUser call " + call + "):"
+		switch head {
+		case "Answered":
+			rec += "\nQ: \"Which?\"\nA: \"this\""
+		case "Dismissed", "Withdrawn":
+			rec += "\nQ: \"Which?\""
 		}
-		rec := head + " queued questions (AskUser call " + call + "):\nQ: \"Which?\"\nA: \"this\""
 		id := "ask-user-answer:" + call
 		if s.r.IntN(2) == 0 {
 			id = "ask-user-receipt:" + call
@@ -517,11 +521,15 @@ func TestIncrementalWithNoticesAndReadersEquivalence(t *testing.T) {
 				})
 			case 12:
 				call := pick(asks)
-				head := "Answered"
-				if r.IntN(2) == 0 {
-					head = "Dismissed"
+				heads := []string{"Answered", "Dismissed", "Withdrawn", "Superseded"}
+				head := heads[r.IntN(len(heads))]
+				rec := head + " queued questions (AskUser call " + call + "):"
+				switch head {
+				case "Answered":
+					rec += "\nQ: \"Why?\"\nA: \"yes\""
+				case "Dismissed", "Withdrawn":
+					rec += "\nQ: \"Why?\""
 				}
-				rec := head + " queued questions (AskUser call " + call + "):\nQ: \"Why?\"\nA: \"yes\""
 				prefix := askUserAnswerPrefix
 				if r.IntN(2) == 0 {
 					prefix = askUserReceiptPrefix

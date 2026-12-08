@@ -923,7 +923,9 @@ func (v *View) userEntry(slot *rowSlot) {
 func (v *View) queuedRecord(records []transcript.QueuedRecord) {
 	k, t := v.look()
 	title := transcript.QueuedTitle(records)
-	answered := slices.ContainsFunc(records, func(r transcript.QueuedRecord) bool { return !r.Dismissed })
+	sameState := len(records) > 0 && !slices.ContainsFunc(records, func(r transcript.QueuedRecord) bool {
+		return r.Resolution() != records[0].Resolution()
+	})
 	v.column().Role(ui.RoleGroup).Label(l10n.L("You")).Style(s.Align(s.End), s.PaddingY(k.Px(12))).Children(func() {
 		ui.Column().Role(ui.RoleGroup).Label(title).Style(
 			s.Gap(k.Px(6)), s.MaxWidth(s.Percent(85)),
@@ -935,16 +937,17 @@ func (v *View) queuedRecord(records []transcript.QueuedRecord) {
 				k.Text(title, 11, 16.5).Style(s.FontWeight(s.Semibold), s.TextColor(t.MutedForeground))
 			})
 			for _, r := range records {
+				res := r.Resolution()
 				for _, a := range r.Answers {
 					ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
 						k.Text(a.Question, k.Dense(12, 13), k.Dense(18, 19.5)).Selectable().Style(s.TextColor(t.MutedForeground))
-						// A set dismissed among answered ones says so; alone, the title does.
-						if r.Dismissed && !answered {
+						// A non-answered set among mixed resolutions says so; alone, the title does.
+						if res != transcript.QueuedAnswered && sameState {
 							return
 						}
 						answer, color := a.Answer, t.SecondaryForeground
-						if r.Dismissed {
-							answer, color = l10n.L("dismissed"), t.MutedForeground
+						if res != transcript.QueuedAnswered {
+							answer, color = transcript.QueuedStateLabel(res), t.MutedForeground
 						}
 						ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
 							k.Text("↳", k.Dense(12, 13), k.Dense(18, 19.5)).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))

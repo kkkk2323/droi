@@ -28,20 +28,43 @@ const (
 	QueuedWaiting
 	QueuedAnswered
 	QueuedDismissed
+	QueuedWithdrawn
+	QueuedSuperseded
 )
 
 // QueuedAnswer is a question of a queued set and the user's answer to it,
-// "" when the set was dismissed.
+// "" when the set was dismissed, withdrawn, or superseded.
 type QueuedAnswer struct{ Question, Answer string }
 
-// QueuedRecord is the record of a queued set the user answered or dismissed.
+// QueuedRecord is the record of a queued set resolved by the user or agent.
 type QueuedRecord struct {
 	ToolCallID string
+	State      QueuedState
 	Dismissed  bool
 	Answers    []QueuedAnswer
 }
 
-var recordHeader = regexp.MustCompile(`^(Answered|Dismissed) queued questions \(AskUser call ([^)]+)\):`)
+// Resolution returns the record's resolved state. When State is zero (for
+// callers constructing QueuedRecord literals with only Dismissed), it falls
+// back to QueuedDismissed if Dismissed is true, otherwise QueuedAnswered.
+func (r QueuedRecord) Resolution() QueuedState {
+	if r.State != NotQueued {
+		return r.State
+	}
+	if r.Dismissed {
+		return QueuedDismissed
+	}
+	return QueuedAnswered
+}
+
+var recordHeader = regexp.MustCompile(`^(Answered|Dismissed|Superseded|Withdrawn) queued questions \(AskUser call ([^)]+)\):`)
+
+var recordStateByHeader = map[string]QueuedState{
+	"Answered":   QueuedAnswered,
+	"Dismissed":  QueuedDismissed,
+	"Withdrawn":  QueuedWithdrawn,
+	"Superseded": QueuedSuperseded,
+}
 
 // ParseQueuedRecords reads the records in a record message's text as droid
 // writes them: a header naming the call, then a `Q: ` line per question,
@@ -52,7 +75,8 @@ func ParseQueuedRecords(text string) []QueuedRecord {
 	var question *string
 	for _, line := range strings.Split(text, "\n") {
 		if m := recordHeader.FindStringSubmatch(line); m != nil {
-			out = append(out, QueuedRecord{ToolCallID: m[2], Dismissed: m[1] == "Dismissed"})
+			st := recordStateByHeader[m[1]]
+			out = append(out, QueuedRecord{ToolCallID: m[2], State: st, Dismissed: st == QueuedDismissed})
 			question = nil
 			continue
 		}
@@ -65,11 +89,11 @@ func ParseQueuedRecords(text string) []QueuedRecord {
 			question = nil
 			if q, ok := quotedLine(line[3:]); ok {
 				question = &q
-				if r.Dismissed {
+				if r.Resolution() != QueuedAnswered {
 					r.Answers = append(r.Answers, QueuedAnswer{Question: q})
 				}
 			}
-		case strings.HasPrefix(line, "A: ") && !r.Dismissed && question != nil:
+		case strings.HasPrefix(line, "A: ") && r.Resolution() == QueuedAnswered && question != nil:
 			if a, ok := quotedLine(line[3:]); ok {
 				r.Answers = append(r.Answers, QueuedAnswer{Question: *question, Answer: a})
 			}
@@ -87,25 +111,44 @@ func quotedLine(s string) (string, bool) {
 func QueuedSummary(records []QueuedRecord) string {
 	var parts []string
 	for _, r := range records {
+		answered := r.Resolution() == QueuedAnswered
 		for _, a := range r.Answers {
-			if r.Dismissed {
+			if !answered {
 				parts = append(parts, a.Question)
 			} else {
 				parts = append(parts, a.Question+" → "+a.Answer)
 			}
 		}
 	}
+	if len(parts) == 0 {
+		return QueuedTitle(records)
+	}
 	return QueuedTitle(records) + ": " + strings.Join(parts, "; ")
 }
 
-// QueuedTitle is a record block's title: answered when any set in it was.
+// QueuedTitle is a record block's title: answered when any set in it was,
+// otherwise matching the highest-priority terminal resolution present.
 func QueuedTitle(records []QueuedRecord) string {
-	for _, r := range records {
-		if !r.Dismissed {
-			return l10n.L("Answered queued questions")
+	has := func(target QueuedState) bool {
+		for _, r := range records {
+			if r.Resolution() == target {
+				return true
+			}
 		}
+		return false
 	}
-	return l10n.L("Dismissed queued questions")
+	switch {
+	case has(QueuedAnswered):
+		return l10n.L("Answered queued questions")
+	case has(QueuedDismissed):
+		return l10n.L("Dismissed queued questions")
+	case has(QueuedWithdrawn):
+		return l10n.L("Withdrawn queued questions")
+	case has(QueuedSuperseded):
+		return l10n.L("Superseded queued questions")
+	default:
+		return l10n.L("Dismissed queued questions")
+	}
 }
 
 // queuedMessageKind classifies a message's role in queued AskUser resolution.
@@ -129,8 +172,8 @@ func parseQueuedMessage(m *protocol.FactoryDroidMessage) (kind queuedMessageKind
 	}
 	recs = ParseQueuedRecords(plainText(*m))
 	state = QueuedAnswered
-	if len(recs) > 0 && recs[0].Dismissed {
-		state = QueuedDismissed
+	if len(recs) > 0 {
+		state = recs[0].Resolution()
 	}
 	return kind, call, recs, state
 }
@@ -152,12 +195,8 @@ func queuedRecords(messages []protocol.FactoryDroidMessage) (map[string][]Queued
 		}
 		if len(recs) > 0 {
 			for _, rec := range recs {
-				st := QueuedAnswered
-				if rec.Dismissed {
-					st = QueuedDismissed
-				}
 				if rec.ToolCallID != "" {
-					states[rec.ToolCallID] = st
+					states[rec.ToolCallID] = rec.Resolution()
 				}
 			}
 			if _, ok := states[call]; !ok {
@@ -240,10 +279,15 @@ func queuedStateOf(call *ToolCall, resolved map[string]QueuedState) QueuedState 
 }
 
 var queuedLabels = map[QueuedState]string{
-	QueuedWaiting:   l10n.N("waiting for your answer"),
-	QueuedAnswered:  l10n.N("answered"),
-	QueuedDismissed: l10n.N("dismissed"),
+	QueuedWaiting:    l10n.N("waiting for your answer"),
+	QueuedAnswered:   l10n.N("answered"),
+	QueuedDismissed:  l10n.N("dismissed"),
+	QueuedWithdrawn:  l10n.N("withdrawn"),
+	QueuedSuperseded: l10n.N("superseded"),
 }
+
+// QueuedStateLabel returns the localized label for a queued AskUser state.
+func QueuedStateLabel(s QueuedState) string { return l10n.T(queuedLabels[s]) }
 
 // queuedParts is what a queued AskUser call's row says after its name:
 // where it stands, then its context.

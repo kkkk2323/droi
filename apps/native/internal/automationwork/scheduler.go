@@ -44,7 +44,7 @@ var FactoryAutomationTools = []string{
 // them only in a Missions 2.0 session (droid 1.23's session tools included).
 var FactoryMissionTools = []string{
 	"SpawnAgent", "SendMessage", "ListAgents", "InterruptAgent",
-	"RenameAgent", "ArchiveAgent", "CreateListener",
+	"RenameAgent", "ArchiveAgent", "CreateListener", "Watch", "Unwatch",
 	"SetPrAutofix", "SetWorkstreamPrAutofix",
 	"CreateTask", "ReadTask", "ListTasks", "UpdateTask", "DeleteTask",
 	"ListSessions", "ViewSession", "MessageSession", "StartSession", "StartWorkstream",

@@ -20,6 +20,7 @@ import (
 
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
+	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
 // harness is one Session's View against a Fake Daemon in a MyGo 1.0 Tester.
@@ -620,5 +621,42 @@ func TestMultipleStackedPromptsStayInTheWindow(t *testing.T) {
 	}
 	if rBtn.Y+rBtn.H > 640 {
 		t.Fatalf("Yes, allow is at %+v, below the 640 high window", rBtn)
+	}
+}
+
+func TestWithdrawnQueuedRecordRendersCleanly(t *testing.T) {
+	ui.TakeTurn(t)
+	theme.RegisterFonts()
+	k := kit.New(theme.Parse("light"), theme.FontChoice(""), theme.TextSize(""), 1)
+	v := New("s-test", Env{Kit: func() *kit.Kit { return k }})
+
+	render := func(recs []transcript.QueuedRecord) []string {
+		tt := ui.NewTester(func() {
+			k.BindTheme()
+			Column(k).Style(s.Padding(k.Px(16))).Children(func() {
+				v.queuedRecord(recs)
+			})
+		}, 600, 320)
+		defer assertCleanReactive(t, tt)
+		tt.Frame()
+		return tt.Texts()
+	}
+
+	alone := render([]transcript.QueuedRecord{{
+		ToolCallID: "call_w",
+		State:      transcript.QueuedWithdrawn,
+		Answers:    []transcript.QueuedAnswer{{Question: "Still need logs?"}},
+	}})
+	if !strings.Contains(strings.Join(alone, "\n"), "Withdrawn queued questions") || !strings.Contains(strings.Join(alone, "\n"), "Still need logs?") {
+		t.Fatalf("alone withdrawn card missing expected text: %q", alone)
+	}
+
+	mixed := render([]transcript.QueuedRecord{
+		{ToolCallID: "call_a", State: transcript.QueuedAnswered, Answers: []transcript.QueuedAnswer{{Question: "Env?", Answer: "prod"}}},
+		{ToolCallID: "call_w", State: transcript.QueuedWithdrawn, Answers: []transcript.QueuedAnswer{{Question: "Region?"}}},
+	})
+	joined := strings.Join(mixed, "\n")
+	if !strings.Contains(joined, "Answered queued questions") || !strings.Contains(joined, "prod") || !strings.Contains(joined, "withdrawn") {
+		t.Fatalf("mixed queued card missing expected text: %q", mixed)
 	}
 }

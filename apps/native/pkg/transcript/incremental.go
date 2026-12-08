@@ -965,12 +965,8 @@ func (bl *Builder) pushMessage(m *protocol.FactoryDroidMessage, i int) bool {
 		}
 		if len(recs) > 0 {
 			for _, rec := range recs {
-				st := QueuedAnswered
-				if rec.Dismissed {
-					st = QueuedDismissed
-				}
 				if rec.ToolCallID != "" {
-					setResolved(rec.ToolCallID, st)
+					setResolved(rec.ToolCallID, rec.Resolution())
 				}
 			}
 			if _, ok := bl.queuedResolved[callID]; !ok {

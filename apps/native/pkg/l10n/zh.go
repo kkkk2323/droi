@@ -1506,9 +1506,13 @@ var zh = map[string]string{
 	"Droid keeps working and reads your answer later": "Droid 会继续工作，稍后读取你的回答",
 	"Answered queued questions":                       "已回答的排队问题",
 	"Dismissed queued questions":                      "已忽略的排队问题",
+	"Withdrawn queued questions":                      "已撤回的排队问题",
+	"Superseded queued questions":                     "已替代的排队问题",
 	"waiting for your answer":                         "等待你回答",
 	"answered":                                        "已回答",
 	"dismissed":                                       "已忽略",
+	"withdrawn":                                       "已撤回",
+	"superseded":                                      "已替代",
 	"Approved plan":                                   "已批准的计划",
 	"Planning details are in %s":                      "规划详情见 %s",
 
