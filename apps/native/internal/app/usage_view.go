@@ -428,6 +428,10 @@ func (a *App) keysPage(u usageLook, modelMemo *ui.Memo[usageModel]) {
 			u.SectionHead(L("Quota"), m.checked, nil)
 			u.poolCards(m.pools)
 			u.cycleCard(m.cycle)
+			if len(m.expiring.Urgent) > 0 {
+				ui.Box().Style(s.Height(u.Px(6)))
+				u.urgentExpiring(m.expiring)
+			}
 			ui.Box().Style(s.Height(u.Px(6)))
 			u.expiring(m.expiring)
 		})
@@ -571,12 +575,80 @@ func (u usageLook) poolCards(pools []llmusage.PoolSummaryView) {
 	})
 }
 
+// urgentExpiring is the dedicated section for keys that already have
+// guaranteed monthly loss or must start soon before weekly/5-hour caps cause
+// loss: real start-by countdown, required spend before the next cutoff, and
+// each remaining weekly/tail window's cap.
+func (u usageLook) urgentExpiring(v llmusage.ExpiringView) {
+	u.SectionHead(L("Start soon"), v.UrgentSummary, func() { u.Info(L("About early-use keys"), v.UrgentHelp, 12) })
+	u.Card().Children(func() {
+		for i, k := range v.Urgent {
+			if i > 0 {
+				u.Hairline()
+			}
+			u.urgentExpiringRow(k)
+		}
+	})
+}
+
+func (u usageLook) urgentExpiringRow(k llmusage.ExpiringUrgentView) {
+	p := u.P
+	ui.Column().Key(k.Index).Role(ui.RoleGroup).Label("#"+itoa(k.Index)).Tooltip(k.Help).Style(
+		s.Padding(u.Px(12), u.Px(16)), s.Gap(u.Px(8)),
+	).Children(func() {
+		ui.Row().Style(s.Gap(u.Px(6))).Children(func() {
+			u.Text("#"+itoa(k.Index), 12).Style(s.FontWeight(s.Semibold), s.FontFeatures("tnum"))
+			if k.Active {
+				ui.Row().Tooltip(L("Model requests use this key")).Style(s.Gap(u.Px(3))).Children(func() {
+					u.Icon(dashkit.IconStar, 10, p.Warning)
+					u.Text(L("Current"), 11).Style(s.FontWeight(s.Medium), s.TextColor(p.Warning))
+				})
+			}
+			u.Text(k.Key, 11).Style(s.Font(u.K.Mono), s.TextColor(p.Secondary), s.SingleLine(true), s.Shrink(1))
+			if k.Plan != "" {
+				u.Badge(llmusage.Badge{Label: k.Plan, Tone: llmusage.ToneSecondary}, true)
+			}
+			ui.Spacer()
+			u.Text(k.Percent, 11).Style(s.TextColor(p.Secondary), s.FontFeatures("tnum"), s.NoWrap(true))
+			u.Text(k.Credits, 12).Style(s.FontWeight(s.Semibold), s.FontFeatures("tnum"), s.NoWrap(true))
+			u.tokensInfo(k.Tokens)
+			u.Text(k.MonthEnd, 11).Style(s.TextColor(p.Tertiary), s.FontFeatures("tnum"), s.NoWrap(true))
+		})
+		u.Meter(k.Bar.Value, k.Bar.Tone, 3, -1).Label(k.Percent)
+		ui.Column().Style(s.Gap(u.Px(3))).Children(func() {
+			ui.Row().Style(s.Gap(u.Px(7))).Children(func() {
+				ui.Box().Style(s.Width(u.Px(6)), s.Height(u.Px(6)), s.Radius(999), s.Background(u.Tone(k.Tone)))
+				u.Text(k.Headline, 12).Style(s.FontWeight(s.Semibold), s.TextColor(u.Tone(k.Tone)), s.FontFeatures("tnum"))
+			})
+			if k.Reason != "" {
+				u.Text(k.Reason, 12).Style(s.TextColor(p.Secondary), s.FontFeatures("tnum"), s.Padding(0, 0, 0, u.Px(13)))
+			}
+		})
+		if len(k.Breakdown) > 0 {
+			ui.Row().Style(s.Padding(0, 0, 0, u.Px(13)), s.Gap(u.Px(6)), s.Align(s.Stretch)).Children(func() {
+				for i, seg := range k.Breakdown {
+					if i > 0 {
+						u.Text("→", 11).Style(s.TextColor(p.Faint), s.AlignSelf(s.Center))
+					}
+					ui.Column().Key(i).Style(
+						s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(2),
+						s.Padding(u.Px(6), u.Px(9)), s.Radius(u.Px(6)), s.Background(p.Bg),
+					).Children(func() {
+						u.Text(seg.Label, 10).Style(s.TextColor(p.Secondary), s.FontFeatures("tnum"), s.SingleLine(true))
+						u.Text(seg.Value, 11).Style(s.FontWeight(s.Semibold), s.TextColor(u.Tone(seg.Tone)), s.FontFeatures("tnum"), s.SingleLine(true))
+					})
+				}
+			})
+		}
+	})
+}
+
 // expiring is the monthly quota each key has left before its month ends:
 // key counts by urgency first, then one group per deadline with its keys
 // as chips, the most left first.
 func (u usageLook) expiring(v llmusage.ExpiringView) {
 	p := u.P
-	u.SectionHead(L("Expiring"), v.Summary, func() { u.Info(L("About expiring quota"), v.Help, 12) })
+	u.SectionHead(L("Expiring"), v.MonthlySummary, func() { u.Info(L("About expiring quota"), v.Help, 12) })
 	u.Card().Style(s.Padding(u.Px(14), u.Px(16)), s.Gap(u.Px(14))).Children(func() {
 		if len(v.Pools) == 0 {
 			ui.Row().Style(s.Gap(u.Px(6))).Children(func() {

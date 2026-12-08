@@ -877,7 +877,7 @@ func (v *View) scriptDetail(call *transcript.ToolCall, run transcript.ScriptRun)
 		script, inputs, ok := transcript.ScriptSource(call)
 		if ok {
 			sep()
-			section(l10n.L("Source"), func() { sourceView(k, script, nil) })
+			section(l10n.L("Source"), func() { sourceView(k, script, nil, k.Px(320)) })
 			for _, in := range inputs {
 				sep()
 				section("inputs."+in.Name, func() { pre(transcript.TruncateLines(in.Text, resultPreviewLines), t.MutedForeground, 240) })
@@ -957,13 +957,21 @@ func (v *View) scriptDetail(call *transcript.ToolCall, run transcript.ScriptRun)
 }
 
 // sourceView is a program with its line numbers, the lines in marked
-// tinted, as a permission request points at them.
-func sourceView(k *kit.Kit, script string, marked map[int]bool) {
+// tinted, as a permission request points at them. When maxH is positive it
+// scrolls both ways up to maxH; otherwise it scrolls horizontally inside an
+// outer vertical scroll container.
+func sourceView(k *kit.Kit, script string, marked map[int]bool, maxH float32) {
 	t := k.T
 	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
 	width := float32(len(strconv.Itoa(len(lines))))*k.Px(11.5)*0.6 + k.Px(18)
-	ui.ScrollView().Label(l10n.L("Script source")).Style(s.Overflow(s.ScrollBoth), s.MaxHeight(k.Px(320))).Children(func() {
-		ui.Column().Style(s.PaddingBottom(k.Px(6)), s.MinWidth(s.Percent(100))).Children(func() {
+	scroll := ui.ScrollView().Label(l10n.L("Script source"))
+	if maxH > 0 {
+		scroll = scroll.Style(s.Overflow(s.ScrollBoth), s.MaxHeight(maxH))
+	} else {
+		scroll = scroll.Style(s.Overflow(s.ScrollX), s.Width(s.Fill), s.Align(s.Start))
+	}
+	scroll.Children(func() {
+		ui.Column().Style(s.PaddingBottom(k.Px(6)), s.MinWidth(s.Percent(100)), s.NoShrink(true)).Children(func() {
 			for i, line := range lines {
 				n := i + 1
 				rowStyle := s.Of(s.Align(s.Start))

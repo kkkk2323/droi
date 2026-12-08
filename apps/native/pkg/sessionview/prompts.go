@@ -44,48 +44,83 @@ func WaitsOnUser(perms []controller.Permission, asks []controller.AskUser) bool 
 	return len(perms) > 0 || slices.ContainsFunc(asks, func(a controller.AskUser) bool { return !a.Queued })
 }
 
+// promptDetailMaxHeight caps a prompt card's scrollable body so its action
+// buttons stay inside the window, even when the window is short or text is
+// zoomed.
+func promptDetailMaxHeight(k *kit.Kit, sizeR ui.Reader[ui.Size]) func() s.Length {
+	return func() s.Length {
+		cap := k.Px(240)
+		if h := sizeR.Get().Height; h > 0 {
+			if avail := h - k.Px(260); avail < cap {
+				cap = max(k.Px(96), avail)
+			}
+		}
+		return s.Px(cap)
+	}
+}
+
+// promptsMaxHeight bounds the Prompts stack as a safety net when multiple
+// cards stack or the window is very short.
+func promptsMaxHeight(k *kit.Kit, sizeR ui.Reader[ui.Size]) func() s.Length {
+	return func() s.Length {
+		if h := sizeR.Get().Height; h > 0 {
+			return s.Px(max(k.Px(160), h-k.Px(140)))
+		}
+		return s.Auto
+	}
+}
+
 // Prompts mounts the Session's open Prompts (perms and asks as reactive
 // getters; either may be nil), drawn in the composer's place, or above it
 // when all are queued question sets: a card each, which answers the Daemon.
 func (v *View) Prompts(perms func() []controller.Permission, asks func() []controller.AskUser) {
 	k, t := v.look()
-	ui.Column().Style(s.Gap(k.Px(8)), s.NoShrink(true)).Children(func() {
-		ui.Show(func() bool { return v.promptErrSig.Get() != "" }, func() {
-			kit.TextOf(k, v.promptErrSig, 12, 16).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
-		})
-		if perms != nil {
-			ui.For(perms, func(p controller.Permission) string { return p.RequestID }, func(p controller.Permission) {
-				if isSpecReview(p) {
-					v.specReview(p)
-					return
-				}
-				v.permissionCard(p)
+	sizeR := ui.Current().Size()
+	ui.ScrollView().Style(s.MaxHeight(promptsMaxHeight(k, sizeR)), s.NoShrink(true)).Children(func() {
+		ui.Column().Style(s.Gap(k.Px(8))).Children(func() {
+			ui.Show(func() bool { return v.promptErrSig.Get() != "" }, func() {
+				kit.TextOf(k, v.promptErrSig, 12, 16).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
 			})
-		}
-		if asks != nil {
-			firstEscID := ui.NewMemo(func() string {
-				for _, q := range asks() {
-					if !q.Queued {
-						return q.RequestID
+			if perms != nil {
+				firstPermID := ui.NewMemo(func() string {
+					if list := perms(); len(list) > 0 {
+						return list[0].RequestID
 					}
-				}
-				return ""
-			})
-			ui.Watch(func() bool {
-				pEmpty := perms == nil || len(perms()) == 0
-				return pEmpty && len(asks()) == 0
-			}, func(empty, _ bool) {
-				if empty && v.promptErrSig.Peek() != "" {
-					v.mu.Lock()
-					v.promptErrMsg = ""
-					v.mu.Unlock()
-					v.promptErrSig.Set("")
-				}
-			})
-			ui.For(asks, func(q controller.AskUser) string { return q.RequestID }, func(q controller.AskUser) {
-				v.askUserCard(q, firstEscID)
-			})
-		}
+					return ""
+				})
+				ui.For(perms, func(p controller.Permission) string { return p.RequestID }, func(p controller.Permission) {
+					if isSpecReview(p) {
+						v.specReview(p)
+						return
+					}
+					v.permissionCard(p, p.RequestID == firstPermID.Peek())
+				})
+			}
+			if asks != nil {
+				firstEscID := ui.NewMemo(func() string {
+					for _, q := range asks() {
+						if !q.Queued {
+							return q.RequestID
+						}
+					}
+					return ""
+				})
+				ui.Watch(func() bool {
+					pEmpty := perms == nil || len(perms()) == 0
+					return pEmpty && len(asks()) == 0
+				}, func(empty, _ bool) {
+					if empty && v.promptErrSig.Peek() != "" {
+						v.mu.Lock()
+						v.promptErrMsg = ""
+						v.mu.Unlock()
+						v.promptErrSig.Set("")
+					}
+				})
+				ui.For(asks, func(q controller.AskUser) string { return q.RequestID }, func(q controller.AskUser) {
+					v.askUserCard(q, firstEscID)
+				})
+			}
+		})
 	})
 }
 
@@ -215,7 +250,7 @@ func (v *View) choiceMark(box bool, checked func() bool) {
 	})
 }
 
-func (v *View) permissionCard(p controller.Permission) {
+func (v *View) permissionCard(p controller.Permission, autoFocus bool) {
 	k, t := v.look()
 	names := make([]string, len(p.ToolUses))
 	for i, u := range p.ToolUses {
@@ -229,6 +264,7 @@ func (v *View) permissionCard(p controller.Permission) {
 		}
 		return l10n.L("Hide options")
 	}
+	sizeR := ui.Current().Size()
 	v.promptCard(p.RequestID, l10n.L("Permission request: %s", title), func() {
 		header := ui.ButtonBase().Label(foldLabel).Expanded(func() bool { return !folded.Get() }).Style(
 			s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start),
@@ -252,24 +288,30 @@ func (v *View) permissionCard(p controller.Permission) {
 			s.FontWeight(s.Medium), s.MarginTop(k.Px(6)), s.SingleLine(folded),
 		)
 		ui.Show(func() bool { return !folded.Get() }, func() {
-			ui.Column().Style(s.Gap(k.Px(4)), s.MarginTop(k.Px(8))).Children(func() {
-				for _, u := range p.ToolUses {
-					details := u.Details.Raw
-					if sp := transcript.ParseScriptPermission(details); sp != nil {
-						v.scriptPermission(u, sp)
-						continue
-					}
-					input, _ := json.Marshal(u.ToolUse.Input)
-					// A long command would push the options below the window.
-					ui.ScrollView().Style(
-						s.MaxHeight(k.Px(240)), s.Radius(k.Px(8)), s.Background(t.Muted), s.Overflow(s.Scroll),
-					).Children(func() {
-						k.Text(transcript.PermissionDetail(details, input), 12, 20).Selectable().Style(
-							s.Font(k.Mono), s.Padding(k.Px(6), k.Px(10)),
-						)
+			if len(p.ToolUses) > 0 {
+				// A long command, a Script with multi-line or many calls, open source,
+				// or several tool uses together would push the options below the window.
+				ui.ScrollView().Style(
+					s.MaxHeight(promptDetailMaxHeight(k, sizeR)), s.MarginTop(k.Px(8)),
+					s.Radius(k.Px(8)), s.Overflow(s.Scroll),
+				).Children(func() {
+					ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+						for _, u := range p.ToolUses {
+							details := u.Details.Raw
+							if sp := transcript.ParseScriptPermission(details); sp != nil {
+								v.scriptPermission(u, sp)
+								continue
+							}
+							input, _ := json.Marshal(u.ToolUse.Input)
+							ui.Box().Style(s.Radius(k.Px(8)), s.Background(t.Muted), s.Overflow(s.Clip)).Children(func() {
+								k.Text(transcript.PermissionDetail(details, input), 12, 20).Selectable().Style(
+									s.Font(k.Mono), s.Padding(k.Px(6), k.Px(10)),
+								)
+							})
+						}
 					})
-				}
-			})
+				})
+			}
 			var cancels, allows []protocol.ToolConfirmationListItem
 			for _, opt := range p.Options {
 				if opt.Value == "cancel" {
@@ -301,7 +343,10 @@ func (v *View) permissionCard(p controller.Permission) {
 						answer(v.smallButton(kit.Outline, allows[i].Label), allows[i])
 					}
 					if len(allows) > 0 {
-						b := v.smallButton(kit.Primary, allows[0].Label).AutoFocus()
+						b := v.smallButton(kit.Primary, allows[0].Label)
+						if autoFocus {
+							b = b.AutoFocus()
+						}
 						answer(b, allows[0])
 					}
 				})
@@ -339,7 +384,7 @@ func (v *View) scriptPermission(u protocol.ToolConfirmationInfo, sp *transcript.
 							s.Width(k.Px(32)), s.FontFeatures("tnum"), s.NoShrink(true),
 						)
 						k.Text(call.Tool, 12, 20).Style(s.FontWeight(s.Medium), s.NoShrink(true))
-						k.Text(call.Detail, 12, 20).Style(s.Font(k.Mono), s.Grow(1), s.MinWidth(0))
+						k.Text(call.Detail, 12, 20).Selectable().Style(s.Font(k.Mono), s.Grow(1), s.MinWidth(0))
 						if call.Impact != "" {
 							color := t.MutedForeground
 							if f := impactTone[call.Impact]; f != nil {
@@ -376,7 +421,7 @@ func (v *View) scriptPermission(u protocol.ToolConfirmationInfo, sp *transcript.
 			kit.TextOf(k, lbl, 11, 16.5)
 		})
 		ui.Show(open, func() {
-			ui.Box().Style(s.MaxHeight(k.Px(240))).Children(func() { sourceView(k, input.Script, marked) })
+			sourceView(k, input.Script, marked, 0)
 		})
 	})
 }
@@ -418,6 +463,7 @@ func (v *View) askUserCard(q controller.AskUser, firstEscID *ui.Memo[string]) {
 		label, dismiss = l10n.L("Droid has a queued question"), l10n.L("Dismiss")
 	}
 
+	sizeR := ui.Current().Size()
 	v.promptCard(q.RequestID, label, func() {
 		// Escape stops the turn past a queued set, as without it.
 		if !q.Queued {
@@ -526,39 +572,41 @@ func (v *View) askUserCard(q controller.AskUser, firstEscID *ui.Memo[string]) {
 					if multi {
 						role, group = ui.RoleCheckBox, ui.RoleGroup
 					}
-					ui.Column().Role(group).Label(question.Question).Style(s.Gap(k.Px(4)), s.MarginTop(k.Px(10))).Children(func() {
-						for i, opt := range question.Options {
-							opt := opt
-							detail := ""
-							if i < len(question.OptionDescriptions) {
-								detail = question.OptionDescriptions[i]
-							}
-							checkedFn := func() bool { return slices.Contains(st.chosen.Get()[idx], opt) }
-							v.optionRow(opt, opt, detail, checkedFn, role, func() {
-								customSig.Set("")
-								prev := st.chosen.Peek()
-								nextMap := make(map[int][]string, len(prev)+1)
-								for k, val := range prev {
-									nextMap[k] = val
+					ui.ScrollView().Style(s.MaxHeight(promptDetailMaxHeight(k, sizeR)), s.MarginTop(k.Px(10))).Children(func() {
+						ui.Column().Role(group).Label(question.Question).Style(s.Gap(k.Px(4))).Children(func() {
+							for i, opt := range question.Options {
+								opt := opt
+								detail := ""
+								if i < len(question.OptionDescriptions) {
+									detail = question.OptionDescriptions[i]
 								}
-								selected := prev[idx]
-								switch {
-								case !multi:
-									nextMap[idx] = []string{opt}
-								case slices.Contains(selected, opt):
-									var filtered []string
-									for _, cur := range selected {
-										if cur != opt {
-											filtered = append(filtered, cur)
-										}
+								checkedFn := func() bool { return slices.Contains(st.chosen.Get()[idx], opt) }
+								v.optionRow(opt, opt, detail, checkedFn, role, func() {
+									customSig.Set("")
+									prev := st.chosen.Peek()
+									nextMap := make(map[int][]string, len(prev)+1)
+									for k, val := range prev {
+										nextMap[k] = val
 									}
-									nextMap[idx] = filtered
-								default:
-									nextMap[idx] = append(append([]string{}, selected...), opt)
-								}
-								st.chosen.Set(nextMap)
-							}, nil)
-						}
+									selected := prev[idx]
+									switch {
+									case !multi:
+										nextMap[idx] = []string{opt}
+									case slices.Contains(selected, opt):
+										var filtered []string
+										for _, cur := range selected {
+											if cur != opt {
+												filtered = append(filtered, cur)
+											}
+										}
+										nextMap[idx] = filtered
+									default:
+										nextMap[idx] = append(append([]string{}, selected...), opt)
+									}
+									st.chosen.Set(nextMap)
+								}, nil)
+							}
+						})
 					})
 				}
 				filled := ui.NewMemo(func() bool { return strings.TrimSpace(customSig.Get()) != "" })

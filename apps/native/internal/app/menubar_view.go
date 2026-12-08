@@ -342,6 +342,9 @@ func (u usageLook) expiringLine(e llmusage.ExpiringView) {
 			if e.Loss != "" {
 				ui.Spacer()
 				u.Text(e.Loss, 11).Style(s.FontWeight(s.Medium), s.TextColor(p.Danger), s.FontFeatures("tnum"))
+			} else if e.RiskLoss != "" {
+				ui.Spacer()
+				u.Text(e.RiskLoss, 11).Style(s.FontWeight(s.Medium), s.TextColor(p.Warning), s.FontFeatures("tnum"))
 			}
 		})
 	})

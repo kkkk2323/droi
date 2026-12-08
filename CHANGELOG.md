@@ -1,3 +1,23 @@
+## 1.99.13 - 2026-12-07
+
+### Fixed
+
+- Bounded permission request details (including Script call lists, expanded source, and multi-tool requests) and AskUser option lists inside scrollable containers sized to the window, keeping Allow/Cancel and Answer buttons reachable on desktop and mobile (#363).
+
+## 1.99.12 - 2026-12-07
+
+### Added
+
+- Added a dedicated **Start soon** (`需提前动用`) section above **Expiring** in Settings → Usage (hidden when empty), showing each at-risk or guaranteed-loss key as a full-width row with its real start-by countdown and cutoff time, required spend before the next weekly reset (or minimum drain span), and per-window weekly/tail capacity breakdown.
+
+### Changed
+
+- Replaced the fixed `3d idle loses %s` (`3 天不用作废 %s`) note with exact start-by countdowns computed by `MonthlyOutlookForPlan`, keeping the **Expiring** section focused on monthly expiry dates and updating the menu bar summary to show the earliest start-by countdown and idle risk loss.
+
+### Fixed
+
+- Hardened implicit state machines across host daemon supervision, Key Pool routing, cache warming, gateway/relay, updates, workstreams, automations, memory, and client draft/turn/connection lifecycles with TLA+ verification and concurrency regression tests.
+
 ## 1.99.11 - 2026-12-04
 
 ### Changed

@@ -526,7 +526,7 @@ func TestUsageTabPages(t *testing.T) {
 			h.until("the tab's own reads", func() bool { return usageReadsDone(h.a) })
 			usageSample(h.a, time.Now())
 			h.until("the sample", func() bool { return h.hasText("fk-4f2a1...91be") })
-			for _, want := range []string{"今天已用", "近 14 天", "即将作废", "可用 3/4 把", "额度更新于", "少用 ", "月额度重置前", "到重置前匀速每天", "重置时会作废", "可以加快到每天"} {
+			for _, want := range []string{"今天已用", "近 14 天", "需提前动用", "即将作废", "可用 3/4 把", "额度更新于", "少用 ", "月额度重置前", "到重置前匀速每天", "重置时会作废", "可以加快到每天"} {
 				if !h.hasText(want) {
 					t.Errorf("no %q in %q", want, h.tt.Texts())
 				}
@@ -597,4 +597,94 @@ func TestANewerDroisDroidShowsACard(t *testing.T) {
 	h.click("Dismiss")
 	h.until("the card to close", func() bool { return !h.hasText("Droi's droid " + p.Latest + " is available") })
 	h.assertClean()
+}
+
+// TestUrgentExpiringSection verifies the dedicated Start soon section renders
+// both a live-weekly early-start key (countdown + required weekly spend +
+// segment breakdown) and a guaranteed-loss key separately from Expiring.
+func TestUrgentExpiringSection(t *testing.T) {
+	h0 := keyPoolTestHost(t)
+	now := time.Date(2026, 12, 7, 11, 0, 0, 0, time.Local)
+	at := func(d time.Duration) string { return now.Add(d).UTC().Format(time.RFC3339) }
+	pct := func(v float64) *float64 { return &v }
+	checked := now.Add(-2 * time.Minute)
+	for _, theme := range []string{"light", "dark"} {
+		t.Run(theme, func(t *testing.T) {
+			h := newHarnessWith(t, oneSession(), theme, func(cfg *Config) {
+				cfg.Host = h0
+				cfg.Now = func() time.Time { return now }
+				prefs.Language.Set(cfg.Prefs, string(l10n.Chinese))
+			})
+			t.Cleanup(func() { l10n.Set("", "") })
+			h.until("the session list", func() bool { return h.hasText("One") })
+			h.click(l10n.T("Settings"))
+			h.click(l10n.T("Usage"))
+			h.until("the tab's own reads", func() bool { return usageReadsDone(h.a) })
+			st := keypool.State{
+				Running: true,
+				Mode:    keypool.Auto,
+				Keys: []keypool.Key{
+					{
+						ID: "k1", Masked: "fk-p56Bd...3e5M",
+						State: keys.KeyState{
+							Index: 1, Key: "fk-p56Bd...3e5M", Plan: "max", Status: "ok",
+							StandardPercent: pct(10), StandardAvailable: true, UsageCheckedAt: &checked,
+							Limits: &keys.KeyLimits{Standard: &keys.PoolLimits{
+								Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(22 * 24 * time.Hour)},
+							}},
+						},
+					},
+					{
+						ID: "k2", Masked: "fk-jU6As...rTPY", Current: true,
+						State: keys.KeyState{
+							Index: 2, Key: "fk-jU6As...rTPY", Plan: "max", Active: true, Status: "ok",
+							StandardPercent: pct(32), StandardAvailable: true, UsageCheckedAt: &checked,
+							Limits: &keys.KeyLimits{Standard: &keys.PoolLimits{
+								Weekly:  &keys.BucketLimit{UsedPercent: 0, WindowEnd: at(72 * time.Hour)},
+								Monthly: &keys.BucketLimit{UsedPercent: 32, WindowEnd: at(11*24*time.Hour + 20*time.Hour)},
+							}},
+						},
+					},
+					{
+						ID: "k3", Masked: "fk-loss0...9999",
+						State: keys.KeyState{
+							Index: 3, Key: "fk-loss0...9999", Plan: "pro", Status: "ok",
+							StandardPercent: pct(58), StandardAvailable: true, UsageCheckedAt: &checked,
+							Limits: &keys.KeyLimits{Standard: &keys.PoolLimits{
+								Weekly:  &keys.BucketLimit{UsedPercent: 58, WindowEnd: at(3*24*time.Hour + 5*time.Hour)},
+								Monthly: &keys.BucketLimit{UsedPercent: 35, WindowEnd: at(9 * 24 * time.Hour)},
+							}},
+						},
+					},
+				},
+			}
+			us := &h.a.usage
+			us.init(h.a)
+			far := now.Add(time.Hour)
+			us.poolAt = far
+			us.poolSig.Set(st)
+			us.spendAt = far
+			us.spendSig.Set(spendState{})
+			us.refreshingSig.Set(false)
+			h.until("the Start soon section", func() bool { return h.hasText("需提前动用") })
+			for _, want := range []string{
+				"需提前动用",
+				"fk-jU6As...rTPY",
+				"最晚 2 天 4 小时内开始用（12/9 15:00 前）",
+				"本周重置前（12/10 11:00）至少用 87.3M，否则作废 87.3M",
+				"需用 87.3M / 上限 257M",
+				"上限 180M",
+				"已注定作废 13.6M",
+				"即将作废",
+			} {
+				if !h.hasText(want) {
+					t.Errorf("missing %q in %q", want, h.tt.Texts())
+				}
+			}
+			// Scroll directly to the Start soon & Expiring sections for screenshot inspection.
+			h.tt.Scroll(ui.Point{X: refW / 2, Y: refH / 2}, 0, 360)
+			h.frame()
+			h.shoot("usage-urgent-expiring-" + theme)
+		})
+	}
 }
