@@ -684,9 +684,12 @@ func TestEachAgentGetsABranchNoOtherHas(t *testing.T) {
 	if _, err := f.call(ToolReport, map[string]any{"kind": "update", "message": "Halfway."}, web); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.messages(made.OrchestratorID); !slices.Contains(got, `[From agent "Web client" (`+web+`)] update`+"\nHalfway.") {
-		t.Fatalf("orchestrator messages %q", got)
-	}
+	// Sibling agent api may still be running its initial turn, so the Wake Gate
+	// can buffer this non-blocking update until api finishes and flushes it.
+	wantUpdate := `[From agent "Web client" (` + web + `)] update` + "\nHalfway."
+	f.waitFor("web update reaches orchestrator", func() bool {
+		return slices.Contains(f.messages(made.OrchestratorID), wantUpdate)
+	})
 	// Two agents of one title started at once.
 	var wg sync.WaitGroup
 	for range 2 {
