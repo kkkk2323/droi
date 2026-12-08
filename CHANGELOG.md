@@ -1,3 +1,10 @@
+## 1.100.1 - 2026-12-08
+
+### Fixed
+
+- Parsed `Withdrawn` and `Superseded` queued `AskUser` transcript records (matching Droid CLI `1.29.0`'s `WithdrawAskUser` tool) across both full and incremental transcript builders and session view cards, preventing withdrawn queued questions from staying stuck in `waiting for your answer` (#366).
+- Added `Watch` and `Unwatch` to `FactoryMissionTools` so Factory's built-in Mission watcher tools stay hidden in Droi client, Automation, and Workstream sessions (#366).
+
 ## 1.100.0 - 2026-12-08
 
 ### Added
