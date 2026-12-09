@@ -1,3 +1,9 @@
+## 1.100.2 - 2026-12-09
+
+### Changed
+
+- Upgraded Script mode nested tool rows (and background Script `Wake` details) in the native desktop app with a continuous connected activity rail, status dots (calm blue when done, red with a `Failed` badge on error, and a pulsing dot while running), restrained live entry animations, compact target chips with full-value tooltips, and tabular call counts on Script headers (#367).
+
 ## 1.100.1 - 2026-12-08
 
 ### Fixed
