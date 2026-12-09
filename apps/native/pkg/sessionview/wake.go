@@ -97,18 +97,13 @@ func (v *View) wakeDetail(b transcript.Block) {
 		if len(b.Calls) == 0 {
 			return
 		}
-		ui.Column().Style(
-			s.MarginLeft(k.Px(6)), s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border),
-			s.PaddingLeft(k.Px(12)), s.Gap(k.Px(2)),
-		).Children(func() {
-			for _, call := range b.Calls {
+		ui.Column().Style(s.MarginTop(k.Px(2))).Children(func() {
+			for i, call := range b.Calls {
 				call := call
-				sl := &rowSlot{
-					key:  call.Use.ID,
-					kind: rowCall,
-					data: ui.NewSignalFunc(transcriptRow{kind: rowCall, key: call.Use.ID, call: call}, sameTranscriptRow),
-				}
-				ui.Column().Key(call.Use.ID).Children(func() { v.toolRow(sl) })
+				first, last := i == 0, i == len(b.Calls)-1
+				ui.Column().Key(call.Use.ID).Children(func() {
+					v.scriptRailRow(call, first, last)
+				})
 			}
 		})
 	})
