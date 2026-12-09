@@ -56,6 +56,30 @@ func TestAdaptiveFollowsLightAndDarkThemes(t *testing.T) {
 	if got := st.Resolve(Adaptive.Background); got != Of(SolarizedLight).Background {
 		t.Errorf("solarized Background=%v want %v", got, Of(SolarizedLight).Background)
 	}
+	if got := lt.Resolve(Adaptive.ActivityRail); got != Of(Light).ActivityRail {
+		t.Errorf("light ActivityRail=%v want %v", got, Of(Light).ActivityRail)
+	}
+	if got := dt.Resolve(Adaptive.ActivityRail); got != Of(Dark).ActivityRail {
+		t.Errorf("dark ActivityRail=%v want %v", got, Of(Dark).ActivityRail)
+	}
+	if got := lt.Resolve(Adaptive.ActivityChipBg); got != Of(Light).ActivityChipBg {
+		t.Errorf("light ActivityChipBg=%v want %v", got, Of(Light).ActivityChipBg)
+	}
+	if got := dt.Resolve(Adaptive.ActivityChipBg); got != Of(Dark).ActivityChipBg {
+		t.Errorf("dark ActivityChipBg=%v want %v", got, Of(Dark).ActivityChipBg)
+	}
+	if got := lt.Resolve(Adaptive.ActivityChipBorder); got != Of(Light).ActivityChipBorder {
+		t.Errorf("light ActivityChipBorder=%v want %v", got, Of(Light).ActivityChipBorder)
+	}
+	if got := dt.Resolve(Adaptive.ActivityChipBorder); got != Of(Dark).ActivityChipBorder {
+		t.Errorf("dark ActivityChipBorder=%v want %v", got, Of(Dark).ActivityChipBorder)
+	}
+	for _, name := range Names {
+		tok := Of(name)
+		if tok.ActivityRail.A == 0 || tok.ActivityChipBg.A == 0 || tok.ActivityChipBorder.A == 0 {
+			t.Errorf("%s: zero-alpha activity token (%v, %v, %v)", name, tok.ActivityRail, tok.ActivityChipBg, tok.ActivityChipBorder)
+		}
+	}
 }
 
 func TestParseFamiliesAndTextScale(t *testing.T) {

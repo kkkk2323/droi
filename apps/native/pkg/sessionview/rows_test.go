@@ -327,3 +327,39 @@ func TestWakeAdjacentEntriesKeepTightSpacing(t *testing.T) {
 		t.Fatalf("closing entry bottom = %v, want 12", rows[6].bottom)
 	}
 }
+
+func TestRowsMarkScriptNestedFirstLastAndHasNested(t *testing.T) {
+	call := func(id string, nested ...*transcript.ToolCall) *transcript.ToolCall {
+		return &transcript.ToolCall{Use: protocol.ToolUse{ID: id, Name: "Read"}, Nested: nested}
+	}
+	sEmpty := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s0", Name: "Script"}, Nested: []*transcript.ToolCall{}}
+	sOne := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s1", Name: "Script"}, Nested: []*transcript.ToolCall{call("n1")}}
+	sThree := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s3", Name: "Script"}, Nested: []*transcript.ToolCall{call("a"), call("b"), call("c")}}
+	e := &transcript.Entry{ID: "e1", Blocks: []transcript.Block{
+		{Kind: transcript.Tools, ID: "c1", Calls: []*transcript.ToolCall{sEmpty, sOne, sThree}},
+	}}
+	v := &View{flags: map[string]*ui.Signal[bool]{}}
+	rows := v.cachedRows([]*transcript.Entry{e}, "", false)
+	// [0]=cluster, [1]=s0, [2]=s1, [3]=n1, [4]=s3, [5]=a, [6]=b, [7]=c
+	if len(rows) != 8 {
+		t.Fatalf("got %d rows, want 8", len(rows))
+	}
+	if rows[1].hasNested {
+		t.Fatal("empty Script marked hasNested")
+	}
+	if !rows[2].hasNested || !rows[4].hasNested {
+		t.Fatalf("non-empty Scripts missing hasNested: s1=%v s3=%v", rows[2].hasNested, rows[4].hasNested)
+	}
+	if !rows[3].first || !rows[3].last {
+		t.Fatalf("single nested call first=%v last=%v, want true/true", rows[3].first, rows[3].last)
+	}
+	if !rows[5].first || rows[5].last {
+		t.Fatalf("first of 3 first=%v last=%v, want true/false", rows[5].first, rows[5].last)
+	}
+	if rows[6].first || rows[6].last {
+		t.Fatalf("middle of 3 first=%v last=%v, want false/false", rows[6].first, rows[6].last)
+	}
+	if rows[7].first || !rows[7].last {
+		t.Fatalf("last of 3 first=%v last=%v, want false/true", rows[7].first, rows[7].last)
+	}
+}

@@ -1843,4 +1843,6 @@ var zh = map[string]string{
 	"Updating task":       "正在更新任务",
 	"Writing shared file": "正在写入共享文件",
 	"Wrote shared file":   "已写入共享文件",
+	"1 call":              "1 次调用",
+	"%d calls":            "%d 次调用",
 }

@@ -73,6 +73,10 @@ type Tokens struct {
 	// a switch's knob. ScanBackground stays white under a QR code so that a
 	// phone's camera reads it in every theme.
 	OnFill, ScanBackground s.Color
+	// ActivityRail is the calm connecting wire and settled dot color for a
+	// Script's nested activity rail; ActivityChipBg and ActivityChipBorder
+	// frame inline resource chips on those rows.
+	ActivityRail, ActivityChipBg, ActivityChipBorder s.Color
 }
 
 // The same in every theme.
@@ -137,6 +141,9 @@ var light = Tokens{
 	ScrimDeep:              s.RGBA(0, 0, 0, scrimDeepAlpha),
 	OnFill:                 s.RGBA(255, 255, 255, 1),
 	ScanBackground:         s.RGBA(255, 255, 255, 1),
+	ActivityRail:           s.Hex("#83c7fe"),
+	ActivityChipBg:         s.RGBA(0, 0, 0, 0.048),
+	ActivityChipBorder:     s.RGBA(0, 0, 0, 0.075),
 }
 
 var dark = Tokens{
@@ -194,6 +201,9 @@ var dark = Tokens{
 	ScrimDeep:              s.RGBA(0, 0, 0, scrimDeepAlpha),
 	OnFill:                 s.RGBA(255, 255, 255, 1),
 	ScanBackground:         s.RGBA(255, 255, 255, 1),
+	ActivityRail:           s.RGBA(96, 165, 250, 0.50),
+	ActivityChipBg:         s.RGBA(255, 255, 255, 0.07),
+	ActivityChipBorder:     s.RGBA(255, 255, 255, 0.11),
 }
 
 // Solarized Light+ in the same material: the page a step brighter than its
@@ -252,6 +262,9 @@ var solarized = Tokens{
 	ScrimDeep:              s.RGBA(0, 0, 0, scrimDeepAlpha),
 	OnFill:                 s.RGBA(255, 255, 255, 1),
 	ScanBackground:         s.RGBA(255, 255, 255, 1),
+	ActivityRail:           s.RGBA(38, 139, 210, 0.45),
+	ActivityChipBg:         s.RGBA(88, 110, 117, 0.085),
+	ActivityChipBorder:     s.RGBA(88, 110, 117, 0.14),
 }
 
 // Adaptive holds theme-following tokens built once from style.Palette (for
@@ -304,6 +317,9 @@ var Adaptive = Tokens{
 	SegmentTrack:           s.LightDark(light.SegmentTrack, dark.SegmentTrack),
 	SegmentThumb:           s.LightDark(light.SegmentThumb, dark.SegmentThumb),
 	SegmentShadow:          s.LightDark(light.SegmentShadow, dark.SegmentShadow),
+	ActivityRail:           s.LightDark(light.ActivityRail, dark.ActivityRail),
+	ActivityChipBg:         s.LightDark(light.ActivityChipBg, dark.ActivityChipBg),
+	ActivityChipBorder:     s.LightDark(light.ActivityChipBorder, dark.ActivityChipBorder),
 	Shadow:                 light.Shadow,
 	ShadowSoft:             light.ShadowSoft,
 	ShadowFaint:            light.ShadowFaint,

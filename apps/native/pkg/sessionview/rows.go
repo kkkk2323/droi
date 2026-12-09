@@ -67,8 +67,10 @@ type transcriptRow struct {
 	// top and bottom are the room above and below the row, in px.
 	top, bottom float32
 	// first: the first call of its cluster, or the first nested call of
-	// its Script.
-	first bool
+	// its Script. last: the last nested call of its Script.
+	first, last bool
+	// hasNested: true on a rowCall whose Script has nested calls.
+	hasNested bool
 	// grouped: the call is under a group's header; lifted: the row stands at
 	// the top, not in a cluster.
 	grouped, lifted bool
@@ -104,7 +106,8 @@ func sameBlockData(a, b transcript.Block) bool {
 
 func sameTranscriptRow(a, b transcriptRow) bool {
 	if a.kind != b.kind || a.key != b.key || a.block != b.block || a.call != b.call ||
-		a.top != b.top || a.bottom != b.bottom || a.first != b.first || a.grouped != b.grouped ||
+		a.top != b.top || a.bottom != b.bottom || a.first != b.first || a.last != b.last ||
+		a.hasNested != b.hasNested || a.grouped != b.grouped ||
 		a.lifted != b.lifted || a.inSegment != b.inSegment || a.label != b.label || a.groupKey != b.groupKey ||
 		a.segEvents != b.segEvents || a.segFailed != b.segFailed || a.segWorking != b.segWorking ||
 		a.streaming != b.streaming || a.end != b.end {
@@ -411,7 +414,7 @@ func (v *View) cutEntry(rows, prevRows []transcriptRow, entries []*transcript.En
 					if callKey == "" {
 						callKey = blockKey() + "/" + call.Use.ID
 					}
-					rows = append(rows, transcriptRow{kind: rowCall, key: callKey, e: e, block: bi, call: call, first: j == 0})
+					rows = append(rows, transcriptRow{kind: rowCall, key: callKey, e: e, block: bi, call: call, first: j == 0, hasNested: len(call.Nested) > 0})
 					j++
 					for ci, inner := range call.Nested {
 						nestedKey := ""
@@ -425,7 +428,7 @@ func (v *View) cutEntry(rows, prevRows []transcriptRow, entries []*transcript.En
 						if nestedKey == "" {
 							nestedKey = callKey + "/" + inner.Use.ID
 						}
-						rows = append(rows, transcriptRow{kind: rowNested, key: nestedKey, e: e, block: bi, call: inner, first: ci == 0})
+						rows = append(rows, transcriptRow{kind: rowNested, key: nestedKey, e: e, block: bi, call: inner, first: ci == 0, last: ci == len(call.Nested)-1})
 					}
 				}
 			}
@@ -652,17 +655,7 @@ func (v *View) callSlotRow(slot *rowSlot) {
 			})
 			return
 		}
-		ui.Column().Style(
-			s.MarginLeft(k.Px(7)), s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border),
-			s.BorderStyle(s.Dashed),
-			s.Padding(func() s.Edges {
-				gap := k.Px(2)
-				if slot.data.Get().first {
-					gap = 0
-				}
-				return s.Edges{Top: gap, Left: k.Px(12)}
-			}),
-		).Children(func() { v.toolRow(slot) })
+		v.scriptNestedRow(slot)
 	})
 }
 

@@ -522,6 +522,14 @@ func (v *View) toolRow(slot *rowSlot) {
 }
 
 func (v *View) renderToolRow(call *transcript.ToolCall) {
+	v.renderToolRowWith(call, toolRowOptions{})
+}
+
+type toolRowOptions struct {
+	nestedInScript bool
+}
+
+func (v *View) renderToolRowWith(call *transcript.ToolCall, opts toolRowOptions) {
 	k, t := v.look()
 	server, name := transcript.ToolName(call.Use.Name)
 	custom, hasCustom := toolViewOf(call.Use.Name)
@@ -556,12 +564,21 @@ func (v *View) renderToolRow(call *transcript.ToolCall) {
 				summary = tg.title
 			}
 			p = v.rowTrigger(open, call.Use.Name+": "+summary)
+			if opts.nestedInScript {
+				p.Trigger.Style(s.MarginLeft(0), s.Gap(k.Px(6)))
+			}
 			p.Trigger.Children(func() {
 				fg, iconColor := t.Foreground, t.MutedForeground
 				if res.IsError {
 					fg, iconColor = t.DestructiveForeground, t.DestructiveForeground
+				} else if opts.nestedInScript && res.Pending {
+					iconColor = t.Tint
 				}
-				k.Icon(icon, 14, iconColor)
+				iconSize := float32(14)
+				if opts.nestedInScript {
+					iconSize = 13
+				}
+				k.Icon(icon, iconSize, iconColor)
 				if server != "" {
 					k.Text(server, 11.5, 17.25).Style(s.TextColor(t.MutedForeground.Alpha(0.7)), s.NoShrink(true))
 				}
@@ -585,10 +602,14 @@ func (v *View) renderToolRow(call *transcript.ToolCall) {
 					}
 					return spans
 				}
-				ui.Spans(spansFn).Style(
-					s.Font(k.Mono), s.FontSize(k.Px(11.5)), s.FixedLineHeight(k.Px(17.25)),
-					s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-				)
+				if opts.nestedInScript {
+					v.renderScriptChipSummary(defaultParts, wantTarget, func() string { return targetMemo.Get().title })
+				} else {
+					ui.Spans(spansFn).Style(
+						s.Font(k.Mono), s.FontSize(k.Px(11.5)), s.FixedLineHeight(k.Px(17.25)),
+						s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+					)
+				}
 				if d := res.Diff; d != nil {
 					ui.Spans([]ui.Span{
 						{Text: "+" + strconv.Itoa(d.Added), Style: s.TextColor(t.Added)},
@@ -597,6 +618,10 @@ func (v *View) renderToolRow(call *transcript.ToolCall) {
 					}).Style(s.Font(k.Mono), s.FontSize(k.Px(11)), s.FontFeatures("tnum"), s.NoShrink(true))
 				}
 				if res.Pending {
+					if opts.nestedInScript {
+						k.Text(l10n.L("Running"), 11, 16.5).Role(ui.RoleStatus).Style(s.TextColor(t.Tint), s.NoShrink(true))
+						return
+					}
 					k.Spinner(14, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
 					return
 				}
@@ -610,6 +635,12 @@ func (v *View) renderToolRow(call *transcript.ToolCall) {
 						return j
 					})
 				}, func() {
+					if opts.nestedInScript {
+						if res.IsError {
+							k.Badge(l10n.L("Failed"), t.Destructive.Alpha(0.12), t.DestructiveForeground)
+						}
+						return
+					}
 					if res.IsError {
 						k.Icon("circle-x", 14, t.DestructiveForeground).Label(l10n.L("Failed"))
 					} else {
@@ -778,22 +809,31 @@ func (v *View) diffView(d *transcript.Diff) {
 	})
 }
 
+type scriptGroupState struct {
+	call      *transcript.ToolCall
+	hasNested bool
+}
+
 // scriptGroup is a ScriptGroup's row, which opens to its program, inputs
 // and output; the calls its run made are rows of their own (see rows).
 func (v *View) scriptGroup(slot *rowSlot) {
-	ui.DynamicOn(func() *transcript.ToolCall { return slot.data.Get().call }, func(call *transcript.ToolCall) {
-		if call == nil {
+	ui.DynamicOn(func() scriptGroupState {
+		r := slot.data.Get()
+		return scriptGroupState{call: r.call, hasNested: r.hasNested}
+	}, func(st scriptGroupState) {
+		if st.call == nil {
 			return
 		}
-		v.renderScriptGroup(call)
+		v.renderScriptGroup(st.call, st.hasNested)
 	})
 }
 
-func (v *View) renderScriptGroup(call *transcript.ToolCall) {
+func (v *View) renderScriptGroup(call *transcript.ToolCall, hasNested bool) {
 	k, t := v.look()
 	run := v.scriptRun(call)
 	summary := v.scriptSummary(call)
 	failed := run.Status == "failed" || run.Status == "cancelled"
+	active := call.Result == nil || run.Status == "running"
 	open := v.flag("script:"+call.Use.ID, false)
 	ui.Column().Key(call.Use.ID).Children(func() {
 		p := v.rowTrigger(open, call.Use.Name+": "+summary)
@@ -801,15 +841,24 @@ func (v *View) renderScriptGroup(call *transcript.ToolCall) {
 			fg, iconColor := t.Foreground, t.MutedForeground
 			if failed {
 				fg, iconColor = t.DestructiveForeground, t.DestructiveForeground
+			} else if active {
+				iconColor = t.Tint
 			}
 			k.Icon("braces", 14, iconColor)
 			k.Text(l10n.L("Script"), 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(fg), s.NoShrink(true))
 			k.Text(summary, 11.5, 17.25).Style(
 				s.Font(k.Mono), s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
 			)
+			if n := len(call.Nested); n > 0 {
+				countText := l10n.L("%d calls", n)
+				if n == 1 {
+					countText = l10n.L("1 call")
+				}
+				k.Text(countText, 11, 16.5).Style(s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true))
+			}
 			switch {
 			case call.Result == nil:
-				k.Spinner(14, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
+				k.Spinner(14, t.Tint).Role(ui.RoleStatus).Label(l10n.L("Running"))
 			case run.Status == "running":
 				doneJob := ui.NewMemo(func() bool {
 					j, ok := v.job(call.Use.ID)
@@ -838,6 +887,11 @@ func (v *View) renderScriptGroup(call *transcript.ToolCall) {
 				v.quietChevron(open, 14)
 			}
 		})
+		if hasNested {
+			ui.Show(func() bool { return !open.Get() }, func() {
+				scriptRailHeaderStem(k, t)
+			})
+		}
 		p.Panel(func(ui.Element) { v.scriptDetail(call, run) })
 	})
 }
