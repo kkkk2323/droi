@@ -2,7 +2,7 @@
   "name": "Droi",
   "slug": "droi-phone",
   "identifier": "com.kkkk2323.droi",
-  "version": "1.100.2",
+  "version": "1.100.3",
   "icon": "resources/icon.png",
   "out": "build",
   "ios": {

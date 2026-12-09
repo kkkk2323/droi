@@ -1,3 +1,9 @@
+## 1.100.3 - 2026-12-09
+
+### Fixed
+
+- Answered `200 OK` to authenticated `GET /api/cli/whoami` requests from the local `droidhook.Verify` receiver so Droid CLI `1.29.0+` proceeds to the `/api/llm/` hook probe instead of aborting early with `droid sent no LLM request`.
+
 ## 1.100.2 - 2026-12-09
 
 ### Changed
