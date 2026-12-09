@@ -47,6 +47,14 @@ func Verify(ctx context.Context, exe, hook string) error {
 		mu.Lock()
 		got = append(got, seen{r.URL.Path, cred})
 		mu.Unlock()
+		// droid 1.29+ checks /api/cli/whoami before sending an LLM request and
+		// aborts on 401; answer 200 when it carried the login credential so the
+		// probe reaches /api/llm/ and exercises the hook.
+		if r.URL.Path == "/api/cli/whoami" && cred == "login" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"userId":"verify","orgId":"verify","email":"verify@example.invalid"}`))
+			return
+		}
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte("{}"))
 	})}

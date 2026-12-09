@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -352,5 +353,57 @@ require(process.env.HOOK_PATH);
 	cmd.Env = append(os.Environ(), "HOOK_PATH="+hookPath, KeyFileEnv+"="+keyFile)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("hook routing test failed: %v\n%s", err, out)
+	}
+}
+
+// TestVerifyAnswersWhoamiBeforeLLMProbe guards against droid 1.29+ aborting on
+// a 401 from /api/cli/whoami before it sends its /api/llm/ probe.
+func TestVerifyAnswersWhoamiBeforeLLMProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell wrapper uses /bin/sh")
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no node on PATH")
+	}
+	dir := t.TempDir()
+	hook, err := WriteHook(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubJS := filepath.Join(dir, "droid.js")
+	stubExe := filepath.Join(dir, "droid")
+	js := `
+const fs = require('fs');
+fs.writeFileSync(process.env.DROI_HOOK_READY, JSON.stringify({ pid: process.pid }));
+(async () => {
+  const base = process.env.FACTORY_API_BASE_URL;
+  const login = process.env.FACTORY_API_KEY;
+  const who = await fetch(base + '/api/cli/whoami', {
+    headers: { Authorization: 'Bearer ' + login },
+  });
+  if (who.status !== 200) {
+    process.exit(1);
+  }
+  const keyFile = process.env.DROI_LLM_KEY_FILE;
+  if (keyFile && fs.existsSync(keyFile)) {
+    const key = fs.readFileSync(keyFile, 'utf8').trim();
+    await fetch(base + '/api/llm/a/v1/messages', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + key },
+    });
+  }
+  process.exit(1);
+})().catch(() => process.exit(1));
+`
+	if err := os.WriteFile(stubJS, []byte(js), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sh := "#!/bin/sh\nexec \"" + node + "\" \"" + stubJS + "\" \"$@\"\n"
+	if err := os.WriteFile(stubExe, []byte(sh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(context.Background(), stubExe, hook); err != nil {
+		t.Fatalf("Verify failed: %v", err)
 	}
 }
