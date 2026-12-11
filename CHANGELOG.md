@@ -1,3 +1,10 @@
+## 1.101.0 - 2026-12-11
+
+### Added
+
+- Added a native **Readiness** view (`Agent Readiness`) in the desktop app showing local repository readiness scores from `.factory/readiness-report.json` and completed Droid sessions, with an overview metric strip, 9-category breakdown, repository list, repository detail view (Level 1–5 hero card, level breakdown, discovered applications, status filters, collapsible criteria sections, and criterion detail dialog), and one-click `Analyze`, `Run Report`, `Fix Gaps`, and per-criterion `Fix with Droid` actions (#368).
+- Added `/readiness-report` and `/readiness-fix` slash commands to both the Session and New Session composers, passing them natively to `droid daemon` (#368).
+
 ## 1.100.3 - 2026-12-09
 
 ### Fixed
