@@ -52,16 +52,41 @@ func TestSlashOffersTheBuiltinsWhereverTheyRun(t *testing.T) {
 	for _, b := range slash.Starters {
 		starts[b.Name] = true
 	}
+	// uniquePrefix returns the shortest prefix (at least 2 bytes) of name
+	// that does not match an earlier builtin so Tab selects it uniquely.
+	uniquePrefix := func(name string) string {
+		n := min(2, len(name))
+		for n < len(name) {
+			p := name[:n]
+			clash := false
+			for _, other := range slash.Builtins {
+				if other.Name == name {
+					break
+				}
+				if len(other.Name) >= n && other.Name[:n] == p {
+					clash = true
+					break
+				}
+			}
+			if !clash {
+				break
+			}
+			n++
+		}
+		return name[:n]
+	}
+
 	// each types "/" and the start of every builtin's name in the
 	// composer and checks what is offered.
 	each := func(text func() string, clear func(), place string, offered func(slash.Item) bool) {
 		for _, b := range slash.Builtins {
+			q := "/" + uniquePrefix(b.Name)
 			if offered(b) {
-				h.suggests(text, "/"+b.Name[:2], "/"+b.Name)
+				h.suggests(text, q, "/"+b.Name)
 				clear()
 				continue
 			}
-			h.typeInto("/" + b.Name[:2])
+			h.typeInto(q)
 			h.settle()
 			if _, ok := h.tt.Find("/" + b.Name); ok {
 				t.Fatalf("/%s is offered %s", b.Name, place)
