@@ -749,6 +749,12 @@ func (a *App) sidebarView() {
 				func() { a.Go(Route{Name: "automations"}) },
 			)
 
+			a.sidebarRow("shield-check", L("Readiness"),
+				func() bool { return a.routeSig.Get().Name == "readiness" },
+				nil,
+				func() { a.Go(Route{Name: "readiness"}) },
+			)
+
 			for _, p := range a.cfg.Pages {
 				page := p
 				label := l10n.T(page.Label)

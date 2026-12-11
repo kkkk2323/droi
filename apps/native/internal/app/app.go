@@ -48,7 +48,7 @@ const sessionPage = 100
 
 // Route is the page the main panel shows.
 type Route struct {
-	Name      string // "home", "new", "session", "settings", "automations", "page"
+	Name      string // "home", "new", "session", "settings", "automations", "readiness", "page"
 	SessionID string
 	// Page is the id of the extension's Page that "page" shows.
 	Page      string
@@ -76,6 +76,9 @@ type Config struct {
 	// StatsFile keeps each Session's speed and time across runs; "" keeps
 	// them in memory, as in tests.
 	StatsFile string
+	// ReadinessFile keeps locally captured Agent Readiness reports and score
+	// history across runs; "" keeps them in memory, as in tests.
+	ReadinessFile string
 	// OpenPath, ShowInFolder and Beep reach the desktop; nil in tests.
 	OpenPath     func(path string) error
 	ShowInFolder func(path string)
@@ -298,6 +301,7 @@ type App struct {
 	elsewhere   elsewhereState
 	memory      memoryState
 	automations automationsState
+	readiness   readinessState
 	workstreams workstreamsState
 	usage       usageState
 	remote      remoteState
@@ -847,7 +851,11 @@ func (a *App) Start() {
 		case session.EventMetadataUpdated:
 			a.bumpStoreMeta()
 			a.notifySessionView(e.SessionID, sessionDirtyMeta|sessionDirtyStats)
-		case session.EventWorkingStateChanged, session.EventSubagentSummaryUpdated:
+		case session.EventWorkingStateChanged:
+			a.bumpStoreMeta()
+			a.notifySessionView(e.SessionID, sessionDirtyMeta)
+			a.maybeCaptureReadiness(e.SessionID)
+		case session.EventSubagentSummaryUpdated:
 			a.bumpStoreMeta()
 			a.notifySessionView(e.SessionID, sessionDirtyMeta)
 		}
@@ -1306,6 +1314,9 @@ func (a *App) Go(r Route) {
 	if r.Name == "automations" {
 		a.enterAutomations(r)
 	}
+	if r.Name == "readiness" {
+		a.refreshReadiness()
+	}
 }
 
 // Route is the page shown (non-tracking snapshot for callers and tests).
@@ -1542,6 +1553,8 @@ func (a *App) mountMainShell() {
 					return pageKey{kind: "session", sessionID: r.SessionID}
 				case r.Name == "automations":
 					return pageKey{kind: "automations"}
+				case r.Name == "readiness":
+					return pageKey{kind: "readiness"}
 				case r.Name == "page" && a.extensionPage(r.Page) != nil:
 					return pageKey{kind: "page", pageID: r.Page}
 				case starting && a.following():
@@ -1560,6 +1573,8 @@ func (a *App) mountMainShell() {
 					a.sessionPage(pk.sessionID)
 				case "automations":
 					a.automationsPage()
+				case "readiness":
+					a.readinessPage()
 				case "page":
 					if p := a.extensionPage(pk.pageID); p != nil {
 						a.extensionPageView(p)

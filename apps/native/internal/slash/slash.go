@@ -30,15 +30,30 @@ type Item struct {
 	Kind         Kind
 }
 
-var loop = Item{
-	Name:         "loop",
-	Description:  l10n.N("Send a prompt to this session on an interval, while Droi runs"),
-	ArgumentHint: l10n.N("<interval> <prompt>"),
-	Kind:         Command,
-}
+var (
+	loop = Item{
+		Name:         "loop",
+		Description:  l10n.N("Send a prompt to this session on an interval, while Droi runs"),
+		ArgumentHint: l10n.N("<interval> <prompt>"),
+		Kind:         Command,
+	}
+	readinessReport = Item{
+		Name:         "readiness-report",
+		Description:  l10n.N("Evaluate this repository's agent readiness and score it"),
+		ArgumentHint: l10n.N("[focus instructions]"),
+		Kind:         Command,
+	}
+	readinessFix = Item{
+		Name:         "readiness-fix",
+		Description:  l10n.N("Fix failing agent readiness criteria from the latest report"),
+		ArgumentHint: l10n.N("[focus instructions]"),
+		Kind:         Command,
+	}
+)
 
-// Builtins are the commands the composer handles before anything reaches the
-// Daemon.
+// Builtins are the commands offered in every Session's composer. `/compact`
+// and `/loop` run in the Client; `/readiness-report` and `/readiness-fix`
+// are sent to the Daemon, which resolves them natively.
 var Builtins = []Item{
 	{
 		Name:         "compact",
@@ -47,11 +62,13 @@ var Builtins = []Item{
 		Kind:         Command,
 	},
 	loop,
+	readinessReport,
+	readinessFix,
 }
 
 // Starters are the builtins a new Session's first message can be:
 // `/compact` needs a conversation to summarise.
-var Starters = []Item{loop}
+var Starters = []Item{loop, readinessReport, readinessFix}
 
 // FromDaemon lists the Daemon's custom commands and the skills a user may
 // invoke, a name once, commands first.
