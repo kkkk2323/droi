@@ -62,10 +62,15 @@ func TestTexTextLeavesTheRestAsTeX(t *testing.T) {
 // text, math in code stays code, and math Unicode cannot write shows as its
 // TeX.
 func TestInlineMathShowsAsUnicode(t *testing.T) {
+	// Keep money and the backtick-quoted $ in separate paragraphs: since MyGo
+	// v1.0.0-beta.10 (#3228), ExtDollarMath allows digit-led math ($10...) and
+	// pairs a second $ inside a later inline code span on the same paragraph.
 	reply := strings.Join([]string{
 		"你漏说一句话 $\\rightarrow$ 她觉得羞耻 $\\rightarrow$ 冷战。",
 		"",
-		"It costs $5 and $10, and `$\\rightarrow$` is code.",
+		"It costs $5 and $10.",
+		"",
+		"`$\\rightarrow$` is code.",
 		"",
 		"Cube root: $\\sqrt[3]{x}$.",
 	}, "\n")
@@ -77,7 +82,7 @@ func TestInlineMathShowsAsUnicode(t *testing.T) {
 	if h.hasText("rightarrow$ 她") || h.hasText("$\\rightarrow$ 她") {
 		t.Errorf("the arrow shows as TeX: %q", h.tt.Texts())
 	}
-	if !h.hasText("It costs $5 and $10, and $\\rightarrow$ is code.") {
+	if !h.hasText("It costs $5 and $10.") || !h.hasText("$\\rightarrow$ is code.") {
 		t.Errorf("money or code changed: %q", h.tt.Texts())
 	}
 	if !h.hasText("Cube root: \\sqrt[3]{x}.") {

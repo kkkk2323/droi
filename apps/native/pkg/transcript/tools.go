@@ -13,7 +13,7 @@ import (
 
 // DiffLine is one line of an edit; Old/New are 0 where the line has no number.
 type DiffLine struct {
-	Type    string // unchanged, added, removed
+	Type    string // unchanged, added, removed, header
 	Content string
 	Old     int
 	New     int
@@ -153,6 +153,11 @@ func SummaryParts(c *ToolCall) []SummaryPart {
 	if c.Queued != NotQueued {
 		return queuedParts(c)
 	}
+	if isApplyPatch(c) {
+		if parts := applyPatchSummaryParts(c); len(parts) > 0 {
+			return parts
+		}
+	}
 	for _, k := range headlineKeys {
 		if v, ok := c.Input[k].(string); ok && strings.TrimSpace(v) != "" {
 			return []SummaryPart{{Value: firstLine(v, 120)}}
@@ -213,6 +218,11 @@ func TruncateLines(text string, max int) string {
 // InputText is the call's input as the row's detail shows it: the command,
 // the path, or the raw input.
 func InputText(c *ToolCall) string {
+	if isApplyPatch(c) {
+		if paths := applyPatchInputText(c); paths != "" {
+			return paths
+		}
+	}
 	if cmd, _ := c.Input["command"].(string); cmd != "" {
 		return "$ " + cmd
 	}
@@ -244,6 +254,15 @@ func PermissionDetail(details, input json.RawMessage) string {
 	}
 	if s, ok := in["command"].(string); ok {
 		return "$ " + s
+	}
+	if raw, ok := in["input"].(string); ok && strings.HasPrefix(strings.TrimSpace(raw), "*** Begin Patch") {
+		if files := parseApplyPatchFiles(raw); len(files) > 0 {
+			labels := make([]string, 0, len(files))
+			for _, f := range files {
+				labels = append(labels, formatPatchFileLabel(f))
+			}
+			return strings.Join(labels, ", ")
+		}
 	}
 	var b bytes.Buffer
 	if json.Compact(&b, input) != nil {
@@ -353,8 +372,14 @@ func ReadResult(c *ToolCall) ToolResultView {
 		IsError: c.Result != nil && c.Result.IsError != nil && *c.Result.IsError,
 	}
 	v.Diff = ParseDiff(v.Text)
+	if v.Diff == nil {
+		v.Diff = ParseApplyPatchResult(v.Text)
+	}
 	if v.Diff == nil && !v.IsError {
 		v.Diff = CreatedFileDiff(c)
+	}
+	if v.Diff == nil && !v.IsError {
+		v.Diff = ApplyPatchInputDiff(c)
 	}
 	if v.Diff == nil {
 		v.Status = ParseStatus(v.Text)

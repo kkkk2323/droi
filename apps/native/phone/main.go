@@ -148,6 +148,12 @@ func (p *phone) open(to computer.Paired) *inside {
 		PickImages: pickImages,
 		ScanQR:     scanQR,
 		Alerted:    p.alerted,
+		NewWebView: func(o mygo.WebViewOptions) (*mygo.WebView, error) {
+			if p.win == nil {
+				return nil, nil
+			}
+			return p.win.NewWebView(o)
+		},
 	})
 	a.SetLocale(systemLocale())
 	in := &inside{ctl: ctl, app: a, poke: make(chan struct{}, 1)}

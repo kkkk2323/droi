@@ -187,6 +187,7 @@ func Run(o Options) {
 	extCtx, stopExtensions := context.WithCancel(context.Background())
 	localToken := gateway.NewLocalToken()
 	var win *mygo.Window
+	suspendedSig := ui.NewSignal(false)
 	// shown is the window's insides for the computer it follows, built
 	// again in place of the old when the window switches to another; this
 	// computer's Host, Gateway and Memory run all the same, for its phones
@@ -245,6 +246,7 @@ func Run(o Options) {
 			Switch:        func(to *computer.Paired) { switchTo(to) },
 			Update:        update,
 			InsetTop:      mac,
+			LiveTitleBar:  mac,
 			StatsFile:     filepath.Join(userData, "session-stats.json"),
 			ReadinessFile: filepath.Join(userData, "readiness-reports.json"),
 			OpenPath:      mygo.Shell.OpenPath,
@@ -260,7 +262,14 @@ func Run(o Options) {
 			Notify: func(n app.Alert) {
 				_ = mygo.NewNotification(mygo.NotificationOptions{ID: n.SessionID, Title: n.Title, Body: n.Body, Silent: true}).Show()
 			},
-			Focused:   func() bool { return win != nil && win.IsFocused() },
+			Focused: func() bool { return win != nil && win.IsFocused() },
+			NewWebView: func(o mygo.WebViewOptions) (*mygo.WebView, error) {
+				if win == nil {
+					return nil, nil
+				}
+				return win.NewWebView(o)
+			},
+			Suspended: suspendedSig,
 			ReadImage: mygo.Clipboard.ReadImage,
 			ReadFiles: func() []string { p, _ := mygo.Clipboard.ReadFiles(); return p },
 			Updater:   updater,
@@ -361,6 +370,10 @@ func Run(o Options) {
 			opts.AutoHideMenuBar = true
 		}
 		win = mygo.NewWindow(opts)
+		win.OnHide(func() { suspendedSig.Set(true) })
+		win.OnMinimize(func() { suspendedSig.Set(true) })
+		win.OnShow(func() { suspendedSig.Set(false) })
+		win.OnRestore(func() { suspendedSig.Set(false) })
 		h.Start()
 		exts.start(extCtx, h)
 		shown.Peek().start(h)

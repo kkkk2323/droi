@@ -7,7 +7,9 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 
+	"github.com/kkkk2323/droi/apps/native/pkg/jsonrender"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/pasted"
@@ -494,7 +496,7 @@ func (v *View) row(slot *rowSlot) {
 	}
 	if slot.kind == rowBlock && slot.blockKind == transcript.Text {
 		c := ui.Current()
-		col.Selectable().ContextMenu(func(m *ui.Menu) {
+		col.Selectable().CopyData(markdown.CopyData).ContextMenu(func(m *ui.Menu) {
 			r := slot.data.Peek()
 			if r.block < 0 || r.e == nil || r.block >= len(r.e.Blocks) {
 				return
@@ -503,7 +505,14 @@ func (v *View) row(slot *rowSlot) {
 			m.EditItems()
 			m.Separator()
 			m.Item(l10n.L("Copy as Markdown")).OnClick(func() {
-				c.WriteClipboard(text)
+				md := ""
+				if parts := col.SelectedTexts(); len(parts) > 0 {
+					md = markdown.CopyMarkdown(parts)
+				}
+				if md == "" {
+					md = jsonrender.StripVisualizationTags(text)
+				}
+				c.WriteClipboard(md)
 				c.Toast(l10n.L("Copied as Markdown"))
 			})
 			m.Item(l10n.L("Quote in message")).OnClick(func() {

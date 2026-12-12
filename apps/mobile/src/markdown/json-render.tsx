@@ -33,6 +33,7 @@ import Svg, { Polyline } from 'react-native-svg'
 import { Text } from '../ui/primitives'
 import { radius, space, type Colors } from '../ui/theme'
 import { useColors } from '../ui/use-colors'
+import { VisualizationView } from '../platform/visualization-view'
 import { Markdown } from './markdown'
 
 export function Reply({ text, streaming = false }: { text: string; streaming?: boolean }) {
@@ -46,6 +47,28 @@ export function Reply({ text, streaming = false }: { text: string; streaming?: b
           return <Markdown key={key} text={segment.text} streaming={streaming} />
         }
         if (segment.kind === 'render') return <RenderTree key={key} spec={segment.spec} />
+        if (segment.kind === 'visualization') {
+          return <VisualizationView key={key} html={segment.html} title={segment.title} />
+        }
+        if (segment.kind === 'visualization-pending') {
+          return streaming ? (
+            <View
+              key={key}
+              aria-busy
+              aria-label={segment.title ? `${segment.title} — Rendering chart` : 'Rendering chart'}
+              style={[
+                styles.visPending,
+                { backgroundColor: colors.card, borderColor: colors.border },
+              ]}
+            >
+              <Text tone="muted" size="sm">
+                {segment.title ? `${segment.title} — Rendering chart…` : 'Rendering chart…'}
+              </Text>
+            </View>
+          ) : (
+            <Markdown key={key} text={'```html\n' + segment.raw + '\n```'} />
+          )
+        }
         return streaming ? (
           <View
             key={key}
@@ -460,6 +483,7 @@ function Table({ props, colors }: { props: Record<string, unknown>; colors: Colo
 const styles = StyleSheet.create({
   reply: { gap: space.sm },
   pending: { height: 64, borderRadius: radius.xl },
+  visPending: { padding: space.md, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth },
   tree: { gap: space.sm },
   bordered: { borderWidth: 1, borderRadius: radius.md },
   divider: { flexDirection: 'row', alignItems: 'center', gap: space.sm },

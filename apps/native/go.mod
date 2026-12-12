@@ -5,13 +5,13 @@ go 1.27.3
 require (
 	github.com/andybalholm/brotli v1.2.6
 	github.com/coder/websocket v1.8.15
-	github.com/egoist/mygo v1.0.0-beta.6
+	github.com/egoist/mygo v1.0.0-beta.12
 	github.com/google/uuid v1.6.0
 	github.com/kkkk2323/droid-sdk-go v0.10.0
 	github.com/klauspost/compress v1.20.3
 	golang.org/x/crypto v0.58.0
 	golang.org/x/image v0.46.0
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.49.1
 	rsc.io/qr v0.2.0
 )

@@ -1,8 +1,9 @@
-// Rich terminal output in an assistant's reply: a `<json-render>` tag holding
-// one line of JSON that describes a small tree of display components (a
-// table, a status line, a bar chart). The Droid CLI draws it in the terminal;
-// the Clients split the reply around it and draw the tree with their own
-// components. A tag inside a code fence is text about the format, not output.
+// Rich output in an assistant's reply: a `<json-render>` tag holding one line
+// of JSON that describes a small tree of display components, or a
+// `<droid-visualization>` tag holding an HTML/JS fragment. The Clients split
+// the reply around these tags and draw each region with their own components
+// or sandboxed web views. A tag inside a code fence or inline code span is
+// text about the format, not output.
 
 export interface RenderElement {
   type: string
@@ -18,22 +19,37 @@ export interface RenderSpec {
 export type ReplySegment =
   | { kind: 'markdown'; text: string }
   | { kind: 'render'; spec: RenderSpec }
-  /** A tag still open: the reply is streaming, or it ended without closing it. */
+  /** A `<json-render>` tag still open: the reply is streaming, or ended unclosed. */
   | { kind: 'pending'; raw: string }
+  /** A complete `<droid-visualization>` HTML/JS fragment. */
+  | { kind: 'visualization'; html: string; title?: string }
+  /** A `<droid-visualization>` tag still streaming without its closing tag. */
+  | { kind: 'visualization-pending'; raw: string; title?: string }
 
 const OPEN = '<json-render>'
 const CLOSE = '</json-render>'
+const VIS_OPEN = '<droid-visualization>'
+const VIS_CLOSE = '</droid-visualization>'
 const FENCE = /^\s{0,3}(```|~~~)/
 
 export function hasRenderTag(text: string): boolean {
-  return text.includes(OPEN)
+  return text.includes(OPEN) || text.includes(VIS_OPEN)
+}
+
+export function hasVisualizationTag(text: string): boolean {
+  return text.includes(VIS_OPEN)
+}
+
+function looksLikeVisualizationBody(inner: string): boolean {
+  const trimmed = inner.trimStart()
+  return trimmed.length === 0 || trimmed.startsWith('<')
 }
 
 export function splitReply(text: string): ReplySegment[] {
   if (!hasRenderTag(text)) return [{ kind: 'markdown', text }]
   const segments: ReplySegment[] = []
   let markdown: string[] = []
-  let capturing: string | null = null
+  let capturing: { kind: 'render' | 'visualization'; raw: string } | null = null
   let fence: string | null = null
 
   const flush = () => {
@@ -41,7 +57,7 @@ export function splitReply(text: string): ReplySegment[] {
     if (joined.trim()) segments.push({ kind: 'markdown', text: joined })
     markdown = []
   }
-  const close = (raw: string) => {
+  const closeRender = (raw: string) => {
     flush()
     const spec = parseRenderSpec(raw)
     // What cannot be drawn is still shown, as the JSON it is.
@@ -51,18 +67,29 @@ export function splitReply(text: string): ReplySegment[] {
         : { kind: 'markdown', text: '```json\n' + raw.trim() + '\n```' },
     )
   }
+  const closeVisualization = (raw: string) => {
+    flush()
+    const html = raw.trim()
+    const title = readVisualizationTitle(html)
+    segments.push(title ? { kind: 'visualization', html, title } : { kind: 'visualization', html })
+  }
 
-  for (const whole of text.split('\n')) {
+  const lines = text.split('\n')
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const whole = lines[lineIdx]!
     let line = whole
     if (capturing !== null) {
-      const end = line.indexOf(CLOSE)
+      const closeMarker = capturing.kind === 'visualization' ? VIS_CLOSE : CLOSE
+      const end = line.indexOf(closeMarker)
       if (end < 0) {
-        capturing += '\n' + line
+        capturing.raw += '\n' + line
         continue
       }
-      close(capturing + '\n' + line.slice(0, end))
+      const full = capturing.raw + '\n' + line.slice(0, end)
+      if (capturing.kind === 'visualization') closeVisualization(full)
+      else closeRender(full)
       capturing = null
-      line = line.slice(end + CLOSE.length)
+      line = line.slice(end + closeMarker.length)
       if (!line.trim()) continue
     }
     const marker = FENCE.exec(line)?.[1]
@@ -77,39 +104,124 @@ export function splitReply(text: string): ReplySegment[] {
       continue
     }
     for (;;) {
-      const start = openTag(line)
-      if (start < 0) {
+      const open = nextOpenTag(line)
+      if (open === null) {
         if (line.trim() || line === whole) markdown.push(line)
         break
       }
-      const before = line.slice(0, start)
+      if (open.kind === 'visualization') {
+        const after = line.slice(open.at + VIS_OPEN.length)
+        let preview = after
+        if (!preview.trim() && lineIdx + 1 < lines.length) {
+          preview = lines.slice(lineIdx + 1).join('\n')
+        }
+        const previewClose = preview.indexOf(VIS_CLOSE)
+        if (previewClose >= 0) preview = preview.slice(0, previewClose)
+        if (!looksLikeVisualizationBody(preview)) {
+          markdown.push(line.slice(0, open.at + VIS_OPEN.length))
+          line = after
+          if (!line) break
+          continue
+        }
+        const before = line.slice(0, open.at)
+        if (before.trim()) markdown.push(before)
+        const end = after.indexOf(VIS_CLOSE)
+        if (end < 0) {
+          capturing = { kind: 'visualization', raw: after }
+          break
+        }
+        closeVisualization(after.slice(0, end))
+        line = after.slice(end + VIS_CLOSE.length)
+        if (!line.trim()) break
+        continue
+      }
+      const before = line.slice(0, open.at)
       if (before.trim()) markdown.push(before)
-      const after = line.slice(start + OPEN.length)
+      const after = line.slice(open.at + OPEN.length)
       const end = after.indexOf(CLOSE)
       if (end < 0) {
-        capturing = after
+        capturing = { kind: 'render', raw: after }
         break
       }
-      close(after.slice(0, end))
+      closeRender(after.slice(0, end))
       line = after.slice(end + CLOSE.length)
       if (!line.trim()) break
     }
   }
   if (capturing !== null) {
     flush()
-    segments.push({ kind: 'pending', raw: capturing })
+    if (capturing.kind === 'visualization') {
+      const title = readVisualizationTitle(capturing.raw)
+      segments.push(
+        title
+          ? { kind: 'visualization-pending', raw: capturing.raw, title }
+          : { kind: 'visualization-pending', raw: capturing.raw },
+      )
+    } else {
+      segments.push({ kind: 'pending', raw: capturing.raw })
+    }
   }
   flush()
   return segments
 }
 
 /** Where the line's first tag opens; one inside an inline code span is text. */
-function openTag(line: string): number {
+function nextOpenTag(line: string): { at: number; kind: 'render' | 'visualization' } | null {
   const spans = codeSpans(line)
-  for (let at = line.indexOf(OPEN); at >= 0; at = line.indexOf(OPEN, at + 1)) {
-    if (!spans.some(([start, end]) => at > start && at < end)) return at
+  let best: { at: number; kind: 'render' | 'visualization' } | null = null
+  const search = (tag: string, kind: 'render' | 'visualization') => {
+    for (let at = line.indexOf(tag); at >= 0; at = line.indexOf(tag, at + 1)) {
+      if (!spans.some(([start, end]) => at > start && at < end)) {
+        if (best === null || at < best.at) best = { at, kind }
+        return
+      }
+    }
   }
-  return -1
+  search(OPEN, 'render')
+  search(VIS_OPEN, 'visualization')
+  return best
+}
+
+const VIS_TITLE_PATTERN =
+  /<([a-z][a-z0-9]*)\b[^>]*\bclass\s*=\s*["'][^"']*\bvis-title\b[^"']*["'][^>]*>([\s\S]*?)<\/\1\s*>/i
+
+function decodeBasicEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+}
+
+/** Plain text of a visualization fragment's first closed `vis-title` element. */
+export function readVisualizationTitle(html: string): string | undefined {
+  const markup = VIS_TITLE_PATTERN.exec(html)?.[2]
+  if (markup === undefined) return undefined
+  const title = decodeBasicEntities(markup.replace(/<[^<>]*>/g, ''))
+    .replace(/\s+/g, ' ')
+    .trim()
+  return title || undefined
+}
+
+/** Remove `<droid-visualization>` regions while preserving surrounding Markdown prose. */
+export function stripVisualizationTags(text: string): string {
+  if (!hasVisualizationTag(text)) return text
+  const pieces: string[] = []
+  for (const segment of splitReply(text)) {
+    if (segment.kind === 'markdown') {
+      const trimmed = segment.text.trim()
+      if (trimmed) pieces.push(trimmed)
+    } else if (segment.kind === 'render') {
+      pieces.push(OPEN + JSON.stringify(segment.spec) + CLOSE)
+    } else if (segment.kind === 'pending') {
+      pieces.push(OPEN + segment.raw)
+    }
+  }
+  return pieces.join('\n\n')
 }
 
 /** The line's code spans: a backtick run up to the next run of the same length. */

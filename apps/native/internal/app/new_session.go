@@ -312,11 +312,7 @@ func (a *App) newSessionPage() {
 				a.openSessionsButton()
 			})
 			ui.Show(func() bool { return !a.narrowSig.Get() && !a.sidebarShown() }, func() {
-				leading := float32(36)
-				if a.cfg.InsetTop {
-					leading = 104
-				}
-				ui.Box().Style(s.Width(leading), s.NoShrink(true))
+				ui.Box().Style(s.Width(func() s.Length { return s.Px(a.trafficLightClearance() + 36) }), s.NoShrink(true))
 			})
 			k.Text(L("New session"), 12, 18).Style(s.TextColor(t.MutedForeground))
 		})

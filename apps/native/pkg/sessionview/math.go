@@ -116,7 +116,7 @@ func (p *texParser) seq(inGroup bool) (string, bool) {
 				return "", false
 			}
 			b.WriteString(str)
-		case c == '&' || c == '#' || c == '%':
+		case c == '&' || c == '#' || c == '%' || c == '`':
 			return "", false
 		case c == '~':
 			p.i++

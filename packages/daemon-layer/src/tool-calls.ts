@@ -1,11 +1,18 @@
 // What the transcript shows for a tool call, whichever Client draws it: a
 // one-line summary, the input, and the result read as a diff, a status or
 // plain text, with any pictures it handed back.
+import {
+  applyPatchInputDiff,
+  applyPatchInputText,
+  applyPatchPermissionSummary,
+  applyPatchSummaryParts,
+  parseApplyPatchResult,
+} from './apply-patch'
 import { leafCalls } from './script-runs'
 import { toolResultImages, toolResultText, type ToolCall } from './transcript'
 
 export interface DiffLine {
-  type: 'unchanged' | 'added' | 'removed'
+  type: 'unchanged' | 'added' | 'removed' | 'header'
   content: string
   /** Line numbers in the old and new file; a removed line has no new one. */
   old: number | null
@@ -138,6 +145,8 @@ const FALLBACK_VALUE_LENGTH = 60
  * `memory_list` reads `scope: project` rather than nothing.
  */
 export function toolSummaryParts(call: ToolCall): SummaryPart[] {
+  const patchParts = applyPatchSummaryParts(call)
+  if (patchParts) return patchParts
   const input = call.use.input
   for (const key of HEADLINE_KEYS) {
     const value = input[key]
@@ -174,6 +183,8 @@ export function truncateLines(text: string, max: number): string {
 
 /** The call's input as the row's detail shows it: the command, the path, or the raw input. */
 export function toolInputText(call: ToolCall): string {
+  const patchPaths = applyPatchInputText(call)
+  if (patchPaths) return patchPaths
   const input = call.use.input
   const command = typeof input['command'] === 'string' ? input['command'] : null
   if (command) return `$ ${command}`
@@ -195,6 +206,8 @@ export function permissionDetail(details: unknown, input: Record<string, unknown
   if (typeof d['fullCommand'] === 'string') return `$ ${d['fullCommand']}`
   if (typeof d['filePath'] === 'string') return d['filePath']
   if (typeof input['command'] === 'string') return `$ ${input['command']}`
+  const patchSummary = applyPatchPermissionSummary(input)
+  if (patchSummary) return patchSummary
   return JSON.stringify(input)
 }
 
@@ -261,7 +274,10 @@ export function clusterLabel(calls: readonly ToolCall[]): { label: string; pendi
 export function readToolResult(call: ToolCall) {
   const result = toolResultText(call.result)
   const isError = call.result?.isError === true
-  const diff = parseDiffResult(result) ?? (isError ? null : createdFileDiff(call))
+  const diff =
+    parseDiffResult(result) ??
+    parseApplyPatchResult(result) ??
+    (isError ? null : (createdFileDiff(call) ?? applyPatchInputDiff(call)))
   return {
     text: result,
     images: toolResultImages(call.result),

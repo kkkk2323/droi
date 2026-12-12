@@ -20,7 +20,12 @@ func (a *App) openSessionsButton() {
 		return
 	}
 	if a.cfg.InsetTop {
-		ui.Box().Style(s.Width(64), s.NoShrink(true))
+		ui.Box().Style(s.Width(func() s.Length {
+			if w := a.trafficLightClearance() - 4; w > 0 {
+				return s.Px(w)
+			}
+			return s.Px(0)
+		}), s.NoShrink(true))
 	}
 	k.IconButton("panel-left", L("Open sessions"), 28).
 		Expanded(a.drawerOpenSig).
