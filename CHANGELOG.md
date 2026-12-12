@@ -1,3 +1,14 @@
+## 1.102.0 - 2026-12-12
+
+### Added
+
+- Rendered `<droid-visualization>` HTML/JS charts inline inside sandboxed WebViews on both the native desktop app (`ui.WebView` with strict CSP, light/dark theme sync, hover tooltips, auto-height, and bundled offline D3 v7.9.0) and the Phone App (`react-native-webview` on iOS and sandboxed `iframe` on web) instead of showing raw markup (#369).
+
+### Changed
+
+- Upgraded the native desktop app and MyGo Phone App example to MyGo `v1.0.0-beta.12`, adopting WebView `Page.Suspend`/`Page.Resume` when the window hides or minimizes, live `Context.TitleBar().Left` traffic-light clearance, cross-block Markdown selection copy (`CopyData`/`CopyMarkdown`), shared decoded image caching (`SetImage`), and `Tester.Remakes()` guards (#369).
+- Improved `ApplyPatch` tool call display on desktop and mobile to show file paths, inline `+N −M` line counts, and red/green line-numbered unified diffs matching `Edit` (#369).
+
 ## 1.101.0 - 2026-12-11
 
 ### Added
