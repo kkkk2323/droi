@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/controller"
@@ -96,6 +97,14 @@ type Env struct {
 	// blocks into expandable Activity segments (used for Workstream
 	// orchestrator sessions).
 	FoldActivity bool
+	// NewWebView creates a sandboxed embedded web view in the host window
+	// for rendering <droid-visualization> blocks; nil falls back to a native
+	// summary card.
+	NewWebView func(mygo.WebViewOptions) (*mygo.WebView, error)
+	// Suspended reports whether the host window is hidden or minimized, so
+	// embedded visualization web views can suspend to save memory on
+	// platforms that support Page.Suspend (WebView2 on Windows).
+	Suspended ui.Reader[bool]
 }
 
 // Revisions counts each Session's changes in the Store. Kept as a public

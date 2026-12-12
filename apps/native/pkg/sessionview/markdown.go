@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -131,7 +133,7 @@ func (m *Markdown) Options(k *kit.Kit, st MarkdownStyle) *markdown.Options {
 			case st.Wide && b.Kind == parser.Table:
 				return m.wideTable(k, d, i, st, o)
 			case images && b.Kind == parser.Paragraph && imagesOnly(d.Inlines(i)):
-				m.imageRow(k, d.Inlines(i), em)
+				m.imageRow(k, d.Inlines(i), em, o)
 				return true
 			}
 			return false
@@ -358,7 +360,7 @@ func measureTable(d *parser.Document, i int, th *markdown.Theme) tableLayout {
 // imageRow shows a paragraph of images alone as markdown.View does, each
 // at most as wide as the view, its description until it loads, but each
 // one a button that enlarges it.
-func (m *Markdown) imageRow(k *kit.Kit, in []parser.Inline, em float32) {
+func (m *Markdown) imageRow(k *kit.Kit, in []parser.Inline, em float32, o *markdown.Options) {
 	ui.Row().Style(s.Wrap(true), s.Gap(em*0.5), s.AlignSelf(s.Stretch)).Children(func() {
 		for j := 0; j < len(in); j = in[j].Next {
 			n := &in[j]
@@ -367,12 +369,12 @@ func (m *Markdown) imageRow(k *kit.Kit, in []parser.Inline, em float32) {
 			}
 			alt := parser.PlainText(in[j+1 : n.Next])
 			dest, title, pending := n.Dest, n.Title, n.Pending
-			m.enlargeableImage(k, dest, alt, title, pending, em)
+			m.enlargeableImage(k, dest, alt, title, pending, em, o)
 		}
 	})
 }
 
-func (m *Markdown) enlargeableImage(k *kit.Kit, url, alt, title string, pending bool, em float32) {
+func (m *Markdown) enlargeableImage(k *kit.Kit, url, alt, title string, pending bool, em float32, o *markdown.Options) {
 	placeholder := func() {
 		label := alt
 		if label == "" {
@@ -400,6 +402,11 @@ func (m *Markdown) enlargeableImage(k *kit.Kit, url, alt, title string, pending 
 		}
 		bm, _ := src.(*ui.Bitmap)
 		m.images.Store(u, bm)
+		if bm != nil && o != nil {
+			// Share the decoded bitmap with MyGo's markdown image cache so mixed
+			// paragraphs referencing the same URL render without reloading.
+			o.SetImage(u, bm)
+		}
 		return bm, nil
 	})
 	ui.DynamicOn(func() *ui.Bitmap { return loaded.Get() }, func(bm *ui.Bitmap) {
@@ -452,8 +459,19 @@ func markdownText(src func() string, done func() bool, o *markdown.Options, star
 	return markdown.View(src, o)
 }
 
+type replySegItem struct {
+	index int
+	key   string
+	kind  jsonrender.SegmentKind
+	html  string
+	title string
+}
+
 // replyRow mounts a reactive transcript text block ONCE. When no <json-render>
-// tag is present, markdown.Stream/View stays mounted across all streaming deltas.
+// or <droid-visualization> tag is present, markdown.Stream/View stays mounted
+// across all streaming deltas. When tags are present, ui.For keys each segment
+// stably so completed visualizations keep their mounted WebView while trailing
+// Markdown continues to stream in.
 func (v *View) replyRow(slot *rowSlot, style MarkdownStyle) {
 	k := v.kit()
 	o := v.md.Options(k, style)
@@ -467,21 +485,85 @@ func (v *View) replyRow(slot *rowSlot, style MarkdownStyle) {
 	doneFn := func() bool { return !slot.data.Get().streaming }
 	hasRender := ui.NewMemo(func() bool { return jsonrender.HasRenderTag(textFn()) })
 	ui.Show(hasRender, func() {
-		type renderKey struct {
-			text      string
-			streaming bool
-		}
-		ui.DynamicOn(func() renderKey {
-			return renderKey{text: textFn(), streaming: !doneFn()}
-		}, func(rk renderKey) {
-			v.replySegments(rk.text, o, rk.streaming)
+		segsMemo := ui.NewMemoFunc(func() []jsonrender.Segment {
+			return jsonrender.SplitReply(textFn())
+		}, nil)
+		itemsMemo := ui.NewMemoFunc(func() []replySegItem {
+			segs := segsMemo.Get()
+			items := make([]replySegItem, len(segs))
+			for i, seg := range segs {
+				item := replySegItem{index: i, kind: seg.Kind, html: seg.HTML, title: seg.Title}
+				switch seg.Kind {
+				case jsonrender.Markdown:
+					item.key = fmt.Sprintf("md:%d", i)
+				case jsonrender.Render:
+					item.key = fmt.Sprintf("jr:%d", i)
+				case jsonrender.Pending:
+					item.key = fmt.Sprintf("pending:%d", i)
+				case jsonrender.Visualization:
+					item.key = fmt.Sprintf("vis:%d:%s", i, visContentHash(seg.HTML))
+				case jsonrender.VisualizationPending:
+					item.key = fmt.Sprintf("vis-pending:%d", i)
+				}
+				items[i] = item
+			}
+			return items
+		}, slices.Equal)
+		ui.Column().Style(s.Gap(k.Px(12))).Children(func() {
+			ui.For(itemsMemo, func(it replySegItem) string { return it.key }, func(it replySegItem) {
+				idx := it.index
+				switch it.kind {
+				case jsonrender.Markdown:
+					segText := func() string {
+						segs := segsMemo.Get()
+						if idx >= 0 && idx < len(segs) && segs[idx].Kind == jsonrender.Markdown {
+							return segs[idx].Text
+						}
+						return ""
+					}
+					segDone := func() bool {
+						if doneFn() {
+							return true
+						}
+						segs := segsMemo.Get()
+						return idx < len(segs)-1
+					}
+					startStreaming := slot.data.Peek().streaming && idx == len(segsMemo.Peek())-1
+					markdownText(segText, segDone, o, startStreaming)
+				case jsonrender.Render:
+					ui.DynamicOn(func() *jsonrender.Spec {
+						segs := segsMemo.Get()
+						if idx >= 0 && idx < len(segs) && segs[idx].Kind == jsonrender.Render {
+							return segs[idx].Spec
+						}
+						return nil
+					}, func(spec *jsonrender.Spec) {
+						if spec != nil {
+							renderTree(k, spec)
+						}
+					})
+				case jsonrender.Pending:
+					k.Text(l10n.L("Rendering…"), 13, 19.5).Style(s.TextColor(k.T.MutedForeground))
+				case jsonrender.Visualization:
+					v.visualizationBlock(it.html, it.title)
+				case jsonrender.VisualizationPending:
+					visualizationPending(k, func() string {
+						segs := segsMemo.Get()
+						if idx >= 0 && idx < len(segs) && segs[idx].Kind == jsonrender.VisualizationPending {
+							return segs[idx].Title
+						}
+						return ""
+					})
+				}
+			})
 		})
 	}, func() {
 		markdownText(textFn, doneFn, o, slot.data.Peek().streaming)
 	})
 }
 
-// reply draws a static text block (Markdown with optional json-render blocks).
+// reply draws a static text block (Markdown with optional json-render and
+// droid-visualization blocks).
 func (v *View) reply(text string, style MarkdownStyle) {
 	k := v.kit()
 	o := v.md.Options(k, style)
@@ -508,6 +590,11 @@ func (v *View) replySegments(text string, o *markdown.Options, streaming bool) {
 				renderTree(k, seg.Spec)
 			case jsonrender.Pending:
 				k.Text(l10n.L("Rendering…"), 13, 19.5).Style(s.TextColor(k.T.MutedForeground))
+			case jsonrender.Visualization:
+				v.visualizationBlock(seg.HTML, seg.Title)
+			case jsonrender.VisualizationPending:
+				title := seg.Title
+				visualizationPending(k, func() string { return title })
 			}
 		}
 	})

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/controller"
@@ -73,6 +74,11 @@ type Config struct {
 	Now func() time.Time
 	// InsetTop: the traffic lights sit over the sidebar's top strip.
 	InsetTop bool
+	// LiveTitleBar reads the live window's TitleBar inset (MyGo's
+	// Context.TitleBar) so macOS traffic-light clearance adapts to full
+	// screen and exact control positions; false keeps fixed fallbacks for
+	// headless tests.
+	LiveTitleBar bool
 	// StatsFile keeps each Session's speed and time across runs; "" keeps
 	// them in memory, as in tests.
 	StatsFile string
@@ -114,6 +120,12 @@ type Config struct {
 	Notify func(Alert)
 	// Focused reports whether the window has the focus.
 	Focused func() bool
+	// NewWebView creates an embedded web view in the host window for
+	// <droid-visualization> blocks; nil in tests.
+	NewWebView func(mygo.WebViewOptions) (*mygo.WebView, error)
+	// Suspended reports whether the host window is hidden or minimized, so
+	// embedded web views can call Page.Suspend while idle.
+	Suspended ui.Reader[bool]
 	// PickFolder asks for a folder, "" for none; the system's dialog when nil.
 	PickFolder func(title string) string
 	// ReadImage is the clipboard's image as PNG, nil without one.
@@ -1608,10 +1620,7 @@ func (a *App) mountMainShell() {
 	// The toggle stays put at the window's top left; the sidebar slides under it.
 	ui.Show(func() bool { return !a.narrowSig.Get() }, func() {
 		ui.Overlay(func() {
-			left := float32(8)
-			if a.cfg.InsetTop {
-				left = 76
-			}
+			left := func() s.Length { return s.Px(a.trafficLightClearance() + 8) }
 			label := func() string {
 				if a.sidebarVisibleMemo.Get() {
 					return L("Hide sidebar")
@@ -1626,6 +1635,22 @@ func (a *App) mountMainShell() {
 				Style(s.Position(s.Absolute), s.Left(left), s.Top(6))
 		})
 	})
+}
+
+// trafficLightClearance returns the horizontal room occupied by the macOS
+// window controls (traffic lights) at the window's top-left corner.
+// In a live hidden-inset window it reads MyGo's TitleBar signal so full-screen
+// windows collapse cleanly to 0 and non-default control positions stay aligned.
+// In headless tests (LiveTitleBar == false) it returns the reference 68px width
+// whenever InsetTop is set.
+func (a *App) trafficLightClearance() float32 {
+	if !a.cfg.InsetTop {
+		return 0
+	}
+	if a.cfg.LiveTitleBar {
+		return ui.Current().TitleBar().Get().Left
+	}
+	return 68
 }
 
 // The sidebar's edge resizes it between these widths, in px of the default

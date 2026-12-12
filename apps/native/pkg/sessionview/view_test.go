@@ -35,6 +35,11 @@ type harness struct {
 
 func newHarness(t *testing.T, sc fakedaemon.Scenario) *harness {
 	t.Helper()
+	return newHarnessWithEnv(t, sc, nil)
+}
+
+func newHarnessWithEnv(t *testing.T, sc fakedaemon.Scenario, configure func(*Env)) *harness {
+	t.Helper()
 	ui.TakeTurn(t)
 	theme.RegisterFonts()
 	d := fakedaemon.Start(t, sc)
@@ -51,11 +56,15 @@ func newHarness(t *testing.T, sc fakedaemon.Scenario) *harness {
 		t.Fatal(err)
 	}
 	k := kit.New(theme.Parse("light"), theme.FontChoice(""), theme.TextSize(""), 1)
-	h.v = New(d.Sessions[0].SessionID, Env{
+	env := Env{
 		Controller: ctl,
 		Ctx:        context.Background(),
 		Kit:        func() *kit.Kit { return k },
-	})
+	}
+	if configure != nil {
+		configure(&env)
+	}
+	h.v = New(d.Sessions[0].SessionID, env)
 	h.v.Open()
 	start := time.Now()
 	h.clock = start

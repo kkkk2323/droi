@@ -500,10 +500,7 @@ func (a *App) workstreamTabs(ctx *wsContext, v *sessionView) {
 		if a.sidebarShown() {
 			return 0
 		}
-		if !a.cfg.InsetTop {
-			return 32
-		}
-		return 100
+		return a.trafficLightClearance() + 32
 	}, ui.Animation{Duration: 200 * time.Millisecond, Ease: ui.EaseOut})
 
 	ui.Row().DragWindow().Style(

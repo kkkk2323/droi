@@ -872,13 +872,14 @@ func TestADragSelectsAcrossAReply(t *testing.T) {
 	h.frame()
 	h.tt.Command("copy")
 	h.frame()
+	// markdown.CopyData separates Markdown blocks with blank lines while
+	// keeping list items together.
 	want := strings.Join([]string{
 		first,
 		"I will add the missing await and a regression test:",
 		"export async function login(user) {\n  await refreshToken(user)\n  return session(user)\n}",
-		"src/auth/login.ts: await the refresh",
-		last,
-	}, "\n")
+		"src/auth/login.ts: await the refresh\n" + last,
+	}, "\n\n")
 	if got := h.tt.Clipboard(); got != want {
 		t.Fatalf("copied %q\nwant %q", got, want)
 	}

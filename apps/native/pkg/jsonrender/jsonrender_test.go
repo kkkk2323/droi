@@ -132,3 +132,62 @@ func TestPropReaders(t *testing.T) {
 		t.Error("Fraction")
 	}
 }
+
+func TestSplitReplyVisualizations(t *testing.T) {
+	const visHTML = "<div class=\"vis-card vis-stack\">\n<div class=\"vis-title\">Top-1 &amp; Top-3</div>\n<div id=\"chart\"></div>\n</div>\n<script>const x = 1;</script>"
+
+	t.Run("splits a multiline visualization block with surrounding prose", func(t *testing.T) {
+		reply := "Before\n\n<droid-visualization>\n" + visHTML + "\n</droid-visualization>\n\nAfter"
+		segments := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segments), []SegmentKind{Markdown, Visualization, Markdown}) {
+			t.Fatalf("kinds = %v", kinds(segments))
+		}
+		if segments[1].HTML != visHTML {
+			t.Errorf("html = %q, want %q", segments[1].HTML, visHTML)
+		}
+		if segments[1].Title != "Top-1 & Top-3" {
+			t.Errorf("title = %q, want %q", segments[1].Title, "Top-1 & Top-3")
+		}
+	})
+
+	t.Run("streams an unclosed visualization as pending and reads a closed title", func(t *testing.T) {
+		reply := "Intro\n<droid-visualization>\n<div class=\"vis-card\"><div class=\"vis-title\">Live chart</div>"
+		segments := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segments), []SegmentKind{Markdown, VisualizationPending}) {
+			t.Fatalf("kinds = %v", kinds(segments))
+		}
+		if segments[1].Title != "Live chart" {
+			t.Errorf("title = %q, want %q", segments[1].Title, "Live chart")
+		}
+	})
+
+	t.Run("ignores visualization tags inside code fences, code spans, or prose", func(t *testing.T) {
+		fenced := "```html\n<droid-visualization><div>x</div></droid-visualization>\n```"
+		if got := SplitReply(fenced); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: fenced}}) {
+			t.Errorf("fenced = %+v", got)
+		}
+		inline := "Use `<droid-visualization>` to render charts."
+		if got := SplitReply(inline); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: inline}}) {
+			t.Errorf("inline = %+v", got)
+		}
+		prose := "Mention <droid-visualization> in plain prose without HTML."
+		if got := SplitReply(prose); len(got) != 1 || got[0].Kind != Markdown {
+			t.Errorf("prose = %+v", got)
+		}
+	})
+
+	t.Run("does not split json-render tags nested inside a visualization", func(t *testing.T) {
+		reply := "<droid-visualization><div><json-render>" + table + "</json-render></div></droid-visualization>"
+		segments := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segments), []SegmentKind{Visualization}) {
+			t.Fatalf("kinds = %v", kinds(segments))
+		}
+	})
+
+	t.Run("strips visualization blocks while keeping surrounding prose", func(t *testing.T) {
+		reply := "Before\n\n<droid-visualization>\n" + visHTML + "\n</droid-visualization>\n\nAfter"
+		if got := StripVisualizationTags(reply); got != "Before\n\nAfter" {
+			t.Errorf("StripVisualizationTags = %q, want %q", got, "Before\n\nAfter")
+		}
+	})
+}

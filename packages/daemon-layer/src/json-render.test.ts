@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'vitest'
-import { childrenOf, parseRenderSpec, splitReply, toneOf } from './json-render'
+import {
+  childrenOf,
+  parseRenderSpec,
+  splitReply,
+  stripVisualizationTags,
+  toneOf,
+} from './json-render'
 
 const TABLE =
   '{"root":"t","elements":{"t":{"type":"Table","props":{"columns":[{"header":"A","key":"a"}],"rows":[{"a":"1"}]},"children":[]}}}'
@@ -85,5 +91,44 @@ describe('toneOf', () => {
     expect(toneOf('Warning')).toBe('warning')
     expect(toneOf('red')).toBe('error')
     expect(toneOf('magenta')).toBe('default')
+  })
+})
+
+describe('droid-visualization segments', () => {
+  const VIS_HTML =
+    '<div class="vis-card vis-stack">\n<div class="vis-title">Top-1 &amp; Top-3</div>\n<div id="chart"></div>\n</div>\n<script>const x = 1;</script>'
+
+  test('splits a multiline visualization block with surrounding prose', () => {
+    const segments = splitReply(
+      `Before\n\n<droid-visualization>\n${VIS_HTML}\n</droid-visualization>\n\nAfter`,
+    )
+    expect(segments.map((s) => s.kind)).toEqual(['markdown', 'visualization', 'markdown'])
+    expect(segments[1]).toEqual({
+      kind: 'visualization',
+      html: VIS_HTML,
+      title: 'Top-1 & Top-3',
+    })
+  })
+
+  test('streams an unclosed visualization as visualization-pending', () => {
+    const segments = splitReply(
+      'Intro\n<droid-visualization>\n<div class="vis-card"><div class="vis-title">Live chart</div>',
+    )
+    expect(segments.map((s) => s.kind)).toEqual(['markdown', 'visualization-pending'])
+    expect(segments[1]).toMatchObject({ kind: 'visualization-pending', title: 'Live chart' })
+  })
+
+  test('ignores visualization tags inside code fences, code spans, or prose', () => {
+    const fenced = '```html\n<droid-visualization><div>x</div></droid-visualization>\n```'
+    expect(splitReply(fenced)).toEqual([{ kind: 'markdown', text: fenced }])
+    const inline = 'Use `<droid-visualization>` to render charts.'
+    expect(splitReply(inline)).toEqual([{ kind: 'markdown', text: inline }])
+    const prose = 'Mention <droid-visualization> in plain prose without HTML.'
+    expect(splitReply(prose).map((s) => s.kind)).toEqual(['markdown'])
+  })
+
+  test('strips visualization blocks while preserving prose', () => {
+    const reply = `Before\n\n<droid-visualization>\n${VIS_HTML}\n</droid-visualization>\n\nAfter`
+    expect(stripVisualizationTags(reply)).toBe('Before\n\nAfter')
   })
 })

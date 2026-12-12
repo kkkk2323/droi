@@ -124,6 +124,8 @@ func (a *App) view(id string) *sessionView {
 				return true
 			},
 			FoldActivity: sel != nil && sessions.IsWorkstreamOrchestrator(sel.Tags),
+			NewWebView:   a.cfg.NewWebView,
+			Suspended:    a.cfg.Suspended,
 		})
 		d := a.drafts.Load(id)
 		text, texts := pasted.Split(d.Text)
@@ -321,10 +323,7 @@ func (v *sessionView) header(nav func() subagentNav) {
 		if a.sidebarShown() {
 			return 0
 		}
-		if !a.cfg.InsetTop {
-			return 32
-		}
-		return 100
+		return a.trafficLightClearance() + 32
 	}, ui.Animation{Duration: 200 * time.Millisecond, Ease: ui.EaseOut})
 
 	ui.Row().DragWindow().Style(

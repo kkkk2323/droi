@@ -7,6 +7,8 @@ import {
   permissionDetail,
   scriptPermission,
   toolDisplayName,
+  readToolResult,
+  toolInputText,
   toolSummary,
   toolSummaryParts,
 } from './tool-calls'
@@ -242,5 +244,71 @@ describe('clusterLabel', () => {
       label: 'Running Execute',
       pending: true,
     })
+  })
+})
+
+describe('ApplyPatch formatting and diff', () => {
+  const PATCH = [
+    '*** Begin Patch',
+    '*** Update File: apps/native/pkg/foo.go',
+    '@@',
+    ' func hello() {',
+    '-  return "old"',
+    '+  return "new"',
+    '+  // extra',
+    ' }',
+    '*** End Patch',
+  ].join('\n')
+
+  test('shows file path in summary/input and falls back to patch diff while pending', () => {
+    const c = call('ApplyPatch', { input: PATCH })
+    expect(toolSummary(c)).toBe('apps/native/pkg/foo.go')
+    expect(toolInputText(c)).toBe('apps/native/pkg/foo.go')
+    const res = readToolResult(c)
+    expect(res.diff?.added).toBe(2)
+    expect(res.diff?.removed).toBe(1)
+  })
+
+  test('reads numbered unified diff from ApplyPatch result JSON', () => {
+    const c = {
+      ...call('ApplyPatch', { input: PATCH }),
+      result: {
+        type: 'tool_result',
+        toolUseId: 'c1',
+        content: JSON.stringify({
+          success: true,
+          file_path: 'apps/native/pkg/foo.go',
+          display_operation: 'update',
+          diff: '@@ -10,3 +10,4 @@\n func hello() {\n-  return "old"\n+  return "new"\n+  // extra\n }\n',
+        }),
+      },
+    } as unknown as ToolCall
+    const res = readToolResult(c)
+    expect(res.diff?.added).toBe(2)
+    expect(res.diff?.removed).toBe(1)
+    expect(res.diff?.lines[0]).toMatchObject({ type: 'unchanged', old: 10, new: 10 })
+    expect(res.diff?.lines[1]).toMatchObject({ type: 'removed', old: 11, new: null })
+    expect(res.diff?.lines[2]).toMatchObject({ type: 'added', old: null, new: 11 })
+  })
+
+  test('summarizes multi-file ApplyPatch with count and file headers', () => {
+    const multi = [
+      '*** Begin Patch',
+      '*** Update File: a.ts',
+      '@@',
+      '-old',
+      '+new',
+      '*** Add File: b.ts',
+      '+one',
+      '+two',
+      '*** End Patch',
+    ].join('\n')
+    const c = call('ApplyPatch', { input: multi })
+    expect(toolSummary(c)).toBe('a.ts (+1)')
+    expect(toolInputText(c)).toBe('a.ts\nb.ts')
+    const res = readToolResult(c)
+    expect(res.diff?.added).toBe(3)
+    expect(res.diff?.removed).toBe(1)
+    expect(res.diff?.lines[0]).toMatchObject({ type: 'header', content: 'a.ts' })
   })
 })

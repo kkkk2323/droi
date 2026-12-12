@@ -783,6 +783,16 @@ func (v *View) diffView(d *transcript.Diff) {
 	ui.ScrollView().Label(l10n.L("Diff")).Style(s.Overflow(s.ScrollBoth), s.MaxHeight(k.Px(384))).Children(func() {
 		ui.Column().Style(s.PaddingY(k.Px(4)), s.MinWidth(s.Percent(100))).Children(func() {
 			for _, l := range d.Lines {
+				if l.Type == "header" {
+					ui.Box().Style(
+						s.Background(t.Muted),
+						s.BorderWidth(1, 0, 1, 0), s.BorderColor(t.Border),
+						s.Padding(k.Px(3), k.Px(10)),
+					).Children(func() {
+						k.Text(l.Content, 11, 18).Selectable().Style(s.Font(k.Mono), s.FontWeight(s.Medium), s.TextColor(t.MutedForeground))
+					})
+					continue
+				}
 				bg, fg, sign := s.Transparent, t.Foreground, " "
 				switch l.Type {
 				case "added":

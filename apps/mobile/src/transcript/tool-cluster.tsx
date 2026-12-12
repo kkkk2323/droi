@@ -221,31 +221,45 @@ function DiffView({ lines }: { lines: DiffLine[] }) {
   return (
     <ScrollView horizontal showsHorizontalScrollIndicator={false}>
       <View role="group" aria-label="Diff" style={styles.diff}>
-        {lines.map((line) => (
-          <View
-            key={`${line.type}:${line.old ?? ''}:${line.new ?? ''}`}
-            role="none"
-            aria-label={`${line.type === 'added' ? 'Added' : line.type === 'removed' ? 'Removed' : 'Unchanged'}: ${line.content}`}
-            style={[
-              styles.diffLine,
-              line.type === 'added'
-                ? { backgroundColor: colors.addedBackground }
-                : line.type === 'removed'
-                  ? { backgroundColor: colors.removedBackground }
-                  : null,
-            ]}
-          >
-            <Text size="xs" mono tone="muted" style={styles.gutter}>
-              {pad(line.old)} {pad(line.new)}
-            </Text>
-            <Text size="xs" mono style={styles.sign}>
-              {line.type === 'added' ? '+' : line.type === 'removed' ? '−' : ' '}
-            </Text>
-            <Text size="xs" mono style={{ fontFamily: fonts.mono }}>
-              {line.content}
-            </Text>
-          </View>
-        ))}
+        {lines.map((line, index) =>
+          line.type === 'header' ? (
+            <View
+              key={`header:${index}:${line.content}`}
+              style={[
+                styles.diffHeader,
+                { backgroundColor: colors.muted, borderColor: colors.border },
+              ]}
+            >
+              <Text size="xs" mono tone="muted" weight="medium">
+                {line.content}
+              </Text>
+            </View>
+          ) : (
+            <View
+              key={`${line.type}:${line.old ?? ''}:${line.new ?? ''}:${index}`}
+              role="none"
+              aria-label={`${line.type === 'added' ? 'Added' : line.type === 'removed' ? 'Removed' : 'Unchanged'}: ${line.content}`}
+              style={[
+                styles.diffLine,
+                line.type === 'added'
+                  ? { backgroundColor: colors.addedBackground }
+                  : line.type === 'removed'
+                    ? { backgroundColor: colors.removedBackground }
+                    : null,
+              ]}
+            >
+              <Text size="xs" mono tone="muted" style={styles.gutter}>
+                {pad(line.old)} {pad(line.new)}
+              </Text>
+              <Text size="xs" mono style={styles.sign}>
+                {line.type === 'added' ? '+' : line.type === 'removed' ? '−' : ' '}
+              </Text>
+              <Text size="xs" mono style={{ fontFamily: fonts.mono }}>
+                {line.content}
+              </Text>
+            </View>
+          ),
+        )}
       </View>
     </ScrollView>
   )
@@ -278,6 +292,12 @@ const styles = StyleSheet.create({
     borderRadius: radius.xl,
   },
   diff: { paddingBottom: space.xs },
+  diffHeader: {
+    paddingHorizontal: space.sm,
+    paddingVertical: 3,
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+  },
   diffLine: { flexDirection: 'row', paddingRight: space.md },
   gutter: { paddingHorizontal: space.sm, opacity: 0.6 },
   sign: { width: 14 },

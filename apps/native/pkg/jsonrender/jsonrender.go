@@ -1,15 +1,17 @@
 // Package jsonrender is the rich output in an assistant's reply: a
 // `<json-render>` tag holding one line of JSON that describes a small tree of
-// display components (a table, a status line, a bar chart). The Droid CLI
-// draws it in the terminal; the Clients split the reply around it and draw
-// the tree with their own components. A tag inside a code fence is text about
-// the format, not output (a port of json-render.ts). Props are decoded
-// generic JSON, so a map's keys come in no particular order.
+// display components (a table, a status line, a bar chart), or a
+// `<droid-visualization>` tag holding an HTML/JS fragment. The Clients split
+// the reply around these tags and draw each region with their own components
+// or sandboxed web views. A tag inside a code fence or inline code span is
+// text about the format, not output (a port of json-render.ts). Props are
+// decoded generic JSON, so a map's keys come in no particular order.
 package jsonrender
 
 import (
 	"bytes"
 	"encoding/json"
+	"html"
 	"math"
 	"regexp"
 	"strconv"
@@ -32,36 +34,70 @@ type SegmentKind uint8
 const (
 	Markdown SegmentKind = iota
 	Render
-	// Pending is a tag still open: the reply is streaming, or it ended
-	// without closing it.
+	// Pending is a <json-render> tag still open: the reply is streaming, or it
+	// ended without closing it.
 	Pending
+	// Visualization is a complete <droid-visualization> HTML fragment.
+	Visualization
+	// VisualizationPending is a <droid-visualization> tag still streaming
+	// without its closing tag yet.
+	VisualizationPending
 )
 
-// Segment is a piece of a reply: Text for Markdown, Spec for Render, Raw for Pending.
+// Segment is a piece of a reply: Text for Markdown, Spec for Render,
+// HTML/Title for Visualization, Raw for Pending/VisualizationPending.
 type Segment struct {
-	Kind SegmentKind
-	Text string
-	Spec *Spec
-	Raw  string
+	Kind  SegmentKind
+	Text  string
+	Spec  *Spec
+	Raw   string
+	HTML  string
+	Title string
 }
 
 const (
-	openTagText  = "<json-render>"
-	closeTagText = "</json-render>"
+	openTagText     = "<json-render>"
+	closeTagText    = "</json-render>"
+	visOpenTagText  = "<droid-visualization>"
+	visCloseTagText = "</droid-visualization>"
 )
 
 var fence = regexp.MustCompile("^\\s{0,3}(```|~~~)")
 
-func HasRenderTag(text string) bool { return strings.Contains(text, openTagText) }
+// HasRenderTag reports whether text may contain a <json-render> or
+// <droid-visualization> tag.
+func HasRenderTag(text string) bool {
+	return strings.Contains(text, openTagText) || strings.Contains(text, visOpenTagText)
+}
 
-// SplitReply splits a reply around its render tags.
+// HasVisualizationTag reports whether text contains a <droid-visualization>
+// open tag.
+func HasVisualizationTag(text string) bool {
+	return strings.Contains(text, visOpenTagText)
+}
+
+type captureKind uint8
+
+const (
+	captureNone captureKind = iota
+	captureRender
+	captureVis
+)
+
+func looksLikeVisualizationBody(inner string) bool {
+	trimmed := strings.TrimSpace(inner)
+	return trimmed == "" || strings.HasPrefix(trimmed, "<")
+}
+
+// SplitReply splits a reply around its <json-render> and <droid-visualization> tags.
 func SplitReply(text string) []Segment {
 	if !HasRenderTag(text) {
 		return []Segment{{Kind: Markdown, Text: text}}
 	}
 	var segments []Segment
 	var markdown []string
-	capturing, capturingSet := "", false
+	capturing := ""
+	capKind := captureNone
 	fenceMarker := ""
 
 	flush := func() {
@@ -71,7 +107,7 @@ func SplitReply(text string) []Segment {
 		}
 		markdown = nil
 	}
-	closeTag := func(raw string) {
+	closeRender := func(raw string) {
 		flush()
 		if spec := ParseSpec(raw); spec != nil {
 			segments = append(segments, Segment{Kind: Render, Spec: spec})
@@ -80,18 +116,37 @@ func SplitReply(text string) []Segment {
 			segments = append(segments, Segment{Kind: Markdown, Text: "```json\n" + strings.TrimSpace(raw) + "\n```"})
 		}
 	}
+	closeVis := func(raw string) {
+		flush()
+		trimmed := strings.TrimSpace(raw)
+		segments = append(segments, Segment{
+			Kind:  Visualization,
+			HTML:  trimmed,
+			Title: ReadVisualizationTitle(trimmed),
+		})
+	}
 
-	for _, whole := range strings.Split(text, "\n") {
+	lines := strings.Split(text, "\n")
+	for lineIdx, whole := range lines {
 		line := whole
-		if capturingSet {
-			end := strings.Index(line, closeTagText)
+		if capKind != captureNone {
+			closeMarker := closeTagText
+			if capKind == captureVis {
+				closeMarker = visCloseTagText
+			}
+			end := strings.Index(line, closeMarker)
 			if end < 0 {
 				capturing += "\n" + line
 				continue
 			}
-			closeTag(capturing + "\n" + line[:end])
-			capturing, capturingSet = "", false
-			line = line[end+len(closeTagText):]
+			full := capturing + "\n" + line[:end]
+			if capKind == captureVis {
+				closeVis(full)
+			} else {
+				closeRender(full)
+			}
+			capturing, capKind = "", captureNone
+			line = line[end+len(closeMarker):]
 			if strings.TrimSpace(line) == "" {
 				continue
 			}
@@ -110,63 +165,162 @@ func SplitReply(text string) []Segment {
 			continue
 		}
 		for {
-			start := openTag(line)
+			start, kind := nextOpenTag(line)
 			if start < 0 {
 				if strings.TrimSpace(line) != "" || line == whole {
 					markdown = append(markdown, line)
 				}
 				break
 			}
+			if kind == captureVis {
+				after := line[start+len(visOpenTagText):]
+				// Peek ahead across subsequent lines to verify the body looks
+				// like an HTML fragment (empty or starting with '<') so prose
+				// mentioning <droid-visualization> stays literal text.
+				preview := after
+				if strings.TrimSpace(preview) == "" && lineIdx+1 < len(lines) {
+					preview = strings.Join(lines[lineIdx+1:], "\n")
+				}
+				if end := strings.Index(preview, visCloseTagText); end >= 0 {
+					preview = preview[:end]
+				}
+				if !looksLikeVisualizationBody(preview) {
+					// Keep the literal tag and advance past it on this line.
+					markdown = append(markdown, line[:start+len(visOpenTagText)])
+					line = after
+					if line == "" {
+						break
+					}
+					continue
+				}
+				if before := line[:start]; strings.TrimSpace(before) != "" {
+					markdown = append(markdown, before)
+				}
+				if end := strings.Index(after, visCloseTagText); end >= 0 {
+					closeVis(after[:end])
+					line = after[end+len(visCloseTagText):]
+					if strings.TrimSpace(line) == "" {
+						break
+					}
+					continue
+				}
+				capturing, capKind = after, captureVis
+				break
+			}
+
 			if before := line[:start]; strings.TrimSpace(before) != "" {
 				markdown = append(markdown, before)
 			}
 			after := line[start+len(openTagText):]
 			end := strings.Index(after, closeTagText)
 			if end < 0 {
-				capturing, capturingSet = after, true
+				capturing, capKind = after, captureRender
 				break
 			}
-			closeTag(after[:end])
+			closeRender(after[:end])
 			line = after[end+len(closeTagText):]
 			if strings.TrimSpace(line) == "" {
 				break
 			}
 		}
 	}
-	if capturingSet {
+	switch capKind {
+	case captureRender:
 		flush()
 		segments = append(segments, Segment{Kind: Pending, Raw: capturing})
+	case captureVis:
+		flush()
+		segments = append(segments, Segment{
+			Kind:  VisualizationPending,
+			Raw:   capturing,
+			Title: ReadVisualizationTitle(capturing),
+		})
 	}
 	flush()
 	return segments
 }
 
-// openTag is where the line's first tag opens; one inside an inline code span
-// is text.
-func openTag(line string) int {
+// nextOpenTag returns the index and kind of the line's first render or
+// visualization open tag outside inline code spans.
+func nextOpenTag(line string) (int, captureKind) {
 	spans := codeSpans(line)
-	for from := 0; from <= len(line); {
-		i := strings.Index(line[from:], openTagText)
-		if i < 0 {
-			return -1
-		}
-		at := from + i
-		inside := false
-		for _, s := range spans {
-			if at > s[0] && at < s[1] {
-				inside = true
-				break
+	best := -1
+	bestKind := captureNone
+	find := func(tag string, kind captureKind) {
+		for from := 0; from <= len(line); {
+			i := strings.Index(line[from:], tag)
+			if i < 0 {
+				return
 			}
+			at := from + i
+			inside := false
+			for _, s := range spans {
+				if at > s[0] && at < s[1] {
+					inside = true
+					break
+				}
+			}
+			if !inside {
+				if best < 0 || at < best {
+					best = at
+					bestKind = kind
+				}
+				return
+			}
+			from = at + 1
 		}
-		if !inside {
-			return at
-		}
-		from = at + 1
 	}
-	return -1
+	find(openTagText, captureRender)
+	find(visOpenTagText, captureVis)
+	return best, bestKind
 }
 
-var backticks = regexp.MustCompile("`+")
+var (
+	backticks  = regexp.MustCompile("`+")
+	visTitleRe = regexp.MustCompile(`(?is)<([a-z][a-z0-9]*)\b[^>]*\bclass\s*=\s*["'][^"']*\bvis-title\b[^"']*["'][^>]*>([\s\S]*?)</([a-z][a-z0-9]*)\s*>`)
+	htmlTagRe  = regexp.MustCompile(`<[^<>]*>`)
+	visSpaceRe = regexp.MustCompile(`\s+`)
+)
+
+// ReadVisualizationTitle returns the plain text of a visualization fragment's
+// first closed element carrying the `vis-title` class, or "" if none is found.
+func ReadVisualizationTitle(fragment string) string {
+	for _, m := range visTitleRe.FindAllStringSubmatch(fragment, -1) {
+		if !strings.EqualFold(m[1], m[3]) {
+			continue
+		}
+		plain := html.UnescapeString(htmlTagRe.ReplaceAllString(m[2], ""))
+		plain = strings.TrimSpace(visSpaceRe.ReplaceAllString(plain, " "))
+		if plain != "" {
+			return plain
+		}
+	}
+	return ""
+}
+
+// StripVisualizationTags removes every <droid-visualization> region from text,
+// keeping the surrounding Markdown prose rejoined as separate paragraphs.
+func StripVisualizationTags(text string) string {
+	if !HasVisualizationTag(text) {
+		return text
+	}
+	var parts []string
+	for _, seg := range SplitReply(text) {
+		switch seg.Kind {
+		case Markdown:
+			if trimmed := strings.TrimSpace(seg.Text); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		case Render:
+			if raw, err := json.Marshal(seg.Spec); err == nil {
+				parts = append(parts, openTagText+string(raw)+closeTagText)
+			}
+		case Pending:
+			parts = append(parts, openTagText+seg.Raw)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
 
 // codeSpans are the line's code spans: a backtick run up to the next run of
 // the same length.
@@ -314,11 +468,13 @@ func Numbers(props map[string]any, key string) []float64 {
 	return out
 }
 
-// Cell is a cell's text: strings and numbers as they are, anything else as JSON.
+// Cell is a table cell's text: strings and numbers as they are, anything else
+// as JSON.
 func Cell(value any) string {
-	switch v := value.(type) {
-	case nil:
+	if value == nil {
 		return ""
+	}
+	switch v := value.(type) {
 	case string:
 		return v
 	case float64:
@@ -349,11 +505,29 @@ const (
 )
 
 var tones = map[string]Tone{
-	"success": ToneSuccess, "ok": ToneSuccess, "done": ToneSuccess, "completed": ToneSuccess, "green": ToneSuccess,
-	"warning": ToneWarning, "warn": ToneWarning, "pending": ToneWarning, "yellow": ToneWarning,
-	"error": ToneError, "danger": ToneError, "failed": ToneError, "red": ToneError,
-	"info": ToneInfo, "tip": ToneInfo, "note": ToneInfo, "blue": ToneInfo, "cyan": ToneInfo,
-	"gray": ToneMuted, "grey": ToneMuted, "dim": ToneMuted, "muted": ToneMuted, "secondary": ToneMuted,
+	"success":   ToneSuccess,
+	"ok":        ToneSuccess,
+	"done":      ToneSuccess,
+	"completed": ToneSuccess,
+	"green":     ToneSuccess,
+	"warning":   ToneWarning,
+	"warn":      ToneWarning,
+	"pending":   ToneWarning,
+	"yellow":    ToneWarning,
+	"error":     ToneError,
+	"danger":    ToneError,
+	"failed":    ToneError,
+	"red":       ToneError,
+	"info":      ToneInfo,
+	"tip":       ToneInfo,
+	"note":      ToneInfo,
+	"blue":      ToneInfo,
+	"cyan":      ToneInfo,
+	"gray":      ToneMuted,
+	"grey":      ToneMuted,
+	"dim":       ToneMuted,
+	"muted":     ToneMuted,
+	"secondary": ToneMuted,
 }
 
 func ToneOf(name string) Tone {
@@ -363,10 +537,17 @@ func ToneOf(name string) Tone {
 	return ToneDefault
 }
 
-// Fraction is a fraction for a bar, clamped to 0..1.
+// Fraction is value/max clamped to 0..1, or 0 when max is not positive.
 func Fraction(value, max float64) float64 {
 	if !(max > 0) {
 		return 0
 	}
-	return math.Min(1, math.Max(0, value/max))
+	f := value / max
+	if f < 0 {
+		return 0
+	}
+	if f > 1 {
+		return 1
+	}
+	return f
 }
