@@ -327,26 +327,20 @@ func (u usageLook) panelPools(pools []llmusage.PoolSummaryView) {
 	})
 }
 
-// expiringLine is the panel's one line about monthly quota about to be lost.
+// expiringLine is the panel's lines about the next deadline of the Deadline
+// Ledger and whether the keys' pace meets it.
 func (u usageLook) expiringLine(e llmusage.ExpiringView) {
 	p := u.P
 	u.Card().Tooltip(e.Help).Style(s.Padding(u.Px(10), u.Px(14)), s.Gap(u.Px(4))).Children(func() {
 		ui.Row().Style(s.Gap(u.Px(6))).Children(func() {
-			u.Icon(dashkit.IconClock, 12, u.Tone(e.SummaryTone))
-			u.Text(L("Expiring"), 12).Style(s.FontWeight(s.Semibold), s.TextColor(u.Tone(dashkit.PrimaryTone(dashkit.QuietTone(e.SummaryTone)))))
+			u.Icon(dashkit.IconClock, 12, u.Tone(e.Tone))
+			u.Text(L("Expiring"), 12).Style(s.FontWeight(s.Semibold), s.TextColor(u.Tone(dashkit.PrimaryTone(e.Tone))))
 			u.Text(e.Summary, 11).Style(s.TextColor(p.Secondary), s.FontFeatures("tnum"), s.SingleLine(true), s.Shrink(1))
 		})
-		ui.Row().Style(s.Gap(u.Px(6)), s.Padding(0, 0, 0, u.Px(18)), s.Align(s.End)).Children(func() {
-			u.Text(e.Credits, 14).Style(s.FontWeight(s.Semibold), s.FontFeatures("tnum"))
-			u.Text(L("credits expire"), 11).Style(s.TextColor(p.Tertiary))
-			if e.Loss != "" {
-				ui.Spacer()
-				u.Text(e.Loss, 11).Style(s.FontWeight(s.Medium), s.TextColor(p.Danger), s.FontFeatures("tnum"))
-			} else if e.RiskLoss != "" {
-				ui.Spacer()
-				u.Text(e.RiskLoss, 11).Style(s.FontWeight(s.Medium), s.TextColor(p.Warning), s.FontFeatures("tnum"))
-			}
-		})
+		u.Text(e.Need, 12).Style(s.FontWeight(s.Medium), s.FontFeatures("tnum"), s.Padding(0, 0, 0, u.Px(18)), s.SingleLine(true))
+		if e.Short != "" {
+			u.Text(e.Short, 11).Style(s.TextColor(u.Tone(e.Tone)), s.FontFeatures("tnum"), s.Padding(0, 0, 0, u.Px(18)), s.SingleLine(true))
+		}
 	})
 }
 

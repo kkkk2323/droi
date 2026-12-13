@@ -4,42 +4,23 @@ import (
 	"strings"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
+	"github.com/kkkk2323/droi/apps/native/pkg/llmproxy/keys"
 )
 
-// Credits are Factory's billable tokens, what the quota windows count:
-//
-//	credits = mult × (input + 1.25×cacheWrite + crMult×cacheRead + outMult×output)
-//
-// Factory does not publish the size of a window. These sizes, a Pro key's,
-// were fitted from droid-proxy's request log against the keys' usedPercent
-// snapshots (MonthlyStandardCredits from 2026-10, error under 4%;
-// WeeklyStandardCredits and FiveHourStandardCredits updated for 2026-11, when
-// a month shifted from two weeks of quota to three); a bigger plan's are its
-// keys.PlanScale times them.
+// Credits are Factory's billable tokens, what the quota windows count. The
+// sizes of a Pro key's windows are the Key Pool's (keys.MonthlyStandardCredits
+// says how they were fitted), which routes on them too.
 const (
-	FiveHourStandardCredits     = 8_570_000
-	PlusFiveHourStandardCredits = 15_000_000
-	MaxFiveHourStandardCredits  = 20_000_000
-	WeeklyStandardCredits       = 25_700_000
-	MonthlyStandardCredits      = 77_100_000
+	FiveHourStandardCredits     = keys.FiveHourStandardCredits
+	PlusFiveHourStandardCredits = keys.PlusFiveHourStandardCredits
+	MaxFiveHourStandardCredits  = keys.MaxFiveHourStandardCredits
+	WeeklyStandardCredits       = keys.WeeklyStandardCredits
+	MonthlyStandardCredits      = keys.MonthlyStandardCredits
 )
 
 // FiveHourShare is the percent of a key's monthly Standard quota that one
-// 5-hour window holds. Unlike the weekly and monthly windows, Factory's
-// 5-hour burst cap grows slower than PlanScale: a Pro key's holds about a
-// third of a week (~8.57M / 77.1M ≈ 11.1%), while on a Max key (2026-11
-// request log) it holds about 20M of the 771M month (≈ 2.6%), so draining a
-// full Max week takes ~13 five-hour windows (~65 hours).
-func FiveHourShare(plan string) float64 {
-	switch plan {
-	case "pro_plus":
-		return float64(PlusFiveHourStandardCredits) / (5 * MonthlyStandardCredits) * 100
-	case "max", "ultra":
-		return float64(MaxFiveHourStandardCredits) / (10 * MonthlyStandardCredits) * 100
-	default:
-		return float64(FiveHourStandardCredits) / MonthlyStandardCredits * 100
-	}
-}
+// 5-hour window holds.
+func FiveHourShare(plan string) float64 { return keys.FiveHourShare(plan) }
 
 // WindowCredits is the Standard credits behind percent of a window; ok is
 // false for the 5-hour window, whose size is the least certain.

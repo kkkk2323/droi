@@ -49,6 +49,31 @@ func (s Spend) ProjectedToday() (float64, bool) {
 	return s.Today + math.Max(0, s.UsualDay-s.UsualByNow), true
 }
 
+// BestRun is the most spent a day on average over any days whole days in a
+// row that Daily holds, today left out; with fewer whole days than that it
+// takes them all. got is how many days it averaged, 0 without a whole day.
+func (s Spend) BestRun(days int) (perDay float64, got int) {
+	whole := s.Daily
+	if len(whole) > 0 {
+		whole = whole[:len(whole)-1]
+	}
+	if len(whole) == 0 {
+		return 0, 0
+	}
+	got = min(max(days, 1), len(whole))
+	sum := 0.0
+	for i, d := range whole {
+		sum += d.Spent
+		if i >= got {
+			sum -= whole[i-got].Spent
+		}
+		if i >= got-1 {
+			perDay = math.Max(perDay, sum/float64(got))
+		}
+	}
+	return perDay, got
+}
+
 type spendDelta struct {
 	at    time.Time
 	spent float64

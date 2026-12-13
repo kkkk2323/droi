@@ -526,7 +526,7 @@ func TestUsageTabPages(t *testing.T) {
 			h.until("the tab's own reads", func() bool { return usageReadsDone(h.a) })
 			usageSample(h.a, time.Now())
 			h.until("the sample", func() bool { return h.hasText("fk-4f2a1...91be") })
-			for _, want := range []string{"今天已用", "近 14 天", "需提前动用", "即将作废", "可用 3/4 把", "额度更新于", "少用 ", "月额度重置前", "到重置前匀速每天", "重置时会作废", "可以加快到每天"} {
+			for _, want := range []string{"今天已用", "近 14 天", "即将作废", "3 把 key · 未来 7 天 3 个期限", "用不完", "周额度重置", "月额度到期", "可用 3/4 把", "额度更新于", "少用 ", "月额度重置前", "到重置前匀速每天", "重置时会作废", "可以加快到每天"} {
 				if !h.hasText(want) {
 					t.Errorf("no %q in %q", want, h.tt.Texts())
 				}
@@ -599,19 +599,99 @@ func TestANewerDroisDroidShowsACard(t *testing.T) {
 	h.assertClean()
 }
 
-// TestUrgentExpiringSection verifies the dedicated Start soon section renders
-// both a live-weekly early-start key (countdown + required weekly spend +
-// segment breakdown) and a guaranteed-loss key separately from Expiring.
-func TestUrgentExpiringSection(t *testing.T) {
+// TestExpiringLedgerSection draws the Deadline Ledger (ADR 0042) with each
+// verdict: the two shared Max keys of 2026-12-13 that started it, a key that
+// spending faster saves, one that normal use covers, no log to judge by,
+// weeks that have not started, and nothing due.
+func TestExpiringLedgerSection(t *testing.T) {
 	h0 := keyPoolTestHost(t)
-	now := time.Date(2026, 12, 7, 11, 0, 0, 0, time.Local)
-	at := func(d time.Duration) string { return now.Add(d).UTC().Format(time.RFC3339) }
-	pct := func(v float64) *float64 { return &v }
+	now := time.Date(2026, 12, 13, 15, 30, 0, 0, time.Local)
+	on := func(d, hh, mm int) string {
+		return time.Date(2026, 12, d, hh, mm, 0, 0, time.Local).UTC().Format(time.RFC3339)
+	}
+	in := func(d time.Duration) string { return now.Add(d).UTC().Format(time.RFC3339) }
+	day := 24 * time.Hour
 	checked := now.Add(-2 * time.Minute)
+	key := func(index int, masked, plan string, current bool, limits keys.PoolLimits) keypool.Key {
+		used := 0.0
+		for _, b := range []*keys.BucketLimit{limits.FiveHour, limits.Weekly, limits.Monthly} {
+			if b != nil {
+				used = max(used, b.UsedPercent)
+			}
+		}
+		return keypool.Key{ID: "k" + itoa(index), Masked: masked, Current: current, State: keys.KeyState{
+			Index: index, Key: masked, Plan: plan, Active: current, Status: "ok",
+			StandardPercent: &used, StandardAvailable: true, UsageCheckedAt: &checked,
+			Limits: &keys.KeyLimits{Standard: &limits},
+		}}
+	}
+	first := func(current bool) keypool.Key {
+		return key(1, "fk-first...0001", "max", current, keys.PoolLimits{
+			FiveHour: &keys.BucketLimit{UsedPercent: 3, WindowEnd: on(13, 20, 13)},
+			Weekly:   &keys.BucketLimit{UsedPercent: 2, WindowEnd: on(19, 10, 49)},
+			Monthly:  &keys.BucketLimit{UsedPercent: 5, WindowEnd: on(29, 11, 50)},
+		})
+	}
+	second := key(2, "fk-secnd...0002", "max", true, keys.PoolLimits{
+		FiveHour: &keys.BucketLimit{UsedPercent: 3, WindowEnd: on(13, 20, 17)},
+		Weekly:   &keys.BucketLimit{UsedPercent: 51, WindowEnd: on(17, 9, 1)},
+		Monthly:  &keys.BucketLimit{UsedPercent: 53, WindowEnd: on(19, 8, 0)},
+	})
+	// The quota log's days in tenths of a Pro key's month (7.7M), today
+	// last, with the last 7 days' average in millions of credits.
+	log := func(average float64, tenths ...float64) spendState {
+		s := llmusage.Spend{Recent: average * 1e6 / llmusage.MonthlyStandardCredits * 100, HasRecent: true, Days: 7}
+		midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		for i, v := range tenths {
+			s.Daily = append(s.Daily, llmusage.DaySpend{Day: midnight.AddDate(0, 0, i-len(tenths)+1), Spent: v * 10})
+		}
+		s.Today = tenths[len(tenths)-1] * 10
+		s.UsualByNow, s.UsualDay = s.Recent*0.6, s.Recent
+		return spendState{spend: s, has: true}
+	}
+	asSpent := log(24.2, 4, 0, 2, 2, 2, 4, 1, 0, 3, 1, 3, 3, 5, 7, 1)
+	cases := []struct {
+		name  string
+		keys  []keypool.Key
+		spend spendState
+		alert bool
+		want  []string
+	}{
+		{"too-much", []keypool.Key{first(false), second}, asSpent, false, []string{
+			"2 把 key · 未来 7 天 3 个期限", "用不完", "12/19 10:49 前要用 544M（每天 93.8M）",
+			"近 7 天平均每天 24.2M · 近 14 天最快的 6 天每天 28.3M", "按这个速度，这些期限预计作废约 440M，其中 36.4M 已确定",
+			"周额度重置", "月额度到期", "要用 126M", "要用 326M", "要用 218M", "累计 544M", "另有 36.4M 已确定作废",
+			"到重置前匀速每天 93.8M",
+		}},
+		{"speed-up", []keypool.Key{first(true)}, log(24.2, 2, 2, 3, 3, 4, 3, 2, 3, 5, 5, 5, 5, 5, 6, 1), true, []string{
+			"1 把 key · 未来 7 天 1 个期限", "要加快到每天 37.6M", "12/19 10:49 前要用 218M（每天 37.6M）",
+			"近 7 天平均每天 24.2M · 近 14 天最快的 6 天每天 39.8M", "按这个速度，这些期限预计作废约 78",
+		}},
+		{"enough", []keypool.Key{key(1, "fk-light...0003", "max", true, keys.PoolLimits{
+			Weekly:  &keys.BucketLimit{UsedPercent: 30, WindowEnd: on(17, 9, 1)},
+			Monthly: &keys.BucketLimit{UsedPercent: 88, WindowEnd: on(19, 8, 0)},
+		})}, asSpent, false, []string{
+			"正常使用就够", "12/19 08:00 前要用 92.5M（每天 16.3M）", "近 7 天平均每天 24.2M", "按这个速度，每个期限都能赶上",
+		}},
+		{"no-log", []keypool.Key{first(false), second}, spendState{}, false, []string{
+			"12/19 10:49 前要用 544M（每天 93.8M）", "记录满 1 天后可以对比；36.4M 已确定作废",
+		}},
+		{"not-started", []keypool.Key{
+			key(1, "fk-idle0...0004", "max", false, keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 5, WindowEnd: in(10 * day)}}),
+			key(2, "fk-idle1...0005", "pro", true, keys.PoolLimits{Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: in(15 * day)}}),
+		}, asSpent, false, []string{
+			"周额度未开始，按现在开始算", "要用 257M", "另有 218M 已确定作废", "周额度未开始，最晚 12/14 05:30 开始用", "要用 18M",
+		}},
+		{"nothing-due", []keypool.Key{key(1, "fk-fresh...0006", "max", true, keys.PoolLimits{
+			Weekly:  &keys.BucketLimit{UsedPercent: 10, WindowEnd: in(3 * day)},
+			Monthly: &keys.BucketLimit{UsedPercent: 20, WindowEnd: in(25 * day)},
+		})}, asSpent, false, []string{"未来 7 天没有月额度会作废。"}},
+	}
 	for _, theme := range []string{"light", "dark"} {
 		t.Run(theme, func(t *testing.T) {
 			h := newHarnessWith(t, oneSession(), theme, func(cfg *Config) {
 				cfg.Host = h0
+				cfg.MenuBar = &MenuBar{}
 				cfg.Now = func() time.Time { return now }
 				prefs.Language.Set(cfg.Prefs, string(l10n.Chinese))
 			})
@@ -620,71 +700,66 @@ func TestUrgentExpiringSection(t *testing.T) {
 			h.click(l10n.T("Settings"))
 			h.click(l10n.T("Usage"))
 			h.until("the tab's own reads", func() bool { return usageReadsDone(h.a) })
-			st := keypool.State{
-				Running: true,
-				Mode:    keypool.Auto,
-				Keys: []keypool.Key{
-					{
-						ID: "k1", Masked: "fk-p56Bd...3e5M",
-						State: keys.KeyState{
-							Index: 1, Key: "fk-p56Bd...3e5M", Plan: "max", Status: "ok",
-							StandardPercent: pct(10), StandardAvailable: true, UsageCheckedAt: &checked,
-							Limits: &keys.KeyLimits{Standard: &keys.PoolLimits{
-								Monthly: &keys.BucketLimit{UsedPercent: 10, WindowEnd: at(22 * 24 * time.Hour)},
-							}},
-						},
-					},
-					{
-						ID: "k2", Masked: "fk-jU6As...rTPY", Current: true,
-						State: keys.KeyState{
-							Index: 2, Key: "fk-jU6As...rTPY", Plan: "max", Active: true, Status: "ok",
-							StandardPercent: pct(32), StandardAvailable: true, UsageCheckedAt: &checked,
-							Limits: &keys.KeyLimits{Standard: &keys.PoolLimits{
-								Weekly:  &keys.BucketLimit{UsedPercent: 0, WindowEnd: at(72 * time.Hour)},
-								Monthly: &keys.BucketLimit{UsedPercent: 32, WindowEnd: at(11*24*time.Hour + 20*time.Hour)},
-							}},
-						},
-					},
-					{
-						ID: "k3", Masked: "fk-loss0...9999",
-						State: keys.KeyState{
-							Index: 3, Key: "fk-loss0...9999", Plan: "pro", Status: "ok",
-							StandardPercent: pct(58), StandardAvailable: true, UsageCheckedAt: &checked,
-							Limits: &keys.KeyLimits{Standard: &keys.PoolLimits{
-								Weekly:  &keys.BucketLimit{UsedPercent: 58, WindowEnd: at(3*24*time.Hour + 5*time.Hour)},
-								Monthly: &keys.BucketLimit{UsedPercent: 35, WindowEnd: at(9 * 24 * time.Hour)},
-							}},
-						},
-					},
-				},
-			}
-			us := &h.a.usage
-			us.init(h.a)
-			far := now.Add(time.Hour)
-			us.poolAt = far
-			us.poolSig.Set(st)
-			us.spendAt = far
-			us.spendSig.Set(spendState{})
-			us.refreshingSig.Set(false)
-			h.until("the Start soon section", func() bool { return h.hasText("需提前动用") })
-			for _, want := range []string{
-				"需提前动用",
-				"fk-jU6As...rTPY",
-				"最晚 2 天 4 小时内开始用（12/9 15:00 前）",
-				"本周重置前（12/10 11:00）至少用 87.3M，否则作废 87.3M",
-				"需用 87.3M / 上限 257M",
-				"上限 180M",
-				"已注定作废 13.6M",
-				"即将作废",
-			} {
-				if !h.hasText(want) {
-					t.Errorf("missing %q in %q", want, h.tt.Texts())
+			panel := ui.NewTesterWith(h.a.MenuBarPanel, MenuBarPanelWidth, 900, ui.TesterOptions{Now: now})
+			for _, c := range cases {
+				us := &h.a.usage
+				us.init(h.a)
+				far := now.Add(time.Hour)
+				us.poolAt, us.spendAt = far, far
+				us.poolSig.Set(keypool.State{Running: true, Mode: keypool.Auto, Keys: c.keys})
+				us.spendSig.Set(c.spend)
+				us.refreshingSig.Set(false)
+				h.until(c.name, func() bool { return h.hasText(c.want[0]) })
+				for _, want := range c.want {
+					if !h.hasText(want) {
+						t.Errorf("%s: missing %q in %q", c.name, want, h.tt.Texts())
+					}
+				}
+				for _, gone := range []string{"需提前动用", "内开始用", "小时内到期"} {
+					if h.hasText(gone) {
+						t.Errorf("%s: %q is still on the page", c.name, gone)
+					}
+				}
+				if got := h.a.MenuBarItem().Icon == llmusage.TrayExpiring; got != c.alert {
+					t.Errorf("%s: the menu bar icon alerts = %v, want %v", c.name, got, c.alert)
+				}
+				for range 3 {
+					panel.Frame()
+				}
+				if c.name != "nothing-due" {
+					for _, want := range []string{"即将作废", panelNeed(c.want)} {
+						if !hasAny(panel.Texts(), want) {
+							t.Errorf("%s: no %q in the panel: %q", c.name, want, panel.Texts())
+						}
+					}
+				} else if hasAny(panel.Texts(), "即将作废") {
+					t.Errorf("nothing due, yet the panel has the line: %q", panel.Texts())
+				}
+				// The cycle card, the ledger and the keys under it, for the shot.
+				h.tt.Scroll(ui.Point{X: refW / 2, Y: refH / 2}, 0, -8000)
+				h.frame()
+				if r, ok := h.tt.Find("月额度重置前"); ok {
+					h.tt.Scroll(ui.Point{X: refW / 2, Y: refH / 2}, 0, r.Y-96)
+					h.frame()
+				}
+				h.shoot("usage-expiring-" + c.name + "-" + theme)
+				if dir := os.Getenv("DROI_NATIVE_SHOTS"); dir != "" {
+					writePNG(filepath.Join(dir, "menubar-expiring-"+c.name+"-"+theme+".png"), panel.Image())
 				}
 			}
-			// Scroll directly to the Start soon & Expiring sections for screenshot inspection.
-			h.tt.Scroll(ui.Point{X: refW / 2, Y: refH / 2}, 0, 360)
-			h.frame()
-			h.shoot("usage-urgent-expiring-" + theme)
+			h.assertClean()
+			assertTesterClean(t, panel)
 		})
 	}
+}
+
+// panelNeed is the deadline line of a case, which the menu bar panel shows
+// too: the wanted text that says by when.
+func panelNeed(want []string) string {
+	for _, w := range want {
+		if strings.Contains(w, " 前要用 ") {
+			return w
+		}
+	}
+	return "要用 "
 }

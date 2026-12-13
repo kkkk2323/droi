@@ -38,6 +38,9 @@ _Avoid_: patch, recipe, preload (on its own)
 The Factory API keys Droi keeps for the LLM requests of Droi's droid, one of them current. In Automatic mode Droi moves to another key when the current one runs out; in Manual mode it keeps the one chosen. A key's Factory plan (Pro, Plus, Max, Ultra) sets the size of its quota, and the Usage tab counts a Max key's percent as ten of a Pro key's. Kept in Droi's own data, apart from droid-proxy's.
 _Avoid_: key list, key rotation, accounts (a Factory Account is a login, not a key)
 
+**Deadline Ledger**:
+What the Key Pool must spend of each key's Standard month, and by when, for none of it to be lost: one deadline per weekly reset and month end that the later windows cannot make up for (ADR 0042). It follows from Factory's windows alone. Routing moves droid to the key whose deadline comes first; Settings → Usage lists the deadlines of the next 7 days and says whether the keys' own pace meets them: Normal use is enough, Speed up, or More than can be used.
+_Avoid_: start-by countdown, early-use keys, urgent keys
 **LLM Proxy**:
 The Key Pool's local proxy Droi's droid sends its Factory traffic through. It forwards requests unchanged, except that the reply at `/api/feature-flags` also names the models Settings lets use Script (ADR 0028), and it refuses an LLM request whose key is not in the Key Pool (ADR 0033). It records requests, their events and each key's quota for Settings → Usage; it also keeps prompt caches warm. Not the Gateway, and not droid-proxy.
 _Avoid_: dp, gateway, MITM
