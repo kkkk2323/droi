@@ -95,8 +95,8 @@ const (
 	TrayOK      TrayIcon = "ok"
 	TrayWarning TrayIcon = "warning"
 	TrayDanger  TrayIcon = "danger"
-	// TrayExpiring: a key must start being used soon, or part of its month
-	// is lost.
+	// TrayExpiring: spending the keys faster than lately saves quota that
+	// is otherwise lost at a deadline (ExpiringView.Alert).
 	TrayExpiring TrayIcon = "expiring"
 )
 

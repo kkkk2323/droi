@@ -153,7 +153,7 @@ func TestTheMenuBarPanelWithData(t *testing.T) {
 			for range 5 {
 				panel.Frame()
 			}
-			for _, want := range []string{"Key 池", "今天已用", "每天上限", "到重置前匀速每天", "可加快到", "即将作废", "fk-4f2a1...91be", "4 把 key · 2 把需处理", "缓存预热", "额度更新于"} {
+			for _, want := range []string{"Key 池", "今天已用", "每天上限", "到重置前匀速每天", "可加快到", "即将作废", "3 把 key · 未来 7 天 3 个期限", "用不完 · 预计作废约 ", "fk-4f2a1...91be", "4 把 key · 2 把需处理", "缓存预热", "额度更新于"} {
 				if !hasAny(panel.Texts(), want) {
 					t.Errorf("no %q in the panel: %q", want, panel.Texts())
 				}

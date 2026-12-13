@@ -201,36 +201,12 @@ func (u *KeyUsage) poolLimitsFor(pool string) *PoolLimits {
 	return u.StandardLimits
 }
 
-// weeksPerMonth is how many full weekly windows one monthly window holds
-// (three since 2026-11, up from two in 2026-10).
-const weeksPerMonth = 3
-
-// fiveHourMonthlyShare is the percent of a key's monthly Standard quota one
-// 5-hour window holds for tier (matching llmusage.FiveHourShare).
-func fiveHourMonthlyShare(tier string) float64 {
-	switch tier {
-	case "pro_plus":
-		return 15_000_000.0 / (5 * 77_100_000.0) * 100
-	case "max", "ultra":
-		return 20_000_000.0 / (10 * 77_100_000.0) * 100
-	default:
-		return 8_570_000.0 / 77_100_000.0 * 100
-	}
-}
-
 // futureWeeksCapacity is the monthly percent that weekly windows starting at
 // weekEnd can carry before monthEnd, each week capped by its 5-hour windows.
 func futureWeeksCapacity(weekEnd, monthEnd time.Time, fiveShare float64) float64 {
-	const weekShare = 100.0 / weeksPerMonth
 	total := 0.0
-	for t := weekEnd; t.Before(monthEnd); {
-		segEnd := t.Add(weeklyWindowHours * time.Hour)
-		if monthEnd.Before(segEnd) {
-			segEnd = monthEnd
-		}
-		fCap := math.Ceil(segEnd.Sub(t).Hours()/fiveHourWindowHours) * fiveShare
-		total += math.Min(weekShare, fCap)
-		t = segEnd
+	for _, w := range weeksBetween(weekEnd, monthEnd, fiveShare, nil) {
+		total += w.Cap
 	}
 	return total
 }
@@ -267,10 +243,10 @@ func quotaDeadlineMs(limits *PoolLimits, plan string, now time.Time) float64 {
 			availWeeks := math.Ceil(monthly.Sub(now).Hours() / weeklyWindowHours)
 			needWeeks := math.Ceil(rem * weeksPerMonth / 100)
 			if w := math.Min(needWeeks, availWeeks); w > 1 {
-				tailPct := rem - (w-1)*(100.0/weeksPerMonth)
+				tailPct := rem - (w-1)*WeeklyShare
 				tailHours := 0.0
 				if tailPct > 0 {
-					if n := math.Ceil(tailPct / fiveHourMonthlyShare(plan)); n > 1 {
+					if n := math.Ceil(tailPct / FiveHourShare(plan)); n > 1 {
 						tailHours = (n - 1) * fiveHourWindowHours
 					}
 				}
@@ -290,7 +266,7 @@ func quotaDeadlineMs(limits *PoolLimits, plan string, now time.Time) float64 {
 // monthlyAtRisk reports whether the weekly windows that can open between
 // weekEnd and monthEnd hold less than the monthly remainder.
 func monthlyAtRisk(monthlyUsed float64, weekEnd, monthEnd time.Time, plan string) bool {
-	return 100-monthlyUsed > futureWeeksCapacity(weekEnd, monthEnd, fiveHourMonthlyShare(plan))+1e-9
+	return 100-monthlyUsed > futureWeeksCapacity(weekEnd, monthEnd, FiveHourShare(plan))+1e-9
 }
 
 // poolResetMs returns the real reset timestamp (ms) of the given pool when it
