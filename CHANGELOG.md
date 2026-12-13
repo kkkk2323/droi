@@ -1,3 +1,12 @@
+## 1.103.0 - 2026-12-13
+
+### Changed
+
+- Rebuilt Settings → Usage's **Expiring** section on one Deadline Ledger that the Key Pool's routing reads too (ADR 0042). It lists every deadline of the next 7 days, weekly resets included: when, which key, how much the key must spend by then, and the sum over the keys. A key whose month ends later but that must spend part of it before this week's reset is now listed (#371).
+- Replaced the start-by countdown, which assumed spending at the 5-hour limit around the clock, with a verdict against what the keys really spent, from the quota log, which counts every computer that uses them: **Normal use is enough**, **Speed up**, or **More than can be used**, with the loss expected at the last 7 days' average. The menu bar icon turns only for **Speed up** (#371).
+- Made the **Before the monthly resets** card read the same ledger, so its even pace counts weekly resets and matches the Expiring section, and coloured it only when the keys have been spent that fast before (#371).
+- Removed the **Start soon** section and the Expiring section's 24-hour, 3-day and later buckets and per-key chips (#371).
+
 ## 1.102.0 - 2026-12-12
 
 ### Added
