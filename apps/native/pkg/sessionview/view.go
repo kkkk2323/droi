@@ -18,6 +18,7 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	droid "github.com/kkkk2323/droid-sdk-go"
 	"github.com/kkkk2323/droid-sdk-go/controller"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
@@ -905,18 +906,21 @@ func (v *View) Open() {
 	v.postUI(func() { v.syncLoad() })
 	go func() {
 		limit := int64(LoadedMessageLimit)
-		err := loadKeepingArchived(v.env.Ctx, v.id, func() error {
-			// A load the Daemon refused marked the Session unknown.
-			ctl.Store().ClearNotFound(v.id)
-			_, err := ctl.LoadSession(v.env.Ctx, protocol.LoadSessionParams{SessionID: v.id, MessageLimit: &limit})
-			return err
-		}, func() (archiver, error) {
-			c, err := ctl.Client()
-			if err != nil {
-				return nil, err
-			}
-			return c, nil
-		})
+		load := func() error {
+			return loadKeepingArchived(v.env.Ctx, v.id, func() error {
+				// A load the Daemon refused marked the Session unknown.
+				ctl.Store().ClearNotFound(v.id)
+				_, err := ctl.LoadSession(v.env.Ctx, protocol.LoadSessionParams{SessionID: v.id, MessageLimit: &limit})
+				return err
+			}, func() (archiver, error) {
+				c, err := ctl.Client()
+				if err != nil {
+					return nil, err
+				}
+				return c, nil
+			})
+		}
+		err := loadRetryingClose(v.env.Ctx, load)
 		v.mu.Lock()
 		v.loading = false
 		if err != nil {
@@ -928,6 +932,46 @@ func (v *View) Open() {
 			v.syncSession(true)
 		})
 	}()
+}
+
+// sessionClosingCode is the Daemon's JSON-RPC CONFLICT code, which a load
+// gets while another connection is still closing the Session.
+const sessionClosingCode = -32006
+
+// closingRetryWait bounds how long Open keeps trying a load the Daemon
+// refused because the Session is closing. A Session closed by another
+// connection (an Automation run's Session closes as its turn ends) refuses
+// a load until the close finishes, which is short unless its worker hangs.
+const closingRetryWait = 30 * time.Second
+
+// isSessionClosing reports whether err is the Daemon's refusal of a load
+// while the Session is closing (SessionClosingError).
+func isSessionClosing(err error) bool {
+	var rpc *droid.RPCError
+	return errors.As(err, &rpc) && rpc.Code == sessionClosingCode && rpc.Message == "The session is closing"
+}
+
+// loadRetryingClose runs load, trying again while the Daemon answers that
+// the Session is still closing.
+func loadRetryingClose(ctx context.Context, load func() error) error {
+	deadline := time.Now().Add(closingRetryWait)
+	wait := 150 * time.Millisecond
+	for {
+		err := load()
+		if err == nil || !isSessionClosing(err) || !time.Now().Before(deadline) {
+			return err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+		if wait *= 2; wait > 500*time.Millisecond {
+			wait = 500 * time.Millisecond
+		}
+	}
 }
 
 // archiver is what loadKeepingArchived needs of the Daemon besides the load.
