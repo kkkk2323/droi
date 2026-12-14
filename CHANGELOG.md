@@ -1,3 +1,9 @@
+## 1.103.1 - 2026-12-14
+
+### Fixed
+
+- Kept an open Session page loading after another connection closes its Session: when the Daemon refuses the reload while the close finishes (`-32006`, `The session is closing`), the page now retries until the Session loads instead of showing the error. This happened every time an Automation run finished while its Session stayed open.
+
 ## 1.103.0 - 2026-12-13
 
 ### Changed
