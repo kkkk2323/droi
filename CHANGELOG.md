@@ -1,3 +1,10 @@
+## 1.104.0 - 2026-12-15
+
+### Added
+
+- Added webhook-triggered Automations so a single Droi Host can receive GitHub (`X-Hub-Signature-256`) and Aliyun Codeup (`X-Codeup-Token`) PR/MR webhooks through `droi-relay` on `POST /webhooks/<id>`, with a built-in **PR Auto-Review** preset template, per-Automation `0600` `.webhook-secret` management (reveal, copy, and rotate), and Relay Webhook URL copying in the native Automations view (#373).
+- Added concurrent Automation execution (`maxConcurrency`), persistent SHA deduplication (`seen-events.json`), per-PR push coalescing while preserving explicit `@droi` / `/review` comment triggers, bounded queuing with HTTP `429` overflow rejection, pause-safe queue retention, automatic `ErrUnavailable` backoff retries on tick, and webhook event summaries in run history (#373).
+
 ## 1.103.1 - 2026-12-14
 
 ### Fixed
