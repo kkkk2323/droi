@@ -58,6 +58,49 @@ func TestABackgroundCommandShowsWhileItRuns(t *testing.T) {
 	h.assertClean()
 }
 
+// A Session with a task still running carries the sidebar mark even while it
+// has no view here: the Daemon's working state reports its background work.
+func TestABackgroundTaskIsMarkedWhileItsSessionIsClosed(t *testing.T) {
+	sc := backgroundJobScenario(t)
+	// Without the Script the scenario also carries: a running Script counts
+	// against the Daemon's background-work count, which this test reports.
+	sc.Sessions[0].Messages = append(sc.Sessions[0].Messages[:3:3], sc.Sessions[0].Messages[5])
+	h := newHarness(t, sc, "")
+	h.until("the Session list", func() bool { return h.hasText("Ship the release") })
+	id := h.d.Sessions[0].SessionID
+	if h.hasText("1 background task running") {
+		t.Fatalf("a Session with no view yet already shows its mark: %q", h.tt.Texts())
+	}
+
+	notifyWork := func(n int) {
+		t.Helper()
+		if err := h.d.Notify(id, map[string]any{"type": "droid_working_state_changed", "newState": "idle", "backgroundWork": n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notifyWork(1)
+	h.until("the closed Session's mark", func() bool { return h.hasText("1 background task running") })
+	notifyWork(0)
+	h.until("the mark gone", func() bool { return !h.hasText("1 background task running") })
+
+	notifyWork(1)
+	h.until("the mark back", func() bool { return h.hasText("1 background task running") })
+	h.openSession("Ship the release")
+	h.until("the view's own count", func() bool { return h.hasText("1 background task") && h.hasText("Running in background · ") })
+	if !h.hasText("1 background task running") {
+		t.Fatalf("opening the Session dropped the sidebar mark: %q", h.tt.Texts())
+	}
+	if err := h.d.Notify(id, map[string]any{"type": "create_message", "message": map[string]any{
+		"id": "execute-completion:toolu_bg", "role": "user", "content": []any{}, "createdAt": 1, "updatedAt": 1, "visibility": "llm_only"}}); err != nil {
+		t.Fatal(err)
+	}
+	h.until("the task ended", func() bool { return !h.hasText("Running in background") && !h.hasText("1 background task") })
+	if h.hasText("1 background task running") {
+		t.Fatalf("the sidebar kept the ended task's mark: %q", h.tt.Texts())
+	}
+	h.assertClean()
+}
+
 // The Daemon lists the command among the Session's background processes,
 // so its row has Stop, which ends it through the Daemon.
 func TestABackgroundProcessStopsFromTheList(t *testing.T) {

@@ -577,12 +577,17 @@ func (a *App) loadPending(force bool) {
 		res, err := read(a.ctx)
 		var pending map[string]pendingPrompts
 		var working map[string]string
+		var bgWork map[string]int
 		if err == nil {
 			pending = map[string]pendingPrompts{}
 			working = map[string]string{}
+			bgWork = map[string]int{}
 			for _, o := range res.Sessions {
 				if o.WorkingState != "" && o.WorkingState != protocol.DroidWorkingStateIdle {
 					working[o.SessionID] = string(o.WorkingState)
+				}
+				if o.BackgroundWorkCount != nil {
+					bgWork[o.SessionID] = int(*o.BackgroundWorkCount)
 				}
 				var p pendingPrompts
 				if o.PendingPermissionRequestCount != nil {
@@ -601,6 +606,7 @@ func (a *App) loadPending(force bool) {
 			if err == nil {
 				ws.pending = pending
 				a.mergeReportedBusy(working)
+				a.mergeBackgroundWork(bgWork)
 				a.recomputeWaiting()
 			}
 			if ws.pendingAgain {

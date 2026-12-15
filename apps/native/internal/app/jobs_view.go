@@ -6,6 +6,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/kkkk2323/droid-sdk-go/protocol"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
@@ -182,12 +183,110 @@ func (v *sessionView) jobList() {
 	})
 }
 
-// jobsRunning counts a Session's background tasks still running, as
-// far as a view this window keeps of it knows.
+// jobsRunning counts a Session's background tasks still running: from its
+// view when this window keeps one, else from the Daemon's last report, so a
+// Session closed here still shows the work it left running.
 func (a *App) jobsRunning(id string) int {
 	a.viewsRevSig.Get()
 	if v := a.views[id]; v != nil {
-		return len(v.BackgroundTasks())
+		n := len(v.BackgroundTasks())
+		if n > 0 || v.loaded() {
+			return n
+		}
 	}
-	return 0
+	return a.bgWorkSig.Get()[id]
+}
+
+// noteBackgroundWork records the Daemon's count of a Session's background
+// work, as its working-state notifications and opened-Session reads report it.
+func (a *App) noteBackgroundWork(id string, n int) {
+	a.mu.Lock()
+	changed := false
+	if n <= 0 {
+		if _, ok := a.bgWork[id]; ok {
+			delete(a.bgWork, id)
+			changed = true
+		}
+	} else if a.bgWork[id] != n {
+		a.bgWork[id] = n
+		changed = true
+	}
+	if changed {
+		a.bgWorkVer++
+	}
+	a.mu.Unlock()
+	if changed {
+		a.scheduleSync()
+	}
+}
+
+// mergeBackgroundWork applies background-work counts from an opened-Session
+// snapshot; Sessions absent from it keep what notifications last reported.
+func (a *App) mergeBackgroundWork(counts map[string]int) {
+	if len(counts) == 0 {
+		return
+	}
+	changed := false
+	a.mu.Lock()
+	for id, n := range counts {
+		if n <= 0 {
+			if _, ok := a.bgWork[id]; ok {
+				delete(a.bgWork, id)
+				changed = true
+			}
+		} else if a.bgWork[id] != n {
+			a.bgWork[id] = n
+			changed = true
+		}
+	}
+	if changed {
+		a.bgWorkVer++
+	}
+	a.mu.Unlock()
+	if changed {
+		a.scheduleSync()
+	}
+}
+
+const bgWorkRefresh = 30 * time.Second
+
+// readBackgroundWork reads the Daemon's background-work counts for its opened
+// Sessions, so a Session that left work running before this window started
+// carries its mark without being opened first.
+func (a *App) readBackgroundWork(force bool) {
+	if a.ctl == nil {
+		return
+	}
+	if a.bgWorkBusy {
+		a.bgWorkAgain = a.bgWorkAgain || force
+		return
+	}
+	if !force && !a.bgWorkAt.IsZero() && a.cfg.Now().Sub(a.bgWorkAt) < bgWorkRefresh {
+		return
+	}
+	a.bgWorkBusy = true
+	go func() {
+		cl, err := a.ctl.Client()
+		var res *protocol.ListOpenedSessionsResult
+		if err == nil {
+			res, err = cl.ListOpenedSessions(a.ctx, protocol.ListOpenedSessionsParams{})
+		}
+		a.post(func() {
+			a.bgWorkBusy = false
+			a.bgWorkAt = a.cfg.Now()
+			if err == nil {
+				counts := map[string]int{}
+				for _, o := range res.Sessions {
+					if o.BackgroundWorkCount != nil {
+						counts[o.SessionID] = int(*o.BackgroundWorkCount)
+					}
+				}
+				a.mergeBackgroundWork(counts)
+			}
+			if a.bgWorkAgain {
+				a.bgWorkAgain = false
+				a.readBackgroundWork(true)
+			}
+		})
+	}()
 }
