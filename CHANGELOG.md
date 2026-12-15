@@ -1,3 +1,10 @@
+## 1.104.1 - 2026-12-15
+
+### Changed
+
+- Reused the same Session per pull request (`pr-sessions.json`) across follow-up webhook pushes and `@droi` / `/review` comments so subsequent turns hit the model's prompt cache instead of reloading diff and codebase context from scratch, automatically falling back to a fresh Session if the recorded one was deleted or the Automation's model, working directory, or autonomy changed (#374).
+- Closed completed Automation Sessions before notifying the Scheduler so queued follow-up webhooks for the same PR do not race `load_session` against `close_session` (#374).
+
 ## 1.104.0 - 2026-12-15
 
 ### Added
