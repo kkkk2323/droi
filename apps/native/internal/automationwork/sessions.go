@@ -19,6 +19,8 @@ import (
 type Sessions interface {
 	Client() (*droid.Client, error)
 	Open(ctx context.Context, s hostsession.Spec) (hostsession.Opened, error)
+	Load(ctx context.Context, sessionID string, disabledTools ...string) error
+	Send(ctx context.Context, sessionID, text string) error
 	Close(ctx context.Context, sessionID string) error
 	Subscribe(fn func(hostsession.Event)) (unsubscribe func())
 	Following(sessionID string) bool
@@ -27,10 +29,11 @@ type Sessions interface {
 // closeTimeout bounds closing a run's Session once its turn ended.
 const closeTimeout = 30 * time.Second
 
-// SessionStarter is the Starter of the Host: it opens a run's Session on the
-// Host's own connection to its Daemon, reports the end of its turn to the
-// Scheduler, and closes the Session then; the Session stays listed, for
-// the Automations page to open.
+// SessionStarter is the Starter of the Host: it opens (or resumes) a run's
+// Session on the Host's own connection to its Daemon, reports the end of its
+// turn to the Scheduler, and closes the Session then; the Session stays listed,
+// for the Automations page to open or for a follow-up webhook on the same PR
+// to resume.
 type SessionStarter struct {
 	sessions    Sessions
 	log         func(string)
@@ -40,12 +43,12 @@ type SessionStarter struct {
 	finished func(runID string, status automations.RunStatus, errText string)
 	// runs are the open runs' ids, by Session.
 	runs map[string]string
-	// completing tracks runs whose TurnEnded arrived and are invoking finished,
-	// so Abandon does not race and mark them interrupted.
+	// completing tracks runs whose TurnEnded arrived and are closing/invoking
+	// finished, so Abandon does not race and mark them interrupted.
 	completing map[string]bool
-	// opening counts the Opens under way; early keeps the turn ends that
-	// came meanwhile for Sessions not yet known, as one may come before its
-	// Open returns.
+	// opening counts the Opens/Resumes under way; early keeps the turn ends
+	// that came meanwhile for Sessions not yet known, as one may come before
+	// Open or Send returns.
 	opening int
 	early   map[string]hostsession.TurnEnded
 }
@@ -77,14 +80,19 @@ func (st *SessionStarter) Attach(s *Scheduler) {
 // Close stops hearing the Sessions' turn ends.
 func (st *SessionStarter) Close() { st.unsubscribe() }
 
-// Start opens the run's Session and sends its prompt. Without a connection
-// to the Daemon, or when the Daemon did not answer, it fails with
-// ErrUnavailable, a *HalfStartedError when the Session had opened; a
-// refusal of the Daemon's is any other error. A Session that started but
-// did not take its prompt is closed.
+// Start opens (or resumes, when run.ResumeSessionID is set) the run's Session
+// and sends its prompt. Without a connection to the Daemon, or when the Daemon
+// did not answer, it fails with ErrUnavailable, a *HalfStartedError when the
+// Session had opened; a refusal of the Daemon's is any other error. A Session
+// that started but did not take its prompt is closed.
 func (st *SessionStarter) Start(ctx context.Context, run RunSpec) (string, error) {
 	if _, err := st.sessions.Client(); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	if run.ResumeSessionID != "" {
+		if sid, resumed, err := st.tryResume(ctx, run); resumed || err != nil {
+			return sid, err
+		}
 	}
 	st.mu.Lock()
 	st.opening++
@@ -135,6 +143,63 @@ func (st *SessionStarter) Start(ctx context.Context, run RunSpec) (string, error
 	return opened.SessionID, nil
 }
 
+// tryResume loads run.ResumeSessionID and sends run.ResumePrompt. If loading
+// fails because the previous Session is gone or cannot be loaded on a live
+// Daemon, it returns ("", false, nil) so Start falls back to opening a fresh
+// Session with the full run.Prompt.
+func (st *SessionStarter) tryResume(ctx context.Context, run RunSpec) (string, bool, error) {
+	sid := run.ResumeSessionID
+	if err := st.sessions.Load(ctx, sid, run.DisabledTools...); err != nil {
+		if ctx.Err() != nil {
+			return "", false, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
+		if _, cerr := st.sessions.Client(); cerr != nil {
+			return "", false, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
+		st.log("could not resume Session " + sid + ", opening a new Session: " + err.Error())
+		return "", false, nil
+	}
+	prompt := run.ResumePrompt
+	if prompt == "" {
+		prompt = run.Prompt
+	}
+	st.mu.Lock()
+	st.opening++
+	delete(st.early, sid)
+	st.mu.Unlock()
+	err := st.sessions.Send(ctx, sid, prompt)
+	st.mu.Lock()
+	st.opening--
+	ended, endedEarly := st.early[sid]
+	delete(st.early, sid)
+	if err == nil {
+		if endedEarly {
+			st.completing[run.RunID] = true
+		} else {
+			st.runs[sid] = run.RunID
+		}
+	}
+	if st.opening == 0 {
+		clear(st.early)
+	}
+	st.mu.Unlock()
+	if err != nil {
+		st.close(sid)
+		var refused *droid.RPCError
+		if !errors.As(err, &refused) {
+			if ctx.Err() != nil {
+				return "", true, fmt.Errorf("%w: %w", ErrUnavailable, err)
+			}
+			return "", true, &HalfStartedError{Err: err}
+		}
+		return "", true, err
+	}
+	if endedEarly {
+		go st.finish(run.RunID, ended)
+	}
+	return sid, true, nil
+}
+
 // Abandon gives up a run whose Session the Runner no longer follows (the
 // Daemon lost it, or the Runner could not load it again), so that no turn
 // end will come for it.
@@ -173,6 +238,9 @@ func (st *SessionStarter) see(e hostsession.Event) {
 }
 
 func (st *SessionStarter) finish(runID string, t hostsession.TurnEnded) {
+	// Close before notifying finished so a queued follow-up webhook for the
+	// same PR never races its LoadSession against this Close.
+	st.close(t.SessionID)
 	status, text := Outcome(t)
 	st.mu.Lock()
 	finished := st.finished
@@ -183,7 +251,6 @@ func (st *SessionStarter) finish(runID string, t hostsession.TurnEnded) {
 	st.mu.Lock()
 	delete(st.completing, runID)
 	st.mu.Unlock()
-	st.close(t.SessionID)
 }
 
 func (st *SessionStarter) close(sessionID string) {

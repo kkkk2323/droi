@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -256,6 +257,9 @@ func (e *earlyEnd) Open(context.Context, hostsession.Spec) (hostsession.Opened, 
 	return hostsession.Opened{SessionID: "s1"}, nil
 }
 
+func (e *earlyEnd) Load(context.Context, string, ...string) error { return nil }
+func (e *earlyEnd) Send(context.Context, string, string) error    { return nil }
+
 func (e *earlyEnd) Close(_ context.Context, id string) error {
 	e.mu.Lock()
 	e.closed = append(e.closed, id)
@@ -341,6 +345,9 @@ func (q *quietSessions) Open(context.Context, hostsession.Spec) (hostsession.Ope
 	return hostsession.Opened{SessionID: fmt.Sprint("s", q.opened)}, q.half
 }
 
+func (q *quietSessions) Load(context.Context, string, ...string) error { return nil }
+func (q *quietSessions) Send(context.Context, string, string) error    { return nil }
+
 func (q *quietSessions) Close(_ context.Context, id string) error {
 	q.mu.Lock()
 	q.closed = append(q.closed, id)
@@ -399,5 +406,140 @@ func TestARunWhoseSessionOpenedButDidNotStartIsTriedTwiceMore(t *testing.T) {
 	sessions.mu.Unlock()
 	if len(runs) != 1 || runs[0].Status != automations.RunFailed || runs[0].Error != "write: broken pipe" || !slices.Equal(closed, []string{"s1", "s2", "s3"}) {
 		t.Fatalf("records %+v, closed %v", runs, closed)
+	}
+}
+
+func TestWebhookFollowUpReusesPRSessionOnDaemonAndFallsBackIfDeleted(t *testing.T) {
+	// Seed a persisted Session with messages so fakedaemon's close_session
+	// keeps it listed (inactive=true) just like the real Droid Daemon does for
+	// written Sessions.
+	d := fakedaemon.Start(t, fakedaemon.Scenario{
+		Sessions: []fakedaemon.SessionSpec{{
+			Title: "[Automation] PR Auto-Review",
+			Cwd:   "/tmp",
+			Messages: []fakedaemon.Message{
+				{Role: "user", Text: "Initial PR review"},
+				{Role: "assistant", Text: "Looks good."},
+			},
+		}},
+		Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"LGTM."}, DelayMs: 15},
+	})
+	existingID := d.Sessions[0].SessionID
+	r := newRunner(t, d)
+	connect(t, r)
+	h, _ := hostHarness(t, r)
+	t.Cleanup(h.s.Close)
+
+	a := h.save(automations.Automation{
+		Name:            "PR Auto-Review",
+		TriggerMode:     automations.TriggerModeWebhook,
+		WebhookProvider: automations.WebhookProviderGit,
+		Prompt:          "Full review rules.",
+	})
+	store := automations.Store{Dir: h.dir}
+	if err := store.SavePRSessions(a.ID, map[string]automations.PRSession{
+		"codeup:609042!247": {
+			SessionID: existingID,
+			Cwd:       store.Folder(a.ID),
+			UpdatedAt: time.Now(),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Follow-up comment on PR !247 -> loads & sends to existingID, then closes it.
+	ev1 := automations.WebhookEvent{
+		Platform: "codeup", EventType: "note", Action: "comment",
+		Repo: "609042", PRNumber: 247, HeadSHA: "aaa111", CommentBody: "@droi why nil check?",
+		PRKey: "codeup:609042!247", EventKey: "codeup:609042!247#note-7",
+		Summary: "codeup: ops !247 (comment)",
+	}
+	res1, err := h.s.TriggerWebhook(a.ID, ev1)
+	if err != nil || res1.Status != "accepted" {
+		t.Fatalf("TriggerWebhook ev1 = (%+v, %v)", res1, err)
+	}
+	run1 := h.waitRun("first resumed webhook run", func(r automations.Run) bool {
+		return r.RunID == res1.RunID && r.Status == automations.RunSucceeded
+	})
+	if run1.SessionID != existingID {
+		t.Fatalf("expected resumed SessionID %q, got %q", existingID, run1.SessionID)
+	}
+
+	// 2) Second follow-up push on the SAME PR -> reloads existingID again cleanly after Close.
+	ev2 := automations.WebhookEvent{
+		Platform: "codeup", EventType: "merge_request", Action: "push_update",
+		Repo: "609042", PRNumber: 247, HeadSHA: "bbb222",
+		PRKey: "codeup:609042!247", EventKey: "codeup:609042!247@bbb222",
+		Summary: "codeup: ops !247 (push_update)",
+	}
+	res2, err := h.s.TriggerWebhook(a.ID, ev2)
+	if err != nil || res2.Status != "accepted" {
+		t.Fatalf("TriggerWebhook ev2 = (%+v, %v)", res2, err)
+	}
+	run2 := h.waitRun("second resumed webhook run", func(r automations.Run) bool {
+		return r.RunID == res2.RunID && r.Status == automations.RunSucceeded
+	})
+	if run2.SessionID != existingID {
+		t.Fatalf("expected same SessionID %q on second follow-up, got %q", existingID, run2.SessionID)
+	}
+	if inits := requestsOf(t, d, "daemon.initialize_session"); len(inits) != 0 {
+		t.Fatalf("expected 0 initialize_session when resuming existing PR session, got %d", len(inits))
+	}
+	if loads := requestsOf(t, d, "daemon.load_session"); len(loads) != 2 {
+		t.Fatalf("expected 2 load_session calls across 2 follow-ups, got %d", len(loads))
+	}
+	if closes := requestsOf(t, d, "daemon.close_session"); len(closes) != 2 {
+		t.Fatalf("expected 2 close_session calls, got %d", len(closes))
+	}
+	adds := requestsOf(t, d, "daemon.add_user_message")
+	if len(adds) != 2 {
+		t.Fatalf("expected 2 add_user_message calls, got %d", len(adds))
+	}
+	var msg1, msg2 struct {
+		SessionID string `json:"sessionId"`
+		Text      string `json:"text"`
+	}
+	if json.Unmarshal(adds[0], &msg1) != nil || msg1.SessionID != existingID || !strings.Contains(msg1.Text, "@droi why nil check?") || strings.Contains(msg1.Text, "Full review rules.") {
+		t.Fatalf("first resumed message mismatch: %s", adds[0])
+	}
+	if json.Unmarshal(adds[1], &msg2) != nil || msg2.SessionID != existingID || !strings.Contains(msg2.Text, "head_sha: bbb222") || strings.Contains(msg2.Text, "Full review rules.") {
+		t.Fatalf("second resumed message mismatch: %s", adds[1])
+	}
+
+	// 3) Point PR !248 to a non-existent SessionID -> real Daemon returns -32004 ->
+	// SessionStarter falls back to initialize_session with the FULL prompt and updates pr-sessions.json.
+	h.s.mu.Lock()
+	h.s.markPRSessionLocked(a.ID, "codeup:609042!248", automations.PRSession{
+		SessionID: "deleted-session-id",
+		Cwd:       store.Folder(a.ID),
+		UpdatedAt: time.Now(),
+	})
+	h.s.mu.Unlock()
+	ev3 := automations.WebhookEvent{
+		Platform: "codeup", EventType: "merge_request", Action: "push_update",
+		Repo: "609042", PRNumber: 248, HeadSHA: "ccc333",
+		PRKey: "codeup:609042!248", EventKey: "codeup:609042!248@ccc333",
+		Summary: "codeup: ops !248 (push_update)",
+	}
+	res3, err := h.s.TriggerWebhook(a.ID, ev3)
+	if err != nil || res3.Status != "accepted" {
+		t.Fatalf("TriggerWebhook ev3 = (%+v, %v)", res3, err)
+	}
+	run3 := h.waitRun("fallback webhook run", func(r automations.Run) bool {
+		return r.RunID == res3.RunID && r.Status == automations.RunSucceeded
+	})
+	if run3.SessionID == "" || run3.SessionID == "deleted-session-id" {
+		t.Fatalf("expected new fallback SessionID, got %q", run3.SessionID)
+	}
+	adds3 := requestsOf(t, d, "daemon.add_user_message")
+	var msg3 struct {
+		Text string `json:"text"`
+	}
+	if len(adds3) != 3 || json.Unmarshal(adds3[2], &msg3) != nil || !strings.Contains(msg3.Text, "Full review rules.") {
+		t.Fatalf("fallback fresh session must receive full prompt, got %s", adds3)
+	}
+	gotMap, err := store.PRSessions(a.ID)
+	if err != nil || gotMap["codeup:609042!248"].SessionID != run3.SessionID {
+		t.Fatalf("expected pr-sessions.json updated to fallback SessionID %q, got %+v (err=%v)", run3.SessionID, gotMap, err)
 	}
 }

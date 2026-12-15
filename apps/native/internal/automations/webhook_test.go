@@ -4,9 +4,11 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func signGitHub(secret string, body []byte) string {
@@ -282,5 +284,55 @@ func TestCodeupNoteHookFallbacksAndFilters(t *testing.T) {
 	wip := strings.Replace(string(body), `"work_in_progress": false`, `"work_in_progress": true`, 1)
 	if _, rel, _, err := ParseWebhookEvent(WebhookProviderCodeup, nh, []byte(wip)); err != nil || rel {
 		t.Fatalf("expected WIP MR note to be ignored, got rel=%v err=%v", rel, err)
+	}
+}
+func TestStorePRSessionsRoundTripAndPrune(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	saved, err := store.Save(Automation{
+		Name:            "PR Review",
+		TriggerMode:     TriggerModeWebhook,
+		WebhookProvider: WebhookProviderGit,
+		Prompt:          "Review PR.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	m := map[string]PRSession{}
+	for i := 0; i < MaxPRSessions+5; i++ {
+		key := fmt.Sprintf("codeup:1!%d", i)
+		m[key] = PRSession{
+			SessionID: fmt.Sprintf("sess-%d", i),
+			Model:     "claude-opus",
+			Cwd:       "/tmp/a",
+			UpdatedAt: base.Add(time.Duration(i) * time.Second),
+		}
+	}
+	if err := store.SavePRSessions(saved.ID, m); err != nil {
+		t.Fatalf("SavePRSessions: %v", err)
+	}
+	got, err := store.PRSessions(saved.ID)
+	if err != nil {
+		t.Fatalf("PRSessions: %v", err)
+	}
+	if len(got) != MaxPRSessions {
+		t.Fatalf("len(PRSessions) = %d, want %d", len(got), MaxPRSessions)
+	}
+	// Oldest 5 (0..4) pruned; newest (MaxPRSessions+4) preserved.
+	if _, ok := got["codeup:1!0"]; ok {
+		t.Fatal("expected oldest PR session to be pruned")
+	}
+	newestKey := fmt.Sprintf("codeup:1!%d", MaxPRSessions+4)
+	if got[newestKey].SessionID != fmt.Sprintf("sess-%d", MaxPRSessions+4) {
+		t.Fatalf("newest session missing: %+v", got[newestKey])
+	}
+
+	evComment := WebhookEvent{Platform: "codeup", EventType: "note", Action: "comment", Repo: "ops", PRNumber: 9, CommentBody: "@droi check nil"}
+	if fp := evComment.FollowUpPrompt(); !strings.Contains(fp, "Address the triggering comment") || !strings.Contains(fp, "@droi check nil") {
+		t.Fatalf("unexpected comment FollowUpPrompt:\n%s", fp)
+	}
+	evPush := WebhookEvent{Platform: "github", EventType: "pull_request", Action: "synchronize", Repo: "a/b", PRNumber: 9, HeadSHA: "deadbeef"}
+	if fp := evPush.FollowUpPrompt(); !strings.Contains(fp, "Inspect only what changed") || !strings.Contains(fp, "head_sha: deadbeef") {
+		t.Fatalf("unexpected push FollowUpPrompt:\n%s", fp)
 	}
 }

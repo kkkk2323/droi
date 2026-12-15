@@ -25,6 +25,8 @@ func (s *raceSessions) Client() (*droid.Client, error) { return &droid.Client{},
 func (s *raceSessions) Open(context.Context, hostsession.Spec) (hostsession.Opened, error) {
 	return s.opened, nil
 }
+func (s *raceSessions) Load(context.Context, string, ...string) error { return nil }
+func (s *raceSessions) Send(context.Context, string, string) error    { return nil }
 func (s *raceSessions) Close(_ context.Context, id string) error {
 	if s.closed != nil {
 		s.closed <- id

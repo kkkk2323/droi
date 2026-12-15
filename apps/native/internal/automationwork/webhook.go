@@ -140,6 +140,21 @@ func (s *Scheduler) beginWebhookLocked(a automations.Automation, ev automations.
 	if header := ev.PromptHeader(); header != "" {
 		prompt = header + "\n" + a.Prompt
 	}
+	var resumeID, resumePrompt string
+	if ev.PRKey != "" {
+		cwd := a.WorkingDirectory
+		if cwd == "" {
+			cwd = s.store.Folder(a.ID)
+		}
+		if ps, ok := s.ensurePRSessionsLoadedLocked(a.ID)[ev.PRKey]; ok &&
+			ps.SessionID != "" &&
+			ps.Model == a.Model &&
+			ps.Cwd == cwd &&
+			ps.Autonomy == a.Autonomy {
+			resumeID = ps.SessionID
+			resumePrompt = ev.FollowUpPrompt()
+		}
+	}
 	act := &active{
 		run: automations.Run{
 			RunID:        uuid.NewString(),
@@ -150,13 +165,41 @@ func (s *Scheduler) beginWebhookLocked(a automations.Automation, ev automations.
 			EventKey:     ev.EventKey,
 			EventSummary: ev.Summary,
 		},
-		ev:         ev,
-		prKey:      ev.PRKey,
-		prompt:     prompt,
-		retryCount: retryCount,
+		ev:              ev,
+		prKey:           ev.PRKey,
+		prompt:          prompt,
+		resumeSessionID: resumeID,
+		resumePrompt:    resumePrompt,
+		retryCount:      retryCount,
 	}
 	s.active[a.ID] = append(s.active[a.ID], act)
 	return act
+}
+
+func (s *Scheduler) ensurePRSessionsLoadedLocked(id string) map[string]automations.PRSession {
+	if m, ok := s.prSessions[id]; ok {
+		return m
+	}
+	m, err := s.store.PRSessions(id)
+	if err != nil {
+		s.logf("automations: pr sessions of %s: %v", id, err)
+	}
+	if m == nil {
+		m = map[string]automations.PRSession{}
+	}
+	s.prSessions[id] = m
+	return m
+}
+
+func (s *Scheduler) markPRSessionLocked(id, prKey string, ps automations.PRSession) {
+	if prKey == "" || ps.SessionID == "" {
+		return
+	}
+	m := s.ensurePRSessionsLoadedLocked(id)
+	m[prKey] = ps
+	if err := s.store.SavePRSessions(id, m); err != nil {
+		s.logf("automations: save pr sessions of %s: %v", id, err)
+	}
 }
 
 func (s *Scheduler) ensureSeenLoadedLocked(id string) []string {

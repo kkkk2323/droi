@@ -541,3 +541,112 @@ func TestWebhookUpdateDrainsWhenConcurrencyRaisedAndRunsSortByStartedAt(t *testi
 		t.Fatalf("Item.LastRun should be newest by StartedAt (%s), got %+v", spec2.RunID, list)
 	}
 }
+func TestWebhookReusesSessionPerPRAndInvalidatesOnConfigChange(t *testing.T) {
+	dir := t.TempDir()
+	st := newWebhookTestStarter()
+	s := New(Config{Dir: dir, Starter: st, Hold: func() func() { return func() {} }})
+	defer s.Close()
+
+	saved, err := s.Save(automations.Automation{
+		Name:            "PR Review",
+		TriggerMode:     automations.TriggerModeWebhook,
+		WebhookProvider: automations.WebhookProviderGit,
+		MaxConcurrency:  2,
+		Model:           "model-a",
+		Prompt:          "Full review prompt.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ev1 := automations.WebhookEvent{
+		Platform: "codeup", EventType: "merge_request", Action: "open",
+		Repo: "100", PRNumber: 42, HeadSHA: "sha1",
+		PRKey: "codeup:100!42", EventKey: "codeup:100!42@sha1",
+	}
+	if _, err := s.TriggerWebhook(saved.ID, ev1); err != nil {
+		t.Fatal(err)
+	}
+	spec1 := st.waitStart(t)
+	if spec1.ResumeSessionID != "" {
+		t.Fatalf("first event should open a new session, got ResumeSessionID=%q", spec1.ResumeSessionID)
+	}
+	s.wg.Wait()
+	s.Finished(spec1.RunID, automations.RunSucceeded, "")
+
+	// Follow-up comment on the SAME PR must request resuming spec1's session.
+	evComment := automations.WebhookEvent{
+		Platform: "codeup", EventType: "note", Action: "comment",
+		Repo: "100", PRNumber: 42, HeadSHA: "sha1", CommentBody: "@droi explain line 12",
+		PRKey: "codeup:100!42", EventKey: "codeup:100!42#note-1",
+	}
+	if _, err := s.TriggerWebhook(saved.ID, evComment); err != nil {
+		t.Fatal(err)
+	}
+	spec2 := st.waitStart(t)
+	wantSession := "sess-" + spec1.RunID
+	if spec2.ResumeSessionID != wantSession {
+		t.Fatalf("follow-up ResumeSessionID = %q, want %q", spec2.ResumeSessionID, wantSession)
+	}
+	if !strings.Contains(spec2.ResumePrompt, "@droi explain line 12") || strings.Contains(spec2.ResumePrompt, "Full review prompt.") {
+		t.Fatalf("unexpected follow-up ResumePrompt:\n%s", spec2.ResumePrompt)
+	}
+	if !strings.Contains(spec2.Prompt, "Full review prompt.") {
+		t.Fatalf("fallback full Prompt must still be preserved:\n%s", spec2.Prompt)
+	}
+	s.wg.Wait()
+	s.Finished(spec2.RunID, automations.RunSucceeded, "")
+
+	// A different PR must open a fresh session (no cross-PR contamination).
+	evOther := automations.WebhookEvent{
+		Platform: "codeup", EventType: "merge_request", Action: "open",
+		Repo: "100", PRNumber: 43, HeadSHA: "sha9",
+		PRKey: "codeup:100!43", EventKey: "codeup:100!43@sha9",
+	}
+	if _, err := s.TriggerWebhook(saved.ID, evOther); err != nil {
+		t.Fatal(err)
+	}
+	specOther := st.waitStart(t)
+	if specOther.ResumeSessionID != "" {
+		t.Fatalf("different PR should not reuse session, got %q", specOther.ResumeSessionID)
+	}
+	s.wg.Wait()
+	s.Finished(specOther.RunID, automations.RunSucceeded, "")
+
+	// After a Scheduler restart, PR #42 still remembers its session from pr-sessions.json.
+	s2 := New(Config{Dir: dir, Starter: st, Hold: func() func() { return func() {} }})
+	defer s2.Close()
+	evPush2 := automations.WebhookEvent{
+		Platform: "codeup", EventType: "merge_request", Action: "push_update",
+		Repo: "100", PRNumber: 42, HeadSHA: "sha2",
+		PRKey: "codeup:100!42", EventKey: "codeup:100!42@sha2",
+	}
+	if _, err := s2.TriggerWebhook(saved.ID, evPush2); err != nil {
+		t.Fatal(err)
+	}
+	spec3 := st.waitStart(t)
+	if spec3.ResumeSessionID != "sess-"+spec2.RunID {
+		t.Fatalf("expected persisted session after restart, got %q", spec3.ResumeSessionID)
+	}
+	s2.wg.Wait()
+	s2.Finished(spec3.RunID, automations.RunSucceeded, "")
+
+	// Changing the Automation's Model invalidates session reuse so the new model takes effect.
+	if _, err := s2.Update(saved.ID, func(old automations.Automation) (automations.Automation, error) {
+		old.Model = "model-b"
+		return old, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evPush3 := evPush2
+	evPush3.HeadSHA, evPush3.EventKey = "sha3", "codeup:100!42@sha3"
+	if _, err := s2.TriggerWebhook(saved.ID, evPush3); err != nil {
+		t.Fatal(err)
+	}
+	spec4 := st.waitStart(t)
+	if spec4.ResumeSessionID != "" {
+		t.Fatalf("expected model change to open a fresh session, got ResumeSessionID=%q", spec4.ResumeSessionID)
+	}
+	s2.wg.Wait()
+	s2.Finished(spec4.RunID, automations.RunSucceeded, "")
+}

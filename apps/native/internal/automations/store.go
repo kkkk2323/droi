@@ -152,12 +152,29 @@ const maxError = 4 << 10
 // Automation for delivery deduplication across restarts.
 const MaxSeenEvents = 500
 
+// MaxPRSessions is how many PRKey -> SessionID mappings are retained per
+// Automation so follow-up pushes and comments reuse the same Session for
+// prompt caching.
+const MaxPRSessions = 200
+
+// PRSession remembers the Session opened for a pull request so follow-up
+// webhook events on the same PR continue in that Session when the Automation's
+// execution settings still match.
+type PRSession struct {
+	SessionID string    `json:"sessionId"`
+	Model     string    `json:"model,omitempty"`
+	Cwd       string    `json:"cwd,omitempty"`
+	Autonomy  string    `json:"autonomy,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
 const (
 	heartbeatFile     = "HEARTBEAT.md"
 	runsFile          = "runs.jsonl"
 	stateFile         = "state.json"
 	webhookSecretFile = ".webhook-secret"
 	seenEventsFile    = "seen-events.json"
+	prSessionsFile    = "pr-sessions.json"
 )
 
 // ErrNotFound is an Automation that has no folder.
@@ -649,6 +666,67 @@ func (s Store) SaveSeenEvents(id string, keys []string) error {
 		return err
 	}
 	return writeAtomic(filepath.Join(s.Folder(id), seenEventsFile), append(b, '\n'))
+}
+
+// PRSessions reads the PRKey -> PRSession map recorded for Automation id.
+func (s Store) PRSessions(id string) (map[string]PRSession, error) {
+	if err := checkID(id); err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(filepath.Join(s.Folder(id), prSessionsFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]PRSession{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]PRSession
+	if err := json.Unmarshal(b, &m); err != nil {
+		return map[string]PRSession{}, fmt.Errorf("%s: %w", prSessionsFile, err)
+	}
+	if m == nil {
+		m = map[string]PRSession{}
+	}
+	return m, nil
+}
+
+// SavePRSessions writes the PRKey -> PRSession map for Automation id, keeping
+// at most the MaxPRSessions most recently updated entries.
+func (s Store) SavePRSessions(id string, sessions map[string]PRSession) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	trimmed := make(map[string]PRSession, len(sessions))
+	for k, v := range sessions {
+		if k != "" && v.SessionID != "" {
+			trimmed[k] = v
+		}
+	}
+	if len(trimmed) > MaxPRSessions {
+		type entry struct {
+			key string
+			val PRSession
+		}
+		all := make([]entry, 0, len(trimmed))
+		for k, v := range trimmed {
+			all = append(all, entry{k, v})
+		}
+		slices.SortFunc(all, func(a, b entry) int {
+			if c := b.val.UpdatedAt.Compare(a.val.UpdatedAt); c != 0 {
+				return c
+			}
+			return strings.Compare(b.key, a.key)
+		})
+		trimmed = make(map[string]PRSession, MaxPRSessions)
+		for _, e := range all[:MaxPRSessions] {
+			trimmed[e.key] = e.val
+		}
+	}
+	b, err := json.MarshalIndent(trimmed, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(s.Folder(id), prSessionsFile), append(b, '\n'))
 }
 
 // cut is s cut to at most n bytes, at the start of a character.
