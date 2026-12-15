@@ -74,6 +74,14 @@ const catchUpAfter = 2 * time.Minute
 // ErrRunning refuses a run of an Automation while one of it works.
 var ErrRunning = errors.New("a run of this automation is already working")
 
+// ErrNotWebhook refuses a webhook delivery to an Automation whose trigger is
+// not webhook.
+var ErrNotWebhook = errors.New("this automation is not configured for webhooks")
+
+// ErrWebhookQueueFull refuses a new webhook event when the Automation's
+// pending queue is at capacity.
+var ErrWebhookQueueFull = errors.New("webhook queue is full")
+
 // ErrUnavailable is a start that could not reach the Daemon or timed out.
 // The run stays due and is tried again at the next tick; nothing is
 // recorded.
@@ -168,6 +176,8 @@ type Config struct {
 // schedule never runs.
 type Item struct {
 	automations.Automation
+	// WebhookSecret is populated for webhook Automations.
+	WebhookSecret string `json:"webhookSecret,omitempty"`
 	// NextRunAt is the next scheduled time, zero when paused or Invalid; a
 	// past one is due and waits for its start.
 	NextRunAt time.Time `json:"nextRunAt,omitzero"`
@@ -183,9 +193,22 @@ type Scheduler struct {
 	cfg   Config
 	store automations.Store
 
-	mu     sync.Mutex
-	state  automations.State
-	active map[string]*active
+	baseCtx context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+
+	mu      sync.Mutex
+	stopped bool
+	runCtx  context.Context
+	state   automations.State
+	active  map[string][]*active
+	// pending holds queued webhook events per Automation when at concurrency
+	// limit, when another run for the same PR is already working, or while
+	// waiting for a backoff retry after ErrUnavailable.
+	pending map[string][]pendingWebhook
+	// seen caches recently processed webhook event keys per Automation,
+	// backed by seen-events.json.
+	seen map[string][]string
 	// orphans are the runs of deleted Automations, by run id, until they
 	// end; their end is not recorded.
 	orphans map[string]*active
@@ -210,6 +233,22 @@ type active struct {
 	ended *automations.Run
 	// due is the scheduled time a scheduled run is for.
 	due time.Time
+	// ev, prKey, prompt and retryCount are set for webhook-triggered runs.
+	ev         automations.WebhookEvent
+	prKey      string
+	prompt     string
+	retryCount int
+}
+
+type pendingWebhook struct {
+	ev         automations.WebhookEvent
+	retryCount int
+	notBefore  time.Time
+}
+
+type queuedStart struct {
+	a   automations.Automation
+	act *active
 }
 
 // New is a Scheduler over cfg.Dir. A run still recorded as running worked
@@ -236,7 +275,18 @@ func New(cfg Config) *Scheduler {
 	if cfg.Log == nil {
 		cfg.Log = func(string) {}
 	}
-	s := &Scheduler{cfg: cfg, store: automations.Store{Dir: cfg.Dir}, active: map[string]*active{}, orphans: map[string]*active{}, halfStarts: map[string]halfStarts{}}
+	baseCtx, cancel := context.WithCancel(context.Background())
+	s := &Scheduler{
+		cfg:        cfg,
+		store:      automations.Store{Dir: cfg.Dir},
+		baseCtx:    baseCtx,
+		cancel:     cancel,
+		active:     map[string][]*active{},
+		pending:    map[string][]pendingWebhook{},
+		seen:       map[string][]string{},
+		orphans:    map[string]*active{},
+		halfStarts: map[string]halfStarts{},
+	}
 	s.mu.Lock()
 	st, err := s.store.State()
 	if err != nil {
@@ -320,9 +370,25 @@ func (s *Scheduler) interruptLeftovers() {
 // Run ticks at the start of every minute until ctx ends, and once at once.
 // A start that takes long does not hold up the next tick; Run waits for
 // all started ticks before returning.
+// Close stops accepting new webhook runs, cancels in-flight webhook starts,
+// and waits for all background start goroutines to finish before returning.
+func (s *Scheduler) Close() {
+	s.mu.Lock()
+	s.stopped = true
+	s.mu.Unlock()
+	s.cancel()
+	s.wg.Wait()
+}
+
 func (s *Scheduler) Run(ctx context.Context) {
+	s.mu.Lock()
+	s.runCtx = ctx
+	s.mu.Unlock()
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	defer func() {
+		wg.Wait()
+		s.Close()
+	}()
 	for {
 		w := s.tick(ctx)
 		wg.Go(w.Wait)
@@ -330,6 +396,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 		timer := time.NewTimer(now.Truncate(time.Minute).Add(time.Minute).Sub(now))
 		select {
 		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-s.baseCtx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
@@ -416,8 +485,13 @@ func (s *Scheduler) tick(ctx context.Context) *sync.WaitGroup {
 	if err != nil {
 		s.logf("automations: %v", err)
 	}
+	var drained []queuedStart
 	for _, a := range list {
 		if a.Paused || a.Invalid != "" {
+			continue
+		}
+		if a.IsWebhook() {
+			drained = append(drained, s.drainPendingLocked(a.ID)...)
 			continue
 		}
 		cron, loc, err := s.schedule(a)
@@ -430,8 +504,8 @@ func (s *Scheduler) tick(ctx context.Context) *sync.WaitGroup {
 		if next.IsZero() || next.After(now) {
 			continue
 		}
-		if act := s.active[a.ID]; act != nil {
-			if act.started {
+		if acts := s.active[a.ID]; len(acts) > 0 {
+			if slices.ContainsFunc(acts, func(act *active) bool { return act.started }) {
 				s.logf("automations: %s is still running; skipped its run of %s", a.ID, next.Format(time.RFC3339))
 				dirty = s.markHandled(a.ID, now) || dirty
 			}
@@ -448,10 +522,11 @@ func (s *Scheduler) tick(ctx context.Context) *sync.WaitGroup {
 	if dirty {
 		s.saveState()
 	}
-	s.unlock(len(starts) > 0)
+	s.unlock(len(starts) > 0 || len(drained) > 0)
 	for _, d := range starts {
 		wg.Go(func() { _, _ = s.start(ctx, d.a, d.act, now) })
 	}
+	s.launchQueued(drained)
 	return &wg
 }
 
@@ -466,7 +541,7 @@ func (s *Scheduler) RunNow(ctx context.Context, id string) (automations.Run, err
 		s.unlock(false)
 		return automations.Run{}, err
 	}
-	if s.active[id] != nil {
+	if len(s.active[id]) > 0 {
 		s.unlock(false)
 		return automations.Run{}, ErrRunning
 	}
@@ -480,7 +555,7 @@ func (s *Scheduler) begin(a automations.Automation, trigger automations.Trigger,
 	act := &active{run: automations.Run{
 		RunID: uuid.NewString(), AutomationID: a.ID, Trigger: trigger, Status: automations.RunRunning, StartedAt: now,
 	}}
-	s.active[a.ID] = act
+	s.active[a.ID] = append(s.active[a.ID], act)
 	return act
 }
 
@@ -488,8 +563,16 @@ func (s *Scheduler) begin(a automations.Automation, trigger automations.Trigger,
 func (s *Scheduler) drop(act *active) {
 	if act.deleted {
 		delete(s.orphans, act.run.RunID)
-	} else if s.active[act.run.AutomationID] == act {
-		delete(s.active, act.run.AutomationID)
+		return
+	}
+	acts := s.active[act.run.AutomationID]
+	if i := slices.Index(acts, act); i >= 0 {
+		acts = slices.Delete(acts, i, i+1)
+		if len(acts) == 0 {
+			delete(s.active, act.run.AutomationID)
+		} else {
+			s.active[act.run.AutomationID] = acts
+		}
 	}
 }
 
@@ -498,7 +581,7 @@ func (s *Scheduler) drop(act *active) {
 // good; zero for Run now.
 func (s *Scheduler) start(ctx context.Context, a automations.Automation, act *active, scheduled time.Time) (automations.Run, error) {
 	startCtx, cancel := context.WithTimeout(ctx, s.cfg.StartTimeout)
-	sessionID, err := s.cfg.Starter.Start(startCtx, s.spec(a, act.run))
+	sessionID, err := s.cfg.Starter.Start(startCtx, s.spec(a, act))
 	if err != nil && startCtx.Err() != nil && !errors.Is(err, ErrUnavailable) {
 		err = fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
@@ -525,6 +608,29 @@ func (s *Scheduler) start(ctx context.Context, a automations.Automation, act *ac
 	if err != nil {
 		s.drop(act)
 		if errors.Is(err, ErrUnavailable) {
+			if act.run.Trigger == automations.TriggerWebhook {
+				if !act.deleted && !s.stopped && act.retryCount < maxWebhookUnavailableRetries {
+					nextAt := s.cfg.Now().Add(time.Minute)
+					s.requeueRetryLocked(id, pendingWebhook{
+						ev:         act.ev,
+						retryCount: act.retryCount + 1,
+						notBefore:  nextAt,
+					})
+					s.logf("automations: could not start webhook run for %s (attempt %d/%d), retrying after %s: %v",
+						id, act.retryCount+1, maxWebhookUnavailableRetries, nextAt.Format(time.RFC3339), err)
+					s.unlock(true)
+					return automations.Run{}, err
+				}
+				if !act.deleted {
+					failed := act.run
+					failed.Status, failed.EndedAt, failed.Error = automations.RunFailed, s.cfg.Now(), err.Error()
+					s.record(failed)
+					drained := s.drainPendingLocked(id)
+					s.unlock(true)
+					s.launchQueued(drained)
+					return failed, err
+				}
+			}
 			s.logf("automations: could not start %s, trying again in a minute: %v", id, err)
 			s.unlock(true)
 			return automations.Run{}, err
@@ -536,9 +642,14 @@ func (s *Scheduler) start(ctx context.Context, a automations.Automation, act *ac
 			if !scheduled.IsZero() && s.markHandled(id, scheduled) {
 				s.saveState()
 			}
+			if act.run.Trigger == automations.TriggerWebhook && act.run.EventKey != "" {
+				s.markSeenLocked(id, act.run.EventKey)
+			}
 			s.record(failed)
 		}
+		drained := s.drainPendingLocked(id)
 		s.unlock(true)
+		s.launchQueued(drained)
 		return failed, err
 	}
 	act.run.SessionID, act.started, act.release = sessionID, true, release
@@ -546,14 +657,20 @@ func (s *Scheduler) start(ctx context.Context, a automations.Automation, act *ac
 		if !scheduled.IsZero() && s.markHandled(id, scheduled) {
 			s.saveState()
 		}
+		if act.run.Trigger == automations.TriggerWebhook && act.run.EventKey != "" {
+			s.markSeenLocked(id, act.run.EventKey)
+		}
 		s.record(act.run)
 	}
 	run := act.run
 	var releases []func()
+	var drained []queuedStart
 	if act.ended != nil {
 		releases = append(releases, s.end(act, *act.ended))
+		drained = s.drainPendingLocked(id)
 	}
 	s.unlock(true, releases...)
+	s.launchQueued(drained)
 	return run, nil
 }
 
@@ -564,27 +681,43 @@ func (s *Scheduler) record(r automations.Run) {
 	}
 }
 
-func (s *Scheduler) spec(a automations.Automation, r automations.Run) RunSpec {
+func (s *Scheduler) spec(a automations.Automation, act *active) RunSpec {
+	r := act.run
 	cwd := a.WorkingDirectory
 	if cwd == "" {
 		cwd = s.store.Folder(a.ID)
+	}
+	title := "[Automation] " + a.Name
+	if r.EventSummary != "" {
+		title += " (" + r.EventSummary + ")"
+	}
+	prompt := a.Prompt
+	if act.prompt != "" {
+		prompt = act.prompt
+	}
+	meta := map[string]string{
+		"automationId": a.ID, "automationName": a.Name, "trigger": string(r.Trigger), "runId": r.RunID,
+	}
+	if r.EventKey != "" {
+		meta["eventKey"] = r.EventKey
+	}
+	if r.EventSummary != "" {
+		meta["eventSummary"] = r.EventSummary
 	}
 	return RunSpec{
 		RunID:           r.RunID,
 		AutomationID:    a.ID,
 		AutomationName:  a.Name,
 		Trigger:         r.Trigger,
-		Title:           "[Automation] " + a.Name,
+		Title:           title,
 		Cwd:             cwd,
 		ModelID:         a.Model,
 		ReasoningEffort: protocol.ReasoningEffort(a.ReasoningEffort),
 		AutonomyLevel:   protocol.AutonomyLevel(a.Autonomy),
 		SkipPermissions: a.Autonomy == "",
-		Tags: []protocol.SessionTag{{Name: TagName, Metadata: map[string]string{
-			"automationId": a.ID, "automationName": a.Name, "trigger": string(r.Trigger), "runId": r.RunID,
-		}}},
-		DisabledTools: s.cfg.HiddenTools(),
-		Prompt:        a.Prompt,
+		Tags:            []protocol.SessionTag{{Name: TagName, Metadata: meta}},
+		DisabledTools:   s.cfg.HiddenTools(),
+		Prompt:          prompt,
 	}
 }
 
@@ -593,9 +726,11 @@ func (s *Scheduler) find(runID string) *active {
 	if act := s.orphans[runID]; act != nil {
 		return act
 	}
-	for _, act := range s.active {
-		if act.run.RunID == runID {
-			return act
+	for _, acts := range s.active {
+		for _, act := range acts {
+			if act.run.RunID == runID {
+				return act
+			}
 		}
 	}
 	return nil
@@ -615,6 +750,7 @@ func (s *Scheduler) Finished(runID string, status automations.RunStatus, errText
 		s.unlock(false)
 		return
 	}
+	id := act.run.AutomationID
 	ended := act.run
 	ended.Status, ended.EndedAt, ended.Error = status, s.cfg.Now(), errText
 	if !act.started {
@@ -623,7 +759,9 @@ func (s *Scheduler) Finished(runID string, status automations.RunStatus, errText
 		return
 	}
 	release := s.end(act, ended)
+	drained := s.drainPendingLocked(id)
 	s.unlock(true, release)
+	s.launchQueued(drained)
 }
 
 // end records a started run's end and forgets it; s.mu is held. The caller
@@ -646,11 +784,16 @@ func (s *Scheduler) Active() []automations.Run {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []automations.Run
-	for _, m := range []map[string]*active{s.active, s.orphans} {
-		for _, act := range m {
+	for _, acts := range s.active {
+		for _, act := range acts {
 			if act.started {
 				out = append(out, act.run)
 			}
+		}
+	}
+	for _, act := range s.orphans {
+		if act.started {
+			out = append(out, act.run)
 		}
 	}
 	slices.SortFunc(out, func(a, b automations.Run) int { return a.StartedAt.Compare(b.StartedAt) })
@@ -688,13 +831,31 @@ func (s *Scheduler) Get(id string) (Item, error) {
 // item is a as a list shows it; s.mu is held.
 func (s *Scheduler) item(a automations.Automation, now time.Time) Item {
 	it := Item{Automation: a}
-	if act := s.active[a.ID]; act != nil {
-		run := act.run
-		it.Running, it.LastRun = true, &run
-	} else if runs, err := s.store.Runs(a.ID); err == nil && len(runs) > 0 {
-		it.LastRun = &runs[len(runs)-1]
+	if a.IsWebhook() {
+		if sec, err := s.store.WebhookSecret(a.ID); err == nil {
+			it.WebhookSecret = sec
+		}
 	}
-	if a.Invalid != "" {
+	var newest *automations.Run
+	consider := func(r automations.Run) {
+		if newest == nil || r.StartedAt.After(newest.StartedAt) || (r.StartedAt.Equal(newest.StartedAt) && r.RunID > newest.RunID) {
+			cp := r
+			newest = &cp
+		}
+	}
+	if acts := s.active[a.ID]; len(acts) > 0 {
+		it.Running = true
+		for _, act := range acts {
+			consider(act.run)
+		}
+	}
+	if runs, err := s.store.Runs(a.ID); err == nil {
+		for _, r := range runs {
+			consider(r)
+		}
+	}
+	it.LastRun = newest
+	if a.Invalid != "" || a.IsWebhook() {
 		return it
 	}
 	cron, loc, err := s.schedule(a)
@@ -723,8 +884,8 @@ func (s *Scheduler) item(a automations.Automation, now time.Time) Item {
 // no working directory.
 func (s *Scheduler) Folder(id string) string { return s.store.Folder(id) }
 
-// Runs are an Automation's runs, newest first, at most limit (all when
-// limit is 0 or less).
+// Runs are an Automation's runs, newest first by StartedAt, at most limit
+// (all when limit is 0 or less).
 func (s *Scheduler) Runs(id string, limit int) ([]automations.Run, error) {
 	s.mu.Lock()
 	runs, err := s.store.Runs(id)
@@ -733,6 +894,9 @@ func (s *Scheduler) Runs(id string, limit int) ([]automations.Run, error) {
 		return nil, err
 	}
 	slices.Reverse(runs)
+	slices.SortStableFunc(runs, func(a, b automations.Run) int {
+		return b.StartedAt.Compare(a.StartedAt)
+	})
 	if limit > 0 && len(runs) > limit {
 		runs = runs[:limit]
 	}
@@ -759,12 +923,17 @@ func (s *Scheduler) Save(a automations.Automation) (automations.Automation, erro
 		}
 	}
 	saved, err := s.store.Save(a)
-	if err == nil && old.ID != "" && (old.Schedule != saved.Schedule || old.Timezone != saved.Timezone || old.Paused && !saved.Paused) {
-		if s.markHandled(saved.ID, now) {
-			s.saveState()
+	var drained []queuedStart
+	if err == nil && old.ID != "" {
+		if old.Schedule != saved.Schedule || old.Timezone != saved.Timezone || old.Paused && !saved.Paused {
+			if s.markHandled(saved.ID, now) {
+				s.saveState()
+			}
 		}
+		drained = s.reconcilePendingLocked(old, saved)
 	}
 	s.unlock(err == nil)
+	s.launchQueued(drained)
 	return saved, err
 }
 
@@ -785,12 +954,17 @@ func (s *Scheduler) Update(id string, edit func(old automations.Automation) (aut
 	}
 	next.ID = old.ID
 	saved, err := s.store.Save(next)
-	if err == nil && (old.Schedule != saved.Schedule || old.Timezone != saved.Timezone || old.Paused && !saved.Paused) {
-		if s.markHandled(saved.ID, now) {
-			s.saveState()
+	var drained []queuedStart
+	if err == nil {
+		if old.Schedule != saved.Schedule || old.Timezone != saved.Timezone || old.Paused && !saved.Paused {
+			if s.markHandled(saved.ID, now) {
+				s.saveState()
+			}
 		}
+		drained = s.reconcilePendingLocked(old, saved)
 	}
 	s.unlock(err == nil)
+	s.launchQueued(drained)
 	return saved, err
 }
 
@@ -855,10 +1029,17 @@ func (s *Scheduler) SetPaused(id string, paused bool) error {
 	if err == nil {
 		err = s.store.SetPaused(id, paused)
 	}
-	if err == nil && a.Paused && !paused && s.markHandled(id, s.cfg.Now()) {
-		s.saveState()
+	var drained []queuedStart
+	if err == nil && a.Paused && !paused {
+		if s.markHandled(id, s.cfg.Now()) {
+			s.saveState()
+		}
+		if a.IsWebhook() {
+			drained = s.drainPendingLocked(id)
+		}
 	}
 	s.unlock(err == nil)
+	s.launchQueued(drained)
 	return err
 }
 
@@ -870,11 +1051,15 @@ func (s *Scheduler) Delete(id string) error {
 	s.mu.Lock()
 	err := s.store.Delete(id)
 	if err == nil {
-		if act := s.active[id]; act != nil {
-			act.deleted = true
+		if acts := s.active[id]; len(acts) > 0 {
+			for _, act := range acts {
+				act.deleted = true
+				s.orphans[act.run.RunID] = act
+			}
 			delete(s.active, id)
-			s.orphans[act.run.RunID] = act
 		}
+		delete(s.pending, id)
+		delete(s.seen, id)
 		delete(s.state.LastScheduled, id)
 		delete(s.halfStarts, id)
 		s.saveState()

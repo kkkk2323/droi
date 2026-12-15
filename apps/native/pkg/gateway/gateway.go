@@ -512,6 +512,9 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		AutomationDeletePath, FactoryAutomationsPath, FactoryAutomationMovePath, AutomationZonePath:
 		status, body := g.answerAutomations(w, r, path, q)
 		reply(w, status, body)
+	case AutomationRotateSecretPath:
+		status, body := g.answerRotateWebhookSecret(r, q)
+		reply(w, status, body)
 	case WorkstreamsPath, WorkstreamCreatePath, WorkstreamSettingsPath, WorkstreamEditPath, WorkstreamArchivePath,
 		WorkstreamAgentInterruptPath, WorkstreamAgentRenamePath, WorkstreamAgentArchivePath,
 		WorkstreamTasksPath, WorkstreamFilesPath, WorkstreamFilePath:
@@ -534,6 +537,11 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 			Relay:        g.RelayAddress(),
 		})
 	default:
+		if strings.HasPrefix(path, WebhookPrefix) {
+			status, body := g.answerWebhook(w, r, path)
+			reply(w, status, body)
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 	}
 }

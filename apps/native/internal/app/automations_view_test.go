@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -63,7 +64,25 @@ func (f *fakeAutomations) runsRead() int {
 	return f.reads
 }
 
-var _ gateway.Automations = (*fakeAutomations)(nil)
+var (
+	_ gateway.Automations        = (*fakeAutomations)(nil)
+	_ gateway.WebhookAutomations = (*fakeAutomations)(nil)
+)
+
+func (f *fakeAutomations) DeliverWebhook(context.Context, string, http.Header, []byte) (gateway.WebhookDelivery, int, error) {
+	return gateway.WebhookDelivery{Status: "accepted"}, http.StatusAccepted, nil
+}
+
+func (f *fakeAutomations) RotateWebhookSecret(_ context.Context, id string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i := f.find(id)
+	if i < 0 {
+		return "", gateway.ErrAutomationNotFound
+	}
+	f.list[i].WebhookSecret = "whsec_rotated_secret_0002"
+	return f.list[i].WebhookSecret, nil
+}
 
 func (f *fakeAutomations) find(id string) int {
 	return slices.IndexFunc(f.list, func(a gateway.Automation) bool { return a.ID == id })
@@ -112,6 +131,11 @@ func (f *fakeAutomations) Save(_ context.Context, a gateway.Automation) (gateway
 			taken[x.ID] = true
 		}
 		a.ID = automations.ID(a.Name, taken)
+		if a.TriggerMode == automations.TriggerModeWebhook {
+			a.WebhookPath = gateway.WebhookPrefix + a.ID
+			a.WebhookURL = "https://relay.example/c/test-relay/webhooks/" + a.ID
+			a.WebhookSecret = "whsec_initial_secret_0001"
+		}
 		f.list = append(f.list, a)
 		return zoned(a), nil
 	}
@@ -926,6 +950,52 @@ func TestAFollowedComputersAutomationsAreInItsTime(t *testing.T) {
 	if !h.hasText("Five cron fields, in Ubuntu box’s time, such as 0 9 * * 1-5.") {
 		t.Errorf("no custom help: %q", h.tt.Texts())
 	}
+	h.assertClean()
+}
+
+// A user can create a webhook PR Auto-Review automation from the template,
+// copy its Relay Webhook URL, reveal and rotate its secret, and see PR event
+// summaries on webhook runs.
+func TestCreatingAndViewingAWebhookPRReviewAutomation(t *testing.T) {
+	fake := newFakeAutomations(t)
+	h := automationsHarness(t, fake, nil)
+	h.tt.Resize(refW, 1200)
+	h.openAutomations()
+	h.click("New automation")
+	h.until("the template button", func() bool { return h.finds("Use PR Auto-Review template") })
+	h.click("Use PR Auto-Review template")
+	h.until("webhook fields", func() bool { return h.hasText("Webhook provider") && h.hasText("Max parallel runs") })
+	h.click("Create automation")
+	h.until("the created webhook page", func() bool {
+		return h.hasText("PR Auto-Review") && h.hasText("https://relay.example/c/test-relay/webhooks/pr-auto-review")
+	})
+
+	// Copy webhook URL writes to clipboard.
+	h.click("Copy webhook URL")
+	h.until("copied notice", func() bool { return h.hasText("Copied webhook URL.") })
+	if got := h.tt.Clipboard(); got != "https://relay.example/c/test-relay/webhooks/pr-auto-review" {
+		t.Fatalf("clipboard = %q", got)
+	}
+
+	// Secret is masked until revealed, then rotating updates it.
+	if h.hasText("whsec_initial_secret_0001") {
+		t.Fatal("secret shown before clicking Show")
+	}
+	h.click("Show webhook secret")
+	h.until("revealed secret", func() bool { return h.hasText("whsec_initial_secret_0001") })
+	h.click("Rotate webhook secret")
+	h.until("rotated secret", func() bool { return h.hasText("whsec_rotated_secret_0002") })
+
+	// Add a webhook run with EventSummary and verify the Runs section shows it.
+	fake.mu.Lock()
+	fake.runs["pr-auto-review"] = []gateway.AutomationRun{{
+		RunID: "wh-1", SessionID: "run-1", Trigger: "webhook", Status: "succeeded",
+		StartedAt:    time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339),
+		EventSummary: "codeup: droi-anlan !42 (open)",
+	}}
+	fake.mu.Unlock()
+	h.a.loadRuns("pr-auto-review", true)
+	h.until("webhook run summary", func() bool { return h.hasText("codeup: droi-anlan !42 (open)") })
 	h.assertClean()
 }
 

@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -42,7 +44,10 @@ type GatewayHost struct {
 	moving sync.Mutex
 }
 
-var _ gateway.Automations = (*GatewayHost)(nil)
+var (
+	_ gateway.Automations        = (*GatewayHost)(nil)
+	_ gateway.WebhookAutomations = (*GatewayHost)(nil)
+)
 
 func rfc3339(t time.Time) string {
 	if t.IsZero() {
@@ -55,6 +60,7 @@ func gatewayRun(r automations.Run) gateway.AutomationRun {
 	return gateway.AutomationRun{
 		RunID: r.RunID, SessionID: r.SessionID, Trigger: string(r.Trigger), Status: string(r.Status),
 		StartedAt: rfc3339(r.StartedAt), EndedAt: rfc3339(r.EndedAt), Error: r.Error,
+		EventKey: r.EventKey, EventSummary: r.EventSummary,
 	}
 }
 
@@ -79,12 +85,18 @@ func (h *GatewayHost) Zone(context.Context) (string, error) { return h.localZone
 
 func (h *GatewayHost) gatewayItem(it Item) gateway.Automation {
 	a := gateway.Automation{
-		ID: it.ID, Name: it.Name, Prompt: it.Prompt, Schedule: it.Schedule, Timezone: it.Timezone,
+		ID: it.ID, Name: it.Name, Prompt: it.Prompt,
+		TriggerMode: it.TriggerMode, WebhookProvider: it.WebhookProvider, MaxConcurrency: it.MaxConcurrency,
+		Schedule: it.Schedule, Timezone: it.Timezone,
 		Model: it.Model, ReasoningEffort: it.ReasoningEffort, Autonomy: it.Autonomy,
 		WorkingDirectory: it.WorkingDirectory, Paused: it.Paused, CreatedAt: rfc3339(it.CreatedAt),
-		ForkedFrom: it.ForkedFrom, ForkedFromName: it.ForkedFromName,
+		WebhookSecret: it.WebhookSecret,
+		ForkedFrom:    it.ForkedFrom, ForkedFromName: it.ForkedFromName,
 		Folder: h.Scheduler.Folder(it.ID), NextRunAt: rfc3339(it.NextRunAt), Running: it.Running, Invalid: it.Invalid,
 		Zone: it.Timezone,
+	}
+	if it.IsWebhook() {
+		a.WebhookPath = gateway.WebhookPrefix + url.PathEscape(it.ID)
 	}
 	if a.Zone == "" {
 		a.Zone = h.localZone()
@@ -142,7 +154,9 @@ func (h *GatewayHost) Runs(_ context.Context, id string, limit int) ([]gateway.A
 
 func (h *GatewayHost) Save(_ context.Context, in gateway.Automation) (gateway.Automation, error) {
 	a := automations.Automation{
-		ID: in.ID, Name: in.Name, Prompt: in.Prompt, Schedule: in.Schedule, Timezone: in.Timezone,
+		ID: in.ID, Name: in.Name, Prompt: in.Prompt,
+		TriggerMode: in.TriggerMode, WebhookProvider: in.WebhookProvider, MaxConcurrency: in.MaxConcurrency,
+		Schedule: in.Schedule, Timezone: in.Timezone,
 		Model: in.Model, ReasoningEffort: in.ReasoningEffort, Autonomy: in.Autonomy,
 		WorkingDirectory: in.WorkingDirectory, Paused: in.Paused,
 	}
@@ -175,6 +189,64 @@ func (h *GatewayHost) Run(ctx context.Context, id string) (gateway.AutomationRun
 
 func (h *GatewayHost) Delete(_ context.Context, id string) error {
 	return hostError(h.Scheduler.Delete(id))
+}
+
+func (h *GatewayHost) RotateWebhookSecret(_ context.Context, id string) (string, error) {
+	sec, err := h.Scheduler.RotateWebhookSecret(id)
+	if err != nil {
+		if errors.Is(err, ErrNotWebhook) {
+			return "", &gateway.RefusedRequest{Reason: err.Error()}
+		}
+		return "", hostError(err)
+	}
+	return sec, nil
+}
+
+func (h *GatewayHost) DeliverWebhook(_ context.Context, id string, headers http.Header, body []byte) (gateway.WebhookDelivery, int, error) {
+	it, err := h.Scheduler.Get(id)
+	if err != nil {
+		if errors.Is(err, automations.ErrNotFound) {
+			return gateway.WebhookDelivery{}, http.StatusNotFound, gateway.ErrAutomationNotFound
+		}
+		return gateway.WebhookDelivery{}, http.StatusInternalServerError, err
+	}
+	if !it.IsWebhook() {
+		return gateway.WebhookDelivery{}, http.StatusNotFound, errors.New("automation does not accept webhooks")
+	}
+	secret, err := h.Scheduler.WebhookSecret(id)
+	if err != nil || secret == "" {
+		return gateway.WebhookDelivery{}, http.StatusUnauthorized, errors.New("webhook secret is not configured")
+	}
+	platform, ok := automations.VerifyWebhook(it.WebhookProvider, secret, headers, body)
+	if !ok {
+		return gateway.WebhookDelivery{}, http.StatusUnauthorized, errors.New("invalid webhook signature or token")
+	}
+	ev, relevant, reason, err := automations.ParseWebhookEvent(platform, headers, body)
+	if err != nil {
+		return gateway.WebhookDelivery{}, http.StatusBadRequest, err
+	}
+	if !relevant {
+		return gateway.WebhookDelivery{Status: "ignored", Reason: reason}, http.StatusAccepted, nil
+	}
+	res, err := h.Scheduler.TriggerWebhook(id, ev)
+	if err != nil {
+		switch {
+		case errors.Is(err, automations.ErrNotFound):
+			return gateway.WebhookDelivery{}, http.StatusNotFound, gateway.ErrAutomationNotFound
+		case errors.Is(err, ErrWebhookQueueFull):
+			return gateway.WebhookDelivery{}, http.StatusTooManyRequests, err
+		case errors.Is(err, ErrUnavailable):
+			return gateway.WebhookDelivery{}, http.StatusServiceUnavailable, err
+		}
+		return gateway.WebhookDelivery{}, http.StatusInternalServerError, err
+	}
+	return gateway.WebhookDelivery{
+		Status:       res.Status,
+		RunID:        res.RunID,
+		EventKey:     res.EventKey,
+		EventSummary: res.EventSummary,
+		Reason:       res.Reason,
+	}, http.StatusAccepted, nil
 }
 
 func (h *GatewayHost) factoryEntries(ctx context.Context) (FactoryDaemon, []protocol.AutomationEntry, error) {

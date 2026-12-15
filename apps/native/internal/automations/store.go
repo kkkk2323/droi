@@ -2,6 +2,8 @@ package automations
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,11 +20,41 @@ import (
 // Automation is one of Droi's Automations, a folder with a HEARTBEAT.md in
 // the Daemon's layout (ADR 0035): the front matter keeps Factory's key
 // names, so a file moved from ~/.factory/automations reads the same.
+// TriggerMode is how an Automation is started.
+const (
+	TriggerModeSchedule = "schedule"
+	TriggerModeWebhook  = "webhook"
+)
+
+// WebhookProvider is the payload/signature format a webhook Automation accepts.
+const (
+	WebhookProviderGit     = "git" // auto-detect GitHub or Codeup
+	WebhookProviderGitHub  = "github"
+	WebhookProviderCodeup  = "codeup"
+	WebhookProviderGeneric = "generic"
+)
+
+// DefaultWebhookConcurrency is how many webhook runs one Automation may run in
+// parallel when MaxConcurrency is 0.
+const DefaultWebhookConcurrency = 2
+
+// MaxAllowedConcurrency bounds an Automation's MaxConcurrency.
+const MaxAllowedConcurrency = 8
+
 type Automation struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	Prompt   string `json:"prompt"`
 	Schedule string `json:"schedule"`
+	// TriggerMode is "" or "schedule" for cron-scheduled runs, or "webhook"
+	// for inbound HTTP webhook deliveries.
+	TriggerMode string `json:"triggerMode,omitempty"`
+	// WebhookProvider is "git", "github", "codeup" or "generic" when
+	// TriggerMode is "webhook".
+	WebhookProvider string `json:"webhookProvider,omitempty"`
+	// MaxConcurrency is the maximum parallel webhook runs (0 defaults to
+	// DefaultWebhookConcurrency for webhook automations).
+	MaxConcurrency int `json:"maxConcurrency,omitempty"`
 	// Timezone is an IANA name; "" is this computer's zone.
 	Timezone        string `json:"timezone,omitempty"`
 	Model           string `json:"model,omitempty"`
@@ -46,6 +78,23 @@ type Automation struct {
 	Invalid string `json:"invalid,omitempty"`
 }
 
+// IsWebhook reports whether a is triggered by inbound webhooks.
+func (a Automation) IsWebhook() bool { return a.TriggerMode == TriggerModeWebhook }
+
+// EffectiveConcurrency is the max parallel runs allowed for a.
+func (a Automation) EffectiveConcurrency() int {
+	if !a.IsWebhook() {
+		return 1
+	}
+	if a.MaxConcurrency <= 0 {
+		return DefaultWebhookConcurrency
+	}
+	if a.MaxConcurrency > MaxAllowedConcurrency {
+		return MaxAllowedConcurrency
+	}
+	return a.MaxConcurrency
+}
+
 // Trigger is what started a run.
 type Trigger string
 
@@ -55,6 +104,8 @@ const (
 	// TriggerCatchUp is a scheduled run that starts more than two minutes
 	// late, after the Host was down or the computer asleep.
 	TriggerCatchUp Trigger = "catch-up"
+	// TriggerWebhook is a run started by an inbound HTTP webhook.
+	TriggerWebhook Trigger = "webhook"
 )
 
 // RunStatus is where a run stands.
@@ -78,6 +129,10 @@ type Run struct {
 	StartedAt    time.Time `json:"startedAt,omitzero"`
 	EndedAt      time.Time `json:"endedAt,omitzero"`
 	Error        string    `json:"error,omitempty"`
+	// EventKey and EventSummary describe the webhook event that started a
+	// TriggerWebhook run (e.g. "github:owner/repo#42@deadbeef").
+	EventKey     string `json:"eventKey,omitempty"`
+	EventSummary string `json:"eventSummary,omitempty"`
 }
 
 // State is what the scheduler keeps between starts, in state.json.
@@ -93,10 +148,16 @@ const MaxRuns = 200
 // maxError is how much of a run's error its record keeps, in bytes.
 const maxError = 4 << 10
 
+// MaxSeenEvents is how many recent webhook event keys are retained per
+// Automation for delivery deduplication across restarts.
+const MaxSeenEvents = 500
+
 const (
-	heartbeatFile = "HEARTBEAT.md"
-	runsFile      = "runs.jsonl"
-	stateFile     = "state.json"
+	heartbeatFile     = "HEARTBEAT.md"
+	runsFile          = "runs.jsonl"
+	stateFile         = "state.json"
+	webhookSecretFile = ".webhook-secret"
+	seenEventsFile    = "seen-events.json"
 )
 
 // ErrNotFound is an Automation that has no folder.
@@ -206,8 +267,25 @@ func Validate(a Automation) error {
 	if strings.TrimSpace(a.Prompt) == "" {
 		return invalid("an automation needs a prompt")
 	}
-	if _, err := ParseCron(a.Schedule); err != nil {
-		return invalid("%s", err.Error())
+	switch a.TriggerMode {
+	case "", TriggerModeSchedule:
+		if _, err := ParseCron(a.Schedule); err != nil {
+			return invalid("%s", err.Error())
+		}
+	case TriggerModeWebhook:
+		if strings.TrimSpace(a.Schedule) != "" {
+			return invalid("a webhook automation cannot also have a cron schedule")
+		}
+		switch a.WebhookProvider {
+		case "", WebhookProviderGit, WebhookProviderGitHub, WebhookProviderCodeup, WebhookProviderGeneric:
+		default:
+			return invalid("webhook provider %q is not git, github, codeup or generic", a.WebhookProvider)
+		}
+		if a.MaxConcurrency < 0 || a.MaxConcurrency > MaxAllowedConcurrency {
+			return invalid("max concurrency %d must be between 1 and %d", a.MaxConcurrency, MaxAllowedConcurrency)
+		}
+	default:
+		return invalid("trigger mode %q is not schedule or webhook", a.TriggerMode)
 	}
 	if a.Timezone != "" {
 		if _, err := time.LoadLocation(a.Timezone); err != nil {
@@ -228,6 +306,24 @@ func Validate(a Automation) error {
 // Clean is a as Save writes it: two that Clean makes equal run the same.
 func Clean(a Automation) Automation {
 	a.Name = strings.TrimSpace(a.Name)
+	a.TriggerMode = strings.ToLower(strings.TrimSpace(a.TriggerMode))
+	if a.TriggerMode == TriggerModeSchedule {
+		a.TriggerMode = ""
+	}
+	a.WebhookProvider = strings.ToLower(strings.TrimSpace(a.WebhookProvider))
+	if a.IsWebhook() {
+		a.Schedule = ""
+		a.Timezone = ""
+		if a.WebhookProvider == "" {
+			a.WebhookProvider = WebhookProviderGit
+		}
+		if a.MaxConcurrency == 0 {
+			a.MaxConcurrency = DefaultWebhookConcurrency
+		}
+	} else {
+		a.WebhookProvider = ""
+		a.MaxConcurrency = 0
+	}
 	a.Schedule = strings.Join(strings.Fields(a.Schedule), " ")
 	a.Timezone = strings.TrimSpace(a.Timezone)
 	a.Prompt = strings.TrimSpace(strings.ReplaceAll(a.Prompt, "\r\n", "\n"))
@@ -316,6 +412,12 @@ func (s Store) Save(a Automation) (Automation, error) {
 			_ = os.RemoveAll(tmp)
 			return Automation{}, err
 		}
+		if a.IsWebhook() {
+			if _, err := writeNewWebhookSecret(filepath.Join(tmp, webhookSecretFile)); err != nil {
+				_ = os.RemoveAll(tmp)
+				return Automation{}, err
+			}
+		}
 		if err := rename(tmp, s.Folder(a.ID)); err != nil {
 			_ = os.RemoveAll(tmp)
 			return Automation{}, err
@@ -340,6 +442,11 @@ func (s Store) Save(a Automation) (Automation, error) {
 			_ = os.RemoveAll(s.Folder(a.ID))
 		}
 		return Automation{}, err
+	}
+	if a.IsWebhook() {
+		if _, err := s.EnsureWebhookSecret(a.ID); err != nil {
+			return Automation{}, err
+		}
 	}
 	return a, nil
 }
@@ -453,6 +560,97 @@ func (s Store) SaveState(st State) error {
 	return writeAtomic(filepath.Join(s.Dir, stateFile), append(b, '\n'))
 }
 
+func generateWebhookSecret() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return "whsec_" + hex.EncodeToString(raw[:]), nil
+}
+
+func writeNewWebhookSecret(file string) (string, error) {
+	secret, err := generateWebhookSecret()
+	if err != nil {
+		return "", err
+	}
+	if err := writeAtomicMode(file, []byte(secret+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
+// WebhookSecret reads an Automation's webhook secret, or "" when none exists.
+func (s Store) WebhookSecret(id string) (string, error) {
+	if err := checkID(id); err != nil {
+		return "", err
+	}
+	b, err := os.ReadFile(filepath.Join(s.Folder(id), webhookSecretFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// EnsureWebhookSecret returns the Automation's webhook secret, generating and
+// persisting one with 0600 permissions if absent.
+func (s Store) EnsureWebhookSecret(id string) (string, error) {
+	secret, err := s.WebhookSecret(id)
+	if err != nil || secret != "" {
+		return secret, err
+	}
+	return writeNewWebhookSecret(filepath.Join(s.Folder(id), webhookSecretFile))
+}
+
+// RotateWebhookSecret replaces the Automation's webhook secret with a new random one.
+func (s Store) RotateWebhookSecret(id string) (string, error) {
+	if err := checkID(id); err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(s.Folder(id)); errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("%w: %s", ErrNotFound, id)
+	} else if err != nil {
+		return "", err
+	}
+	return writeNewWebhookSecret(filepath.Join(s.Folder(id), webhookSecretFile))
+}
+
+// SeenEvents reads the bounded list of recently processed webhook event keys.
+func (s Store) SeenEvents(id string) ([]string, error) {
+	if err := checkID(id); err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(filepath.Join(s.Folder(id), seenEventsFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	if err := json.Unmarshal(b, &keys); err != nil {
+		return nil, nil
+	}
+	return keys, nil
+}
+
+// SaveSeenEvents persists the most recent MaxSeenEvents webhook event keys.
+func (s Store) SaveSeenEvents(id string, keys []string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	if len(keys) > MaxSeenEvents {
+		keys = keys[len(keys)-MaxSeenEvents:]
+	}
+	b, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(s.Folder(id), seenEventsFile), append(b, '\n'))
+}
+
 // cut is s cut to at most n bytes, at the start of a character.
 func cut(s string, n int) string {
 	if len(s) <= n {
@@ -467,12 +665,21 @@ func cut(s string, n int) string {
 // writeAtomic replaces file whole, so a reader never sees half of it. It
 // does not make the folder.
 func writeAtomic(file string, data []byte) error {
+	return writeAtomicMode(file, data, 0)
+}
+
+func writeAtomicMode(file string, data []byte, mode fs.FileMode) error {
 	f, err := os.CreateTemp(filepath.Dir(file), "."+filepath.Base(file)+".tmp*")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	_, err = f.Write(data)
+	if mode != 0 {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		_, err = f.Write(data)
+	}
 	if err == nil {
 		err = f.Sync()
 	}
@@ -497,6 +704,13 @@ func formatHeartbeat(a Automation) string {
 		}
 	}
 	field("name", a.Name)
+	if a.IsWebhook() {
+		field("trigger", TriggerModeWebhook)
+		field("webhookProvider", a.WebhookProvider)
+		if a.MaxConcurrency > 0 {
+			b.WriteString("maxConcurrency: " + strconv.Itoa(a.MaxConcurrency) + "\n")
+		}
+	}
 	field("schedule", a.Schedule)
 	field("timezone", a.Timezone)
 	field("model", a.Model)
@@ -567,6 +781,14 @@ func parseHeartbeat(text string) (Automation, error) {
 		switch strings.TrimSpace(key) {
 		case "name":
 			a.Name = v
+		case "trigger":
+			a.TriggerMode = strings.ToLower(v)
+		case "webhookProvider":
+			a.WebhookProvider = strings.ToLower(v)
+		case "maxConcurrency":
+			if n, err := strconv.Atoi(v); err == nil {
+				a.MaxConcurrency = n
+			}
 		case "schedule":
 			a.Schedule = v
 		case "timezone":
@@ -589,7 +811,7 @@ func parseHeartbeat(text string) (Automation, error) {
 			a.ForkedFromName = v
 		}
 	}
-	if a.Name == "" || a.Schedule == "" {
+	if a.Name == "" || (!a.IsWebhook() && a.Schedule == "") {
 		return Automation{}, errors.New("HEARTBEAT.md needs a name and a schedule")
 	}
 	a.Prompt = strings.TrimSpace(strings.Join(lines[end+1:], "\n"))

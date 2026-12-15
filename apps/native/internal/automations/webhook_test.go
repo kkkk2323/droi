@@ -1,0 +1,286 @@
+package automations
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func signGitHub(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestVerifyAndParseGitHubPullRequest(t *testing.T) {
+	secret := "whsec_test_secret_1234567890"
+	body := []byte(`{
+		"action": "opened",
+		"number": 42,
+		"repository": {"full_name": "kkkk2323/droi", "name": "droi"},
+		"pull_request": {
+			"number": 42,
+			"title": "feat: add webhook trigger",
+			"html_url": "https://github.com/kkkk2323/droi/pull/42",
+			"draft": false,
+			"state": "open",
+			"user": {"login": "clive"},
+			"head": {"ref": "feat/webhook", "sha": "abc1234567890"},
+			"base": {"ref": "main"}
+		}
+	}`)
+	h := http.Header{}
+	h.Set("X-GitHub-Event", "pull_request")
+	h.Set("X-Hub-Signature-256", signGitHub(secret, body))
+
+	platform, ok := VerifyWebhook(WebhookProviderGit, secret, h, body)
+	if !ok || platform != WebhookProviderGitHub {
+		t.Fatalf("VerifyWebhook = (%q, %v), want (github, true)", platform, ok)
+	}
+	// Wrong signature must fail.
+	hBad := h.Clone()
+	hBad.Set("X-Hub-Signature-256", signGitHub("wrong-secret", body))
+	if _, ok := VerifyWebhook(WebhookProviderGit, secret, hBad, body); ok {
+		t.Fatal("wrong GitHub signature accepted")
+	}
+
+	ev, relevant, reason, err := ParseWebhookEvent(platform, h, body)
+	if err != nil || !relevant {
+		t.Fatalf("ParseWebhookEvent = (%+v, %v, %q, %v)", ev, relevant, reason, err)
+	}
+	if ev.PRKey != "github:kkkk2323/droi#42" || ev.EventKey != "github:kkkk2323/droi#42@abc1234567890" {
+		t.Fatalf("unexpected keys: PRKey=%q EventKey=%q", ev.PRKey, ev.EventKey)
+	}
+	if !strings.Contains(ev.PromptHeader(), "platform: github") || !strings.Contains(ev.PromptHeader(), "head_sha: abc1234567890") {
+		t.Fatalf("unexpected PromptHeader:\n%s", ev.PromptHeader())
+	}
+}
+
+func TestGitHubCommentMentionAndSelfLoopGuard(t *testing.T) {
+	makeBody := func(comment, userType string) []byte {
+		return []byte(`{
+			"action": "created",
+			"repository": {"full_name": "kkkk2323/droi", "name": "droi"},
+			"issue": {"number": 7, "title": "Fix bug", "state": "open", "html_url": "https://github.com/kkkk2323/droi/pull/7", "pull_request": {"url": "x"}},
+			"comment": {"id": 999, "body": ` + `"` + comment + `"` + `, "user": {"login": "alice", "type": "` + userType + `"}}
+		}`)
+	}
+	h := http.Header{}
+	h.Set("X-GitHub-Event", "issue_comment")
+
+	ev, rel, _, err := ParseWebhookEvent(WebhookProviderGitHub, h, makeBody("@droi please review", "User"))
+	if err != nil || !rel || ev.EventKey != "github:kkkk2323/droi#7#comment-999" {
+		t.Fatalf("expected mention to trigger, got (%+v, %v, %v)", ev, rel, err)
+	}
+
+	// Comment carrying our own review marker must be ignored to prevent loops.
+	if _, rel, _, err := ParseWebhookEvent(WebhookProviderGitHub, h, makeBody("@droi <!-- droi-pr-review: sha=abc -->", "User")); err != nil || rel {
+		t.Fatalf("expected self-marked comment to be ignored, got rel=%v err=%v", rel, err)
+	}
+
+	// Bot comments must be ignored.
+	if _, rel, _, err := ParseWebhookEvent(WebhookProviderGitHub, h, makeBody("@droi check", "Bot")); err != nil || rel {
+		t.Fatalf("expected bot comment to be ignored, got rel=%v err=%v", rel, err)
+	}
+}
+
+func TestVerifyAndParseCodeupMergeRequestAndNote(t *testing.T) {
+	secret := "whsec_codeup_token_999"
+	mrBody := []byte(`{
+		"object_kind": "merge_request",
+		"version": "new",
+		"repository": {"name": "droi-anlan"},
+		"user": {"name": "Clive", "username": "clive"},
+		"object_attributes": {
+			"action": "update",
+			"is_update_by_push": true,
+			"work_in_progress": false,
+			"state": "opened",
+			"local_id": 247,
+			"project_id": 609042,
+			"title": "Add PR review tool",
+			"source_branch": "feat/review",
+			"target_branch": "main",
+			"url": "https://codeup.aliyun.com/org/droi-anlan/change/247",
+			"last_commit": {"id": "b4f8b799e9698278efb7d23bfae4fff17252eba3"}
+		}
+	}`)
+	h := http.Header{}
+	h.Set("Codeup-Event", "Merge Request Hook")
+	h.Set("X-Codeup-Token", secret)
+
+	platform, ok := VerifyWebhook(WebhookProviderGit, secret, h, mrBody)
+	if !ok || platform != WebhookProviderCodeup {
+		t.Fatalf("VerifyWebhook = (%q, %v), want (codeup, true)", platform, ok)
+	}
+	ev, rel, _, err := ParseWebhookEvent(platform, h, mrBody)
+	if err != nil || !rel {
+		t.Fatalf("ParseWebhookEvent failed: rel=%v err=%v", rel, err)
+	}
+	if ev.Action != "push_update" || ev.PRKey != "codeup:609042!247" || ev.EventKey != "codeup:609042!247@b4f8b799e9698278efb7d23bfae4fff17252eba3" {
+		t.Fatalf("unexpected event: %+v", ev)
+	}
+
+	// Title-only update (is_update_by_push: false) must be ignored.
+	metaOnly := strings.Replace(string(mrBody), `"is_update_by_push": true`, `"is_update_by_push": false`, 1)
+	if _, rel, _, err := ParseWebhookEvent(platform, h, []byte(metaOnly)); err != nil || rel {
+		t.Fatalf("expected non-push update to be ignored, got rel=%v err=%v", rel, err)
+	}
+
+	// Note Hook mentioning /review must trigger.
+	noteBody := []byte(`{
+		"object_kind": "note",
+		"repository": {"name": "droi-anlan"},
+		"user": {"name": "Clive"},
+		"object_attributes": {
+			"note": "/review check nil handling",
+			"note_biz_id": "note-abc",
+			"noteable_type": "MergeRequest",
+			"system": false,
+			"project_id": 609042
+		},
+		"merge_request": {
+			"local_id": 247,
+			"project_id": 609042,
+			"title": "Add PR review tool",
+			"source_branch": "feat/review",
+			"target_branch": "main",
+			"url": "https://codeup.aliyun.com/org/droi-anlan/change/247",
+			"last_commit": {"id": "b4f8b799e9698278efb7d23bfae4fff17252eba3"}
+		}
+	}`)
+	nh := http.Header{}
+	nh.Set("Codeup-Event", "Note Hook")
+	nh.Set("X-Codeup-Token", secret)
+	nev, nrel, _, nerr := ParseWebhookEvent(WebhookProviderCodeup, nh, noteBody)
+	if nerr != nil || !nrel || nev.EventKey != "codeup:609042!247#note-note-abc" {
+		t.Fatalf("unexpected note result: ev=%+v rel=%v err=%v", nev, nrel, nerr)
+	}
+}
+
+func TestStoreSavesWebhookAutomationAndSecret(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	saved, err := store.Save(Automation{
+		Name:            PRReviewPresetName,
+		TriggerMode:     TriggerModeWebhook,
+		WebhookProvider: WebhookProviderGit,
+		Prompt:          PRReviewPresetPrompt,
+	})
+	if err != nil {
+		t.Fatalf("Save webhook automation: %v", err)
+	}
+	if !saved.IsWebhook() || saved.WebhookProvider != WebhookProviderGit || saved.EffectiveConcurrency() != DefaultWebhookConcurrency {
+		t.Fatalf("unexpected saved automation: %+v", saved)
+	}
+	got, err := store.Get(saved.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !got.IsWebhook() || got.WebhookProvider != WebhookProviderGit || got.MaxConcurrency != DefaultWebhookConcurrency {
+		t.Fatalf("roundtrip mismatch: %+v", got)
+	}
+	sec1, err := store.WebhookSecret(saved.ID)
+	if err != nil || !strings.HasPrefix(sec1, "whsec_") || len(sec1) < 32 {
+		t.Fatalf("unexpected webhook secret: %q err=%v", sec1, err)
+	}
+	sec2, err := store.RotateWebhookSecret(saved.ID)
+	if err != nil || sec2 == sec1 || !strings.HasPrefix(sec2, "whsec_") {
+		t.Fatalf("RotateWebhookSecret = (%q, %v), previous=%q", sec2, err, sec1)
+	}
+}
+func TestWebhookAutomationDisallowsSchedule(t *testing.T) {
+	mixed := Automation{
+		Name:            "Mixed",
+		TriggerMode:     TriggerModeWebhook,
+		WebhookProvider: WebhookProviderGit,
+		Schedule:        "0 9 * * *",
+		Prompt:          "Review PR.",
+	}
+	if err := Validate(mixed); err == nil {
+		t.Fatal("expected Validate to reject webhook automation with a schedule")
+	}
+	store := Store{Dir: t.TempDir()}
+	saved, err := store.Save(mixed)
+	if err != nil {
+		t.Fatalf("Save cleaned webhook automation: %v", err)
+	}
+	if saved.Schedule != "" {
+		t.Fatalf("expected Clean/Save to clear schedule on webhook automation, got %q", saved.Schedule)
+	}
+}
+
+func TestMentionIgnoresQuotesAndCodeBlocks(t *testing.T) {
+	makeBody := func(comment string) []byte {
+		return []byte(`{
+			"action": "created",
+			"repository": {"full_name": "kkkk2323/droi", "name": "droi"},
+			"issue": {"number": 8, "title": "Fix", "state": "open", "html_url": "https://github.com/kkkk2323/droi/pull/8", "pull_request": {"url": "x"}},
+			"comment": {"id": 1001, "body": ` + comment + `, "user": {"login": "alice", "type": "User"}}
+		}`)
+	}
+	h := http.Header{}
+	h.Set("X-GitHub-Event", "issue_comment")
+
+	ignored := []string{
+		`"> @droi please review\nThanks for checking!"`,
+		`"Run \u0060/review\u0060 in a comment"`,
+		`"Example:\n\u0060\u0060\u0060\n@droi review\n\u0060\u0060\u0060\ndone"`,
+	}
+	for _, bodyJSON := range ignored {
+		if _, rel, _, err := ParseWebhookEvent(WebhookProviderGitHub, h, makeBody(bodyJSON)); err != nil || rel {
+			t.Fatalf("expected quoted/code mention %s to be ignored, got rel=%v err=%v", bodyJSON, rel, err)
+		}
+	}
+	ev, rel, _, err := ParseWebhookEvent(WebhookProviderGitHub, h, makeBody(`"> quoted\n@droi check this"`))
+	if err != nil || !rel || ev.Coalesceable() {
+		t.Fatalf("expected real mention outside quote to trigger and not be coalesceable, got ev=%+v rel=%v err=%v", ev, rel, err)
+	}
+}
+
+func TestCodeupNoteHookFallbacksAndFilters(t *testing.T) {
+	nh := http.Header{}
+	nh.Set("Codeup-Event", "Note Hook")
+
+	// Falls back to iid, target_project_id, and numeric id.
+	body := []byte(`{
+		"object_kind": "note",
+		"repository": {"name": "ops"},
+		"user": {"username": "clive"},
+		"object_attributes": {
+			"id": 778899,
+			"note": "@droi check this",
+			"noteable_type": "MergeRequest",
+			"system": false
+		},
+		"merge_request": {
+			"iid": 12,
+			"target_project_id": 500,
+			"state": "opened",
+			"work_in_progress": false,
+			"title": "Fix",
+			"source_branch": "fix",
+			"target_branch": "main",
+			"url": "https://codeup.aliyun.com/org/ops/change/12",
+			"last_commit": {"id": "deadbeef"}
+		}
+	}`)
+	ev, rel, _, err := ParseWebhookEvent(WebhookProviderCodeup, nh, body)
+	if err != nil || !rel || ev.PRKey != "codeup:500!12" || ev.EventKey != "codeup:500!12#note-778899" {
+		t.Fatalf("fallback note parse failed: ev=%+v rel=%v err=%v", ev, rel, err)
+	}
+
+	// Closed MR note must be ignored.
+	closed := strings.Replace(string(body), `"state": "opened"`, `"state": "merged"`, 1)
+	if _, rel, _, err := ParseWebhookEvent(WebhookProviderCodeup, nh, []byte(closed)); err != nil || rel {
+		t.Fatalf("expected merged MR note to be ignored, got rel=%v err=%v", rel, err)
+	}
+
+	// Draft/WIP MR note must be ignored.
+	wip := strings.Replace(string(body), `"work_in_progress": false`, `"work_in_progress": true`, 1)
+	if _, rel, _, err := ParseWebhookEvent(WebhookProviderCodeup, nh, []byte(wip)); err != nil || rel {
+		t.Fatalf("expected WIP MR note to be ignored, got rel=%v err=%v", rel, err)
+	}
+}

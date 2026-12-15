@@ -63,8 +63,16 @@ type Automation struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
 	Prompt string `json:"prompt"`
+	// TriggerMode is "" or "schedule" for scheduled runs, or "webhook" for
+	// inbound webhook runs.
+	TriggerMode string `json:"triggerMode,omitempty"`
+	// WebhookProvider is "git", "github", "codeup" or "generic" when
+	// TriggerMode is "webhook".
+	WebhookProvider string `json:"webhookProvider,omitempty"`
+	// MaxConcurrency is the parallel run cap for webhook automations.
+	MaxConcurrency int `json:"maxConcurrency,omitempty"`
 	// Schedule is five cron fields, read in Timezone; "" is the Host's
-	// computer's zone.
+	// computer's zone (optional for webhook automations).
 	Schedule        string `json:"schedule"`
 	Timezone        string `json:"timezone,omitempty"`
 	Model           string `json:"model,omitempty"`
@@ -77,6 +85,11 @@ type Automation struct {
 	Paused           bool   `json:"paused"`
 	// The rest is the Host's to answer; a save ignores it.
 	CreatedAt string `json:"createdAt,omitempty"`
+	// WebhookSecret, WebhookPath and WebhookURL are populated by the Host and
+	// Gateway for webhook automations; save ignores them.
+	WebhookSecret string `json:"webhookSecret,omitempty"`
+	WebhookPath   string `json:"webhookPath,omitempty"`
+	WebhookURL    string `json:"webhookUrl,omitempty"`
 	// ForkedFrom is the Factory automation it was moved from: its uuid,
 	// else (one without) its folder name; ForkedFromName is its folder
 	// name. The Daemon tags its runs with both (automationUuid,
@@ -100,13 +113,15 @@ type Automation struct {
 type AutomationRun struct {
 	RunID     string `json:"runId"`
 	SessionID string `json:"sessionId,omitempty"`
-	// Trigger is "schedule", "manual" or "catch-up".
+	// Trigger is "schedule", "manual", "catch-up" or "webhook".
 	Trigger string `json:"trigger"`
 	// Status is "running", "succeeded", "failed" or "interrupted".
-	Status    string `json:"status"`
-	StartedAt string `json:"startedAt,omitempty"`
-	EndedAt   string `json:"endedAt,omitempty"`
-	Error     string `json:"error,omitempty"`
+	Status       string `json:"status"`
+	StartedAt    string `json:"startedAt,omitempty"`
+	EndedAt      string `json:"endedAt,omitempty"`
+	Error        string `json:"error,omitempty"`
+	EventKey     string `json:"eventKey,omitempty"`
+	EventSummary string `json:"eventSummary,omitempty"`
 }
 
 // FactoryAutomation is an automation in Factory's folder that the Daemon
@@ -201,6 +216,12 @@ func (g *Gateway) answerAutomations(w http.ResponseWriter, r *http.Request, endp
 	case AutomationsPath:
 		var list []Automation
 		if list, err = au.List(ctx); err == nil {
+			relayBase := g.RelayAddress()
+			for i := range list {
+				if list[i].WebhookPath != "" && relayBase != "" {
+					list[i].WebhookURL = relayBase + list[i].WebhookPath
+				}
+			}
 			return http.StatusOK, emptyIfNil(list)
 		}
 	case AutomationRunsPath:
@@ -215,6 +236,11 @@ func (g *Gateway) answerAutomations(w http.ResponseWriter, r *http.Request, endp
 		}
 		var saved Automation
 		if saved, err = au.Save(ctx, in); err == nil {
+			if saved.WebhookPath != "" {
+				if relayBase := g.RelayAddress(); relayBase != "" {
+					saved.WebhookURL = relayBase + saved.WebhookPath
+				}
+			}
 			return http.StatusOK, saved
 		}
 	case AutomationPausePath:
