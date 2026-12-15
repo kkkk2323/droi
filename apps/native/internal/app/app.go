@@ -228,11 +228,13 @@ type App struct {
 	// listGen counts the reads of the first page, so that a slower, older
 	// read does not overwrite a newer one's list.
 	listGen uint64
-	// listVer/busyVer/timesVer increment under mu whenever listed/busy/times
-	// change, so syncBackground only clones changed snapshots.
-	listVer  uint64
-	busyVer  uint64
-	timesVer uint64
+	// listVer/busyVer/bgWorkVer/timesVer increment under mu whenever
+	// listed/busy/bgWork/times change, so syncBackground only clones changed
+	// snapshots.
+	listVer   uint64
+	busyVer   uint64
+	bgWorkVer uint64
+	timesVer  uint64
 	// pageIDs are the Sessions of the first page last read.
 	pageIDs map[string]bool
 	// older is how far the pages after the first are read; olderGen counts
@@ -240,6 +242,9 @@ type App struct {
 	older    olderState
 	olderGen uint64
 	busy     map[string]string // working states the Daemon reported
+	// bgWork is the Daemon's count of background work per Session, for
+	// Sessions with no view kept here.
+	bgWork map[string]int
 	// times are the Session Times the window follows.
 	times timesState
 	// unlisted are the Sessions that started working before the list had
@@ -248,9 +253,10 @@ type App struct {
 	unlisted map[string]bool
 
 	// Synced versions observed on the main thread by syncBackground.
-	syncedListVer  uint64
-	syncedBusyVer  uint64
-	syncedTimesVer uint64
+	syncedListVer   uint64
+	syncedBusyVer   uint64
+	syncedBgWorkVer uint64
+	syncedTimesVer  uint64
 
 	// Core reactive signals (main thread only; initialized in New).
 	routeSig                *ui.Signal[Route]
@@ -260,6 +266,7 @@ type App struct {
 	listErrSig              *ui.Signal[string]
 	listDoneSig             *ui.Signal[bool]
 	busySig                 *ui.Signal[map[string]string]
+	bgWorkSig               *ui.Signal[map[string]int]
 	unreadSig               *ui.Signal[map[string]bool]
 	timesSig                *ui.Signal[timesSnapshot]
 	narrowSig               *ui.Signal[bool]
@@ -293,9 +300,14 @@ type App struct {
 	sidebar sidebarState
 	views   map[string]*sessionView
 	// recent are the Sessions whose view is kept, opened last at the end.
-	recent   []string
-	settings settingsState
-	newPage  newSessionState
+	recent []string
+	// bgWorkBusy paces the read of opened Sessions' background work; the
+	// main thread only.
+	bgWorkBusy  bool
+	bgWorkAgain bool
+	bgWorkAt    time.Time
+	settings    settingsState
+	newPage     newSessionState
 	// defaults are the Session Defaults, which Settings and the New session
 	// page share.
 	defaults *settingsview.Defaults
@@ -362,6 +374,7 @@ func New(cfg Config) *App {
 		ctx:    ctx,
 		cancel: cancel,
 		busy:   map[string]string{},
+		bgWork: map[string]int{},
 		views:  map[string]*sessionView{},
 		loops:  loopsState{gen: 1},
 
@@ -372,6 +385,7 @@ func New(cfg Config) *App {
 		listErrSig:              ui.NewSignal(""),
 		listDoneSig:             ui.NewSignal(false),
 		busySig:                 ui.NewSignalFunc(map[string]string{}, maps.Equal),
+		bgWorkSig:               ui.NewSignalFunc(map[string]int{}, maps.Equal),
 		unreadSig:               ui.NewSignalFunc(map[string]bool{}, maps.Equal),
 		timesSig:                ui.NewSignalFunc(timesSnapshot{}, nil),
 		narrowSig:               ui.NewSignal(cfg.Phone),
@@ -573,6 +587,12 @@ func (a *App) syncBackground() {
 		busy = maps.Clone(a.busy)
 		a.syncedBusyVer = a.busyVer
 	}
+	bgWorkChanged := a.bgWorkVer != a.syncedBgWorkVer
+	var bgWork map[string]int
+	if bgWorkChanged {
+		bgWork = maps.Clone(a.bgWork)
+		a.syncedBgWorkVer = a.bgWorkVer
+	}
 	connGen := a.loops.gen
 	timesChanged := a.timesVer != a.syncedTimesVer
 	var timesSnap timesSnapshot
@@ -598,6 +618,9 @@ func (a *App) syncBackground() {
 	a.listDoneSig.Set(listDone)
 	if busyChanged {
 		a.busySig.Set(busy)
+	}
+	if bgWorkChanged {
+		a.bgWorkSig.Set(bgWork)
 	}
 	if timesChanged {
 		a.timesSig.Set(timesSnap)
@@ -888,6 +911,7 @@ func (a *App) Start() {
 		go a.refreshList()
 		go a.readLoops()
 		go a.applyPresets()
+		a.readBackgroundWork(false)
 	}
 	if a.cfg.Gateway != nil {
 		go a.followTimes()
@@ -941,6 +965,7 @@ func (a *App) onEvent(e controller.Event) {
 				for _, v := range a.views {
 					v.ClearLoadErr()
 				}
+				a.readBackgroundWork(true)
 			})
 			go a.reloadList()
 			go a.readLoops()
@@ -975,7 +1000,8 @@ func (a *App) onEvent(e controller.Event) {
 	case controller.SessionNotification:
 		if ev.Raw.Type == "droid_working_state_changed" {
 			var n struct {
-				NewState string `json:"newState"`
+				NewState       string `json:"newState"`
+				BackgroundWork *int64 `json:"backgroundWork"`
 			}
 			_ = jsonUnmarshal(ev.Raw.Raw, &n)
 			a.mu.Lock()
@@ -991,12 +1017,19 @@ func (a *App) onEvent(e controller.Event) {
 				a.unlisted[ev.SessionID] = true
 			}
 			a.mu.Unlock()
+			if n.BackgroundWork != nil {
+				a.noteBackgroundWork(ev.SessionID, int(*n.BackgroundWork))
+			}
 			a.scheduleSync()
 			if fresh {
 				go a.readUntilListed(ev.SessionID)
 			} else if n.NewState == "idle" {
 				go a.refreshList()
 			}
+		}
+		switch ev.Raw.Type {
+		case "session_inactivity", "session_process_exited", "session_closed":
+			a.noteBackgroundWork(ev.SessionID, 0)
 		}
 		if ev.Raw.Type == "child_session_available" {
 			go a.refreshList()
