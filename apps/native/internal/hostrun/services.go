@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -198,6 +199,7 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 	}
 	s.sched = sched
 	s.stopAutos = func() {
+		sched.Close()
 		starter.Close()
 		release()
 	}
@@ -485,6 +487,32 @@ func (h *heldAutomations) Zone(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return au.Zone(ctx)
+}
+
+var _ gateway.WebhookAutomations = (*heldAutomations)(nil)
+
+func (h *heldAutomations) DeliverWebhook(ctx context.Context, id string, headers http.Header, body []byte) (gateway.WebhookDelivery, int, error) {
+	au, err := h.get()
+	if err != nil {
+		return gateway.WebhookDelivery{}, 0, err
+	}
+	wa, ok := au.(gateway.WebhookAutomations)
+	if !ok {
+		return gateway.WebhookDelivery{}, http.StatusNotFound, errors.New("webhooks not supported")
+	}
+	return wa.DeliverWebhook(ctx, id, headers, body)
+}
+
+func (h *heldAutomations) RotateWebhookSecret(ctx context.Context, id string) (string, error) {
+	au, err := h.get()
+	if err != nil {
+		return "", err
+	}
+	wa, ok := au.(gateway.WebhookAutomations)
+	if !ok {
+		return "", errors.New("webhooks not supported")
+	}
+	return wa.RotateWebhookSecret(ctx, id)
 }
 
 // GatewayWorkstreams is gateway.Options.Workstreams: nil without Services.

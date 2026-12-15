@@ -103,6 +103,7 @@ type automationsState struct {
 	menuOpenSig      *ui.Signal[bool]
 	confirmDeleteSig *ui.Signal[bool]
 	promptOpenSig    *ui.Signal[bool]
+	secretOpenSig    *ui.Signal[bool]
 	movingSig        *ui.Signal[gateway.FactoryAutomation]
 	confirmMoveSig   *ui.Signal[bool]
 	liveSig          *ui.Signal[[]sessions.Summary]
@@ -153,6 +154,9 @@ func (st *automationsState) init() {
 	}
 	if st.promptOpenSig == nil {
 		st.promptOpenSig = ui.NewSignal(false)
+	}
+	if st.secretOpenSig == nil {
+		st.secretOpenSig = ui.NewSignal(false)
 	}
 	if st.movingSig == nil {
 		st.movingSig = ui.NewSignalFunc(gateway.FactoryAutomation{}, nil)
@@ -316,43 +320,49 @@ func (a *App) runLive(sessionID string) bool {
 
 // automationForm is the local reactive state of an editor mount.
 type automationForm struct {
-	nameSig      *ui.Signal[string]
-	promptSig    *ui.Signal[string]
-	clockSig     *ui.Signal[string]
-	minuteSig    *ui.Signal[string]
-	customSig    *ui.Signal[string]
-	workdirSig   *ui.Signal[string]
-	repeatSig    *ui.Signal[automations.Repeat]
-	weekdaySig   *ui.Signal[time.Weekday]
-	timezoneSig  *ui.Signal[string]
-	modelSig     *ui.Signal[string]
-	effortSig    *ui.Signal[string]
-	autonomySig  *ui.Signal[string]
-	modelOpenSig *ui.Signal[bool]
-	picker       pickerState
-	errSig       *ui.Signal[string]
-	errOnSig     *ui.Signal[string]
+	nameSig        *ui.Signal[string]
+	promptSig      *ui.Signal[string]
+	triggerModeSig *ui.Signal[string]
+	providerSig    *ui.Signal[string]
+	concurrencySig *ui.Signal[string]
+	clockSig       *ui.Signal[string]
+	minuteSig      *ui.Signal[string]
+	customSig      *ui.Signal[string]
+	workdirSig     *ui.Signal[string]
+	repeatSig      *ui.Signal[automations.Repeat]
+	weekdaySig     *ui.Signal[time.Weekday]
+	timezoneSig    *ui.Signal[string]
+	modelSig       *ui.Signal[string]
+	effortSig      *ui.Signal[string]
+	autonomySig    *ui.Signal[string]
+	modelOpenSig   *ui.Signal[bool]
+	picker         pickerState
+	errSig         *ui.Signal[string]
+	errOnSig       *ui.Signal[string]
 }
 
 // newAutomationForm initializes an editor's signals from e, or to a new
 // Automation's defaults when e is nil.
 func newAutomationForm(e *gateway.Automation) *automationForm {
 	f := &automationForm{
-		nameSig:      ui.NewSignal(""),
-		promptSig:    ui.NewSignal(""),
-		clockSig:     ui.NewSignal("09:00"),
-		minuteSig:    ui.NewSignal("00"),
-		customSig:    ui.NewSignal(""),
-		workdirSig:   ui.NewSignal(""),
-		repeatSig:    ui.NewSignal(automations.Daily),
-		weekdaySig:   ui.NewSignal(time.Weekday(0)),
-		timezoneSig:  ui.NewSignal(""),
-		modelSig:     ui.NewSignal(""),
-		effortSig:    ui.NewSignal(""),
-		autonomySig:  ui.NewSignal(""),
-		modelOpenSig: ui.NewSignal(false),
-		errSig:       ui.NewSignal(""),
-		errOnSig:     ui.NewSignal(""),
+		nameSig:        ui.NewSignal(""),
+		promptSig:      ui.NewSignal(""),
+		triggerModeSig: ui.NewSignal(automations.TriggerModeSchedule),
+		providerSig:    ui.NewSignal(automations.WebhookProviderGit),
+		concurrencySig: ui.NewSignal(strconv.Itoa(automations.DefaultWebhookConcurrency)),
+		clockSig:       ui.NewSignal("09:00"),
+		minuteSig:      ui.NewSignal("00"),
+		customSig:      ui.NewSignal(""),
+		workdirSig:     ui.NewSignal(""),
+		repeatSig:      ui.NewSignal(automations.Daily),
+		weekdaySig:     ui.NewSignal(time.Weekday(0)),
+		timezoneSig:    ui.NewSignal(""),
+		modelSig:       ui.NewSignal(""),
+		effortSig:      ui.NewSignal(""),
+		autonomySig:    ui.NewSignal(""),
+		modelOpenSig:   ui.NewSignal(false),
+		errSig:         ui.NewSignal(""),
+		errOnSig:       ui.NewSignal(""),
 	}
 	if e != nil {
 		// A schedule read in a zone of its own stays as it is written.
@@ -364,8 +374,20 @@ func newAutomationForm(e *gateway.Automation) *automationForm {
 		if len(minute) < 2 {
 			minute = "0" + minute
 		}
+		mode := automations.TriggerModeSchedule
+		if e.TriggerMode == automations.TriggerModeWebhook {
+			mode = automations.TriggerModeWebhook
+		}
+		provider := cmp.Or(e.WebhookProvider, automations.WebhookProviderGit)
+		conc := e.MaxConcurrency
+		if conc <= 0 {
+			conc = automations.DefaultWebhookConcurrency
+		}
 		f.nameSig = ui.NewSignal(e.Name)
 		f.promptSig = ui.NewSignal(e.Prompt)
+		f.triggerModeSig = ui.NewSignal(mode)
+		f.providerSig = ui.NewSignal(provider)
+		f.concurrencySig = ui.NewSignal(strconv.Itoa(conc))
 		f.modelSig = ui.NewSignal(e.Model)
 		f.effortSig = ui.NewSignal(e.ReasoningEffort)
 		f.autonomySig = ui.NewSignal(e.Autonomy)
@@ -388,6 +410,7 @@ func (a *App) enterAutomations(r Route) {
 	st.confirmMoveSig.Set(false)
 	st.menuOpenSig.Set(false)
 	st.promptOpenSig.Set(false)
+	st.secretOpenSig.Set(false)
 	st.noticeSig.Set(automationNoticeState{})
 	if r.Tab != "" {
 		st.formGen++
@@ -1066,9 +1089,22 @@ func scheduleWords(expr, ownZone string) string {
 	return words
 }
 
-// summary is an Automation's schedule and its last run, in words.
+func webhookProviderLabel(provider string) string {
+	if l, ok := automations.WebhookProviderLabels[provider]; ok {
+		return l10n.T(l)
+	}
+	return l10n.T(automations.WebhookProviderLabels[automations.WebhookProviderGit])
+}
+
+// summary is an Automation's trigger/schedule and its last run, in words.
 func (a *App) summary(e gateway.Automation) string {
-	parts := []string{scheduleWords(e.Schedule, e.Timezone)}
+	var head string
+	if e.TriggerMode == automations.TriggerModeWebhook {
+		head = L("Webhook (%s)", webhookProviderLabel(e.WebhookProvider))
+	} else {
+		head = scheduleWords(e.Schedule, e.Timezone)
+	}
+	parts := []string{head}
 	if e.LastRun != nil {
 		if w := automations.When(e.LastRun.StartedAt, a.now()); w != "" {
 			parts = append(parts, listName(L("last run %s", w), strings.ToLower(l10n.T(automations.RunLabel(e.LastRun.Status)))))
@@ -1081,6 +1117,9 @@ func (a *App) summary(e gateway.Automation) string {
 func (a *App) nextRun(e gateway.Automation) string {
 	if st := automationStatus(e); st != "active" {
 		return automations.StatusLabel(st)
+	}
+	if e.TriggerMode == automations.TriggerModeWebhook {
+		return L("On webhook")
 	}
 	if w := automations.When(e.NextRunAt, a.now()); w != "" {
 		return w
@@ -1839,14 +1878,89 @@ func (a *App) automationView(id string) {
 		})
 	})
 	ui.Column().Role(ui.RoleGroup).Label(L("Details")).Style(s.Gap(k.Px(8))).Children(func() {
-		a.scheduleFact(func() (string, string) {
-			e := cur()
-			return e.Schedule, trimOr(e.Zone, e.Timezone)
-		})
-		a.fact(L("Next run"), func() {
-			kit.TextOf(k, func() string { return a.nextRun(cur()) }, 13, 20).Style(
-				s.FontFeatures("tnum"), s.SingleLine(true),
-			)
+		isWebhook := ui.NewMemo(func() bool { return cur().TriggerMode == automations.TriggerModeWebhook })
+		ui.Show(isWebhook, func() {
+			a.fact(L("Trigger"), func() {
+				kit.TextOf(k, func() string {
+					e := cur()
+					conc := e.MaxConcurrency
+					if conc <= 0 {
+						conc = automations.DefaultWebhookConcurrency
+					}
+					return L("Webhook · %s · up to %d parallel", webhookProviderLabel(e.WebhookProvider), conc)
+				}, 13, 20).Style(s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
+			})
+			a.fact(L("Webhook URL"), func() {
+				endpoint := func() string {
+					e := cur()
+					if e.WebhookURL != "" {
+						return e.WebhookURL
+					}
+					return e.WebhookPath
+				}
+				kit.TextOf(k, endpoint, 12, 20).Style(
+					s.Font(k.Mono), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+				)
+				k.IconButton("copy", L("Copy webhook URL"), 24).OnClick(func() {
+					if u := endpoint(); u != "" {
+						a.copyToClipboard(u)
+						st.noticeSig.Set(automationNoticeState{text: L("Copied webhook URL."), at: a.cfg.Now()})
+					}
+				})
+			})
+			ui.Show(func() bool { return cur().WebhookURL == "" }, func() {
+				a.fact("", func() {
+					k.Text(L("Turn on Remote Access with a Relay in Settings to get a public URL for GitHub or Codeup."), 12, 18).Style(
+						s.TextColor(t.MutedForeground), s.Shrink(1), s.MinWidth(0),
+					)
+				})
+			})
+			ui.Show(func() bool { return cur().WebhookSecret != "" }, func() {
+				a.fact(L("Webhook secret"), func() {
+					shown := func() string {
+						sec := cur().WebhookSecret
+						if st.secretOpenSig.Get() {
+							return sec
+						}
+						if len(sec) > 10 {
+							return sec[:10] + "••••••••"
+						}
+						return "••••••••"
+					}
+					kit.TextOf(k, shown, 12, 20).Style(
+						s.Font(k.Mono), s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+					)
+					ui.Show(st.secretOpenSig, func() {
+						k.SmallButton(kit.Ghost, L("Hide"), "").
+							Label(L("Hide webhook secret")).
+							OnClick(func() { st.secretOpenSig.Set(false) })
+					}, func() {
+						k.SmallButton(kit.Ghost, L("Show"), "").
+							Label(L("Show webhook secret")).
+							OnClick(func() { st.secretOpenSig.Set(true) })
+					})
+					k.IconButton("copy", L("Copy webhook secret"), 24).Disabled(busy).OnClick(func() {
+						if sec := cur().WebhookSecret; sec != "" {
+							a.copyToClipboard(sec)
+							st.noticeSig.Set(automationNoticeState{text: L("Copied webhook secret."), at: a.cfg.Now()})
+						}
+					})
+					k.SmallButton(kit.Outline, L("Rotate"), "refresh-cw").
+						Label(L("Rotate webhook secret")).
+						Disabled(busy).
+						OnClick(func() { a.rotateWebhookSecret(id) })
+				})
+			})
+		}, func() {
+			a.scheduleFact(func() (string, string) {
+				e := cur()
+				return e.Schedule, trimOr(e.Zone, e.Timezone)
+			})
+			a.fact(L("Next run"), func() {
+				kit.TextOf(k, func() string { return a.nextRun(cur()) }, 13, 20).Style(
+					s.FontFeatures("tnum"), s.SingleLine(true),
+				)
+			})
 		})
 		lastRunWhen := func() string {
 			e := cur()
@@ -1970,6 +2084,27 @@ func (a *App) promptToggle() {
 				return 90
 			}),
 		)
+	})
+}
+
+// rotateWebhookSecret generates a new webhook secret for Automation id and
+// updates the cached Automation immediately so a stale list read cannot serve
+// the old secret to Copy.
+func (a *App) rotateWebhookSecret(id string) {
+	gw := a.cfg.Gateway
+	st := &a.automations
+	var nextSecret string
+	a.act(id, l10n.N("rotate secret"), L("Rotated webhook secret. Update it in GitHub or Codeup."), func() error {
+		var err error
+		nextSecret, err = gw.RotateAutomationWebhookSecret(a.ctx, id)
+		return err
+	}, func() {
+		st.loadGen++
+		if e := a.findAutomationNow(id); e != nil && nextSecret != "" {
+			updated := *e
+			updated.WebhookSecret = nextSecret
+			a.putAutomation(updated)
+		}
 	})
 }
 
@@ -2128,6 +2263,18 @@ func (a *App) runRow(automationID, runID string, initial gateway.AutomationRun) 
 			k.Text(L("Catch-up"), 11, 16).Style(
 				s.TextColor(t.MutedForeground), s.SingleLine(true), s.NoShrink(true),
 				s.PaddingX(k.Px(6)), s.Radius(k.Px(4)), s.Background(t.Muted),
+			)
+		})
+		ui.Show(func() bool { return cur().Trigger == "webhook" }, func() {
+			k.Text(L("Webhook"), 11, 16).Style(
+				s.TextColor(t.MutedForeground), s.SingleLine(true), s.NoShrink(true),
+				s.PaddingX(k.Px(6)), s.Radius(k.Px(4)), s.Background(t.Muted),
+			)
+		})
+		ui.Show(func() bool { return cur().EventSummary != "" }, func() {
+			summaryText := func() string { return cur().EventSummary }
+			kit.TextOf(k, summaryText, 12, 18).Tooltip(summaryText).Style(
+				s.Font(k.Mono), s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
 			)
 		})
 		ui.Show(func() bool { return cur().Error != "" }, func() {
@@ -2333,7 +2480,34 @@ func (a *App) automationEditor(id string) {
 		}
 		return L("Runs use every tool without asking.")
 	}
+	triggerModes := []kit.Option{
+		{Value: automations.TriggerModeSchedule, Label: L("Schedule")},
+		{Value: automations.TriggerModeWebhook, Label: L("Webhook")},
+	}
+	providers := make([]kit.Option, len(automations.WebhookProviders))
+	for i, p := range automations.WebhookProviders {
+		providers[i] = kit.Option{Value: p, Label: l10n.T(automations.WebhookProviderLabels[p])}
+	}
+	concurrencyOpts := []kit.Option{
+		{Value: "1", Label: "1"},
+		{Value: "2", Label: "2"},
+		{Value: "4", Label: "4"},
+	}
 	ui.Column().Role(ui.RoleGroup).Label(title).Style(s.Gap(k.Px(20))).Children(func() {
+		if initial == nil {
+			ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
+				k.SmallButton(kit.Outline, L("Use PR Auto-Review template"), "sparkles").OnClick(func() {
+					f.nameSig.Set(automations.PRReviewPresetName)
+					f.triggerModeSig.Set(automations.TriggerModeWebhook)
+					f.providerSig.Set(automations.WebhookProviderGit)
+					f.concurrencySig.Set(strconv.Itoa(automations.DefaultWebhookConcurrency))
+					f.autonomySig.Set("")
+					f.promptSig.Set(automations.PRReviewPresetPrompt)
+					f.errSig.Set("")
+					f.errOnSig.Set("")
+				})
+			})
+		}
 		a.formField(L("Name"), nil, problem("name"), func() {
 			ui.Row().Children(func() {
 				k.Field(f.nameSig, L("Automation name"), L("Daily summary"), false, false).Style(
@@ -2356,46 +2530,76 @@ func (a *App) automationEditor(id string) {
 					kit.AreaStyle{Pad: [4]float32{8, 12, 8, 12}, Size: 14, Line: 20, MinLines: 5, Color: t.Foreground})
 			})
 		})
-		a.formField(L("Schedule"), func() string { return a.schedulePreview(f, a.hostZone(initial)) }, problem("schedule"), func() {
+		a.formField(L("Trigger"), nil, nil, func() {
 			ui.Row().Children(func() {
-				k.SegmentedWith(L("Repeat"), func() string { return string(f.repeatSig.Get()) }, func() []kit.Option { return repeats }, func(next string) {
-					f.repeatSig.Set(automations.Repeat(next))
+				k.SegmentedWith(L("Trigger"), f.triggerModeSig.Get, func() []kit.Option { return triggerModes }, func(next string) {
+					f.triggerModeSig.Set(next)
 					f.errSig.Set("")
 					f.errOnSig.Set("")
 				})
 			})
-			ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(2))).Children(func() {
-				ui.DynamicOn(f.repeatSig.Get, func(rep automations.Repeat) {
-					switch rep {
-					case automations.Hourly:
-						k.Text(L("At minute"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
-						k.Field(f.minuteSig, L("Minute past the hour"), "00", true, false).Style(
-							s.Grow(0), s.Basis(k.Px(64)), s.NoShrink(true),
-						)
-						k.Text(L("past each hour"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
-					case automations.Custom:
-						k.Field(f.customSig, L("Cron expression"), "0 9 * * 1-5", true, false)
-						ui.Show(func() bool { return f.timezoneSig.Get() != "" }, func() {
-							label := L("Use this computer’s time")
-							if a.following() {
-								label = L("Use %s’s time", a.computerName())
-							}
-							k.SmallButton(kit.Ghost, label, "").OnClick(func() {
-								f.timezoneSig.Set("")
-							}).Style(s.Height(k.Px(36)), s.NoShrink(true))
-						})
-					default:
-						if rep == automations.Weekly {
-							k.SegmentedWith(L("Day of the week"), func() string { return strconv.Itoa(int(f.weekdaySig.Get())) }, func() []kit.Option { return days }, func(next string) {
-								d, _ := strconv.Atoi(next)
-								f.weekdaySig.Set(time.Weekday(d))
+		})
+		ui.Show(func() bool { return f.triggerModeSig.Get() == automations.TriggerModeWebhook }, func() {
+			a.formField(L("Webhook provider"), func() string {
+				return L("GitHub & Codeup automatically verifies X-Hub-Signature-256 or X-Codeup-Token and ignores drafts and non-push edits.")
+			}, nil, func() {
+				ui.Row().Children(func() {
+					k.SegmentedWith(L("Webhook provider"), f.providerSig.Get, func() []kit.Option { return providers }, func(next string) {
+						f.providerSig.Set(next)
+					})
+				})
+			})
+			a.formField(L("Max parallel runs"), func() string {
+				return L("Different pull requests run in parallel up to this limit; new pushes on the same pull request wait and coalesce to the latest commit.")
+			}, nil, func() {
+				ui.Row().Children(func() {
+					k.SegmentedWith(L("Max parallel runs"), f.concurrencySig.Get, func() []kit.Option { return concurrencyOpts }, func(next string) {
+						f.concurrencySig.Set(next)
+					})
+				})
+			})
+		}, func() {
+			a.formField(L("Schedule"), func() string { return a.schedulePreview(f, a.hostZone(initial)) }, problem("schedule"), func() {
+				ui.Row().Children(func() {
+					k.SegmentedWith(L("Repeat"), func() string { return string(f.repeatSig.Get()) }, func() []kit.Option { return repeats }, func(next string) {
+						f.repeatSig.Set(automations.Repeat(next))
+						f.errSig.Set("")
+						f.errOnSig.Set("")
+					})
+				})
+				ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(2))).Children(func() {
+					ui.DynamicOn(f.repeatSig.Get, func(rep automations.Repeat) {
+						switch rep {
+						case automations.Hourly:
+							k.Text(L("At minute"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+							k.Field(f.minuteSig, L("Minute past the hour"), "00", true, false).Style(
+								s.Grow(0), s.Basis(k.Px(64)), s.NoShrink(true),
+							)
+							k.Text(L("past each hour"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+						case automations.Custom:
+							k.Field(f.customSig, L("Cron expression"), "0 9 * * 1-5", true, false)
+							ui.Show(func() bool { return f.timezoneSig.Get() != "" }, func() {
+								label := L("Use this computer’s time")
+								if a.following() {
+									label = L("Use %s’s time", a.computerName())
+								}
+								k.SmallButton(kit.Ghost, label, "").OnClick(func() {
+									f.timezoneSig.Set("")
+								}).Style(s.Height(k.Px(36)), s.NoShrink(true))
 							})
+						default:
+							if rep == automations.Weekly {
+								k.SegmentedWith(L("Day of the week"), func() string { return strconv.Itoa(int(f.weekdaySig.Get())) }, func() []kit.Option { return days }, func(next string) {
+									d, _ := strconv.Atoi(next)
+									f.weekdaySig.Set(time.Weekday(d))
+								})
+							}
+							k.Text(L("At"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+							k.Field(f.clockSig, L("Time of day"), "09:00", true, false).Style(
+								s.Grow(0), s.Basis(k.Px(88)), s.NoShrink(true),
+							)
 						}
-						k.Text(L("At"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
-						k.Field(f.clockSig, L("Time of day"), "09:00", true, false).Style(
-							s.Grow(0), s.Basis(k.Px(88)), s.NoShrink(true),
-						)
-					}
+					})
 				})
 			})
 		})
@@ -2457,12 +2661,16 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	name := strings.TrimSpace(f.nameSig.Peek())
 	prompt := strings.TrimSpace(f.promptSig.Peek())
 	workdir := strings.TrimSpace(f.workdirSig.Peek())
+	triggerMode := f.triggerModeSig.Peek()
+	isWebhook := triggerMode == automations.TriggerModeWebhook
 	var expr string
 	var err error
-	ui.Untrack(func() struct{} {
-		expr, err = f.schedule()
-		return struct{}{}
-	})
+	if !isWebhook {
+		ui.Untrack(func() struct{} {
+			expr, err = f.schedule()
+			return struct{}{}
+		})
+	}
 	switch {
 	case name == "":
 		f.errSig.Set(L("Enter an automation name."))
@@ -2470,7 +2678,7 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	case prompt == "":
 		f.errSig.Set(L("Enter a prompt for the automation to run."))
 		f.errOnSig.Set("prompt")
-	case err != nil:
+	case !isWebhook && err != nil:
 		f.errSig.Set(err.Error())
 		f.errOnSig.Set("schedule")
 	}
@@ -2479,11 +2687,21 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	}
 	in := gateway.Automation{
 		Name: name, Prompt: prompt, Schedule: expr,
-		Timezone:         ui.Untrack(f.zone),
 		Model:            f.modelSig.Peek(),
 		ReasoningEffort:  f.effortSig.Peek(),
 		Autonomy:         f.autonomySig.Peek(),
 		WorkingDirectory: workdir,
+	}
+	if isWebhook {
+		conc, _ := strconv.Atoi(f.concurrencySig.Peek())
+		if conc <= 0 {
+			conc = automations.DefaultWebhookConcurrency
+		}
+		in.TriggerMode = automations.TriggerModeWebhook
+		in.WebhookProvider = f.providerSig.Peek()
+		in.MaxConcurrency = conc
+	} else {
+		in.Timezone = ui.Untrack(f.zone)
 	}
 	gw := a.cfg.Gateway
 	st := &a.automations
@@ -2505,5 +2723,9 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 		a.act(e.ID, l10n.N("save"), L("Saved."), save, opened)
 		return
 	}
-	a.act("", l10n.N("create"), L("Created. It runs on its schedule, and Run now starts one at once."), save, opened)
+	createdNotice := L("Created. It runs on its schedule, and Run now starts one at once.")
+	if isWebhook {
+		createdNotice = L("Created. Copy the webhook URL and secret below to connect GitHub or Codeup.")
+	}
+	a.act("", l10n.N("create"), createdNotice, save, opened)
 }
