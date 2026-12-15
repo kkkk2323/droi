@@ -127,6 +127,21 @@ func (ev WebhookEvent) PromptHeader() string {
 	return b.String()
 }
 
+// FollowUpPrompt builds a concise follow-up turn prompt when reusing an
+// existing Session for the same PR, preserving prompt-cache prefix while
+// supplying the new webhook event details.
+func (ev WebhookEvent) FollowUpPrompt() string {
+	var b strings.Builder
+	b.WriteString(ev.PromptHeader())
+	b.WriteString("\nA new webhook event arrived for this same pull request. Continue in this session using your existing context and the review instructions from the first message:\n")
+	if strings.TrimSpace(ev.CommentBody) != "" {
+		b.WriteString("- Address the triggering comment directly (inspect the latest diff or files only if needed) and reply on the PR with the review SHA marker.\n")
+	} else {
+		b.WriteString("- Inspect only what changed since your last review in this session, avoid repeating findings already raised and unchanged, and post any new actionable findings (or a brief LGTM update) with the new `head_sha` review marker.\n")
+	}
+	return b.String()
+}
+
 func sha256Equal(a, b string) bool {
 	if a == "" || b == "" {
 		return false

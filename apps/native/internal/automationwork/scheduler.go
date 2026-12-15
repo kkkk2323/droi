@@ -123,6 +123,12 @@ type RunSpec struct {
 	// Automation tools and Droi's Workstream tools.
 	DisabledTools []string
 	Prompt        string
+	// ResumeSessionID, when non-empty, asks the Starter to load and continue
+	// an existing Session (for example, a follow-up webhook on the same PR)
+	// with ResumePrompt, falling back to opening a new Session with Prompt if
+	// the previous Session is no longer available.
+	ResumeSessionID string
+	ResumePrompt    string
 }
 
 // Starter opens a run's Session and sends its prompt. The caller reports the
@@ -209,6 +215,10 @@ type Scheduler struct {
 	// seen caches recently processed webhook event keys per Automation,
 	// backed by seen-events.json.
 	seen map[string][]string
+	// prSessions caches PRKey -> PRSession per Automation, backed by
+	// pr-sessions.json, so follow-up webhook events on the same PR reuse
+	// its Session for prompt caching.
+	prSessions map[string]map[string]automations.PRSession
 	// orphans are the runs of deleted Automations, by run id, until they
 	// end; their end is not recorded.
 	orphans map[string]*active
@@ -233,11 +243,14 @@ type active struct {
 	ended *automations.Run
 	// due is the scheduled time a scheduled run is for.
 	due time.Time
-	// ev, prKey, prompt and retryCount are set for webhook-triggered runs.
-	ev         automations.WebhookEvent
-	prKey      string
-	prompt     string
-	retryCount int
+	// ev, prKey, prompt, resumeSessionID, resumePrompt and retryCount are set
+	// for webhook-triggered runs.
+	ev              automations.WebhookEvent
+	prKey           string
+	prompt          string
+	resumeSessionID string
+	resumePrompt    string
+	retryCount      int
 }
 
 type pendingWebhook struct {
@@ -284,6 +297,7 @@ func New(cfg Config) *Scheduler {
 		active:     map[string][]*active{},
 		pending:    map[string][]pendingWebhook{},
 		seen:       map[string][]string{},
+		prSessions: map[string]map[string]automations.PRSession{},
 		orphans:    map[string]*active{},
 		halfStarts: map[string]halfStarts{},
 	}
@@ -657,8 +671,23 @@ func (s *Scheduler) start(ctx context.Context, a automations.Automation, act *ac
 		if !scheduled.IsZero() && s.markHandled(id, scheduled) {
 			s.saveState()
 		}
-		if act.run.Trigger == automations.TriggerWebhook && act.run.EventKey != "" {
-			s.markSeenLocked(id, act.run.EventKey)
+		if act.run.Trigger == automations.TriggerWebhook {
+			if act.run.EventKey != "" {
+				s.markSeenLocked(id, act.run.EventKey)
+			}
+			if act.prKey != "" && sessionID != "" {
+				cwd := a.WorkingDirectory
+				if cwd == "" {
+					cwd = s.store.Folder(a.ID)
+				}
+				s.markPRSessionLocked(id, act.prKey, automations.PRSession{
+					SessionID: sessionID,
+					Model:     a.Model,
+					Cwd:       cwd,
+					Autonomy:  a.Autonomy,
+					UpdatedAt: s.cfg.Now(),
+				})
+			}
 		}
 		s.record(act.run)
 	}
@@ -718,6 +747,8 @@ func (s *Scheduler) spec(a automations.Automation, act *active) RunSpec {
 		Tags:            []protocol.SessionTag{{Name: TagName, Metadata: meta}},
 		DisabledTools:   s.cfg.HiddenTools(),
 		Prompt:          prompt,
+		ResumeSessionID: act.resumeSessionID,
+		ResumePrompt:    act.resumePrompt,
 	}
 }
 
@@ -1060,6 +1091,7 @@ func (s *Scheduler) Delete(id string) error {
 		}
 		delete(s.pending, id)
 		delete(s.seen, id)
+		delete(s.prSessions, id)
 		delete(s.state.LastScheduled, id)
 		delete(s.halfStarts, id)
 		s.saveState()
