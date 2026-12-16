@@ -45,11 +45,12 @@ func TestAMemorySessionAnswersInJSONAndIsArchivedAndClosed(t *testing.T) {
 		ModelID                      string                  `json:"modelId"`
 		ReasoningEffort              string                  `json:"reasoningEffort"`
 		RestrictToolIDs              []string                `json:"restrictToolIds"`
+		ToolExecutionMode            string                  `json:"toolExecutionMode"`
 	}
 	_ = json.Unmarshal(init.Params, &p)
 	if len(p.Tags) != 1 || p.Tags[0].Name != "droi.memory" || p.PrivacyLevel != "private" || !p.AutoRejectPermissionRequests ||
 		p.StructuredOutputFormat.Type != "json_schema" || p.SystemPrompt.Append != "Summarize." || p.ModelID != "glm-5.3-flash" || p.ReasoningEffort != "medium" ||
-		len(p.RestrictToolIDs) != 1 || p.RestrictToolIDs[0] != "StructuredOutput" {
+		len(p.RestrictToolIDs) != 1 || p.RestrictToolIDs[0] != "StructuredOutput" || p.ToolExecutionMode != "direct_only" {
 		t.Errorf("initialize_session %s", init.Params)
 	}
 	if _, err := d.WaitForRequest("daemon.archive_session", 1); err != nil {

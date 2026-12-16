@@ -92,9 +92,12 @@ func NewRunner(dial Dial) Run {
 			AutoRejectPermissionRequests: &yes,
 			StructuredOutputFormat:       &protocol.OutputFormat{Type: "json_schema", Schema: schema},
 			ReasoningEffort:              effort,
-			// Asked not to, gemini-3.8-flash still tried to count bytes with
-			// Script and Execute, and the refused call ended its turn.
-			RestrictToolIDs: []string{"StructuredOutput"},
+			// Asked not to, models still try to count bytes with Script or
+			// Execute. Under a user's script_only setting or script-tool model
+			// config, RestrictToolIDs alone still exposes Script and prewarms a
+			// worker; DirectOnly ensures StructuredOutput is the sole tool.
+			RestrictToolIDs:   []string{"StructuredOutput"},
+			ToolExecutionMode: protocol.ToolExecutionModeDirectOnly,
 		})
 		if err != nil {
 			return Reply{}, err
