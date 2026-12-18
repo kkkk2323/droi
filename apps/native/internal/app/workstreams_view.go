@@ -496,6 +496,17 @@ type workstreamForm struct {
 	// starterSig is starterBlank or a gateway.NewWorkstream.Starter.
 	starterSig *ui.Signal[string]
 	errSig     *ui.Signal[formErr]
+	// orchModelSig, orchEffortSig, agentModelSig and agentEffortSig are the
+	// Models block of the New Workstream dialog: the Workstreams defaults
+	// when it opens, editable for this Workstream alone.
+	orchModelSig   *ui.Signal[string]
+	orchEffortSig  *ui.Signal[string]
+	agentModelSig  *ui.Signal[string]
+	agentEffortSig *ui.Signal[string]
+	orchOpenSig    *ui.Signal[bool]
+	agentOpenSig   *ui.Signal[bool]
+	orchPicker     pickerState
+	agentPicker    pickerState
 }
 
 func (f *workstreamForm) ensure() {
@@ -516,6 +527,24 @@ func (f *workstreamForm) ensure() {
 	}
 	if f.errSig == nil {
 		f.errSig = ui.NewSignal(formErr{})
+	}
+	if f.orchModelSig == nil {
+		f.orchModelSig = ui.NewSignal("")
+	}
+	if f.orchEffortSig == nil {
+		f.orchEffortSig = ui.NewSignal("")
+	}
+	if f.agentModelSig == nil {
+		f.agentModelSig = ui.NewSignal("")
+	}
+	if f.agentEffortSig == nil {
+		f.agentEffortSig = ui.NewSignal("")
+	}
+	if f.orchOpenSig == nil {
+		f.orchOpenSig = ui.NewSignal(false)
+	}
+	if f.agentOpenSig == nil {
+		f.agentOpenSig = ui.NewSignal(false)
 	}
 }
 

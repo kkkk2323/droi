@@ -34,6 +34,12 @@ func (a *App) openNewWorkstream() {
 	ws.form.symbolOpenSig.Set(false)
 	ws.form.starterSig.Set(starterBlank)
 	ws.form.errSig.Set(formErr{})
+	ws.form.orchModelSig.Set(prefs.WorkstreamOrchestratorModel.Get(a.prefs))
+	ws.form.orchEffortSig.Set(prefs.WorkstreamOrchestratorEffort.Get(a.prefs))
+	ws.form.agentModelSig.Set(prefs.WorkstreamAgentModel.Get(a.prefs))
+	ws.form.agentEffortSig.Set(prefs.WorkstreamAgentEffort.Get(a.prefs))
+	ws.form.orchOpenSig.Set(false)
+	ws.form.agentOpenSig.Set(false)
 	workspace := ""
 	if recent := a.recentWorkspaces(a.listedNow()); len(recent) > 0 {
 		workspace = recent[0].Path
@@ -202,12 +208,12 @@ func (a *App) newWorkstreamDialog() {
 		backdrop.Style(s.Background(t.Scrim))
 		panel.Role(ui.RoleDialog).Label(L("New Workstream")).Style(
 			s.Width(func() s.Length { return s.Px(min(k.Px(560), c.Size().Get().Width-k.Px(32))) }),
-			s.Padding(k.Px(24)), theme.Surface(t.Popover, t.Border, k.Px(12)),
+			s.Padding(k.Px(18)), theme.Surface(t.Popover, t.Border, k.Px(12)),
 			s.TextColor(t.PopoverForeground),
 			s.Shadow(s.BoxShadow{Y: k.Px(20), Blur: k.Px(25), Spread: -k.Px(5), Color: t.Shadow}),
 		)
 
-		ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(14))).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(10))).Children(func() {
 			ui.Row().Style(s.Align(s.Start)).Children(func() {
 				ui.Column().Style(s.Grow(1), s.Gap(k.Px(4))).Children(func() {
 					k.Text(L("BETA"), 11, 16).Style(s.FontWeight(s.Medium), s.TextColor(t.AttentionForeground), s.Font(k.Mono))
@@ -216,124 +222,228 @@ func (a *App) newWorkstreamDialog() {
 				k.IconButton("x", L("Close"), 28).OnClick(func() { ws.newOpenSig.Set(false) })
 			})
 
-			ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
-				label(L("Workstream name"), true)
-				ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
-					a.symbolPicker(f, nil)
-					in := a.kit.Field(f.nameSig, L("Workstream name"), L("What should this workstream accomplish?"), false, false).
-						MaxLength(workstreamNameMax).
-						OnSubmit(a.startWorkstream)
-					in.Ref(&ws.nameEl).AutoFocus().Style(
-						s.When(func() bool { return nameProblem.Get() != "" }, s.BorderColor(t.Destructive.Alpha(0.6))),
-					)
-				})
-				ui.Row().Style(s.Justify(s.End)).Children(func() {
-					kit.TextOf(k, func() string {
-						return L("%d/%d", utf8.RuneCountInString(f.nameSig.Get()), workstreamNameMax)
-					}, 11, 16).Style(s.Font(k.Mono), s.TextColor(t.MutedForeground), s.FontFeatures("tnum"))
-				})
-				ui.Show(func() bool { return nameProblem.Get() != "" }, func() {
-					kit.TextOf(k, nameProblem.Get, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
-				})
-			})
+			ui.ScrollView().Style(
+				s.MaxHeight(func() s.Length { return s.Px(max(k.Px(120), c.Size().Get().Height-k.Px(140))) }),
+				s.Shrink(1),
+			).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(k.Px(10))).Children(func() {
+					ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+						label(L("Workstream name"), true)
+						ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
+							a.symbolPicker(f, nil)
+							in := a.kit.Field(f.nameSig, L("Workstream name"), L("What should this workstream accomplish?"), false, false).
+								MaxLength(workstreamNameMax).
+								OnSubmit(a.startWorkstream)
+							in.Ref(&ws.nameEl).AutoFocus().Style(
+								s.When(func() bool { return nameProblem.Get() != "" }, s.BorderColor(t.Destructive.Alpha(0.6))),
+							)
+						})
+						ui.Row().Style(s.Justify(s.End)).Children(func() {
+							kit.TextOf(k, func() string {
+								return L("%d/%d", utf8.RuneCountInString(f.nameSig.Get()), workstreamNameMax)
+							}, 11, 16).Style(s.Font(k.Mono), s.TextColor(t.MutedForeground), s.FontFeatures("tnum"))
+						})
+						ui.Show(func() bool { return nameProblem.Get() != "" }, func() {
+							kit.TextOf(k, nameProblem.Get, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+						})
+					})
 
-			ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
-				label(L("Working directory"), false)
-				ui.Row().Style(s.Gap(k.Px(8))).Children(func() {
-					in := a.kit.Field(f.workspaceSig, L("Workstream workspace"), "/Users/you/project", true, false)
-					in.Ref(&ws.workspaceEl).Style(
-						s.When(func() bool { return wsProblem.Get() != "" }, s.BorderColor(t.Destructive.Alpha(0.6))),
-					)
-					if !a.following() {
-						a.kit.SmallButton(kit.Outline, L("Choose…"), "folder-open").
-							Label(L("Choose a workspace")).
-							Style(s.Height(k.Px(k.Dense(30, 36)))).
-							OnClick(func() {
-								go func() {
-									if picked := a.pickFolder(L("Choose a workspace")); picked != "" {
-										a.post(func() { f.workspaceSig.Set(picked) })
-									}
-								}()
-							})
-					}
-				})
-				ui.Show(func() bool { return wsProblem.Get() != "" }, func() {
-					kit.TextOf(k, wsProblem.Get, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
-				}, func() {
-					ui.Show(func() bool { return dirMemo.Get() != "" }, func() {
-						kit.TextOf(k, func() string {
-							return L("The orchestrator starts in %s. Agents on this machine start there too.", dirMemo.Get())
-						}, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground))
-					})
-				})
-				ui.Show(func() bool {
-					ch := checkMemo.Get()
-					return ch.done && !ch.unknown && ch.problem == "" && !ch.git
-				}, func() {
-					note := L("This folder is not a git repository, so agents share it instead of working in worktrees of their own.")
-					ui.Row().Role(ui.RoleStatus).Label(note).Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
-						k.Icon("info", 12, t.MutedForeground).Style(s.MarginTop(k.Px(3)))
-						k.Text(note, k.Dense(11, 12), 18).Style(s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0))
-					})
-				})
-				ui.Show(func() bool {
-					ch := checkMemo.Get()
-					return ch.git && ch.branch != ""
-				}, func() {
-					ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(4))).Children(func() {
-						k.Text(strings.ToUpper(L("Branch")), 11, 16).Style(s.Font(k.Mono), s.TextColor(t.MutedForeground))
-						k.Icon("git-branch", 12, t.MutedForeground)
-						kit.TextOf(k, func() string { return checkMemo.Get().branch }, k.Dense(12, 13), 18).Style(s.Font(k.Mono))
-					})
-				})
-			})
-
-			ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
-				label(L("Start with"), false)
-				ui.Column().Role(ui.RoleRadioGroup).Label(L("Start with")).Style(s.Gap(k.Px(6))).Children(func() {
-					templates := workstreamTemplates()
-					for i := 0; i < len(templates); i += 3 {
-						row := templates[i:min(i+3, len(templates))]
-						ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Stretch)).Children(func() {
-							for _, item := range row {
-								tpl := item
-								on := func() bool { return f.starterSig.Get() == tpl.ID }
-								ui.ButtonBase().Key("template:"+tpl.ID).Role(ui.RoleRadio).Label(tpl.Label).
-									Checked(on).
-									Style(
-										s.Direction(s.Vertical), s.Align(s.Start), s.Justify(s.Start),
-										s.NoShrink(false), s.Grow(1), s.Basis(0), s.MinWidth(0), s.AlignSelf(s.Stretch),
-										s.Padding(k.Px(6), k.Px(7)), s.Radius(k.Px(8)), s.Gap(k.Px(2)),
-										s.Background(t.Popover), theme.Border(t.Border), s.Cursor(s.CursorPointer),
-										s.Hover(s.Background(t.Muted.Alpha(0.6))),
-										s.When(on, s.BorderColor(t.Tint), s.Background(t.Tint.Alpha(0.06))),
-									).
-									OnClick(func() { f.starterSig.Set(tpl.ID) }).
-									Children(func() {
-										ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(5)), s.Width(s.Fill)).Children(func() {
-											k.Icon(tpl.Symbol, 13, t.Foreground)
-											k.Text(tpl.Label, k.Dense(12, 13), 16).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-											ui.Show(on, func() {
-												k.Icon("circle-check", 13, t.Tint)
-											})
-										})
-										if tpl.Summary != "" {
-											k.Text(tpl.Summary, 10, 13.5).Style(s.TextColor(t.MutedForeground))
-										}
+					ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+						label(L("Working directory"), false)
+						ui.Row().Style(s.Gap(k.Px(8))).Children(func() {
+							in := a.kit.Field(f.workspaceSig, L("Workstream workspace"), "/Users/you/project", true, false)
+							in.Ref(&ws.workspaceEl).Style(
+								s.When(func() bool { return wsProblem.Get() != "" }, s.BorderColor(t.Destructive.Alpha(0.6))),
+							)
+							if !a.following() {
+								a.kit.SmallButton(kit.Outline, L("Choose…"), "folder-open").
+									Label(L("Choose a workspace")).
+									Style(s.Height(k.Px(k.Dense(30, 36)))).
+									OnClick(func() {
+										go func() {
+											if picked := a.pickFolder(L("Choose a workspace")); picked != "" {
+												a.post(func() { f.workspaceSig.Set(picked) })
+											}
+										}()
 									})
 							}
 						})
-					}
-				})
-				ui.Show(func() bool { return f.starterSig.Get() == gateway.WorkstreamStarterResearch }, func() {
-					k.Text(L("The orchestrator runs autoresearch: it agrees a metric and how to measure it with you, then has agents try changes against a baseline and keeps what the measurement proves."),
-						k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground))
+						ui.Show(func() bool { return wsProblem.Get() != "" }, func() {
+							kit.TextOf(k, wsProblem.Get, k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+						}, func() {
+							ui.Show(func() bool { return dirMemo.Get() != "" }, func() {
+								kit.TextOf(k, func() string {
+									return L("The orchestrator starts in %s. Agents on this machine start there too.", dirMemo.Get())
+								}, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground))
+							})
+						})
+						ui.Show(func() bool {
+							ch := checkMemo.Get()
+							return ch.done && !ch.unknown && ch.problem == "" && !ch.git
+						}, func() {
+							note := L("This folder is not a git repository, so agents share it instead of working in worktrees of their own.")
+							ui.Row().Role(ui.RoleStatus).Label(note).Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
+								k.Icon("info", 12, t.MutedForeground).Style(s.MarginTop(k.Px(3)))
+								k.Text(note, k.Dense(11, 12), 18).Style(s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0))
+							})
+						})
+						ui.Show(func() bool {
+							ch := checkMemo.Get()
+							return ch.git && ch.branch != ""
+						}, func() {
+							ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(4))).Children(func() {
+								k.Text(strings.ToUpper(L("Branch")), 11, 16).Style(s.Font(k.Mono), s.TextColor(t.MutedForeground))
+								k.Icon("git-branch", 12, t.MutedForeground)
+								kit.TextOf(k, func() string { return checkMemo.Get().branch }, k.Dense(12, 13), 18).Style(s.Font(k.Mono))
+							})
+						})
+					})
+
+					ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+						label(L("Start with"), false)
+						ui.Column().Role(ui.RoleRadioGroup).Label(L("Start with")).Style(s.Gap(k.Px(6))).Children(func() {
+							templates := workstreamTemplates()
+							for i := 0; i < len(templates); i += 3 {
+								row := templates[i:min(i+3, len(templates))]
+								ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Stretch)).Children(func() {
+									for _, item := range row {
+										tpl := item
+										on := func() bool { return f.starterSig.Get() == tpl.ID }
+										ui.ButtonBase().Key("template:"+tpl.ID).Role(ui.RoleRadio).Label(tpl.Label).
+											Checked(on).
+											Style(
+												s.Direction(s.Vertical), s.Align(s.Start), s.Justify(s.Start),
+												s.NoShrink(false), s.Grow(1), s.Basis(0), s.MinWidth(0), s.AlignSelf(s.Stretch),
+												s.Padding(k.Px(6), k.Px(7)), s.Radius(k.Px(8)), s.Gap(k.Px(2)),
+												s.Background(t.Popover), theme.Border(t.Border), s.Cursor(s.CursorPointer),
+												s.Hover(s.Background(t.Muted.Alpha(0.6))),
+												s.When(on, s.BorderColor(t.Tint), s.Background(t.Tint.Alpha(0.06))),
+											).
+											OnClick(func() { f.starterSig.Set(tpl.ID) }).
+											Children(func() {
+												ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(5)), s.Width(s.Fill)).Children(func() {
+													k.Icon(tpl.Symbol, 13, t.Foreground)
+													k.Text(tpl.Label, k.Dense(12, 13), 16).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+													ui.Show(on, func() {
+														k.Icon("circle-check", 13, t.Tint)
+													})
+												})
+												if tpl.Summary != "" {
+													k.Text(tpl.Summary, 10, 13.5).Style(s.TextColor(t.MutedForeground))
+												}
+											})
+									}
+								})
+							}
+						})
+						ui.Show(func() bool { return f.starterSig.Get() == gateway.WorkstreamStarterResearch }, func() {
+							k.Text(L("The orchestrator runs autoresearch: it agrees a metric and how to measure it with you, then has agents try changes against a baseline and keeps what the measurement proves."),
+								k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground))
+						})
+					})
+
+					ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+						label(L("Models"), false)
+						formChoices := func() []models.Choice { return a.workstreamModelChoices() }
+						orchPair := func() (string, string) {
+							m := f.orchModelSig.Get()
+							if m == "" {
+								if dv := a.sessionDefaults(); dv != nil {
+									return dv.ModelID, dv.ReasoningEffort
+								}
+								return "", ""
+							}
+							return m, f.orchEffortSig.Get()
+						}
+						modelRow := func(title string, open *ui.Signal[bool], ps *pickerState, value, effort, fallback func() string, onModel, onEffort func(string)) {
+							ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(8)), s.Width(s.Fill)).Children(func() {
+								k.Text(title, k.Dense(12, 13), 18).Style(s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0))
+								settingsview.ModelEffortField(k, a.prefs, title, fallback, nil, open, ps, formChoices, value, effort, onModel, onEffort)
+							})
+						}
+						modelRow(L("Orchestrator model"), f.orchOpenSig, &f.orchPicker,
+							func() string { return f.orchModelSig.Get() },
+							func() string {
+								m := f.orchModelSig.Get()
+								if m == "" {
+									return ""
+								}
+								if e := f.orchEffortSig.Get(); e != "" {
+									return e
+								}
+								return models.DefaultReasoningEffortOf(formChoices(), m)
+							},
+							func() string { return L("Use session default") },
+							func(next string) {
+								if next == "" {
+									f.orchModelSig.Set("")
+									f.orchEffortSig.Set("")
+									return
+								}
+								cs := formChoices()
+								e := fitEffort(cs, next, f.orchEffortSig.Peek())
+								if e == "" {
+									e = models.DefaultReasoningEffortOf(cs, next)
+								}
+								f.orchModelSig.Set(next)
+								f.orchEffortSig.Set(e)
+							},
+							func(next string) {
+								if f.orchModelSig.Peek() == "" {
+									return
+								}
+								f.orchEffortSig.Set(next)
+							},
+						)
+						modelRow(L("Agent model"), f.agentOpenSig, &f.agentPicker,
+							func() string { return f.agentModelSig.Get() },
+							func() string {
+								m := f.agentModelSig.Get()
+								if m == "" {
+									return ""
+								}
+								if e := f.agentEffortSig.Get(); e != "" {
+									return e
+								}
+								_, oe := orchPair()
+								cs := formChoices()
+								if e := fitEffort(cs, m, oe); e != "" {
+									return e
+								}
+								return models.DefaultReasoningEffortOf(cs, m)
+							},
+							func() string {
+								m, e := orchPair()
+								return inheritLabel(formChoices(), m, e)
+							},
+							func(next string) {
+								if next == "" {
+									f.agentModelSig.Set("")
+									f.agentEffortSig.Set("")
+									return
+								}
+								cs := formChoices()
+								e := fitEffort(cs, next, f.agentEffortSig.Peek())
+								if e == "" {
+									e = models.DefaultReasoningEffortOf(cs, next)
+								}
+								f.agentModelSig.Set(next)
+								f.agentEffortSig.Set(e)
+							},
+							func(next string) {
+								if f.agentModelSig.Peek() == "" {
+									return
+								}
+								f.agentEffortSig.Set(next)
+							},
+						)
+					})
+
+					a.workstreamNotice()
 				})
 			})
 
-			a.workstreamNotice()
-
-			ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(6))).Children(func() {
+			ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
 				ui.Row().Style(s.Grow(1), s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
 					ui.Row().Style(
 						s.Width(k.Px(20)), s.Height(k.Px(20)), s.Align(s.Center), s.Justify(s.Center),
@@ -453,6 +563,16 @@ func (a *App) startWorkstream() {
 		return
 	}
 	in := newWorkstreamForTemplate(name, workspace, f.symbolSig.Peek(), f.starterSig.Peek())
+	in.Model = strings.TrimSpace(f.orchModelSig.Peek())
+	in.ReasoningEffort = strings.TrimSpace(f.orchEffortSig.Peek())
+	in.AgentModel = strings.TrimSpace(f.agentModelSig.Peek())
+	in.AgentReasoningEffort = strings.TrimSpace(f.agentEffortSig.Peek())
+	if in.Model == "" {
+		in.ReasoningEffort = ""
+	}
+	if in.AgentModel == "" {
+		in.AgentReasoningEffort = ""
+	}
 	var made gateway.WorkstreamCreated
 	a.wsAct("start", func() (string, error) {
 		var err error

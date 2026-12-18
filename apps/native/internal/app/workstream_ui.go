@@ -36,6 +36,8 @@ type workstreamUI struct {
 	// panel put away, which the orchestrator's page opens by default.
 	Panel  string `json:"panel,omitempty"`
 	Closed bool   `json:"closed,omitempty"`
+	// Expanded fills the main area with the panel, hiding the chat column.
+	Expanded bool `json:"expanded,omitempty"`
 	// ArchivedOpen unfolds the panel's archived agents; Folded are the other
 	// groups the user folded; SubagentsOpen lists agents whose Task
 	// subagents tree is expanded (collapsed by default).
@@ -124,7 +126,7 @@ func (a *App) setWsState(id string, change func(*workstreamUI)) {
 	if u.Active != "" && !slices.Contains(u.Tabs, u.Active) {
 		u.Active = ""
 	}
-	if len(u.Tabs) == 0 && u.Panel == "" && !u.Closed && !u.ArchivedOpen && len(u.Folded) == 0 && len(u.SubagentsOpen) == 0 {
+	if len(u.Tabs) == 0 && u.Panel == "" && !u.Closed && !u.Expanded && !u.ArchivedOpen && len(u.Folded) == 0 && len(u.SubagentsOpen) == 0 {
 		delete(ws.ui, id)
 	} else {
 		ws.ui[id] = u
@@ -383,19 +385,21 @@ func (a *App) workstreamPage(wsID, orchID string) {
 	})
 
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch)).Children(func() {
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
-			ui.DynamicOn(tabKey.Get, func(tk wsTabKey) {
-				ctx := &wsContext{
-					id:         wsID,
-					orchID:     orchID,
-					orch:       a.orchestratorSummaryNow(orchID),
-					agentShown: tk.agentShown,
-				}
-				v := a.view(tk.activeID)
-				v.setWorkstream(ctx, func() {
-					a.workstreamTabs(ctx, v)
+		ui.Show(func() bool { return !a.wsPanelExpanded(wsID) }, func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+				ui.DynamicOn(tabKey.Get, func(tk wsTabKey) {
+					ctx := &wsContext{
+						id:         wsID,
+						orchID:     orchID,
+						orch:       a.orchestratorSummaryNow(orchID),
+						agentShown: tk.agentShown,
+					}
+					v := a.view(tk.activeID)
+					v.setWorkstream(ctx, func() {
+						a.workstreamTabs(ctx, v)
+					})
+					v.build()
 				})
-				v.build()
 			})
 		})
 		ui.Show(func() bool {
@@ -839,6 +843,31 @@ const (
 	paneMinWidth = 300
 	paneMaxWidth = 640
 )
+
+// wsPanelExpanded reports whether wsID's side panel fills the main area
+// beside the sidebar, hiding the chat column: the user expanded it, the
+// panel is open and the window is wide.
+func (a *App) wsPanelExpanded(wsID string) bool {
+	if a.isNarrow() {
+		return false
+	}
+	st := a.wsStateReactive(wsID)
+	return !st.Closed && st.Expanded
+}
+
+// paneRoomWidth is the width of wsID's panel content for wrapped content such
+// as the Goal's Markdown: the whole main area while expanded, else the side
+// panel's width.
+func (a *App) paneRoomWidth(wsID string, c *ui.Context) float32 {
+	if c != nil && a.wsPanelExpanded(wsID) {
+		w := c.Size().Get().Width
+		if a.sidebarShown() {
+			w -= a.sidebarWidth()
+		}
+		return max(a.kit.Px(paneMinWidth), w)
+	}
+	return a.paneWidth()
+}
 
 // paneWidth is the side panel's width: the one its edge is being dragged
 // to, else the one saved. Reactive on prefs and drag state.

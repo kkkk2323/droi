@@ -2077,4 +2077,14 @@ var zh = map[string]string{
 	"Start this workstream as a migration: inventory what has to move and its risks, write the migration plan to plan.md in the shared folder, then begin with the first safe step and keep me posted.":                            "把这个 Workstream 当作迁移任务开始：先盘点要迁移的内容和风险，把迁移计划写进共享文件夹的 plan.md，再从最安全的第一步做起，并随时同步进展。",
 	"Start this workstream as a big project: split the outcome into independent tracks, write the breakdown to plan.md in the shared folder, then delegate the first tracks to agents and keep me posted.":                         "把这个 Workstream 当作大型项目开始：把目标拆成相互独立的方向，把拆分写进共享文件夹的 plan.md，再把第一批方向分给 agent，并随时同步进展。",
 	"Start this workstream as a bug and security fix: reproduce the problem, find the root cause, write the fix plan to plan.md in the shared folder, then fix it and add regression coverage.":                                    "把这个 Workstream 当作缺陷与安全修复任务开始：先复现问题、找到根因，把修复计划写进共享文件夹的 plan.md，再完成修复并补上回归测试。",
+
+	// Workstream P1: Workstream model defaults & panel expand
+	"Kept on this device. A new Workstream starts with these models; you can change them for that Workstream when you start it.": "保存在本机。新建 Workstream 默认使用这些模型；创建时还可以为该 Workstream 单独调整。",
+	"Default orchestrator model": "默认编排模型",
+	"Plans the Workstream and coordinates its agents. Unset follows the Session default model.": "规划 Workstream 并协调各个 Agent。留空时跟随会话默认模型。",
+	"Use session default": "跟随会话默认",
+	"Default agent model": "默认 Agent 模型",
+	"Agents start with this model. Unset inherits the orchestrator's model.": "Agent 默认使用的模型。留空时继承编排模型。",
+	"Expand panel":  "展开面板",
+	"Restore panel": "还原面板",
 }

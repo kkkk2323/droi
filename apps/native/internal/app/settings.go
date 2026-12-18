@@ -16,6 +16,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
+	"github.com/kkkk2323/droi/apps/native/pkg/models"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/settingsview"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
@@ -63,6 +64,12 @@ type settingsState struct {
 	computerChecking *ui.Signal[bool]
 	err              *ui.Signal[string]
 	worktrees        managedWorktrees
+	// wsOrchPicker and wsAgentPicker are the Workstreams defaults' model
+	// pickers, and their open signals, kept across mounts.
+	wsOrchPicker  pickerState
+	wsAgentPicker pickerState
+	wsOrchOpen    *ui.Signal[bool]
+	wsAgentOpen   *ui.Signal[bool]
 }
 
 func (st *settingsState) init() {
@@ -80,6 +87,12 @@ func (st *settingsState) init() {
 	}
 	if st.err == nil {
 		st.err = ui.NewSignal("")
+	}
+	if st.wsOrchOpen == nil {
+		st.wsOrchOpen = ui.NewSignal(false)
+	}
+	if st.wsAgentOpen == nil {
+		st.wsAgentOpen = ui.NewSignal(false)
 	}
 }
 
@@ -894,9 +907,144 @@ func (a *App) defaultsTab() {
 			})
 		})
 	})
+	a.workstreamsDefaultsGroup()
 	if a.cfg.Host != nil && !a.following() {
 		a.newSessionsGroup()
 	}
+}
+
+// workstreamModelChoices are the models the Workstream model defaults offer:
+// the Session defaults' pickable models.
+func (a *App) workstreamModelChoices() []models.Choice {
+	dv := a.sessionDefaults()
+	if dv == nil {
+		return nil
+	}
+	return defaults.PickableModels(dv.Models, true)
+}
+
+// defaultWorkstreamOrch returns the model and effort a new Workstream's
+// orchestrator starts with: the Workstreams setting when set, else the
+// Session defaults.
+func (a *App) defaultWorkstreamOrch() (string, string) {
+	a.prefsRev()
+	m := prefs.WorkstreamOrchestratorModel.Get(a.prefs)
+	e := prefs.WorkstreamOrchestratorEffort.Get(a.prefs)
+	if m == "" {
+		if dv := a.sessionDefaults(); dv != nil {
+			m, e = dv.ModelID, dv.ReasoningEffort
+		}
+	}
+	return m, e
+}
+
+// workstreamsDefaultsGroup is Settings → Session defaults' Workstreams group:
+// the models new Workstreams start with, kept on this device.
+func (a *App) workstreamsDefaultsGroup() {
+	k := a.kit
+	choices := func() []models.Choice { return a.workstreamModelChoices() }
+	orchValue := func() string {
+		a.prefsRev()
+		return prefs.WorkstreamOrchestratorModel.Get(a.prefs)
+	}
+	orchEffort := func() string {
+		a.prefsRev()
+		m := prefs.WorkstreamOrchestratorModel.Get(a.prefs)
+		if m == "" {
+			return ""
+		}
+		if e := prefs.WorkstreamOrchestratorEffort.Get(a.prefs); e != "" {
+			return e
+		}
+		return models.DefaultReasoningEffortOf(choices(), m)
+	}
+	agentValue := func() string {
+		a.prefsRev()
+		return prefs.WorkstreamAgentModel.Get(a.prefs)
+	}
+	agentEffort := func() string {
+		a.prefsRev()
+		m := prefs.WorkstreamAgentModel.Get(a.prefs)
+		if m == "" {
+			return ""
+		}
+		if e := prefs.WorkstreamAgentEffort.Get(a.prefs); e != "" {
+			return e
+		}
+		_, oe := a.defaultWorkstreamOrch()
+		cs := choices()
+		if e := fitEffort(cs, m, oe); e != "" {
+			return e
+		}
+		return models.DefaultReasoningEffortOf(cs, m)
+	}
+	saveOrch := func(model, effort string) {
+		prefs.WorkstreamOrchestratorModel.Set(a.prefs, model)
+		prefs.WorkstreamOrchestratorEffort.Set(a.prefs, effort)
+		a.syncPrefs()
+	}
+	saveAgent := func(model, effort string) {
+		prefs.WorkstreamAgentModel.Set(a.prefs, model)
+		prefs.WorkstreamAgentEffort.Set(a.prefs, effort)
+		a.syncPrefs()
+	}
+	k.SettingGroup(L("Workstreams"), L("Kept on this device. A new Workstream starts with these models; you can change them for that Workstream when you start it."), func() {
+		k.SettingRow(L("Default orchestrator model"), L("Plans the Workstream and coordinates its agents. Unset follows the Session default model."), func() {
+			settingsview.ModelEffortField(k, a.prefs, L("Default orchestrator model"),
+				func() string { return L("Use session default") },
+				nil, a.settings.wsOrchOpen, &a.settings.wsOrchPicker,
+				choices, orchValue, orchEffort,
+				func(next string) {
+					if next == "" {
+						saveOrch("", "")
+						return
+					}
+					cs := choices()
+					e := fitEffort(cs, next, prefs.WorkstreamOrchestratorEffort.Get(a.prefs))
+					if e == "" {
+						e = models.DefaultReasoningEffortOf(cs, next)
+					}
+					saveOrch(next, e)
+				},
+				func(next string) {
+					m := prefs.WorkstreamOrchestratorModel.Get(a.prefs)
+					if m == "" {
+						return
+					}
+					saveOrch(m, next)
+				},
+			)
+		}, nil)
+		k.SettingRow(L("Default agent model"), L("Agents start with this model. Unset inherits the orchestrator's model."), func() {
+			settingsview.ModelEffortField(k, a.prefs, L("Default agent model"),
+				func() string {
+					m, e := a.defaultWorkstreamOrch()
+					return inheritLabel(choices(), m, e)
+				},
+				nil, a.settings.wsAgentOpen, &a.settings.wsAgentPicker,
+				choices, agentValue, agentEffort,
+				func(next string) {
+					if next == "" {
+						saveAgent("", "")
+						return
+					}
+					cs := choices()
+					e := fitEffort(cs, next, prefs.WorkstreamAgentEffort.Get(a.prefs))
+					if e == "" {
+						e = models.DefaultReasoningEffortOf(cs, next)
+					}
+					saveAgent(next, e)
+				},
+				func(next string) {
+					m := prefs.WorkstreamAgentModel.Get(a.prefs)
+					if m == "" {
+						return
+					}
+					saveAgent(m, next)
+				},
+			)
+		}, nil)
+	})
 }
 
 // customSoundRow is the chosen file under a Sound row set to Custom.

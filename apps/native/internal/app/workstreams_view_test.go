@@ -398,16 +398,19 @@ func TestAnEmptyOrchestratorShowsTheWelcome(t *testing.T) {
 }
 
 // The dialog starts a Workstream from a name and a folder: Enter does, and no
-// goal or model is asked.
+// goal is asked; the models can be adjusted but default to empty fallbacks.
 func TestStartingAWorkstreamFromTheDialog(t *testing.T) {
 	fake := &fakeWorkstreams{made: gateway.WorkstreamCreated{WorkstreamID: "ws-2", OrchestratorID: "orch-1"}}
 	h := workstreamsHarness(t, fake, nil)
 	h.until("the Session list", func() bool { return h.hasText("Payment migration lead") })
 	h.click("New Workstream")
 	h.until("the dialog", func() bool { return h.finds("Workstream name") })
-	for _, no := range []string{"Goal", "Orchestrator model", "Agent model"} {
-		if h.hasText(no) {
-			t.Fatalf("the dialog asks %q", no)
+	if h.hasText("Goal") {
+		t.Fatal("the dialog asks Goal")
+	}
+	for _, want := range []string{"Orchestrator model", "Agent model"} {
+		if !h.finds(want) {
+			t.Fatalf("the dialog has no %q", want)
 		}
 	}
 	h.shot("workstream-new")
@@ -421,7 +424,8 @@ func TestStartingAWorkstreamFromTheDialog(t *testing.T) {
 	h.tt.Key(0, ui.KeyEnter)
 	h.until("the orchestrator's page", func() bool { return h.a.Route().Name == "session" && h.a.Route().SessionID == "orch-1" })
 	created, _, _ := fake.calls()
-	if len(created) != 1 || created[0].Title != "Payment migration" || created[0].Goal != "" || created[0].Workspace == "" {
+	if len(created) != 1 || created[0].Title != "Payment migration" || created[0].Goal != "" || created[0].Workspace == "" ||
+		created[0].Model != "" || created[0].ReasoningEffort != "" || created[0].AgentModel != "" || created[0].AgentReasoningEffort != "" {
 		t.Fatalf("created %+v", created)
 	}
 	if h.a.workstreams.newOpenSig.Peek() {

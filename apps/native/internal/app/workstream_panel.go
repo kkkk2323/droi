@@ -210,19 +210,31 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 		return a.wsStateReactive(wsID).panel()
 	})
 
+	expanded := func() bool { return a.wsStateReactive(wsID).Expanded }
 	col := ui.Column().Key("pane")
 	if drawer {
 		col.Style(s.Width(s.Fill), s.Height(s.Fill))
 	} else {
 		col.Role(ui.RoleGroup).Label(L("Workstream panel")).Style(
-			s.Width(func() s.Length { return s.Px(a.paneWidth()) }),
+			s.Width(func() s.Length {
+				if expanded() {
+					return s.Fill
+				}
+				return s.Px(a.paneWidth())
+			}),
+			s.Grow(func() float32 {
+				if expanded() {
+					return 1
+				}
+				return 0
+			}),
 			s.NoShrink(true), s.Height(s.Fill), s.Background(t.Background),
-			s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border),
+			s.When(func() bool { return !expanded() }, s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border)),
 		)
 	}
 	col.Children(func() {
 		if !drawer {
-			a.paneEdge()
+			ui.Show(func() bool { return !expanded() }, func() { a.paneEdge() })
 		}
 		ui.Row().DragWindow().Style(
 			s.Height(k.Px(44)), s.NoShrink(true), s.PaddingX(k.Px(6)), s.Gap(k.Px(2)),
@@ -254,11 +266,26 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 					}
 				})
 			})
+			if !drawer {
+				ui.Show(func() bool { return !expanded() }, func() {
+					k.IconButton("maximize-2", L("Expand panel"), 28).Tooltip(L("Expand panel")).OnClick(func() {
+						a.setWsState(wsID, func(u *workstreamUI) { u.Expanded = true })
+					})
+				})
+				ui.Show(expanded, func() {
+					k.IconButton("minimize-2", L("Restore panel"), 28).Tooltip(L("Restore panel")).OnClick(func() {
+						a.setWsState(wsID, func(u *workstreamUI) { u.Expanded = false })
+					})
+				})
+			}
 			k.IconButton("panel-right-close", L("Hide panel"), 28).OnClick(func() {
 				if drawer {
 					a.closeWorkstreamDrawer()
 				} else {
-					a.setWsState(wsID, func(u *workstreamUI) { u.Closed = true })
+					a.setWsState(wsID, func(u *workstreamUI) {
+						u.Closed = true
+						u.Expanded = false
+					})
 				}
 			})
 		})
@@ -1550,7 +1577,7 @@ func (a *App) remoteGoalPanel(wsID string) {
 
 	ws.goalMD.Own = true
 	ui.Watch(func() float32 {
-		return max(k.Px(200), a.paneWidth()-k.Px(28))
+		return max(k.Px(200), a.paneRoomWidth(wsID, c)-k.Px(28))
 	}, func(room, _ float32) {
 		ws.goalMD.SetRoom(room, room)
 	})
@@ -1677,7 +1704,7 @@ func (a *App) goalPanel(wsID string) {
 
 	ws.goalMD.Own = true
 	ui.Watch(func() float32 {
-		return max(k.Px(200), a.paneWidth()-k.Px(28))
+		return max(k.Px(200), a.paneRoomWidth(wsID, c)-k.Px(28))
 	}, func(room, _ float32) {
 		ws.goalMD.SetRoom(room, room)
 	})

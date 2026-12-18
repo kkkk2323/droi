@@ -210,7 +210,7 @@ func (a *App) composerCompact(v *sessionView) bool {
 		if a.sidebarShown() {
 			w -= a.sidebarWidth()
 		}
-		if !a.wsStateReactive(ws.id).Closed {
+		if st := a.wsStateReactive(ws.id); !st.Closed && !st.Expanded {
 			w -= a.paneWidth()
 		}
 	}
