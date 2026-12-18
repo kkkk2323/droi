@@ -82,8 +82,16 @@ type Env struct {
 	// width follows the list's outer width reactively.
 	Overlay func(sess ui.Reader[*session.Session], width ui.Reader[float32])
 	// Agent tells of the Workstream agent whose Session is id, for the rows
-	// of the orchestrator's tools; nil when no Workstream is shown.
+	// of the orchestrator's tools and for agent:// links; nil when no
+	// Workstream is shown.
 	Agent func(id string) (AgentInfo, bool)
+	// Task tells of the Workstream task whose id is target, for task:// links
+	// and TASK-n references; nil when no Workstream or tasks are loaded.
+	Task func(id string) (TaskInfo, bool)
+	// WorkstreamRev, optional, returns the revision of the Workstream's agents
+	// and tasks. It is read inside a reactive effect, so a getter backed by a
+	// signal makes agent:// and task:// dots follow state changes in place.
+	WorkstreamRev func() uint64
 	// OpenAgents shows the list of the Workstream's agents; nil leaves the
 	// list_agents row without the click.
 	OpenAgents func()
@@ -350,6 +358,9 @@ func New(id string, env Env) *View {
 		}
 	}
 	v.md.CodeLink = env.CodeLink
+	v.md.Agent = env.Agent
+	v.md.Task = env.Task
+	v.md.WorkstreamRev = env.WorkstreamRev
 	v.md.Enlarge = func(bm *ui.Bitmap, label string) {
 		v.zoomImgSig.Set(zoomState{bm: bm, label: label})
 		v.zoomOpenSig.Set(true)

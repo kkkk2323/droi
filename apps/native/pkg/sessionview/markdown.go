@@ -58,6 +58,16 @@ type Markdown struct {
 	OnLink func(url string)
 	// CodeLink turns inline-code spans into links when set.
 	CodeLink func(code string) (string, bool)
+	// Agent tells of the Workstream agent whose Session is id, for agent://
+	// links; nil leaves them plain links.
+	Agent func(id string) (AgentInfo, bool)
+	// Task tells of the Workstream task whose id is target, for task:// links
+	// and TASK-n references; nil leaves them without task details.
+	Task func(id string) (TaskInfo, bool)
+	// WorkstreamRev, optional, returns the Workstream's agent/task revision.
+	// LinkColor reads it in MyGo's reactive effect so links rebuild when the
+	// state behind their dots changes.
+	WorkstreamRev func() uint64
 	// Own gives each view its own selection and context menu, for text
 	// outside the transcript's selectable rows.
 	Own bool
@@ -120,11 +130,20 @@ func (m *Markdown) Options(k *kit.Kit, st MarkdownStyle) *markdown.Options {
 	}
 	math := &inlineMath{font: k.Sans, color: color}
 	o := &markdown.Options{
-		Theme:          &markdown.Theme{FontSize: k.Px(size), Font: k.Sans, CodeFont: k.Mono, Text: color, Strong: color, Code: t.Code},
-		Extensions:     mathExtensions,
-		InlineMath:     math.object,
-		OnLink:         m.OnLink,
-		CodeLink:       m.CodeLink,
+		Theme:      &markdown.Theme{FontSize: k.Px(size), Font: k.Sans, CodeFont: k.Mono, Text: color, Strong: color, Code: t.Code},
+		Extensions: mathExtensions,
+		InlineMath: math.object,
+		OnLink:     m.OnLink,
+		CodeLink:   m.CodeLink,
+		LinkIcon: func(dest string, size float32) (markdown.InlineObject, bool) {
+			return m.linkIcon(k, dest, size)
+		},
+		LinkColor: func(dest string) (s.Color, bool) {
+			return m.linkColor(k, dest)
+		},
+		Preview: func(dest string) func(tip ui.Element) {
+			return m.linkPreview(k, dest)
+		},
 		LoadImage:      m.Load,
 		ShareSelection: !m.Own,
 	}
@@ -265,6 +284,9 @@ func (m *Markdown) tableOptions(base *markdown.Options, open bool, col float32) 
 		InlineMath:     base.InlineMath,
 		OnLink:         m.OnLink,
 		CodeLink:       m.CodeLink,
+		LinkIcon:       base.LinkIcon,
+		LinkColor:      base.LinkColor,
+		Preview:        base.Preview,
 		LoadImage:      m.Load,
 		ShareSelection: !m.Own,
 	}

@@ -311,6 +311,15 @@ var (
 	// WorkstreamPane is the width of a Workstream's side panel in px of the
 	// default text size, as its edge was dragged.
 	WorkstreamPane = Number{Key: "droi.workstreamPane", Fallback: 340}
+	// WorkstreamOrchestratorModel and WorkstreamOrchestratorEffort are what a
+	// new Workstream's orchestrator starts with; "" follows the Session
+	// defaults.
+	WorkstreamOrchestratorModel  = String{Key: "droi.workstreamOrchestratorModel"}
+	WorkstreamOrchestratorEffort = String{Key: "droi.workstreamOrchestratorEffort"}
+	// WorkstreamAgentModel and WorkstreamAgentEffort are what a new
+	// Workstream's agents start with; "" inherits the orchestrator's.
+	WorkstreamAgentModel  = String{Key: "droi.workstreamAgentModel"}
+	WorkstreamAgentEffort = String{Key: "droi.workstreamAgentEffort"}
 	// PresetsVersion is the Version of the app's Presets (defaults.Presets)
 	// this device has, 0 for none.
 	PresetsVersion = Number{Key: "droi.presetsVersion"}

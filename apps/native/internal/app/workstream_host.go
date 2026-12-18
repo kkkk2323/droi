@@ -116,6 +116,7 @@ func (a *App) agentInfo(id string) (sessionview.AgentInfo, bool) {
 				Title:    ag.Title,
 				Activity: a.agentActivity(a.resolve(ag.SessionID), group, how),
 				Waiting:  group == "waiting",
+				State:    group,
 			}, true
 		}
 	}

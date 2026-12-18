@@ -95,6 +95,197 @@ type prCache struct {
 	have       bool
 	reading    bool
 	gen        uint64
+	// view holds the PRs panel's search, filter and sort choices, kept
+	// across panel switches and polls; lazily made.
+	view *prViewFilter
+}
+
+// prViewFilter holds the PRs panel's search, filter and sort choices.
+type prViewFilter struct {
+	query  *ui.Signal[string]
+	state  *ui.Signal[string]
+	review *ui.Signal[string]
+	checks *ui.Signal[string]
+	sortBy *ui.Signal[string]
+}
+
+const (
+	prFilterAll = "all"
+
+	// prSortUpdated is the default order: the PR whose agent worked last
+	// first. prSortCreated orders by when that agent started.
+	prSortUpdated = "updated"
+	prSortCreated = "created"
+)
+
+func (pc *prCache) filter() *prViewFilter {
+	if pc.view == nil {
+		pc.view = &prViewFilter{
+			query:  ui.NewSignal(""),
+			state:  ui.NewSignal(prFilterAll),
+			review: ui.NewSignal(prFilterAll),
+			checks: ui.NewSignal(prFilterAll),
+			sortBy: ui.NewSignal(prSortUpdated),
+		}
+	}
+	return pc.view
+}
+
+func (f *prViewFilter) reset() {
+	f.query.Set("")
+	f.state.Set(prFilterAll)
+	f.review.Set(prFilterAll)
+	f.checks.Set(prFilterAll)
+}
+
+// active reports whether the search field or any filter narrows the list.
+func (f *prViewFilter) active() bool {
+	return strings.TrimSpace(f.query.Get()) != "" || f.state.Get() != prFilterAll ||
+		f.review.Get() != prFilterAll || f.checks.Get() != prFilterAll
+}
+
+// searchOnly reports whether only the search field narrows the list.
+func (f *prViewFilter) searchOnly() bool {
+	return strings.TrimSpace(f.query.Get()) != "" && f.state.Get() == prFilterAll &&
+		f.review.Get() == prFilterAll && f.checks.Get() == prFilterAll
+}
+
+// prMatchesQuery reports whether pr matches the search: a part of its title,
+// branch or agent name, or its whole number as 219 or #219.
+func prMatchesQuery(pr workstreamPR, query string) bool {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return true
+	}
+	for _, field := range []string{pr.Title, pr.Branch, pr.AgentTitle} {
+		if strings.Contains(strings.ToLower(field), q) {
+			return true
+		}
+	}
+	if pr.Number > 0 {
+		num := strconv.Itoa(pr.Number)
+		if q == num || q == "#"+num {
+			return true
+		}
+	}
+	return false
+}
+
+func prMatchesState(pr workstreamPR, want string) bool {
+	return want == "" || want == prFilterAll || pr.State == want
+}
+
+// prMatchesReview matches the gh review decision: approved, changes (changes
+// requested) or pending (review required). A PR with no review decision
+// known matches only All.
+func prMatchesReview(meta prGHMeta, want string) bool {
+	switch want {
+	case "", prFilterAll:
+		return true
+	case "approved":
+		return meta.Review == "APPROVED"
+	case "changes":
+		return meta.Review == "CHANGES_REQUESTED"
+	case "pending":
+		return meta.Review == "REVIEW_REQUIRED"
+	}
+	return true
+}
+
+// prMatchesChecks matches the gh checks state: pass, pending (running) or
+// fail. A PR with no checks known matches only All.
+func prMatchesChecks(meta prGHMeta, want string) bool {
+	switch want {
+	case "", prFilterAll:
+		return true
+	case "pass":
+		return meta.Checks == "pass"
+	case "pending":
+		return meta.Checks == "pending"
+	case "fail":
+		return meta.Checks == "fail"
+	}
+	return true
+}
+
+// prOrderTimes are when a PR's agent started and last worked: the nearest
+// timestamps a PR has to its creation and its update.
+type prOrderTimes struct {
+	created time.Time
+	updated time.Time
+}
+
+func parseWorkstreamTime(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
+// prOrderTimesOf reads the agent a PR belongs to: created when the agent
+// started, updated at its last activity or last report.
+func (a *App) prOrderTimesOf(wsID, sessionID string) prOrderTimes {
+	if sessionID == "" {
+		return prOrderTimes{}
+	}
+	w := a.findWorkstream(wsID)
+	if w == nil {
+		return prOrderTimes{}
+	}
+	for _, ag := range w.Agents {
+		if ag.SessionID != sessionID && a.resolve(ag.SessionID) != a.resolve(sessionID) {
+			continue
+		}
+		out := prOrderTimes{created: parseWorkstreamTime(ag.CreatedAt)}
+		out.updated = parseWorkstreamTime(ag.LastActivityAt)
+		if out.updated.IsZero() && ag.LastReport != nil {
+			out.updated = parseWorkstreamTime(ag.LastReport.At)
+		}
+		return out
+	}
+	return prOrderTimes{}
+}
+
+// prFallbackOrder is the stable tie break when there is no time to compare:
+// the highest number first, then title, then URL.
+func prFallbackOrder(x, y workstreamPR) int {
+	if c := cmp.Compare(y.Number, x.Number); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(y.Title, x.Title); c != 0 {
+		return c
+	}
+	return cmp.Compare(x.URL, y.URL)
+}
+
+// sortPRs orders the PRs by the chosen sort, with prFallbackOrder keeping the
+// order stable where no time is known.
+func sortPRs(list []workstreamPR, sortBy string, times func(workstreamPR) prOrderTimes) []workstreamPR {
+	out := slices.Clone(list)
+	slices.SortStableFunc(out, func(x, y workstreamPR) int {
+		tx, ty := times(x), times(y)
+		var a, b time.Time
+		if sortBy == prSortCreated {
+			a, b = tx.created, ty.created
+		} else {
+			a, b = tx.updated, ty.updated
+		}
+		switch {
+		case a.Equal(b):
+			return prFallbackOrder(x, y)
+		case a.After(b):
+			return -1
+		default:
+			return 1
+		}
+	})
+	return out
 }
 
 func (pc *prCache) remoteSlugs(dir string, now time.Time) map[string]bool {
@@ -1565,6 +1756,7 @@ func (a *App) prsPanel(wsID string) {
 	ws.ensure()
 
 	a.watchWorkstreamPRs(wsID)
+	filter := ws.prs.filter()
 
 	empty := func(title, text string) {
 		ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(k.Px(2)), s.PaddingX(k.Px(24))).Children(func() {
@@ -1590,6 +1782,32 @@ func (a *App) prsPanel(wsID string) {
 			a.ensureGHPRMeta(wsID, listMemo.Get())
 		})
 
+		// filterMemo is the list the user sees: searched, filtered by State,
+		// Review and Checks, then ordered by the chosen sort.
+		filterMemo := ui.NewMemoFunc(func() []workstreamPR {
+			list := listMemo.Get()
+			if len(list) == 0 {
+				return nil
+			}
+			ws.ghPRVerSig.Get()
+			query, state := filter.query.Get(), filter.state.Get()
+			review, checks := filter.review.Get(), filter.checks.Get()
+			out := make([]workstreamPR, 0, len(list))
+			for _, pr := range list {
+				if !prMatchesQuery(pr, query) || !prMatchesState(pr, state) {
+					continue
+				}
+				meta := ws.prs.ghMeta(pr.URL)
+				if !prMatchesReview(meta, review) || !prMatchesChecks(meta, checks) {
+					continue
+				}
+				out = append(out, pr)
+			}
+			return sortPRs(out, filter.sortBy.Get(), func(pr workstreamPR) prOrderTimes {
+				return a.prOrderTimesOf(wsID, pr.SessionID)
+			})
+		}, nil)
+
 		ui.Row().Style(
 			s.NoShrink(true), s.Height(k.Px(34)), s.PaddingX(k.Px(12)), s.Gap(k.Px(6)),
 			s.Align(s.Center), s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border.Alpha(0.6)),
@@ -1606,10 +1824,60 @@ func (a *App) prsPanel(wsID string) {
 				OnClick(func() { a.loadWorkstreamPRs(wsID, true) })
 		})
 
+		ui.Show(func() bool { return len(listMemo.Get()) > 0 }, func() {
+			ui.Column().Style(s.NoShrink(true), s.Padding(0, k.Px(12), k.Px(8), k.Px(12)), s.Gap(k.Px(6))).Children(func() {
+				ui.Row().Style(
+					s.Grow(1), s.MinWidth(0), s.Radius(k.Px(8)), theme.Border(t.Input), s.Background(t.Background),
+					s.Align(s.Center), s.PaddingX(k.Px(8)), s.Gap(k.Px(6)),
+				).Children(func() {
+					k.Icon("search", 14, t.MutedForeground)
+					ui.TextInputBase(filter.query).Placeholder(L("Search pull requests…")).
+						Label(L("Search pull requests")).Style(
+						s.Grow(1), s.MinWidth(0), s.Height(k.Px(k.Dense(28, 30))),
+						s.FontSize(k.Px(k.Dense(12, 13))), s.TextColor(t.Foreground),
+					)
+				})
+				ui.Row().Style(s.Wrap(true), s.Gap(k.Px(2)), s.Align(s.Center)).Children(func() {
+					stateOpts := []kit.Option{
+						{Value: prFilterAll, Label: L("State: Any")},
+						{Value: "open", Label: L("State: Open")},
+						{Value: "draft", Label: L("State: Draft")},
+						{Value: "merged", Label: L("State: Merged")},
+						{Value: "closed", Label: L("State: Closed")},
+					}
+					reviewOpts := []kit.Option{
+						{Value: prFilterAll, Label: L("Review: Any")},
+						{Value: "approved", Label: L("Review: Approved")},
+						{Value: "changes", Label: L("Review: Changes requested")},
+						{Value: "pending", Label: L("Review: Pending")},
+					}
+					checksOpts := []kit.Option{
+						{Value: prFilterAll, Label: L("Checks: Any")},
+						{Value: "pass", Label: L("Checks: Passed")},
+						{Value: "pending", Label: L("Checks: Running")},
+						{Value: "fail", Label: L("Checks: Failed")},
+					}
+					sortOpts := []kit.Option{
+						{Value: prSortUpdated, Label: L("Sort: Updated")},
+						{Value: prSortCreated, Label: L("Sort: Created")},
+					}
+					k.QuietSelectWith(L("State filter"), "", filter.state.Get, func() []kit.Option { return stateOpts }, filter.state.Set)
+					k.QuietSelectWith(L("Review filter"), "", filter.review.Get, func() []kit.Option { return reviewOpts }, filter.review.Set)
+					k.QuietSelectWith(L("Checks filter"), "", filter.checks.Get, func() []kit.Option { return checksOpts }, filter.checks.Set)
+					k.QuietSelectWith(L("Sort pull requests"), "", filter.sortBy.Get, func() []kit.Option { return sortOpts }, filter.sortBy.Set)
+					ui.Show(func() bool { return filter.active() }, func() {
+						k.SmallButton(kit.Ghost, L("Clear filters"), "x").OnClick(filter.reset).
+							Style(s.Height(k.Px(24)), s.PaddingX(k.Px(6)))
+					})
+				})
+			})
+		})
+
 		type prsViewKind uint8
 		const (
 			prsLoading prsViewKind = iota
 			prsEmpty
+			prsNoMatch
 			prsList
 		)
 		kindMemo := ui.NewMemo(func() prsViewKind {
@@ -1620,6 +1888,9 @@ func (a *App) prsPanel(wsID string) {
 			if len(listMemo.Get()) == 0 {
 				return prsEmpty
 			}
+			if len(filterMemo.Get()) == 0 {
+				return prsNoMatch
+			}
 			return prsList
 		})
 
@@ -1629,11 +1900,22 @@ func (a *App) prsPanel(wsID string) {
 				empty(L("Loading pull requests…"), "")
 			case prsEmpty:
 				empty(L("No pull requests yet"), L("Pull requests opened by this workstream’s agents show up here."))
+			case prsNoMatch:
+				ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(k.Px(4)), s.PaddingX(k.Px(24))).Children(func() {
+					k.Text(L("No matching pull requests"), k.Dense(12, 13), k.Dense(18, 20)).Role(ui.RoleStatus).Style(s.FontWeight(s.Medium))
+					kit.TextOf(k, func() string {
+						if filter.searchOnly() {
+							return L("No pull requests match your search.")
+						}
+						return L("No pull requests match these filters.")
+					}, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground), s.TextAlign(s.Center))
+					k.SmallButton(kit.Outline, L("Reset filters"), "x").OnClick(filter.reset)
+				})
 			case prsList:
 				ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Padding(k.Px(6), k.Px(8), k.Px(12), k.Px(8))).Children(func() {
 					ui.Column().Role(ui.RoleList).Label(L("Pull requests")).Style(s.Gap(k.Px(2))).Children(func() {
-						ui.For(listMemo.Get, func(pr workstreamPR) string { return pr.URL }, func(initial workstreamPR) {
-							a.prRow(wsID, initial.URL, listMemo, initial)
+						ui.For(filterMemo.Get, func(pr workstreamPR) string { return pr.URL }, func(initial workstreamPR) {
+							a.prRow(wsID, initial.URL, filterMemo, initial)
 						})
 					})
 				})

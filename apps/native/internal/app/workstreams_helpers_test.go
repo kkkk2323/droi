@@ -33,6 +33,7 @@ type fakeWorkstreams struct {
 	edits          []gateway.WorkstreamEdit
 	setGate        chan struct{}
 	interrupted    []string
+	interruptFail  map[string]error
 	renamed        []gateway.WorkstreamAgentAction
 	agentArch      []gateway.WorkstreamAgentAction
 	archConflict   *gateway.ConflictError
@@ -57,6 +58,9 @@ func (f *fakeWorkstreams) InterruptAgent(_ context.Context, wsID, agentID string
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.interrupted = append(f.interrupted, wsID+"/"+agentID)
+	if f.interruptFail != nil {
+		return f.interruptFail[agentID]
+	}
 	return nil
 }
 

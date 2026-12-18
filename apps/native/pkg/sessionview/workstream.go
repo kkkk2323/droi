@@ -12,6 +12,14 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
+// The states a Workstream agent can be in, as AgentInfo.State reports them.
+const (
+	AgentStateWorking  = "working"
+	AgentStateWaiting  = "waiting"
+	AgentStateIdle     = "idle"
+	AgentStateArchived = "archived"
+)
+
 // AgentInfo is what the app knows of a Workstream's agent by its Session id:
 // its name and what it does or waits for now, "" for an idle one.
 type AgentInfo struct {
@@ -19,6 +27,18 @@ type AgentInfo struct {
 	Activity string
 	// Waiting marks an agent that waits on the user.
 	Waiting bool
+	// State is working, waiting, idle or archived. An empty State falls
+	// back to Waiting, then idle, so callers that only set Waiting keep
+	// their old meaning.
+	State string
+}
+
+// TaskInfo is what the app knows of a Workstream task by its id, for task://
+// links in a transcript.
+type TaskInfo struct {
+	ID     string
+	Title  string
+	Status string // todo, in_progress, in_review, done or canceled
 }
 
 // wsRow is a Workstream tool call's row: one line with its icon, what it did

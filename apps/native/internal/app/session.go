@@ -106,6 +106,12 @@ func (a *App) view(id string) *sessionView {
 			Now:         a.cfg.Now,
 			OpenSession: func(target string) { a.Go(Route{Name: "session", SessionID: target}) },
 			Agent:       a.agentInfo,
+			Task: func(target string) (sessionview.TaskInfo, bool) {
+				return a.workstreamTaskInfo(id, target)
+			},
+			WorkstreamRev: func() uint64 {
+				return a.workstreamRev(id)
+			},
 			OpenAgents: func() {
 				if v.ws != nil {
 					a.showPanel(v.ws.id, panelAgents)

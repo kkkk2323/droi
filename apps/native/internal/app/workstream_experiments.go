@@ -336,7 +336,10 @@ func (a *App) experimentsSection(wsID string, task gateway.WorkstreamTask) {
 	if links == 1 {
 		count = L("1 experiment")
 	}
-	ui.Column().Key("experiments:"+task.ID).Style(s.Gap(k.Px(4)), s.MarginTop(k.Px(2))).Children(func() {
+	ui.Column().Key("experiments:"+task.ID).Style(
+		s.Gap(k.Px(4)), s.MarginTop(k.Px(5)), s.PaddingTop(k.Px(5)),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border.Alpha(0.45)),
+	).Children(func() {
 		ui.ButtonBase().Label(L("Experiments of %s", task.ID)).Expanded(shown).Style(
 			s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start), s.Gap(k.Px(5)), s.Height(k.Px(20)),
 			s.PaddingX(k.Px(4)), s.MarginLeft(-k.Px(4)), s.Radius(k.Px(4)),
@@ -384,8 +387,22 @@ func (a *App) experimentsSection(wsID string, task gateway.WorkstreamTask) {
 					note(ec.err)
 					return
 				}
+				all := ec.found.Experiments
+				hideDiscarded := ws.experimentsHideDiscarded[key]
+				if len(all) > 0 {
+					a.experimentsSummary(key, all, hideDiscarded)
+				}
+				visible := all
+				if hideDiscarded {
+					visible = nil
+					for _, e := range all {
+						if e.Status != experimentDiscarded {
+							visible = append(visible, e)
+						}
+					}
+				}
 				ui.Column().Role(ui.RoleList).Label(L("Experiments of %s", task.ID)).Style(s.Gap(k.Px(1))).Children(func() {
-					for _, e := range sortedExperiments(ec.found.Experiments) {
+					for _, e := range sortedExperiments(visible) {
 						a.experimentRow(wsID, e)
 					}
 				})
@@ -405,6 +422,90 @@ func (a *App) experimentsSection(wsID string, task gateway.WorkstreamTask) {
 				}
 			})
 		})
+	})
+}
+
+// experimentsSummary is the headline of a task's Experiments: the best of the
+// run or that nothing beats the baseline, the Hide discarded switch when
+// there is one, and the total spent when the files record any cost.
+func (a *App) experimentsSummary(key string, all []gateway.WorkstreamExperiment, hidden bool) {
+	k, t := a.kit, a.kit.T
+	ws := &a.workstreams
+	ws.ensure()
+
+	var best *gateway.WorkstreamExperiment
+	attempts, discarded := 0, 0
+	var spent float64
+	haveSpent := false
+	for i := range all {
+		e := &all[i]
+		if e.Status != experimentBaseline {
+			attempts++
+		}
+		if e.Status == experimentDiscarded {
+			discarded++
+		}
+		if e.CostUSD != nil {
+			spent += *e.CostUSD
+			haveSpent = true
+		}
+		if e.Status == experimentKept {
+			if best == nil || (e.Rank != nil && (best.Rank == nil || *e.Rank < *best.Rank)) {
+				best = e
+			}
+		}
+	}
+
+	ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(8)), s.Wrap(true), s.PaddingX(k.Px(2))).Children(func() {
+		headline := L("Nothing beats the baseline")
+		if best != nil {
+			headline = L("Best of %d", max(attempts, 1))
+		}
+		head := k.Text(headline, k.Dense(11, 12), k.Dense(16, 18)).Style(
+			s.FontWeight(s.Medium), s.TextColor(t.Foreground),
+		)
+		if best != nil {
+			head.Tooltip(cmp.Or(best.Title, best.ID))
+		}
+		if discarded > 0 {
+			ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(4))).Children(func() {
+				k.Text(L("Hide discarded"), k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground))
+				a.experimentsHideSwitch(func() bool { return hidden }, func() {
+					ws.experimentsHideDiscarded[key] = !ws.experimentsHideDiscarded[key]
+					ws.bumpExperimentsVer()
+				})
+			})
+		}
+		if haveSpent {
+			cost := metricValue(gateway.WorkstreamExperimentMetric{Unit: "usd"}, &spent)
+			k.Text(L("Spent %s", cost), k.Dense(11, 12), k.Dense(16, 18)).Style(
+				s.FontFeatures("tnum"), s.TextColor(t.MutedForeground),
+			)
+		}
+	})
+}
+
+// experimentsHideSwitch is the compact Hide discarded switch: the knob moves
+// without an animation, so it sits still with reduced motion too.
+func (a *App) experimentsHideSwitch(on func() bool, onToggle func()) {
+	k, t := a.kit, a.kit.T
+	b := ui.ButtonBase().Role(ui.RoleSwitch).Label(L("Hide discarded")).Checked(on).BaseStyle(
+		s.Width(k.Px(26)), s.Height(k.Px(14)), s.Radius(k.Px(7)),
+		s.BorderWidth(1), s.BorderColor(t.Border), s.Background(t.Input),
+		s.Checked(s.Background(t.Tint), s.BorderColor(t.Tint)),
+		s.Cursor(s.CursorPointer),
+	).OnClick(onToggle)
+	b.Children(func() {
+		ui.Box().Style(
+			s.Width(k.Px(10)), s.Height(k.Px(10)), s.Radius(k.Px(5)), s.Background(t.OnFill),
+			s.Position(s.Absolute), s.Top(k.Px(1)),
+			s.Left(func() float32 {
+				if on() {
+					return k.Px(13)
+				}
+				return k.Px(1)
+			}),
+		)
 	})
 }
 
