@@ -98,6 +98,13 @@ type workstreamsState struct {
 	filePreviewVerSig   *ui.Signal[uint64]
 	editTaskOpenSig     *ui.Signal[bool]
 	editTaskVerSig      *ui.Signal[uint64]
+	tasksQuerySig       *ui.Signal[string]
+	tasksStatusSig      *ui.Signal[string]
+	tasksAgentSig       *ui.Signal[string]
+	tasksViewSig        *ui.Signal[string]
+	stopAllOpenSig      *ui.Signal[bool]
+	stopAllBusySig      *ui.Signal[bool]
+	stopAllToastSig     *ui.Signal[stopAllToast]
 
 	// listMu guards list and knownOrch for background readers (image loader,
 	// slash/tools skill filtering) while the UI thread writes via setList.
@@ -169,20 +176,21 @@ type workstreamsState struct {
 	tasks          tasksCache
 	// experiments are the Experiments read for a task, and experimentsOpen
 	// whether the user opened or closed them, both by experimentsKey.
-	experiments       map[string]*experimentsCache
-	experimentsOpen   map[string]bool
-	remoteFiles       remoteFilesCache
-	remoteGoal        remoteGoalCache
-	ledgers           ledgersCache
-	filePreview       *filePreviewState
-	renameAgent       *renameAgentState
-	editTask          *editTaskState
-	pendingEditTaskWS string
-	pendingEditTaskID string
-	archiveForce      *archiveAgentForceState
-	watchCancel       context.CancelFunc
-	watchGateway      *gateway.Client
-	watchStopped      bool
+	experiments              map[string]*experimentsCache
+	experimentsOpen          map[string]bool
+	experimentsHideDiscarded map[string]bool
+	remoteFiles              remoteFilesCache
+	remoteGoal               remoteGoalCache
+	ledgers                  ledgersCache
+	filePreview              *filePreviewState
+	renameAgent              *renameAgentState
+	editTask                 *editTaskState
+	pendingEditTaskWS        string
+	pendingEditTaskID        string
+	archiveForce             *archiveAgentForceState
+	watchCancel              context.CancelFunc
+	watchGateway             *gateway.Client
+	watchStopped             bool
 
 	// agentEls tracks Agent row elements for keyboard navigation.
 	agentEls map[string]ui.Element
@@ -294,6 +302,9 @@ func (ws *workstreamsState) ensure() {
 	if ws.experimentsOpen == nil {
 		ws.experimentsOpen = map[string]bool{}
 	}
+	if ws.experimentsHideDiscarded == nil {
+		ws.experimentsHideDiscarded = map[string]bool{}
+	}
 	if ws.remoteGoalSig == nil {
 		ws.remoteGoalSig = ui.NewSignalFunc(remoteGoalSnapshot{}, sameRemoteGoalSnapshot)
 	}
@@ -326,6 +337,27 @@ func (ws *workstreamsState) ensure() {
 	}
 	if ws.editTaskVerSig == nil {
 		ws.editTaskVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.tasksQuerySig == nil {
+		ws.tasksQuerySig = ui.NewSignal("")
+	}
+	if ws.tasksStatusSig == nil {
+		ws.tasksStatusSig = ui.NewSignal("")
+	}
+	if ws.tasksAgentSig == nil {
+		ws.tasksAgentSig = ui.NewSignal("")
+	}
+	if ws.tasksViewSig == nil {
+		ws.tasksViewSig = ui.NewSignal("")
+	}
+	if ws.stopAllOpenSig == nil {
+		ws.stopAllOpenSig = ui.NewSignal(false)
+	}
+	if ws.stopAllBusySig == nil {
+		ws.stopAllBusySig = ui.NewSignal(false)
+	}
+	if ws.stopAllToastSig == nil {
+		ws.stopAllToastSig = ui.NewSignal(stopAllToast{})
 	}
 }
 

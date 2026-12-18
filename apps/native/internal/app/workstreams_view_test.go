@@ -1542,7 +1542,7 @@ func TestTasksTabListsGroupedTasksAndOpensOwner(t *testing.T) {
 	h.until("tasks rendered", func() bool {
 		return h.hasText("In progress") && h.hasText("Done") && h.hasText("TASK-1") && h.hasText("Implement gRPC server") && h.hasText("implement") && h.hasText("#210")
 	})
-	h.click("Open agent gRPC endpoints")
+	h.click("Open agent gRPC endpoints, Idle")
 	h.until("agent opened from task", func() bool {
 		return h.a.wsState("ws-1").Active == "agent-1"
 	})

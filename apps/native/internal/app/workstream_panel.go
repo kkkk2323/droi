@@ -48,6 +48,8 @@ type paneRow struct {
 	directHint string
 	// reportKind is the agent's last report kind ("done", "blocked", "update", "").
 	reportKind string
+	// lead marks the Workstream's orchestrator when it appears in the list.
+	lead bool
 	// subagents lists Task subagents invoked by this agent (or its continuations).
 	subagents []subagentTreeRow
 }
@@ -107,6 +109,8 @@ func (a *App) paneRowsWith(w *gateway.Workstream, listed []sessions.Summary, unr
 		if ag.LastReport != nil {
 			reportKind = ag.LastReport.Kind
 		}
+		lead := w.OrchestratorID != "" &&
+			(ag.SessionID == w.OrchestratorID || (id != "" && id == a.resolve(w.OrchestratorID)))
 		row := paneRow{
 			tab:        ag.SessionID,
 			id:         id,
@@ -114,6 +118,7 @@ func (a *App) paneRowsWith(w *gateway.Workstream, listed []sessions.Summary, unr
 			group:      group,
 			unread:     unread[id],
 			reportKind: reportKind,
+			lead:       lead,
 			subagents:  a.workstreamSubagents(ag.SessionID, listed, times),
 		}
 		if sum := findSummary(listed, id); sum != nil && sum.Title != "" && ag.Title == "" {
@@ -334,6 +339,60 @@ func (a *App) agentsPanel(wsID, orchID string) {
 		})
 	})
 
+	ui.Show(func() bool { return len(rowsMemo.Get()) > 0 }, func() {
+		labelFn := func() string {
+			if ws.stopAllBusySig.Get() {
+				return L("Stopping…")
+			}
+			return L("Stop all")
+		}
+		ui.Row().Style(
+			s.NoShrink(true), s.Padding(0, k.Px(12), k.Px(4), k.Px(12)),
+			s.Align(s.Center), s.Gap(k.Px(6)),
+		).Children(func() {
+			kit.TextOf(k, func() string { return agentCountsText(rowsMemo.Get()) }, k.Dense(11, 12), k.Dense(16, 18)).Role(ui.RoleStatus).Style(
+				s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0), s.SingleLine(true),
+			)
+			ui.ButtonBase().Label(labelFn).Disabled(func() bool {
+				return ws.stopAllBusySig.Get() || len(stoppableWorkingRows(rowsMemo.Get())) == 0
+			}).Style(
+				s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				s.Height(k.Px(k.Dense(24, 26))), s.PaddingX(k.Px(8)), s.Radius(k.Px(7)),
+				theme.Border(t.Border), s.Background(s.Transparent), s.TextColor(t.MutedForeground),
+				s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+				s.Disabled(s.Opacity(0.45), s.Cursor(s.CursorDefault)),
+			).OnClick(func() {
+				if ws.stopAllBusySig.Peek() || len(stoppableWorkingRows(rowsMemo.Peek())) == 0 {
+					return
+				}
+				ws.stopAllOpenSig.Set(true)
+			}).Children(func() {
+				kit.TextOf(k, labelFn, k.Dense(11, 12), k.Dense(16, 18)).Style(s.FontWeight(s.Medium))
+			})
+		})
+	})
+
+	ui.DynamicOn(ws.stopAllToastSig.Get, func(toast stopAllToast) {
+		if toast.text == "" {
+			return
+		}
+		icon, color := "circle-check", t.Success
+		if toast.err {
+			icon, color = "circle-alert", t.DestructiveForeground
+		}
+		ui.Row().Key("stop-all-toast").Role(ui.RoleStatus).Label(toast.text).Style(
+			s.NoShrink(true), s.Margin(k.Px(0), k.Px(12), k.Px(6), k.Px(12)),
+			s.Padding(k.Px(7), k.Px(10)), s.Gap(k.Px(6)), s.Align(s.Center),
+			theme.Surface(t.Popover, t.Border, k.Px(8)),
+		).Children(func() {
+			k.Icon(icon, 14, color)
+			k.Text(toast.text, k.Dense(11, 12), k.Dense(16, 18)).Style(
+				s.TextColor(t.Foreground), s.Grow(1), s.MinWidth(0),
+			)
+		})
+	})
+
 	ui.Show(func() bool { return len(shownMemo.Get()) == 0 }, func() {
 		emptyState := ui.NewMemo(func() [2]string {
 			w := a.workstreamReactive(wsID)
@@ -368,6 +427,8 @@ func (a *App) agentsPanel(wsID, orchID string) {
 			})
 		})
 	})
+
+	a.stopAllAgentsDialog(wsID, rowsMemo)
 }
 
 // navigateAgentsPanel moves focus and previews the agent tab on ArrowUp,
@@ -735,6 +796,8 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 						s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true),
 					)
 				})
+
+				a.agentRoleBadge(func() bool { return rowMemo.Get().lead })
 			})
 		})
 
@@ -1159,6 +1222,8 @@ func (a *App) tasksPanel(wsID string) {
 	ws := &a.workstreams
 	ws.ensure()
 
+	a.watchWorkstreamPRs(wsID)
+
 	var cancel func()
 	alive := true
 	ui.OnCleanup(func() {
@@ -1236,17 +1301,45 @@ func (a *App) tasksPanel(wsID string) {
 		return tasksList
 	})
 
-	resolveOwner := func(owner string) (sessionID, label string) {
-		w := a.workstreamReactive(wsID)
-		if owner == "" || w == nil {
-			return "", ""
+	queryMemo := ui.NewMemo(func() string {
+		return strings.ToLower(strings.TrimSpace(ws.tasksQuerySig.Get()))
+	})
+	statusMemo := ui.NewMemo(func() string { return ws.tasksStatusSig.Get() })
+	agentMemo := ui.NewMemo(func() string { return ws.tasksAgentSig.Get() })
+	viewMemo := ui.NewMemo(func() string {
+		if ws.tasksViewSig.Get() == "board" {
+			return "board"
 		}
-		for _, ag := range w.Agents {
-			if ag.SessionID == owner || (ag.Title != "" && strings.EqualFold(ag.Title, owner)) {
-				return ag.SessionID, trimOr(ag.Title, ag.SessionID)
+		return "list"
+	})
+
+	filteredMemo := ui.NewMemoFunc(func() []gateway.WorkstreamTask {
+		tasks := ws.tasksSig.Get().list
+		q, st, ag := queryMemo.Get(), statusMemo.Get(), agentMemo.Get()
+		if q == "" && st == "" && ag == "" {
+			return tasks
+		}
+		var out []gateway.WorkstreamTask
+		for _, tk := range tasks {
+			if a.taskMatches(wsID, tk, q, st, ag) {
+				out = append(out, tk)
 			}
 		}
-		return "", owner
+		return out
+	}, nil)
+
+	agentOptsMemo := ui.NewMemoFunc(func() []taskAgentOption {
+		return a.taskAgentOptions(wsID, ws.tasksSig.Get().list)
+	}, nil)
+
+	hasFilter := func() bool {
+		return strings.TrimSpace(ws.tasksQuerySig.Get()) != "" ||
+			ws.tasksStatusSig.Get() != "" || ws.tasksAgentSig.Get() != ""
+	}
+	clearFilters := func() {
+		ws.tasksQuerySig.Set("")
+		ws.tasksStatusSig.Set("")
+		ws.tasksAgentSig.Set("")
 	}
 
 	ui.DynamicOn(kindMemo.Get, func(kind tasksViewKind) {
@@ -1268,7 +1361,23 @@ func (a *App) tasksPanel(wsID string) {
 						return L("1 task")
 					}
 					return L("%d tasks", count)
-				}, k.Dense(11, 12), 16).Style(s.TextColor(t.MutedForeground), s.Grow(1))
+				}, k.Dense(11, 12), 16).Style(s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0))
+				if kind == tasksList {
+					ui.Box().Style(s.Width(k.Px(k.Dense(100, 112))), s.NoShrink(true)).Children(func() {
+						k.SegmentedWith(L("Task view"), func() string { return viewMemo.Get() }, func() []kit.Option {
+							return []kit.Option{
+								{Value: "list", Label: L("List")},
+								{Value: "board", Label: L("Board")},
+							}
+						}, func(next string) {
+							if next == "board" {
+								ws.tasksViewSig.Set("board")
+							} else {
+								ws.tasksViewSig.Set("list")
+							}
+						})
+					})
+				}
 				k.IconButton("refresh-cw", L("Refresh tasks"), 26).
 					Disabled(func() bool { return ws.tasksSig.Get().reading }).
 					OnClick(func() {
@@ -1284,115 +1393,65 @@ func (a *App) tasksPanel(wsID string) {
 				empty(L("No tasks yet"), L("Tasks created by the orchestrator show up here."))
 				return
 			}
-			ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Padding(k.Px(6), k.Px(8), k.Px(12), k.Px(8))).Children(func() {
-				ui.Column().Role(ui.RoleList).Label(L("Tasks")).Style(s.Gap(k.Px(8))).Children(func() {
-					ui.Dynamic(func() {
-						tasks := ws.tasksSig.Get().list
-						byStatus := map[string][]gateway.WorkstreamTask{}
-						for _, tk := range tasks {
-							byStatus[tk.Status] = append(byStatus[tk.Status], tk)
-						}
-						for _, st := range []string{"in_progress", "in_review", "todo", "done", "canceled"} {
-							group := byStatus[st]
-							if len(group) == 0 {
-								continue
-							}
-							title := taskStatusTitle(st)
-							ui.Column().Key("task-group:" + st).Style(s.Gap(k.Px(2))).Children(func() {
-								ui.Row().Style(s.Height(k.Px(22)), s.PaddingX(k.Px(6)), s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
-									k.Text(title, k.Dense(11, 12), k.Dense(16, 18)).Role(ui.RoleHeading).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground))
-									k.Text(strconv.Itoa(len(group)), k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground), s.FontFeatures("tnum"))
-								})
-								for _, tk := range group {
-									var ownerSID, ownerLabel, prURL, prLabel string
-									for _, ln := range tk.Links {
-										switch ln.Type {
-										case "session", "session_id":
-											if ownerSID == "" {
-												ownerSID = ln.Value
-												ownerLabel = ln.Label
-											}
-										case "pr", "pr_url":
-											if prURL == "" {
-												prURL = ln.Value
-												prLabel = ln.Label
-											}
-										}
-									}
-									if ownerSID == "" && tk.Fields != nil {
-										for _, fk := range []string{"owner_agent", "assignee"} {
-											if v, ok := tk.Fields[fk].(string); ok && v != "" {
-												ownerSID, ownerLabel = resolveOwner(v)
-												break
-											}
-										}
-									} else if ownerSID != "" {
-										if sid, lbl := resolveOwner(ownerSID); sid != "" {
-											ownerSID = sid
-											if ownerLabel == "" {
-												ownerLabel = lbl
-											}
-										} else if ownerLabel == "" {
-											ownerLabel = ownerSID
-										}
-									}
-									ui.Column().Key("task:"+tk.ID).Role(ui.RoleListItem).Style(
-										s.Padding(k.Px(6), k.Px(8), k.Px(6), k.Px(8)), s.Gap(k.Px(4)),
-										s.Radius(k.Px(8)), theme.Border(t.Border.Alpha(0.5)),
-									).Children(func() {
-										ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.MinWidth(0)).Children(func() {
-											k.Text(tk.ID, 10, 14).Style(s.Font(k.Mono), s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.NoShrink(true))
-											k.Text(tk.Title, k.Dense(12, 13), k.Dense(18, 19.5)).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-											editTk := tk
-											k.IconButton("pencil", L("Edit task %s", tk.ID), 22).OnClick(func() {
-												a.openEditTaskDialog(wsID, editTk)
-											})
-										})
-										if tk.Stage != "" || ownerLabel != "" || prURL != "" {
-											ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.Wrap(true)).Children(func() {
-												if tk.Stage != "" {
-													ui.Box().Style(s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.Radius(k.Px(4)), s.Background(t.Muted.Alpha(0.7))).Children(func() {
-														k.Text(tk.Stage, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground))
-													})
-												}
-												if ownerLabel != "" {
-													if ownerSID != "" {
-														sid := ownerSID
-														ui.ButtonBase().Label(L("Open agent %s", ownerLabel)).Style(
-															s.Height(k.Px(18)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.Radius(k.Px(4)),
-															s.Background(t.Info.Alpha(0.1)), s.Cursor(s.CursorPointer),
-															s.Hover(s.Background(t.Info.Alpha(0.18))),
-														).OnClick(func() {
-															a.openAgent(wsID, sid)
-														}).Children(func() {
-															k.Text(ownerLabel, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(t.Info))
-														})
-													} else {
-														k.Text(ownerLabel, k.Dense(10, 11), k.Dense(14, 16)).Style(s.TextColor(t.MutedForeground))
-													}
-												}
-												if prURL != "" {
-													u := prURL
-													ui.ButtonBase().Label(L("Open pull request")).Tooltip(u).Style(
-														s.Height(k.Px(18)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.Radius(k.Px(4)),
-														theme.Border(t.Border), s.Cursor(s.CursorPointer),
-														s.Hover(s.Background(t.Muted)),
-													).OnClick(func() {
-														c.OpenURL(u)
-													}).Children(func() {
-														k.Text(cmp.Or(prLabel, prRepoShort(u), L("PR")), 10, 14).Style(s.Font(k.Mono), s.TextColor(t.Foreground))
-													})
-												}
-											})
-										}
-										if experimentLinks(tk) > 0 {
-											a.experimentsSection(wsID, tk)
-										}
-									})
-								}
-							})
-						}
+			ui.Row().Style(s.NoShrink(true), s.Padding(k.Px(8), k.Px(12), k.Px(2), k.Px(12))).Children(func() {
+				ui.Row().Style(
+					s.Grow(1), s.MinWidth(0), s.Radius(k.Px(8)), theme.Border(t.Input), s.Background(t.Background),
+					s.Align(s.Center), s.PaddingX(k.Px(8)), s.Gap(k.Px(6)),
+				).Children(func() {
+					k.Icon("search", 14, t.MutedForeground)
+					ui.TextInputBase(ws.tasksQuerySig).Placeholder(L("Search tasks…")).
+						Label(L("Search tasks")).Style(
+						s.Grow(1), s.MinWidth(0), s.Height(k.Px(k.Dense(30, 34))),
+						s.FontSize(k.Px(k.Dense(12, 13))), s.TextColor(t.Foreground),
+					)
+				})
+			})
+			ui.Row().Style(
+				s.NoShrink(true), s.Padding(k.Px(2), k.Px(12), k.Px(6), k.Px(12)),
+				s.Align(s.Center), s.Gap(k.Px(6)), s.Wrap(true),
+			).Children(func() {
+				k.QuietSelectWith(L("Status"), "", func() string { return statusMemo.Get() }, func() []kit.Option {
+					opts := []kit.Option{{Value: "", Label: L("All statuses")}}
+					for _, st := range taskStatusOrder {
+						opts = append(opts, kit.Option{Value: st, Label: taskStatusTitle(st)})
+					}
+					return opts
+				}, func(next string) { ws.tasksStatusSig.Set(next) })
+				k.QuietSelectWith(L("Agent"), "", func() string { return agentMemo.Get() }, func() []kit.Option {
+					opts := []kit.Option{{Value: "", Label: L("All agents")}}
+					for _, o := range agentOptsMemo.Get() {
+						opts = append(opts, kit.Option{Value: o.key, Label: o.label})
+					}
+					return opts
+				}, func(next string) { ws.tasksAgentSig.Set(next) })
+				ui.Show(hasFilter, func() {
+					ui.ButtonBase().Label(L("Clear filters")).Style(
+						s.Direction(s.Horizontal), s.Align(s.Center), s.Height(k.Px(28)), s.PaddingX(k.Px(8)),
+						s.Gap(k.Px(4)), s.Radius(k.Px(7)), s.Cursor(s.CursorPointer),
+						s.TextColor(t.MutedForeground),
+						s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+					).OnClick(clearFilters).Children(func() {
+						k.Icon("x", 12, s.Color{})
+						k.Text(L("Clear filters"), k.Dense(11, 12), 16).Style(s.FontWeight(s.Medium))
 					})
+				})
+			})
+			ui.DynamicOn(viewMemo.Get, func(view string) {
+				ui.Dynamic(func() {
+					a.workstreamReactive(wsID)
+					ws.trackActivity()
+					a.currentActivity()
+					a.storeMetaRev()
+					tasks := filteredMemo.Get()
+					if len(tasks) == 0 {
+						empty(L("No tasks match your filters"), "")
+						return
+					}
+					if view == "board" {
+						a.tasksBoardView(wsID, tasks)
+					} else {
+						a.tasksListView(wsID, tasks)
+					}
 				})
 			})
 		}
