@@ -189,23 +189,25 @@ func (m *Markdown) linkIcon(k *kit.Kit, dest string, size float32) (markdown.Inl
 	case workstream.LinkAgent:
 		info, found := m.agentInfo(target)
 		look := agentLinkLook(k, info, found)
-		return dotObject(k.Px(6), look.dot.color, look.dot.hollow), true
+		return dotObject(k.Px(6), k.Px(4), look.dot.color, look.dot.hollow), true
 	case workstream.LinkTask:
 		info, found := m.taskInfo(target)
 		look := taskLinkLook(k, info, found)
-		return dotObject(k.Px(6), look.dot.color, look.dot.hollow), true
+		return dotObject(k.Px(6), k.Px(4), look.dot.color, look.dot.hollow), true
 	case workstream.LinkDocument:
-		return fileObject(k.Px(10), t.MutedForeground.Alpha(0.75)), true
+		return fileObject(k.Px(10), k.Px(4), t.MutedForeground.Alpha(0.75)), true
 	}
 	return markdown.InlineObject{}, false
 }
 
-func dotObject(d float32, c s.Color, hollow bool) markdown.InlineObject {
+// dotObject paints a dot of side d in the left of a box d + gap wide, so the
+// link text after it keeps breathing room.
+func dotObject(d, gap float32, c s.Color, hollow bool) markdown.InlineObject {
 	return markdown.InlineObject{
-		Width: d, Height: d,
+		Width: d + gap, Height: d,
 		Draw: func(p *ui.Painter, r ui.Rect) {
-			side := min(r.W, r.H)
-			box := ui.Rect{X: r.X + (r.W-side)/2, Y: r.Y + (r.H-side)/2, W: side, H: side}
+			side := min(d, r.H)
+			box := ui.Rect{X: r.X, Y: r.Y + (r.H-side)/2, W: side, H: side}
 			if hollow {
 				p.Border(box, c, 1, side/2)
 			} else {
@@ -215,12 +217,14 @@ func dotObject(d float32, c s.Color, hollow bool) markdown.InlineObject {
 	}
 }
 
-func fileObject(d float32, c s.Color) markdown.InlineObject {
+// fileObject paints a file-text mark of side d in the left of a box d + gap
+// wide, leaving the same breathing room before the link text.
+func fileObject(d, gap float32, c s.Color) markdown.InlineObject {
 	return markdown.InlineObject{
-		Width: d, Height: d * 0.8, Depth: d * 0.2,
+		Width: d + gap, Height: d * 0.8, Depth: d * 0.2,
 		Draw: func(p *ui.Painter, r ui.Rect) {
-			side := min(r.W, r.H)
-			box := ui.Rect{X: r.X + (r.W-side)/2, Y: r.Y + (r.H-side)/2, W: side, H: side}
+			side := min(d, r.H)
+			box := ui.Rect{X: r.X, Y: r.Y + (r.H-side)/2, W: side, H: side}
 			page := ui.Rect{X: box.X + side*0.15, Y: box.Y + side*0.05, W: side * 0.7, H: side * 0.9}
 			p.Border(page, c, 1, side*0.16)
 			lx0, lx1 := box.X+side*0.32, box.X+side*0.68

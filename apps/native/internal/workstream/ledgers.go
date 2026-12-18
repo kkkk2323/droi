@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
+	pkgworkstream "github.com/kkkk2323/droi/apps/native/pkg/workstream"
 )
 
 const (
@@ -131,9 +131,8 @@ func parseLedgerJSON(rel string, data []byte, modMs int64) (gateway.WorkstreamLe
 			out.State = s
 		}
 	}
-	if v, ok := raw["progressEstimate"].(float64); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
-		clamped := max(0.0, min(1.0, v))
-		out.ProgressEstimate = &clamped
+	if v, ok := pkgworkstream.ParseProgressEstimate(raw["progressEstimate"]); ok {
+		out.ProgressEstimate = &v
 	}
 	out.TaskIDs = parseLedgerTaskIDs(raw["taskIds"])
 

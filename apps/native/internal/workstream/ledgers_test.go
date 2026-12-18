@@ -7,6 +7,16 @@ import (
 	"testing"
 )
 
+func TestParseLedgerProgressEstimateAcceptsPercent(t *testing.T) {
+	ledger, err := parseLedgerJSON("ledgers/official.json", []byte(`{"progressEstimate": 65}`), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ledger.ProgressEstimate == nil || *ledger.ProgressEstimate != 0.65 {
+		t.Fatalf("progressEstimate = %v, want 0.65", ledger.ProgressEstimate)
+	}
+}
+
 func TestListLedgersReadsLenientlyAndRejectsBadFiles(t *testing.T) {
 	f := newFixture(t, fakeScenarioOK())
 	made := f.create("", "")

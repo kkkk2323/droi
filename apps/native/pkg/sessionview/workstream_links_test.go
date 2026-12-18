@@ -119,6 +119,20 @@ func TestTaskLinkLookByStatus(t *testing.T) {
 	}
 }
 
+func TestLinkIconsLeaveBreathingGap(t *testing.T) {
+	k := kit.New(theme.Light, theme.FontChoice(""), theme.TextSize(""), 1)
+	m := linkTestMarkdown()
+	for _, dest := range []string{"agent://ok", "task://TASK-7", "document://notes/plan.md"} {
+		obj, ok := m.linkIcon(k, dest, 13)
+		if !ok {
+			t.Fatalf("linkIcon(%s) not handled", dest)
+		}
+		if got := obj.Width - (obj.Height + obj.Depth); got < k.Px(4)-0.01 {
+			t.Errorf("%s icon width %.1f leaves %.1fpx gap, want >= %.1fpx", dest, obj.Width, got, k.Px(4))
+		}
+	}
+}
+
 func TestExternalLinksStayPlain(t *testing.T) {
 	k := kit.New(theme.Light, theme.FontChoice(""), theme.TextSize(""), 1)
 	m := &Markdown{}
