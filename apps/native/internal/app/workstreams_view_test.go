@@ -882,21 +882,24 @@ func TestPRsTabAndAgentRowBadges(t *testing.T) {
 	h.shot("workstream-prs-tab")
 }
 
-// §5.6: Workstream settings exposes separate Orchestrator/Agent reasoning level
-// selects (including Extra high / xhigh) and queues rapid saves instead of
-// dropping them while another save is in flight.
+// Workstream settings merges each model's reasoning effort into the global
+// picker, and queues rapid agent model saves instead of dropping them while
+// another save is in flight.
 func TestWorkstreamSettingsAgentReasoningLevelsAndQueuedSave(t *testing.T) {
 	gate := make(chan struct{})
 	fake := &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}, setGate: gate}
 	h := workstreamsHarness(t, fake, nil)
 	h.openOrchestrator()
 	h.click("Workstream settings")
-	h.until("settings dialog", func() bool { return h.finds("Orchestrator model") && h.finds("Agent reasoning") })
-	if h.finds("Orchestrator reasoning") {
-		t.Fatal("Auto Model only supports none and should hide Orchestrator reasoning")
+	h.until("settings dialog", func() bool { return h.finds("Orchestrator model") && h.finds("Agent model") })
+	for _, no := range []string{"Orchestrator reasoning", "Agent reasoning"} {
+		if h.finds(no) {
+			t.Fatalf("the separate %q row stayed", no)
+		}
 	}
 
-	// Pick GPT-5 as Agent model, then pick Extra high (xhigh) from Agent reasoning.
+	// Pick GPT-5 as Agent model, then pick Extra high (xhigh) from the merged
+	// picker's Reasoning row.
 	h.a.saveAgentModel("ws-1", "gpt-5", "")
 	// While the first save is blocked on gate, trigger a second change to xhigh.
 	h.a.saveAgentModel("ws-1", "gpt-5", "xhigh")
@@ -906,10 +909,125 @@ func TestWorkstreamSettingsAgentReasoningLevelsAndQueuedSave(t *testing.T) {
 		return len(settings) == 2 && settings[1].AgentModel == "gpt-5" && settings[1].AgentReasoningEffort == "xhigh"
 	})
 	h.settle()
-	// Also verify the Agent reasoning dropdown opens and exposes Extra high in UI.
-	h.click("Agent reasoning level")
+	// The merged agent picker shows the effort on its trigger and offers Extra
+	// high inside its panel.
+	h.until("agent effort on trigger", func() bool { return h.finds("Agent model") && h.hasText("Extra high") })
+	h.click("Agent model")
 	h.until("xhigh option", func() bool { return h.hasText("Low") && h.hasText("Extra high") })
 	h.shot("workstream-settings-reasoning")
+}
+
+const (
+	workstreamLongModelID    = "custom:magpie-deepseek-v4-1-flash-1214-routing-group-a1b2c3"
+	workstreamLongModelLabel = "Magpie · DeepSeek V4.1 Flash 1214 · routing group"
+)
+
+var workstreamSettingsModels = []map[string]any{
+	{"id": "auto", "displayName": "Auto Model", "shortDisplayName": "Auto Model", "modelProvider": "factory",
+		"supportedReasoningEfforts": []string{"none"}, "defaultReasoningEffort": "none",
+		"isCustom": false, "tokenMultiplier": 1, "kind": "router"},
+	{"id": "gpt-5", "displayName": "GPT-5", "shortDisplayName": "GPT-5", "modelProvider": "openai",
+		"supportedReasoningEfforts": []string{"low", "medium", "high", "xhigh"}, "defaultReasoningEffort": "medium",
+		"isCustom": false, "tokenMultiplier": 0.8},
+	{"id": workstreamLongModelID, "displayName": workstreamLongModelLabel, "shortDisplayName": workstreamLongModelLabel,
+		"modelProvider":             "generic-chat-completion-api",
+		"supportedReasoningEfforts": []string{"low", "medium", "high", "xhigh"}, "defaultReasoningEffort": "high",
+		"isCustom": true, "tokenMultiplier": 1},
+}
+
+// A long model name and its effort stay inside the Workstream settings rows,
+// end in an ellipsis with the full name in the tooltip, and both model and
+// effort are picked in the merged picker.
+func TestWorkstreamSettingsLongModelNameFitsAndPicksEffort(t *testing.T) {
+	sc := workstreamsScenario()
+	sc.Input = map[string]any{"models": workstreamSettingsModels}
+	sc.Sessions[1].Extra["settings"] = map[string]any{"modelId": "gpt-5", "reasoningEffort": "high"}
+	w := paymentWorkstream()
+	w.AgentModel = workstreamLongModelID
+	w.AgentReasoningEffort = "xhigh"
+	fake := &fakeWorkstreams{list: []gateway.Workstream{w}}
+	h := workstreamsHarnessOf(t, sc, fake, nil)
+	h.openOrchestrator()
+	h.click("Workstream settings")
+	h.until("the dialog with both models", func() bool {
+		return h.finds("Orchestrator model") && h.finds("Agent model") &&
+			h.hasText("GPT-5") && h.hasText(workstreamLongModelLabel)
+	})
+	h.until("the efforts on the triggers", func() bool { return h.hasText("High") && h.hasText("Extra high") })
+	h.settle()
+
+	panel, ok := h.tt.AccessByRole(ui.RoleDialog, "Workstream settings")
+	if !ok {
+		t.Fatalf("no dialog: %q", h.tt.Texts())
+	}
+	for _, name := range []string{"Orchestrator model", "Agent model"} {
+		btn, ok := h.tt.AccessByRole(ui.RoleButton, name)
+		if !ok {
+			t.Fatalf("no %s trigger: %q", name, h.tt.Texts())
+		}
+		if btn.Bounds.X < panel.Bounds.X || btn.Bounds.X+btn.Bounds.W > panel.Bounds.X+panel.Bounds.W {
+			t.Fatalf("%s trigger %+v overflows its dialog %+v", name, btn.Bounds, panel.Bounds)
+		}
+		if btn.Bounds.W > 280 {
+			t.Fatalf("%s trigger is %v wide, past its 280px maximum", name, btn.Bounds.W)
+		}
+	}
+	agent, _ := h.tt.AccessByRole(ui.RoleButton, "Agent model")
+	if want := workstreamLongModelLabel + " · Extra high"; agent.Description != want {
+		t.Fatalf("agent tooltip = %q, want %q", agent.Description, want)
+	}
+	orch, _ := h.tt.AccessByRole(ui.RoleButton, "Orchestrator model")
+	if want := "GPT-5 · High"; orch.Description != want {
+		t.Fatalf("orchestrator tooltip = %q, want %q", orch.Description, want)
+	}
+	h.shot("workstream-settings-overflow-fixed")
+
+	// Change the agent's reasoning effort in the merged panel.
+	h.click("Agent model")
+	h.until("the model panel", func() bool { return h.finds("Choose a model") })
+	h.click("Medium")
+	h.until("agent effort saved", func() bool {
+		_, settings, _ := fake.calls()
+		return len(settings) == 1 && settings[0].AgentModel == workstreamLongModelID && settings[0].AgentReasoningEffort == "medium"
+	})
+	h.settle()
+	agent, _ = h.tt.AccessByRole(ui.RoleButton, "Agent model")
+	if want := workstreamLongModelLabel + " · Medium"; agent.Description != want {
+		t.Fatalf("agent tooltip after effort pick = %q, want %q", agent.Description, want)
+	}
+	// Close and reopen: choosing Inherit clears the agent's own effort.
+	h.click("Agent model")
+	h.settle()
+	h.click("Agent model")
+	h.until("the model panel", func() bool { return h.finds("Choose a model") })
+	inheritText := "Inherit (GPT-5 · High)"
+	h.click(inheritText)
+	h.until("inherit saved", func() bool {
+		_, settings, _ := fake.calls()
+		return len(settings) == 2 && settings[1].AgentModel == "" && settings[1].AgentReasoningEffort == ""
+	})
+	h.settle()
+	if !h.hasText(inheritText) {
+		t.Fatalf("the inherit trigger reads %q", h.tt.Texts())
+	}
+	// Pick the long model from Inherit, then pick Extra high for it.
+	h.click("Agent model")
+	h.until("the model panel", func() bool { return h.finds("Choose a model") })
+	h.click("Magpie")
+	h.until("the Magpie models", func() bool { return h.hasText(workstreamLongModelLabel) })
+	h.click(workstreamLongModelLabel)
+	h.until("agent model saved", func() bool {
+		_, settings, _ := fake.calls()
+		return len(settings) == 3 && settings[2].AgentModel == workstreamLongModelID && settings[2].AgentReasoningEffort == ""
+	})
+	h.settle()
+	h.click("Agent model")
+	h.until("the model panel", func() bool { return h.finds("Choose a model") && h.hasText("Extra high") })
+	h.click("Extra high")
+	h.until("agent effort saved", func() bool {
+		_, settings, _ := fake.calls()
+		return len(settings) == 4 && settings[3].AgentModel == workstreamLongModelID && settings[3].AgentReasoningEffort == "xhigh"
+	})
 }
 
 func TestGitRemoteSlugsAndMarkdownCodeStripping(t *testing.T) {

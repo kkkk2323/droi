@@ -254,13 +254,13 @@ func TestWorkstreamShotsForTheReview(t *testing.T) {
 		h.tt.Resize(refW, 820)
 		h.openOrchestrator()
 		h.click("Workstream settings")
-		h.until("settings", func() bool { return h.finds("Orchestrator model") && h.finds("Agent reasoning") })
+		h.until("settings", func() bool { return h.finds("Orchestrator model") && h.finds("Agent model") })
 		h.a.saveAgentModel("ws-1", "gpt-5", "xhigh")
 		h.until("saved xhigh", func() bool {
 			_, settings, _ := fake.calls()
 			return len(settings) == 1 && settings[0].AgentReasoningEffort == "xhigh"
 		})
-		h.click("Agent reasoning level")
+		h.click("Agent model")
 		h.until("xhigh menu", func() bool { return h.hasText("Low") && h.hasText("Extra high") })
 		h.shot("workstream-sync-06-settings-reasoning")
 	})

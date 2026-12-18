@@ -57,7 +57,7 @@ func brandIcon(k *kit.Kit, b models.Brand, size float32, color s.Color) ui.Eleme
 		}
 		return el
 	}
-	return k.Icon("sparkles", size, color)
+	return k.Icon("sparkles", size, color).Style(s.NoShrink(true))
 }
 
 // ToolModeChoice is the picker's Tools row, offered only for a Session
@@ -210,9 +210,11 @@ func modelPickerAs(k *kit.Kit, store *prefs.Store, field bool, name string, fall
 	size, lh := float32(13), float32(19.5)
 	if field {
 		size, lh = 14, 20
+		// A field may hold a long model name and its effort beside the mark
+		// and chevron: it gives way within its row instead of pushing past it.
 		tr = ui.ButtonBase().Label(name).Expanded(open.Get).BaseStyle(
-			s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start), s.NoShrink(true), s.Cursor(s.CursorPointer),
-			s.Height(k.Px(32)), s.MinWidth(k.Px(128)), s.Gap(k.Px(6)), s.PaddingX(k.Px(10)),
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start), s.Cursor(s.CursorPointer),
+			s.Height(k.Px(32)), s.MinWidth(k.Px(128)), s.MaxWidth(k.Px(280)), s.Gap(k.Px(6)), s.PaddingX(k.Px(10)),
 			s.Radius(k.Px(10)), theme.Border(t.Border), s.Background(t.Background), s.TextColor(t.Foreground),
 			s.Hover(s.Background(t.Muted.Alpha(0.6))),
 		).Style(s.When(open.Get, s.Background(t.Muted.Alpha(0.6))))
@@ -264,7 +266,7 @@ func modelPickerAs(k *kit.Kit, store *prefs.Store, field bool, name string, fall
 				brandIcon(k, bk.brand, 14, s.Color{})
 			}
 		})
-		l := kit.TextOf(k, triggerLabel, size, lh).Style(s.SingleLine(true), s.Shrink(1))
+		l := kit.TextOf(k, triggerLabel, size, lh).Style(s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
 		if field {
 			l.Style(s.Grow(1))
 		}
@@ -287,7 +289,15 @@ func modelPickerAs(k *kit.Kit, store *prefs.Store, field bool, name string, fall
 					Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
 			})
 		}
-		k.Icon("chevron-down", 12, s.Color{}).Style(s.Opacity(0.6))
+		k.Icon("chevron-down", 12, s.Color{}).Style(s.Opacity(0.6), s.NoShrink(true))
+	})
+
+	tr.Tooltip(func() string {
+		label := triggerLabel()
+		if ef := curEffort(); ef != "" && len(levels.Get()) > 0 && !(field && ef == "none") {
+			label += " · " + EffortLabel(ef)
+		}
+		return label
 	})
 
 	tr.OnClick(func() {
@@ -332,7 +342,7 @@ func modelPickerAs(k *kit.Kit, store *prefs.Store, field bool, name string, fall
 		place = ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: k.Px(4)}
 	}
 	ui.PopoverBase(tr, open, func(p ui.Element) {
-		modelPopoverContent(p, k, store, st, curChoices, curValue, curEffort, curFallback, levels, onEffort, tools, pick)
+		modelPopoverContent(p, k, store, field, st, curChoices, curValue, curEffort, curFallback, levels, onEffort, tools, pick)
 	}, place)
 }
 
@@ -352,14 +362,16 @@ func buildPickerRows(st *PickerState, choices func() []models.Choice, favorites 
 		q := st.query.Get()
 		rows := models.VisibleModels(choices(), favorites.Get(), f, q)
 		fb := fallback()
-		if fb != "" && q == "" && (f == models.FilterAll || f == models.FilterFavorites) {
+		// The picker opens on the Magpie tab for a Magpie model: keep the
+		// fallback there too, so Inherit is one click away from leaving it.
+		if fb != "" && q == "" && (f == models.FilterAll || f == models.FilterFavorites || f == models.FilterMagpie) {
 			rows = append([]models.Row{{Choice: models.Choice{Label: fb}}}, rows...)
 		}
 		return rows
 	}, rowsEqual)
 }
 
-func modelPopoverContent(p ui.Element, k *kit.Kit, store *prefs.Store, st *PickerState, choices func() []models.Choice, value, effort, fallback func() string, levels *ui.Memo[[]string], onEffort func(string), tools *ToolModeChoice, pick func(string)) {
+func modelPopoverContent(p ui.Element, k *kit.Kit, store *prefs.Store, field bool, st *PickerState, choices func() []models.Choice, value, effort, fallback func() string, levels *ui.Memo[[]string], onEffort func(string), tools *ToolModeChoice, pick func(string)) {
 	t := k.T
 	favorites := subscribeFavorites(store)
 	rows := buildPickerRows(st, choices, favorites, fallback)
@@ -535,7 +547,13 @@ func modelPopoverContent(p ui.Element, k *kit.Kit, store *prefs.Store, st *Picke
 			})
 		})
 
-		showEffort := func() bool { return len(levels.Get()) > 0 && onEffort != nil }
+		showEffort := func() bool {
+			if onEffort == nil {
+				return false
+			}
+			ls := levels.Get()
+			return len(ls) > 0 && !(field && len(ls) == 1 && ls[0] == "none")
+		}
 		ui.Show(func() bool { return showEffort() || tools != nil }, func() {
 			ui.Column().Style(
 				s.Gap(k.Px(6)), s.Padding(k.Px(8), k.Px(12)),

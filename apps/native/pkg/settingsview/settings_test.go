@@ -301,6 +301,83 @@ func TestModelPickerPopoverSearchKeyboardAndStar(t *testing.T) {
 	assertCleanGraph(t, tt)
 }
 
+// A settings-row model field with a long model name and its reasoning effort
+// stays within its slot, ends with an ellipsis, and names both in its tooltip.
+func TestModelEffortFieldTruncatesLongModelNameAndDescribesIt(t *testing.T) {
+	theme.RegisterFonts()
+	k := kit.New(theme.Light, "", "", 1)
+	store := prefs.Memory()
+	const longLabel = "Magpie · DeepSeek V4.1 Flash 1214 · routing group"
+	choices := []models.Choice{{
+		ID: "custom:magpie-deepseek-v4-1-flash-1214-a1b2c3", Label: longLabel,
+		Provider: "generic-chat-completion-api", IsCustom: true,
+		ReasoningEfforts: []string{"low", "medium", "high", "xhigh"}, DefaultReasoningEffort: "high",
+	}}
+	for _, tc := range []struct {
+		name string
+		slot float32
+	}{{"slot 240", 240}, {"slot 200", 200}} {
+		t.Run(tc.name, func(t *testing.T) {
+			open := ui.NewSignal(false)
+			var st PickerState
+			model := ui.NewSignal(choices[0].ID)
+			effort := ui.NewSignal("xhigh")
+			tt := ui.NewTester(func() {
+				k.BindTheme()
+				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16)).Children(func() {
+					ui.Row().Style(s.Width(k.Px(tc.slot)), s.NoShrink(true), s.Justify(s.End)).Children(func() {
+						ModelEffortField(k, store, "Model", nil, nil, open, &st,
+							func() []models.Choice { return choices },
+							model.Get, effort.Get,
+							model.Set, effort.Set,
+						)
+					})
+				})
+			}, 360, 200)
+			tt.Frame()
+			assertCleanGraph(t, tt)
+
+			btn, ok := tt.AccessByRole(ui.RoleButton, "Model")
+			if !ok {
+				t.Fatalf("no trigger: %q", tt.Texts())
+			}
+			if btn.Bounds.W > tc.slot {
+				t.Fatalf("trigger %v wide, past its %v slot", btn.Bounds.W, tc.slot)
+			}
+			if btn.Bounds.X < 16 || btn.Bounds.X+btn.Bounds.W > 16+tc.slot {
+				t.Fatalf("trigger %+v outside its slot [16, %v]", btn.Bounds, 16+tc.slot)
+			}
+			if want := longLabel + " · Extra high"; btn.Description != want {
+				t.Fatalf("tooltip = %q, want %q", btn.Description, want)
+			}
+			lbl := "Extra high"
+			effortRect, ok := tt.Find(lbl)
+			if !ok {
+				t.Fatalf("no %q in %q", lbl, tt.Texts())
+			}
+			if effortRect.X < btn.Bounds.X || effortRect.X+effortRect.W > btn.Bounds.X+btn.Bounds.W {
+				t.Fatalf("effort %+v is squeezed out of the trigger %+v", effortRect, btn.Bounds)
+			}
+
+			if err := tt.Click("Model"); err != nil {
+				t.Fatalf("open picker: %v", err)
+			}
+			tt.Frame()
+			if !open.Peek() {
+				t.Fatal("the panel did not open")
+			}
+			if err := tt.Click("Medium"); err != nil {
+				t.Fatalf("pick effort: %v", err)
+			}
+			tt.Frame()
+			if effort.Peek() != "medium" {
+				t.Fatalf("effort = %q, want medium", effort.Peek())
+			}
+			assertCleanGraph(t, tt)
+		})
+	}
+}
+
 func TestModelPickerPhoneSheet(t *testing.T) {
 	theme.RegisterFonts()
 	k := kit.NewAppearance(kit.Appearance{Theme: theme.Light, Phone: true})
