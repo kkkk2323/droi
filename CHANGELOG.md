@@ -1,3 +1,23 @@
+## 1.106.0 - 2026-12-18
+
+### Added
+
+- Added inline Workstream links in chat transcripts: `agent://` and `task://` links paint 6px status dots that follow Agent and Task state, show readable hover tooltips (state, task status, or file name) with raw URIs and IDs hidden, and `TASK-<n>` references become task links (#385).
+- Added Workstreams model defaults in Settings → Session defaults: a default orchestrator model (unset follows the Session default) and a default agent model (unset inherits the orchestrator), kept on this device. The New Workstream dialog prefills them, lets you adjust both models and reasoning efforts for that Workstream, and passes them to the Host without changing global defaults (#385).
+- Added a manual Expand/Restore button to the Workstream side panel: an expanded panel fills the main area beside the sidebar, hides the chat column and resize edge, widens Goal content, and keeps all panel tabs visible; switching to the Tasks Board never expands the panel automatically (#385).
+- Added Tasks V2 with title/ID search, status and agent filters, List and Board views, task cards linking to agents, pull requests and shared documents, and Experiments summaries; added Agents panel state counts, Lead/Worker markers, and Stop all (#385).
+- Added search, state/review/checks filters and updated/created sorting to the Workstream PRs panel, plus an explicit no-match state and Reset filters; the New Workstream dialog now offers six templates: Blank, Research, Core Engineering, Migration, Big Project, and Bug & Security Fix (#385).
+- Upgraded the Workstream Ledger view: lenient percentage parsing shows both 0.65 and 65 as 65%, Efforts are grouped by Working/Idle/Done/Dropped, History is a Today/Yesterday/Earlier timeline with relative times, a Decision badge and Show more/less, Workstream documents and task summaries are listed, and multiple ledgers get an All ledgers switcher (#385).
+
+### Changed
+
+- Unified Workstream chat tool rows for task tools (`create_task`, `read_task`, `list_tasks`, `update_task`, `delete_task`) with the P0 `list-todo` icon, and aligned the All ledgers switcher chip layout so its status dot and ledger name sit on one line (#385).
+- Kept the New Workstream dialog within the 1024×640 window with a scrollable body and a fixed footer while adding the Models section (#385).
+
+### Fixed
+
+- Fixed Workstream Ledger progress reading for percentages on the 0–100 scale, which previously clamped to 100% (#385).
+
 ## 1.105.1 - 2026-12-18
 
 ### Changed
