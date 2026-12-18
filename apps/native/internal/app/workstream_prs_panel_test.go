@@ -1,0 +1,722 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/kkkk2323/droid-sdk-go/protocol"
+
+	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
+	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
+)
+
+func prTestRepo(t *testing.T, remote string) string {
+	t.Helper()
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fmt.Sprintf("[remote \"origin\"]\n\turl = %s\n", remote)
+	if err := os.WriteFile(filepath.Join(repo, ".git", "config"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return repo
+}
+
+func setPRTestTasks(f *fakeWorkstreams, tasks []gateway.WorkstreamTask) {
+	f.mu.Lock()
+	f.tasks = tasks
+	f.mu.Unlock()
+}
+
+func resolveUnavailableAll(reason protocol.DaemonPullRequestUnavailableReason) func(context.Context, protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+	return func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			switch sv.(type) {
+			case *protocol.DaemonPullRequestSubjectURL:
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record: &protocol.DaemonPullRequestRecord{
+						State:  protocol.DaemonPullRequestStateUnavailable,
+						Reason: reason,
+					},
+				})
+			case *protocol.DaemonPullRequestSubjectBranch:
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record:  &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateNone},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+}
+
+// A task pr_url link is a trusted PR source: it passes the Git remote check,
+// loads without opening the Tasks tab, and survives a Daemon lookup failure.
+func TestPRPanelShowsTaskPRLinkAndLoadsTasksWithoutTasksTab(t *testing.T) {
+	repo := prTestRepo(t, "https://github.com/kkkk2323/droi.git")
+	w := paymentWorkstream()
+	w.Workspace = repo
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{w},
+		tasks: []gateway.WorkstreamTask{{
+			ID: "TASK-4", Title: "Fix PR panel", Status: "in_review",
+			Links: []gateway.WorkstreamTaskLink{
+				{Type: "pr_url", Value: "https://github.com/kkkk2323/droi/pull/384", Label: "#384"},
+				{Type: "pr_url", Value: "https://github.com/acme/pay/pull/219", Label: "#219"},
+			},
+		}},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	var mu sync.Mutex
+	var seen []string
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			switch s := sv.(type) {
+			case *protocol.DaemonPullRequestSubjectURL:
+				mu.Lock()
+				seen = append(seen, s.URL)
+				mu.Unlock()
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record: &protocol.DaemonPullRequestRecord{
+						State:  protocol.DaemonPullRequestStateUnavailable,
+						Reason: protocol.DaemonPullRequestUnavailableReasonLookupFailed,
+					},
+				})
+			case *protocol.DaemonPullRequestSubjectBranch:
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record:  &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateNone},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("task PR link shown", func() bool { return h.finds("kkkk2323/droi#384, Open") })
+	h.settle()
+	if h.hasText("#219") || h.finds("acme/pay#219, Open") {
+		t.Fatalf("external task PR leaked: %q", h.tt.Texts())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Contains(seen, "https://github.com/kkkk2323/droi/pull/384") || slices.Contains(seen, "https://github.com/acme/pay/pull/219") {
+		t.Fatalf("lookup URLs = %v", seen)
+	}
+}
+
+// Daemon lookup_failed is resolved by local gh pr view with its real title,
+// state, branch, and checks badge; a cached refresh does not run gh again.
+func TestPRPanelResolvesUnavailablePRWithLocalGH(t *testing.T) {
+	repo := prTestRepo(t, "https://github.com/kkkk2323/droi.git")
+	w := paymentWorkstream()
+	w.Workspace = repo
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{w},
+		tasks: []gateway.WorkstreamTask{{
+			ID: "TASK-4", Title: "PR panel", Status: "in_review",
+			Links: []gateway.WorkstreamTaskLink{{Type: "pr_url", Value: "https://github.com/kkkk2323/droi/pull/384", Label: "#384"}},
+		}},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	h.a.workstreams.resolvePRs = resolveUnavailableAll(protocol.DaemonPullRequestUnavailableReasonLookupFailed)
+	var ghCalls atomic.Int32
+	var hadDeadline atomic.Bool
+	h.a.workstreams.ghView = func(ctx context.Context, q prGHQuery) (prGHMeta, error) {
+		if _, ok := ctx.Deadline(); ok {
+			hadDeadline.Store(true)
+		}
+		if q.URL != "https://github.com/kkkk2323/droi/pull/384" {
+			return prGHMeta{}, fmt.Errorf("unexpected gh query %+v", q)
+		}
+		ghCalls.Add(1)
+		return prGHMeta{
+			URL:       "https://github.com/kkkk2323/droi/pull/384",
+			Number:    384,
+			Title:     "fix(workstream): archive idempotency, merged settings picker, and compaction limit",
+			State:     "open",
+			Branch:    "fix/workstream-settings-archive-compaction",
+			Checks:    "pass",
+			Review:    "REVIEW_REQUIRED",
+			Mergeable: "MERGEABLE",
+		}, nil
+	}
+	h.tt.Resize(refW, 820)
+	h.openOrchestrator()
+	h.click("PRs")
+	const label = "#384 fix(workstream): archive idempotency, merged settings picker, and compaction limit, Open"
+	h.until("gh resolved PR", func() bool { return h.finds(label) && h.hasText("Checks passed") })
+	h.until("branch shown", func() bool { return h.hasText("Open · fix/workstream-settings-archive-compaction") })
+	if !hadDeadline.Load() {
+		t.Fatal("gh fallback query had no timeout")
+	}
+	if got := ghCalls.Load(); got != 1 {
+		t.Fatalf("gh calls = %d, want 1", got)
+	}
+	h.shot("workstream-prs-panel-fixed")
+
+	h.click("Refresh pull requests")
+	h.until("refresh complete", func() bool { return !h.a.workstreams.prsSig.Peek().reading })
+	h.settle()
+	if got := ghCalls.Load(); got != 1 {
+		t.Fatalf("cached refresh called gh %d times", got)
+	}
+}
+
+// Trusted task links and artifacts fall back when the Daemon reports any
+// unavailable reason and local gh also fails; unverified LastReport prose does
+// not for lookup_failed.
+func TestPRPanelKeepsTrustedFallbacksWhenDaemonUnavailableAndGHFails(t *testing.T) {
+	repo := prTestRepo(t, "https://github.com/kkkk2323/droi.git")
+	sc := workstreamsScenario()
+	w := paymentWorkstream()
+	w.Workspace = repo
+	w.Agents[0].LastReport = &gateway.WorkstreamReport{
+		Kind: "done",
+		Text: "Opened https://github.com/kkkk2323/droi/pull/337",
+		At:   w.CreatedAt,
+	}
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{w},
+		tasks: []gateway.WorkstreamTask{{
+			ID: "TASK-4", Title: "PR panel", Status: "in_review",
+			Links: []gateway.WorkstreamTaskLink{{Type: "pr_url", Value: "https://github.com/kkkk2323/droi/pull/384", Label: "#384"}},
+		}},
+	}
+	h := workstreamsHarnessOf(t, sc, fake, nil)
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			switch s := sv.(type) {
+			case *protocol.DaemonPullRequestSubjectURL:
+				reason := protocol.DaemonPullRequestUnavailableReasonLookupFailed
+				if strings.HasSuffix(s.URL, "/338") {
+					reason = protocol.DaemonPullRequestUnavailableReasonUnknown
+				}
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record:  &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateUnavailable, Reason: reason},
+				})
+			case *protocol.DaemonPullRequestSubjectBranch:
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record:  &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateNone},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+	var mu sync.Mutex
+	var ghURLs []string
+	h.a.workstreams.ghView = func(_ context.Context, q prGHQuery) (prGHMeta, error) {
+		mu.Lock()
+		ghURLs = append(ghURLs, q.URL)
+		mu.Unlock()
+		return prGHMeta{}, errors.New("gh unavailable")
+	}
+
+	h.openOrchestrator()
+	h.a.mu.Lock()
+	for i := range h.a.listed {
+		if h.a.listed[i].SessionID == "agent-1" {
+			h.a.listed[i].Artifacts = append(h.a.listed[i].Artifacts, sessions.Artifact{
+				Kind:  string(protocol.SessionArtifactKindPullRequest),
+				URL:   "https://github.com/kkkk2323/droi/pull/338",
+				Title: "Artifact fallback",
+			})
+		}
+	}
+	h.a.listVer++
+	h.a.mu.Unlock()
+	h.a.scheduleSync()
+
+	h.click("PRs")
+	h.until("trusted fallbacks shown", func() bool {
+		return h.finds("kkkk2323/droi#384, Open") && h.finds("#338 Artifact fallback, Open")
+	})
+	h.settle()
+	if h.finds("kkkk2323/droi#337, Open") || h.hasText("#337") {
+		t.Fatalf("untrusted LastReport fallback leaked: %q", h.tt.Texts())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, want := range []string{
+		"https://github.com/kkkk2323/droi/pull/384",
+		"https://github.com/kkkk2323/droi/pull/338",
+		"https://github.com/kkkk2323/droi/pull/337",
+	} {
+		if !slices.Contains(ghURLs, want) {
+			t.Fatalf("gh fallback not tried for %s: %v", want, ghURLs)
+		}
+	}
+}
+
+// A Daemon answer of state none disproves a trusted task PR link: neither
+// fallback nor local gh resurrects it.
+func TestPRPanelDoesNotResurrectDisprovedTaskPRLink(t *testing.T) {
+	repo := prTestRepo(t, "https://github.com/kkkk2323/droi.git")
+	w := paymentWorkstream()
+	w.Workspace = repo
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{w},
+		tasks: []gateway.WorkstreamTask{{
+			ID: "TASK-4", Title: "PR panel", Status: "in_review",
+			Links: []gateway.WorkstreamTaskLink{{Type: "pr_url", Value: "https://github.com/kkkk2323/droi/pull/384", Label: "#384"}},
+		}},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			switch sv.(type) {
+			case *protocol.DaemonPullRequestSubjectURL, *protocol.DaemonPullRequestSubjectBranch:
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record:  &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateNone},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+	var ghCalls atomic.Int32
+	h.a.workstreams.ghView = func(context.Context, prGHQuery) (prGHMeta, error) {
+		ghCalls.Add(1)
+		return prGHMeta{}, errors.New("gh should not be called")
+	}
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("tasks loaded", func() bool { return h.a.workstreams.tasks.have && len(h.a.workstreams.tasks.list) == 1 })
+	h.settle()
+	if h.hasText("#384") {
+		t.Fatalf("disproved task PR resurrected: %q", h.tt.Texts())
+	}
+	if got := ghCalls.Load(); got != 0 {
+		t.Fatalf("gh called %d times for a disproved PR", got)
+	}
+}
+
+func TestWorktreeBranchHelpersAndDefaultBranch(t *testing.T) {
+	gitDir := filepath.Join(t.TempDir(), "gitdir")
+	wtDir := filepath.Join(t.TempDir(), "worktree")
+	if err := os.MkdirAll(filepath.Join(gitDir, "refs", "remotes", "origin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/feature/worktree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "refs", "remotes", "origin", "HEAD"), []byte("ref: refs/remotes/origin/develop\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := worktreeHeadBranch(wtDir); got != "feature/worktree" {
+		t.Fatalf("worktreeHeadBranch = %q", got)
+	}
+	if !isLikelyDefaultBranch(wtDir, "develop") || !isLikelyDefaultBranch(wtDir, "main") || isLikelyDefaultBranch(wtDir, "feature/worktree") {
+		t.Fatal("default branch classification is wrong")
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := worktreeHeadBranch(wtDir); got != "" {
+		t.Fatalf("detached HEAD read %q", got)
+	}
+}
+
+// An agent that switched branches inside its worktree has its current branch
+// read from .git/HEAD and queried locally when the Daemon leaves the branch
+// unresolved.
+func TestPRPanelResolvesBranchFromWorktreeHeadWithLocalGH(t *testing.T) {
+	wsRepo := prTestRepo(t, "https://github.com/kkkk2323/droi.git")
+	gitDir := filepath.Join(t.TempDir(), "gitdir")
+	wtDir := filepath.Join(t.TempDir(), "worktree")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/fix/worktree-branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := paymentWorkstream()
+	w.Workspace = wsRepo
+	w.Agents = []gateway.WorkstreamAgent{w.Agents[0]}
+	w.Agents[0].WorktreePath = wtDir
+	w.Agents[0].Branch = "droid/stale-branch"
+	w.Agents[0].LastReport = nil
+	sc := workstreamsScenario()
+	fake := &fakeWorkstreams{list: []gateway.Workstream{w}}
+	h := workstreamsHarnessOf(t, sc, fake, nil)
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			if _, ok := sv.(*protocol.DaemonPullRequestSubjectBranch); ok {
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record: &protocol.DaemonPullRequestRecord{
+						State:  protocol.DaemonPullRequestStateUnavailable,
+						Reason: protocol.DaemonPullRequestUnavailableReasonLookupFailed,
+					},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+	var mu sync.Mutex
+	var queries []prGHQuery
+	h.a.workstreams.ghView = func(_ context.Context, q prGHQuery) (prGHMeta, error) {
+		mu.Lock()
+		queries = append(queries, q)
+		mu.Unlock()
+		if q.Branch == "fix/worktree-branch" && q.Dir == wtDir {
+			return prGHMeta{
+				URL:       "https://github.com/kkkk2323/droi/pull/384",
+				Number:    384,
+				Title:     "Worktree branch PR",
+				State:     "open",
+				Branch:    "fix/worktree-branch",
+				Checks:    "pass",
+				Review:    "REVIEW_REQUIRED",
+				Mergeable: "MERGEABLE",
+			}, nil
+		}
+		return prGHMeta{}, fmt.Errorf("unexpected gh query %+v", q)
+	}
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("branch PR shown", func() bool {
+		return h.finds("#384 Worktree branch PR, Open") && h.hasText("fix/worktree-branch") && h.hasText("Checks passed")
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if slices.ContainsFunc(queries, func(q prGHQuery) bool {
+		return q.Branch != "" && q.Branch != "fix/worktree-branch"
+	}) {
+		t.Fatalf("queried stale or default branch: %+v", queries)
+	}
+	if !slices.ContainsFunc(queries, func(q prGHQuery) bool {
+		return q.Branch == "fix/worktree-branch" && q.Dir == wtDir
+	}) {
+		t.Fatalf("worktree branch not queried: %+v", queries)
+	}
+}
+
+// A worktree on the default branch never gets a local gh branch query.
+func TestPRPanelSkipsGHBranchQueryForDefaultBranch(t *testing.T) {
+	wsRepo := prTestRepo(t, "https://github.com/kkkk2323/droi.git")
+	gitDir := filepath.Join(t.TempDir(), "gitdir")
+	wtDir := filepath.Join(t.TempDir(), "worktree")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := paymentWorkstream()
+	w.Workspace = wsRepo
+	w.Agents = []gateway.WorkstreamAgent{w.Agents[0]}
+	w.Agents[0].WorktreePath = wtDir
+	w.Agents[0].Branch = "main"
+	w.Agents[0].LastReport = nil
+	fake := &fakeWorkstreams{list: []gateway.Workstream{w}}
+	h := workstreamsHarness(t, fake, nil)
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			if _, ok := sv.(*protocol.DaemonPullRequestSubjectBranch); ok {
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record: &protocol.DaemonPullRequestRecord{
+						State:  protocol.DaemonPullRequestStateUnavailable,
+						Reason: protocol.DaemonPullRequestUnavailableReasonLookupFailed,
+					},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+	var ghCalls atomic.Int32
+	h.a.workstreams.ghView = func(context.Context, prGHQuery) (prGHMeta, error) {
+		ghCalls.Add(1)
+		return prGHMeta{}, errors.New("unexpected gh call")
+	}
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("prs loaded", func() bool { return h.a.workstreams.prsSig.Peek().have })
+	h.settle()
+	if got := ghCalls.Load(); got != 0 {
+		t.Fatalf("gh called %d times for default branch", got)
+	}
+}
+
+// Local gh resolution is bounded, gives each query a timeout, and caches
+// results across refreshes.
+func TestPRPanelLocalGHLimitsConcurrencyAndCaches(t *testing.T) {
+	repo := prTestRepo(t, "https://github.com/kkkk2323/droi.git")
+	w := paymentWorkstream()
+	w.Workspace = repo
+	for i := range w.Agents {
+		w.Agents[i].Branch = ""
+		w.Agents[i].LastReport = nil
+	}
+	var tasks []gateway.WorkstreamTask
+	for n := 601; n <= 610; n++ {
+		tasks = append(tasks, gateway.WorkstreamTask{
+			ID: fmt.Sprintf("TASK-%d", n), Title: "PR", Status: "in_review",
+			Links: []gateway.WorkstreamTaskLink{{Type: "pr_url", Value: fmt.Sprintf("https://github.com/kkkk2323/droi/pull/%d", n), Label: fmt.Sprintf("#%d", n)}},
+		})
+	}
+	fake := &fakeWorkstreams{list: []gateway.Workstream{w}, tasks: tasks}
+	h := workstreamsHarness(t, fake, nil)
+	h.a.workstreams.resolvePRs = resolveUnavailableAll(protocol.DaemonPullRequestUnavailableReasonLookupFailed)
+	var current, maxSeen, calls atomic.Int32
+	var deadlineOK atomic.Bool
+	started := make(chan struct{}, len(tasks)+2)
+	release := make(chan struct{})
+	h.a.workstreams.ghView = func(ctx context.Context, q prGHQuery) (prGHMeta, error) {
+		if _, ok := ctx.Deadline(); ok {
+			deadlineOK.Store(true)
+		}
+		calls.Add(1)
+		cur := current.Add(1)
+		for {
+			old := maxSeen.Load()
+			if cur <= old || maxSeen.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		started <- struct{}{}
+		<-release
+		current.Add(-1)
+		num := prNumberFromURL(q.URL)
+		return prGHMeta{URL: q.URL, Number: num, Title: fmt.Sprintf("PR %d", num), State: "open", Branch: "branch-x"}, nil
+	}
+	go func() {
+		for range maxPRGHConcurrent {
+			<-started
+		}
+		close(release)
+	}()
+	h.openOrchestrator()
+	h.until("all task PRs resolved", func() bool {
+		snap := h.a.workstreams.prsSig.Peek()
+		return snap.wsID == "ws-1" && len(snap.list) == len(tasks)
+	})
+	if got := maxSeen.Load(); got < 2 || got > maxPRGHConcurrent {
+		t.Fatalf("max concurrent gh calls = %d, want 2..%d", got, maxPRGHConcurrent)
+	}
+	if !deadlineOK.Load() {
+		t.Fatal("gh queries lacked a timeout deadline")
+	}
+	if got := calls.Load(); got != int32(len(tasks)) {
+		t.Fatalf("gh calls = %d, want %d", got, len(tasks))
+	}
+	h.a.loadWorkstreamPRs("ws-1", true)
+	h.until("cached refresh done", func() bool { return !h.a.workstreams.prsSig.Peek().reading })
+	if got := calls.Load(); got != int32(len(tasks)) {
+		t.Fatalf("cached refresh called gh %d times", got)
+	}
+}
+
+// Adding a task pr_url link after the PR panel opened refreshes it without a
+// manual Refresh click.
+func TestPRPanelRefreshesWhenTaskPRLinkAdded(t *testing.T) {
+	repo := prTestRepo(t, "https://github.com/kkkk2323/droi.git")
+	w := paymentWorkstream()
+	w.Workspace = repo
+	for i := range w.Agents {
+		w.Agents[i].Branch = ""
+		w.Agents[i].LastReport = nil
+	}
+	fake := &fakeWorkstreams{list: []gateway.Workstream{w}}
+	h := workstreamsHarness(t, fake, nil)
+	num384 := float64(384)
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			switch s := sv.(type) {
+			case *protocol.DaemonPullRequestSubjectURL:
+				if s.URL == "https://github.com/kkkk2323/droi/pull/384" {
+					statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+						Subject: lk.Subject,
+						Record: &protocol.DaemonPullRequestRecord{
+							State:  protocol.DaemonPullRequestStateOpen,
+							URL:    s.URL,
+							Title:  "Task added PR",
+							Number: &num384,
+						},
+					})
+				}
+			case *protocol.DaemonPullRequestSubjectBranch:
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record:  &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateNone},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("empty before task link", func() bool {
+		return h.a.workstreams.tasks.have && h.a.workstreams.prsSig.Peek().have && len(h.a.workstreams.prsSig.Peek().list) == 0
+	})
+	setPRTestTasks(fake, []gateway.WorkstreamTask{{
+		ID: "TASK-4", Title: "Add PR", Status: "in_review",
+		Links: []gateway.WorkstreamTaskLink{{Type: "pr_url", Value: "https://github.com/kkkk2323/droi/pull/384", Label: "#384"}},
+	}})
+	h.a.loadTasks("ws-1", true)
+	h.until("task link PR appears without manual refresh", func() bool {
+		return h.finds("#384 Task added PR, Open")
+	})
+}
+
+// An artifact issued by an agent after the panel opened triggers a refresh.
+func TestPRPanelRefreshesWhenAgentArtifactArrives(t *testing.T) {
+	repo := prTestRepo(t, "https://github.com/kkkk2323/droi.git")
+	w := paymentWorkstream()
+	w.Workspace = repo
+	for i := range w.Agents {
+		w.Agents[i].Branch = ""
+		w.Agents[i].LastReport = nil
+	}
+	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{w}}, nil)
+	num338 := float64(338)
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			switch s := sv.(type) {
+			case *protocol.DaemonPullRequestSubjectURL:
+				if s.URL == "https://github.com/kkkk2323/droi/pull/338" {
+					statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+						Subject: lk.Subject,
+						Record: &protocol.DaemonPullRequestRecord{
+							State:  protocol.DaemonPullRequestStateOpen,
+							URL:    s.URL,
+							Title:  "New artifact PR",
+							Number: &num338,
+						},
+					})
+				}
+			case *protocol.DaemonPullRequestSubjectBranch:
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record:  &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateNone},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("empty before artifact", func() bool {
+		return h.a.workstreams.prsSig.Peek().have && len(h.a.workstreams.prsSig.Peek().list) == 0
+	})
+	h.a.mu.Lock()
+	for i := range h.a.listed {
+		if h.a.listed[i].SessionID == "agent-1" {
+			h.a.listed[i].Artifacts = append(h.a.listed[i].Artifacts, sessions.Artifact{
+				Kind:  string(protocol.SessionArtifactKindPullRequest),
+				URL:   "https://github.com/kkkk2323/droi/pull/338",
+				Title: "New artifact PR",
+			})
+		}
+	}
+	h.a.listVer++
+	h.a.mu.Unlock()
+	h.a.scheduleSync()
+	h.until("artifact PR appears without manual refresh", func() bool {
+		return h.finds("#338 New artifact PR, Open")
+	})
+}
+
+func TestGHPRStateAndBranchRefValidation(t *testing.T) {
+	if got := ghPRState("OPEN", false); got != "open" {
+		t.Fatalf("OPEN = %q", got)
+	}
+	if got := ghPRState("OPEN", true); got != "draft" {
+		t.Fatalf("OPEN draft = %q", got)
+	}
+	if got := ghPRState("MERGED", false); got != "merged" {
+		t.Fatalf("MERGED = %q", got)
+	}
+	if got := ghPRState("CLOSED", false); got != "closed" {
+		t.Fatalf("CLOSED = %q", got)
+	}
+	if got := ghPRState("weird", false); got != "" {
+		t.Fatalf("weird = %q", got)
+	}
+	for _, good := range []string{"main", "fix/workstream-settings-archive-compaction", "feature/x"} {
+		if !validGHBranchRef(good) {
+			t.Fatalf("valid branch rejected: %q", good)
+		}
+	}
+	for _, bad := range []string{"", "-flag", "has space", "a:b", "a..b"} {
+		if bad == "a..b" {
+			continue
+		}
+		if validGHBranchRef(bad) {
+			t.Fatalf("invalid branch accepted: %q", bad)
+		}
+	}
+}

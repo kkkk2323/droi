@@ -1,7 +1,6 @@
 package app
 
 import (
-	"cmp"
 	"errors"
 	"net/http"
 	"slices"
@@ -411,35 +410,6 @@ func mergeWorkstreamChoices(base, extra []models.Choice) []models.Choice {
 	return out
 }
 
-func workstreamEffortLevels(choices []models.Choice, modelID, current string) []string {
-	levels := models.ReasoningEffortsOf(choices, modelID)
-	if len(levels) == 0 {
-		if current != "" {
-			return []string{current}
-		}
-		return []string{"medium"}
-	}
-	if current != "" && !slices.Contains(levels, current) {
-		levels = append(slices.Clone(levels), current)
-	}
-	return levels
-}
-
-func effortOptions(levels []string) []kit.Option {
-	out := make([]kit.Option, 0, len(levels))
-	for _, e := range levels {
-		out = append(out, kit.Option{Value: e, Label: settingsview.EffortLabel(e)})
-	}
-	return out
-}
-
-func inheritEffortLabel(orchEffort string) string {
-	if orchEffort != "" && orchEffort != "none" {
-		return L("Inherit (%s)", settingsview.EffortLabel(orchEffort))
-	}
-	return L("Inherit")
-}
-
 // inheritLabel is the agents' own model choice of "none", with what it comes
 // to: the orchestrator's model and its reasoning effort when it has one.
 func inheritLabel(choices []models.Choice, model, effort string) string {
@@ -545,7 +515,7 @@ func (a *App) settingsRow(title, text string, control func()) {
 				k.Text(text, k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground))
 			}
 		})
-		ui.Row().Style(s.Width(k.Px(240)), s.NoShrink(true), s.Justify(s.End)).Children(control)
+		ui.Row().Style(s.Width(k.Px(280)), s.NoShrink(true), s.Justify(s.End)).Children(control)
 	})
 }
 
@@ -636,10 +606,19 @@ func (a *App) workstreamSettingsDialog() {
 			}()
 		}
 
-		orchEfforts := ui.NewMemoFunc(func() []string {
+		agentEffortShown := func() string {
 			ms := snap.Get()
-			return workstreamEffortLevels(ms.choices, ms.orchModel, ms.orchEffort)
-		}, slices.Equal)
+			if ms.agentModel == "" {
+				return ""
+			}
+			if ms.agentEffort != "" {
+				return ms.agentEffort
+			}
+			if e := fitEffort(ms.choices, ms.agentModel, ms.orchEffort); e != "" {
+				return e
+			}
+			return models.DefaultReasoningEffortOf(ms.choices, ms.agentModel)
+		}
 
 		backdrop.Style(s.Background(t.Scrim))
 		panel.Role(ui.RoleDialog).Label(L("Workstream settings")).Style(
@@ -672,12 +651,13 @@ func (a *App) workstreamSettingsDialog() {
 			k.Text(L("Models"), k.Dense(12, 13), 18).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.MarginTop(k.Px(14)))
 
 			a.settingsRow(L("Orchestrator model"), L("Plans the workstream and coordinates its agents. Applies from its next turn."), func() {
-				settingsview.ModelField(
-					a.kit, a.prefs, L("Orchestrator model"),
+				settingsview.ModelEffortField(
+					a.kit, a.prefs, L("Orchestrator model"), nil,
 					func() bool { return snap.Get().orch == "" },
 					f.orchOpenSig, &f.orchPicker,
 					func() []models.Choice { return snap.Get().choices },
 					func() string { return snap.Get().orchModel },
+					func() string { return snap.Get().orchEffort },
 					func(next string) {
 						ms := snap.Peek()
 						p := protocol.UpdateSessionSettingsParams{ModelID: next}
@@ -688,31 +668,14 @@ func (a *App) workstreamSettingsDialog() {
 						}
 						setOrch(p)
 					},
+					func(next string) {
+						setOrch(protocol.UpdateSessionSettingsParams{ReasoningEffort: protocol.ReasoningEffort(next)})
+					},
 				)
 			})
 
-			ui.Show(func() bool {
-				levels := orchEfforts.Get()
-				return len(levels) > 0 && !(len(levels) == 1 && levels[0] == "none")
-			}, func() {
-				a.settingsRow(L("Orchestrator reasoning"), L("Reasoning level for the orchestrator."), func() {
-					a.kit.FieldSelectWith(
-						L("Orchestrator reasoning level"),
-						func() string {
-							ms := snap.Get()
-							return cmp.Or(ms.orchEffort, models.DefaultReasoningEffortOf(ms.choices, ms.orchModel))
-						},
-						func() []kit.Option { return effortOptions(orchEfforts.Get()) },
-						func() bool { return snap.Get().orch == "" },
-						func(next string) {
-							setOrch(protocol.UpdateSessionSettingsParams{ReasoningEffort: protocol.ReasoningEffort(next)})
-						},
-					)
-				})
-			})
-
 			a.settingsRow(L("Agent model"), L("Model for all agents. Running agents switch at their next turn; Inherit applies only to new agents."), func() {
-				settingsview.ModelFieldOr(
+				settingsview.ModelEffortField(
 					a.kit, a.prefs, L("Agent model"),
 					func() string {
 						ms := snap.Get()
@@ -722,39 +685,16 @@ func (a *App) workstreamSettingsDialog() {
 					f.agentOpenSig, &f.agentPicker,
 					func() []models.Choice { return snap.Get().choices },
 					func() string { return snap.Get().agentModel },
+					agentEffortShown,
 					func(next string) {
 						ms := snap.Peek()
 						nextEffort := ""
-						if ms.agentEffort != "" {
-							effTarget := cmp.Or(next, ms.orchModel)
-							nextEffort = fitEffort(ms.choices, effTarget, ms.agentEffort)
+						if next != "" && ms.agentEffort != "" {
+							nextEffort = fitEffort(ms.choices, next, ms.agentEffort)
 						}
 						a.saveAgentModel(ms.id, next, nextEffort)
 					},
-				)
-			})
-
-			a.settingsRow(L("Agent reasoning"), L("Reasoning level for agents. Inherit follows the orchestrator."), func() {
-				const inheritEffort = "__inherit__"
-				a.kit.FieldSelectWith(
-					L("Agent reasoning level"),
-					func() string {
-						if eff := snap.Get().agentEffort; eff != "" {
-							return eff
-						}
-						return inheritEffort
-					},
-					func() []kit.Option {
-						ms := snap.Get()
-						effTarget := cmp.Or(ms.agentModel, ms.orchModel)
-						levels := workstreamEffortLevels(ms.choices, effTarget, cmp.Or(ms.agentEffort, ms.orchEffort))
-						return append([]kit.Option{{Value: inheritEffort, Label: inheritEffortLabel(ms.orchEffort)}}, effortOptions(levels)...)
-					},
-					func() bool { return snap.Get().w == nil },
 					func(next string) {
-						if next == inheritEffort {
-							next = ""
-						}
 						ms := snap.Peek()
 						a.saveAgentModel(ms.id, ms.agentModel, next)
 					},

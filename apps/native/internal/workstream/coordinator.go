@@ -44,10 +44,7 @@ type Config struct {
 	Wake         WakeConfig
 }
 
-const (
-	orchestratorCompactionTokenLimit float64 = 300000
-	childWatchInterval                       = 2 * time.Second
-)
+const childWatchInterval = 2 * time.Second
 
 // Coordinator keeps the Host's Workstreams: it starts them, carries out
 // their tools, and forwards what the orchestrator must hear. Safe for use
@@ -369,7 +366,6 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 		SystemPrompt:             OrchestratorPrompt(title, workspace, shared, isGitRepo(ctx, workspace)),
 		DisabledTools:            orchestratorHidden(),
 		DisableInactivityTimeout: true,
-		CompactionTokenLimit:     orchestratorCompactionTokenLimit,
 	})
 	if err != nil {
 		// The Daemon may have started the orchestrator all the same, say
@@ -1453,24 +1449,39 @@ func (c *Coordinator) branchPRMerged(ctx context.Context, sessionID, worktreePat
 
 // Archive archives a Workstream: every agent as archive_agent does, then the
 // orchestrator. The Shared Folder stays. It answers the worktrees kept. One
-// cut short goes on, when asked again, with what it had not archived.
+// cut short goes on, when asked again, with what it had not archived; a
+// Workstream the record calls archived archives its Sessions again, so that
+// Sessions the Daemon still has open are cleaned up instead of leaving an
+// archive action that always refuses.
 func (c *Coordinator) Archive(ctx context.Context, id string) ([]string, error) {
-	w, err := c.find(id)
-	if err != nil {
-		return nil, err
-	}
 	c.mu.Lock()
+	w := c.all[id]
+	if w == nil {
+		c.mu.Unlock()
+		return nil, refuse("There is no workstream %s.", id)
+	}
 	if c.archiving[w.ID] {
 		c.mu.Unlock()
 		return nil, refuse("The workstream %q is already being archived.", w.Title)
 	}
 	c.archiving[w.ID] = true
+	alreadyArchived := w.ArchivedAt != ""
 	var agents []*Agent
+	// Sessions of agents the record calls archived may still be open in
+	// the Daemon, such as one an earlier archive left behind or a Client
+	// restored; archive them again when the Workstream is already archived.
+	var staleAgentSessions []string
 	for _, a := range w.Agents {
 		if a.ArchivedAt == "" {
 			agents = append(agents, a)
+			continue
+		}
+		if alreadyArchived {
+			staleAgentSessions = append(staleAgentSessions, a.SessionID)
+			staleAgentSessions = append(staleAgentSessions, a.PreviousSessionIDs...)
 		}
 	}
+	orchestratorID := w.OrchestratorID
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -1508,17 +1519,38 @@ func (c *Coordinator) Archive(ctx context.Context, id string) ([]string, error) 
 			kept = append(kept, a.WorktreePath)
 		}
 	}
-	if err := c.cfg.Sessions.Archive(ctx, c.newest(ctx, w, nil)); err != nil && !hostsession.IsSessionNotFound(err) {
-		return kept, fmt.Errorf("archiving the orchestrator: %w", err)
+	if err := c.archiveSessions(ctx, staleAgentSessions); err != nil {
+		return kept, fmt.Errorf("archiving an agent: %w", err)
 	}
+	orch := c.newest(ctx, w, nil)
 	c.mu.Lock()
-	earlier := slices.Clone(w.PreviousOrchestratorIDs)
+	orchestratorSessions := slices.Concat([]string{orchestratorID, orch}, w.PreviousOrchestratorIDs)
 	c.mu.Unlock()
-	if err := c.archiveLinks(ctx, earlier); err != nil {
+	if err := c.archiveSessions(ctx, orchestratorSessions); err != nil {
 		return kept, fmt.Errorf("archiving the orchestrator: %w", err)
 	}
-	c.update(w, func() { w.ArchivedAt = c.now() })
+	c.update(w, func() {
+		if w.ArchivedAt == "" {
+			w.ArchivedAt = c.now()
+		}
+	})
 	return kept, nil
+}
+
+// archiveSessions archives ids in the Daemon; one the Daemon no longer has
+// counts as archived. Empty and repeated ids are skipped.
+func (c *Coordinator) archiveSessions(ctx context.Context, ids []string) error {
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if err := c.cfg.Sessions.Archive(ctx, id); err != nil && !hostsession.IsSessionNotFound(err) {
+			return fmt.Errorf("archiving %s: %w", id, err)
+		}
+	}
+	return nil
 }
 
 func (c *Coordinator) hear(e hostsession.Event) {

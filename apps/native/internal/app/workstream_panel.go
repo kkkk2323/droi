@@ -1091,6 +1091,9 @@ func (a *App) loadTasks(wsID string, force bool) {
 	if !stale || tc.reading {
 		return
 	}
+	if tc.wsID != wsID {
+		tc.list, tc.have, tc.unavail, tc.err = nil, false, false, ""
+	}
 	tc.reading = true
 	tc.gen++
 	gen := tc.gen

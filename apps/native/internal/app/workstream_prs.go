@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
@@ -30,19 +31,22 @@ const (
 	prRemoteCacheTTL  = 60 * time.Second
 	prGHCacheTTL      = 60 * time.Second
 	prGHTimeout       = 5 * time.Second
+	maxPRGHConcurrent = 4
 	maxPRLookups      = 20
 )
 
 // workstreamPR is one pull request associated with a Workstream agent.
 type workstreamPR struct {
-	URL          string
-	Number       int
-	Title        string
-	State        string // "open", "draft", "merged", "closed"
-	SessionID    string
-	AgentTitle   string
-	Branch       string
-	fromArtifact bool
+	URL        string
+	Number     int
+	Title      string
+	State      string // "open", "draft", "merged", "closed"
+	SessionID  string
+	AgentTitle string
+	Branch     string
+	// trusted marks a PR from an explicit source (Agent artifact or task
+	// pr_url link) rather than a URL quoted in an agent's prose.
+	trusted bool
 }
 
 type prSnapshot struct {
@@ -57,7 +61,20 @@ type prGHMeta struct {
 	Checks    string // "pass", "fail", "pending"
 	Review    string // "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"
 	Mergeable string // "CONFLICTING", "MERGEABLE", "UNKNOWN"
+	URL       string
+	Number    int
+	Title     string
+	State     string // "open", "draft", "merged", "closed"; "" when not resolved
+	Branch    string
 	at        time.Time
+}
+
+// prGHQuery asks local gh for a GitHub PR by URL or, when URL is empty, the
+// Pull Request whose head is Branch in Dir.
+type prGHQuery struct {
+	URL    string
+	Branch string
+	Dir    string
 }
 
 type prRemoteEntry struct {
@@ -429,6 +446,131 @@ func gitRemoteSlugs(dir string) map[string]bool {
 	return slugs
 }
 
+// gitDirOf returns the .git directory of dir, following a worktree's gitdir
+// pointer file, or "" when dir is not in a Git working tree.
+func gitDirOf(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	dotGit := filepath.Join(dir, ".git")
+	info, err := os.Stat(dotGit)
+	if err != nil {
+		return ""
+	}
+	if info.IsDir() {
+		return dotGit
+	}
+	b, err := os.ReadFile(dotGit)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if len(line) >= len("gitdir:") && strings.EqualFold(line[:len("gitdir:")], "gitdir:") {
+			gitdir := strings.TrimSpace(line[len("gitdir:"):])
+			if gitdir == "" {
+				return ""
+			}
+			if !filepath.IsAbs(gitdir) {
+				gitdir = filepath.Join(dir, gitdir)
+			}
+			return gitdir
+		}
+	}
+	return ""
+}
+
+func gitCommonDir(gitDir string) string {
+	if b, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		common := strings.TrimSpace(string(b))
+		if common != "" {
+			if !filepath.IsAbs(common) {
+				common = filepath.Join(gitDir, common)
+			}
+			return common
+		}
+	}
+	return gitDir
+}
+
+// worktreeHeadBranch reads the checked-out branch of dir's worktree from
+// .git/HEAD without running git. It returns "" for a detached HEAD.
+func worktreeHeadBranch(dir string) string {
+	gitDir := gitDirOf(dir)
+	if gitDir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(b))
+	ref, ok := strings.CutPrefix(line, "ref:")
+	if !ok {
+		return ""
+	}
+	ref = strings.TrimSpace(ref)
+	name, ok := strings.CutPrefix(ref, "refs/heads/")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(name)
+}
+
+// gitDefaultBranch reads origin's default branch from refs/remotes/origin/HEAD,
+// which is a symlink in some checkouts and a ref file in others.
+func gitDefaultBranch(dir string) string {
+	gitDir := gitDirOf(dir)
+	if gitDir == "" {
+		return ""
+	}
+	for _, gd := range []string{gitDir, gitCommonDir(gitDir)} {
+		p := filepath.Join(gd, "refs", "remotes", "origin", "HEAD")
+		if target, err := os.Readlink(p); err == nil {
+			target = strings.TrimSpace(target)
+			if name, ok := strings.CutPrefix(target, "refs/remotes/origin/"); ok {
+				return name
+			}
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		line := strings.TrimSpace(string(b))
+		line = strings.TrimSpace(strings.TrimPrefix(line, "ref:"))
+		if name, ok := strings.CutPrefix(line, "refs/remotes/origin/"); ok {
+			return name
+		}
+	}
+	return ""
+}
+
+func isLikelyDefaultBranch(dir, branch string) bool {
+	if branch == "" {
+		return true
+	}
+	if branch == "main" || branch == "master" {
+		return true
+	}
+	return branch == gitDefaultBranch(dir)
+}
+
+// agentCurrentBranch is the branch an agent's worktree is on now, falling back
+// to the recorded ag.Branch. Agents can switch branches from inside their
+// worktree while the Host record still names the old one.
+func agentCurrentBranch(ag gateway.WorkstreamAgent, cwd string) string {
+	if ag.WorktreePath != "" {
+		if b := worktreeHeadBranch(ag.WorktreePath); b != "" {
+			return b
+		}
+	} else if ag.Branch != "" && cwd != "" {
+		if b := worktreeHeadBranch(cwd); b != "" {
+			return b
+		}
+	}
+	return ag.Branch
+}
+
 type prQueryPlan struct {
 	sig      string
 	subjects []protocol.DaemonPullRequestSubject
@@ -440,6 +582,19 @@ type prAgentMeta struct {
 	tab    string
 	title  string
 	branch string
+	cwd    string
+}
+
+// prTasks is the Workstream's cached task list, in the same thread the PR
+// plan runs. A caller that renders reactively reads tasksSig first so a task
+// update reloads the plan.
+func (a *App) prTasks(wsID string) []gateway.WorkstreamTask {
+	ws := &a.workstreams
+	ws.ensure()
+	if ws.tasks.wsID != wsID || !ws.tasks.have {
+		return nil
+	}
+	return ws.tasks.list
 }
 
 func (a *App) prPlanSignature(wsID string, w *gateway.Workstream, listed []sessions.Summary) string {
@@ -451,13 +606,14 @@ func (a *App) prPlanSignature(wsID string, w *gateway.Workstream, listed []sessi
 	for _, ag := range w.Agents {
 		sid := a.resolve(ag.SessionID)
 		cwd := cmp.Or(ag.WorktreePath, w.Workspace)
+		branch := agentCurrentBranch(ag, cwd)
 		reportAt := ""
 		if ag.LastReport != nil {
 			reportAt = ag.LastReport.At
 		}
 		sigParts = append(sigParts, "a:"+ag.SessionID+":"+sid+":"+ag.ArchivedAt+":"+ag.LastActivityAt+":"+reportAt)
-		if ag.Branch != "" || cwd != "" {
-			sigParts = append(sigParts, "b:"+sid+":"+ag.Branch)
+		if ag.Branch != "" || branch != "" || cwd != "" {
+			sigParts = append(sigParts, "b:"+sid+":"+ag.Branch+":"+branch)
 		}
 		ids := []string{sid}
 		if ag.SessionID != "" && ag.SessionID != sid {
@@ -482,6 +638,16 @@ func (a *App) prPlanSignature(wsID string, w *gateway.Workstream, listed []sessi
 				if norm := normalizePRURL(u); norm != "" {
 					sigParts = append(sigParts, "u:"+sid+":"+norm)
 				}
+			}
+		}
+	}
+	for _, tk := range a.prTasks(wsID) {
+		for _, ln := range tk.Links {
+			if ln.Type != "pr_url" && ln.Type != "pr" {
+				continue
+			}
+			if norm := normalizePRURL(ln.Value); norm != "" {
+				sigParts = append(sigParts, "t:"+norm)
 			}
 		}
 	}
@@ -518,7 +684,8 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 		cwd := cmp.Or(ag.WorktreePath, w.Workspace)
 		repoDir := cmp.Or(w.Workspace, ag.WorktreePath)
 		remotes := remotesFor(repoDir)
-		meta := prAgentMeta{tab: ag.SessionID, title: title, branch: ag.Branch}
+		branch := agentCurrentBranch(ag, cwd)
+		meta := prAgentMeta{tab: ag.SessionID, title: title, branch: branch, cwd: cwd}
 		plan.agents[ag.SessionID] = meta
 		plan.agents[sid] = meta
 		reportAt := ""
@@ -526,7 +693,7 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			reportAt = ag.LastReport.At
 		}
 		sigParts = append(sigParts, "a:"+ag.SessionID+":"+sid+":"+ag.ArchivedAt+":"+ag.LastActivityAt+":"+reportAt)
-		if ag.Branch != "" || cwd != "" {
+		if ag.Branch != "" || branch != "" || cwd != "" {
 			sub, err := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectBranch{
 				Kind:      protocol.DaemonPullRequestSubjectKindBranch,
 				SessionID: sid,
@@ -534,16 +701,16 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			})
 			if err == nil {
 				plan.subjects = append(plan.subjects, sub)
-				sigParts = append(sigParts, "b:"+sid+":"+ag.Branch)
+				sigParts = append(sigParts, "b:"+sid+":"+ag.Branch+":"+branch)
 			}
 		}
 		type candidatePR struct {
-			url          string
-			title        string
-			fromArtifact bool
+			url     string
+			title   string
+			trusted bool
 		}
 		var candidates []candidatePR
-		addCandidate := func(u, prTitle string, fromArtifact bool) {
+		addCandidate := func(u, prTitle string, trusted bool) {
 			norm := normalizePRURL(u)
 			if norm == "" {
 				return
@@ -558,13 +725,13 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 					if candidates[i].title == "" && prTitle != "" {
 						candidates[i].title = prTitle
 					}
-					if fromArtifact {
-						candidates[i].fromArtifact = true
+					if trusted {
+						candidates[i].trusted = true
 					}
 					return
 				}
 			}
-			candidates = append(candidates, candidatePR{url: norm, title: prTitle, fromArtifact: fromArtifact})
+			candidates = append(candidates, candidatePR{url: norm, title: prTitle, trusted: trusted})
 		}
 		ids := []string{sid}
 		if ag.SessionID != "" && ag.SessionID != sid {
@@ -593,13 +760,13 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			}
 			seenURL[cand.url] = true
 			plan.fallback = append(plan.fallback, workstreamPR{
-				URL:          cand.url,
-				Number:       prNumberFromURL(cand.url),
-				Title:        cand.title,
-				State:        "open",
-				SessionID:    ag.SessionID,
-				AgentTitle:   title,
-				fromArtifact: cand.fromArtifact,
+				URL:        cand.url,
+				Number:     prNumberFromURL(cand.url),
+				Title:      cand.title,
+				State:      "open",
+				SessionID:  ag.SessionID,
+				AgentTitle: title,
+				trusted:    cand.trusted,
 			})
 			sub, err := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectURL{
 				Kind:      protocol.DaemonPullRequestSubjectKindURL,
@@ -613,6 +780,90 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			}
 		}
 	}
+	// Task pr_url links are explicit, trusted Workstream-level sources. They
+	// still pass the same remote check as agent candidates.
+	taskRemotes := remotesFor(w.Workspace)
+	taskOwner := func(tk gateway.WorkstreamTask) (tabID, sid, title string) {
+		match := func(v string) (string, string, string) {
+			if v == "" {
+				return "", "", ""
+			}
+			for _, ag := range w.Agents {
+				resolved := a.resolve(ag.SessionID)
+				if ag.SessionID == v || resolved == v || (ag.Title != "" && strings.EqualFold(ag.Title, v)) {
+					return ag.SessionID, resolved, trimOr(ag.Title, L("Agent"))
+				}
+			}
+			return "", "", ""
+		}
+		for _, ln := range tk.Links {
+			if ln.Type != "session" && ln.Type != "session_id" {
+				continue
+			}
+			if tab, sid, title := match(ln.Value); tab != "" {
+				return tab, sid, title
+			}
+		}
+		for _, fk := range []string{"owner_agent", "assignee"} {
+			if v, ok := tk.Fields[fk].(string); ok && v != "" {
+				if tab, sid, title := match(v); tab != "" {
+					return tab, sid, title
+				}
+			}
+		}
+		return "", "", ""
+	}
+	for _, tk := range a.prTasks(wsID) {
+		var ownerTab, ownerSID, ownerTitle string
+		ownerResolved := false
+		for _, ln := range tk.Links {
+			if ln.Type != "pr_url" && ln.Type != "pr" {
+				continue
+			}
+			norm := normalizePRURL(ln.Value)
+			if norm == "" {
+				continue
+			}
+			sigParts = append(sigParts, "t:"+norm)
+			if len(taskRemotes) > 0 {
+				if slug := prRepoSlug(norm); slug == "" || !taskRemotes[slug] {
+					continue
+				}
+			}
+			if seenURL[norm] {
+				for i := range plan.fallback {
+					if plan.fallback[i].URL == norm {
+						plan.fallback[i].trusted = true
+						break
+					}
+				}
+				continue
+			}
+			if !ownerResolved {
+				ownerTab, ownerSID, ownerTitle = taskOwner(tk)
+				ownerResolved = true
+			}
+			seenURL[norm] = true
+			plan.fallback = append(plan.fallback, workstreamPR{
+				URL:        norm,
+				Number:     prNumberFromURL(norm),
+				State:      "open",
+				SessionID:  ownerTab,
+				AgentTitle: ownerTitle,
+				trusted:    true,
+			})
+			sub, err := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectURL{
+				Kind:      protocol.DaemonPullRequestSubjectKindURL,
+				SessionID: ownerSID,
+				Cwd:       w.Workspace,
+				URL:       norm,
+			})
+			if err == nil {
+				plan.subjects = append(plan.subjects, sub)
+				sigParts = append(sigParts, "u:"+ownerSID+":"+norm)
+			}
+		}
+	}
 	plan.sig = strings.Join(sigParts, "|")
 	return plan
 }
@@ -621,7 +872,16 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 // tab is mounted, refreshing when the query plan changes or every prRefreshInterval.
 func (a *App) watchWorkstreamPRs(wsID string) {
 	c := ui.Current()
-	a.workstreams.ensure()
+	ws := &a.workstreams
+	ws.ensure()
+
+	ui.Watch(func() bool {
+		return a.workstreamReactive(wsID) != nil && a.cfg.Gateway != nil
+	}, func(ready, _ bool) {
+		if ready {
+			a.loadTasks(wsID, false)
+		}
+	})
 
 	var cancel func()
 	alive := true
@@ -642,6 +902,7 @@ func (a *App) watchWorkstreamPRs(wsID string) {
 			if !alive {
 				return
 			}
+			a.loadTasks(wsID, false)
 			a.loadWorkstreamPRs(wsID, false)
 			schedule()
 		})
@@ -651,6 +912,7 @@ func (a *App) watchWorkstreamPRs(wsID string) {
 		w := a.workstreamReactive(wsID)
 		a.workstreams.trackActivity()
 		listed := a.allListed()
+		_ = ws.tasksSig.Get()
 		if w == nil {
 			return ""
 		}
@@ -700,6 +962,7 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 		return
 	}
 	resolve := ws.resolvePRs
+	ghFetch := a.prGHFetcher(w)
 	if resolve == nil && a.ctl == nil {
 		list, byAgent := mergeWorkstreamPRs(nil, plan.fallback, plan.agents, true, nil)
 		pc.have, pc.wsID, pc.sig, pc.at = true, wsID, plan.sig, now
@@ -734,26 +997,12 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 			lookups = append(lookups, lookup)
 		}
 		var resolved []protocol.DaemonPullRequestStatusResult
-		failedURLs := map[string]bool{}
-		markBatchFailed := func(batch []protocol.DaemonPullRequestLookup) {
-			for _, lk := range batch {
-				if sv, err := lk.Subject.Value(); err == nil {
-					if u, ok := sv.(*protocol.DaemonPullRequestSubjectURL); ok {
-						if key := normalizePRURL(u.URL); key != "" {
-							failedURLs[key] = true
-						}
-					}
-				}
-			}
-		}
 		var callFn func(protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error)
 		if resolve != nil {
 			callFn = func(p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
 				return resolve(a.ctx, p)
 			}
-		} else if cl, cerr := a.ctl.Client(); cerr != nil {
-			markBatchFailed(lookups)
-		} else {
+		} else if cl, cerr := a.ctl.Client(); cerr == nil {
 			callFn = func(p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
 				return cl.ResolvePullRequestStatuses(a.ctx, p)
 			}
@@ -764,12 +1013,11 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 				res, err := callFn(protocol.ResolvePullRequestStatusesParams{Lookups: batch})
 				if err == nil && res != nil {
 					resolved = append(resolved, res.Statuses...)
-				} else {
-					markBatchFailed(batch)
 				}
 			}
 		}
-		list, byAgent := mergeWorkstreamPRs(resolved, plan.fallback, plan.agents, false, failedURLs)
+		local := a.localGHResolvedPRs(plan, resolved, ghFetch)
+		list, byAgent := mergeWorkstreamPRs(resolved, plan.fallback, plan.agents, false, local)
 		a.post(func() {
 			ws.ensure()
 			if pc.gen != gen {
@@ -823,7 +1071,248 @@ func resultAllowsURLFallback(r protocol.DaemonPullRequestStatusResult) (string, 
 	return "", false
 }
 
-func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallback []workstreamPR, agents map[string]prAgentMeta, offline bool, failedURLs map[string]bool) ([]workstreamPR, map[string][]workstreamPR) {
+// resultIsNone reports that the Daemon explicitly found no PR for a subject,
+// which must never be resurrected by a fallback.
+func resultIsNone(r protocol.DaemonPullRequestStatusResult) bool {
+	if r.Record != nil {
+		return r.Record.State == protocol.DaemonPullRequestStateNone
+	}
+	if r.Status != nil {
+		if sv, err := r.Status.Value(); err == nil {
+			_, ok := sv.(*protocol.DaemonPullRequestStatusNone)
+			return ok
+		}
+	}
+	return false
+}
+
+type prResultOutcomes struct {
+	resolved        map[string]bool
+	disproved       map[string]bool
+	legacyAllowed   map[string]bool
+	branchResolved  map[string]bool
+	branchDisproved map[string]bool
+}
+
+func classifyPRResults(results []protocol.DaemonPullRequestStatusResult, agents map[string]prAgentMeta) prResultOutcomes {
+	out := prResultOutcomes{
+		resolved:        map[string]bool{},
+		disproved:       map[string]bool{},
+		legacyAllowed:   map[string]bool{},
+		branchResolved:  map[string]bool{},
+		branchDisproved: map[string]bool{},
+	}
+	for _, r := range results {
+		var urlKey, branchSID string
+		if sv, err := r.Subject.Value(); err == nil {
+			switch s := sv.(type) {
+			case *protocol.DaemonPullRequestSubjectURL:
+				urlKey = normalizePRURL(s.URL)
+			case *protocol.DaemonPullRequestSubjectBranch:
+				branchSID = s.SessionID
+			}
+		}
+		if pr, ok := prFromResult(r, agents); ok {
+			if urlKey != "" {
+				out.resolved[urlKey] = true
+			}
+			if u := normalizePRURL(pr.URL); u != "" {
+				out.resolved[u] = true
+			}
+			if branchSID != "" {
+				out.branchResolved[branchSID] = true
+			}
+			continue
+		}
+		if resultIsNone(r) {
+			if urlKey != "" {
+				out.disproved[urlKey] = true
+			}
+			if branchSID != "" {
+				out.branchDisproved[branchSID] = true
+			}
+			continue
+		}
+		if key, ok := resultAllowsURLFallback(r); ok {
+			out.legacyAllowed[key] = true
+		}
+	}
+	return out
+}
+
+func ghQueryKey(q prGHQuery) string {
+	switch {
+	case q.URL != "":
+		return normalizePRURL(q.URL)
+	case q.Branch != "":
+		return "branch:" + q.Dir + ":" + q.Branch
+	}
+	return ""
+}
+
+// localGHResolvedPRs resolves GitHub PR candidates the Daemon could not
+// finish (unavailable, omitted, or a failed batch) with the computer's own
+// gh, in bounded concurrent requests with a cache. It runs on the PR loader's
+// goroutine, never on the UI thread.
+func (a *App) localGHResolvedPRs(plan prQueryPlan, results []protocol.DaemonPullRequestStatusResult, fetch func(context.Context, prGHQuery) (prGHMeta, error)) []workstreamPR {
+	if fetch == nil {
+		return nil
+	}
+	outcomes := classifyPRResults(results, plan.agents)
+	type ghJob struct {
+		key string
+		q   prGHQuery
+		pr  workstreamPR
+	}
+	var jobs []ghJob
+	seen := map[string]bool{}
+	add := func(q prGHQuery, pr workstreamPR) {
+		key := ghQueryKey(q)
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		jobs = append(jobs, ghJob{key: key, q: q, pr: pr})
+	}
+	for _, fb := range plan.fallback {
+		key := normalizePRURL(fb.URL)
+		if key == "" || !isGitHubPRURL(key) || outcomes.resolved[key] || outcomes.disproved[key] {
+			continue
+		}
+		add(prGHQuery{URL: key}, fb)
+	}
+	for _, sub := range plan.subjects {
+		if sub.Kind != protocol.DaemonPullRequestSubjectKindBranch {
+			continue
+		}
+		sv, err := sub.Value()
+		if err != nil {
+			continue
+		}
+		b, ok := sv.(*protocol.DaemonPullRequestSubjectBranch)
+		if !ok {
+			continue
+		}
+		meta := plan.agents[b.SessionID]
+		if meta.branch == "" || outcomes.branchResolved[b.SessionID] || outcomes.branchDisproved[b.SessionID] {
+			continue
+		}
+		if isLikelyDefaultBranch(meta.cwd, meta.branch) {
+			continue
+		}
+		add(prGHQuery{Branch: meta.branch, Dir: meta.cwd}, workstreamPR{
+			SessionID:  meta.tab,
+			AgentTitle: meta.title,
+			Branch:     meta.branch,
+		})
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+	pc := &a.workstreams.prs
+	now := a.cfg.Now()
+	var due []ghJob
+	resolved := map[string]prGHMeta{}
+	pc.ghMu.Lock()
+	if pc.ghFetching == nil {
+		pc.ghFetching = map[string]bool{}
+	}
+	for _, j := range jobs {
+		if ent, ok := pc.gh[j.key]; ok && now.Sub(ent.at) < prGHCacheTTL {
+			if ent.State != "" {
+				resolved[j.key] = ent
+			}
+			continue
+		}
+		if pc.ghFetching[j.key] {
+			continue
+		}
+		pc.ghFetching[j.key] = true
+		due = append(due, j)
+	}
+	pc.ghMu.Unlock()
+	if len(due) > 0 {
+		type ghResult struct {
+			key  string
+			meta prGHMeta
+		}
+		sem := make(chan struct{}, maxPRGHConcurrent)
+		resultsCh := make(chan ghResult, len(due))
+		var wg sync.WaitGroup
+		for _, j := range due {
+			wg.Add(1)
+			go func(j ghJob) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				tctx, cancel := context.WithTimeout(a.ctx, prGHTimeout)
+				meta, err := fetch(tctx, j.q)
+				cancel()
+				meta.at = a.cfg.Now()
+				if err == nil && meta.URL == "" && j.q.URL != "" {
+					meta.URL = j.q.URL
+				}
+				pc.ghMu.Lock()
+				delete(pc.ghFetching, j.key)
+				if pc.gh == nil {
+					pc.gh = map[string]prGHMeta{}
+				}
+				if err == nil && meta.State != "" {
+					pc.gh[j.key] = meta
+					if u := normalizePRURL(meta.URL); u != "" {
+						pc.gh[u] = meta
+					}
+				} else if prev, had := pc.gh[j.key]; had {
+					prev.at = meta.at
+					pc.gh[j.key] = prev
+				} else {
+					pc.gh[j.key] = prGHMeta{at: meta.at}
+				}
+				pc.ghMu.Unlock()
+				resultsCh <- ghResult{key: j.key, meta: meta}
+			}(j)
+		}
+		wg.Wait()
+		close(resultsCh)
+		for res := range resultsCh {
+			if res.meta.State != "" {
+				resolved[res.key] = res.meta
+			}
+		}
+	}
+	var out []workstreamPR
+	for _, j := range jobs {
+		meta, ok := resolved[j.key]
+		if !ok || meta.State == "" {
+			continue
+		}
+		url := normalizePRURL(meta.URL)
+		if url == "" && j.q.URL != "" {
+			url = normalizePRURL(j.q.URL)
+		}
+		if url == "" || !isGitHubPRURL(url) {
+			continue
+		}
+		pr := j.pr
+		pr.URL = url
+		pr.Number = meta.Number
+		if pr.Number == 0 {
+			pr.Number = prNumberFromURL(url)
+		}
+		pr.Title = meta.Title
+		pr.State = meta.State
+		if meta.Branch != "" {
+			pr.Branch = meta.Branch
+		}
+		if pr.State == "" {
+			pr.State = "open"
+		}
+		out = append(out, pr)
+	}
+	return out
+}
+
+func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallback []workstreamPR, agents map[string]prAgentMeta, offline bool, local []workstreamPR) ([]workstreamPR, map[string][]workstreamPR) {
 	byURL := map[string]workstreamPR{}
 	var order []string
 	upsert := func(pr workstreamPR) {
@@ -857,16 +1346,15 @@ func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallba
 		byURL[key] = pr
 		order = append(order, key)
 	}
-	fallbackAllowed := map[string]bool{}
+	for _, pr := range local {
+		upsert(pr)
+	}
 	for _, r := range results {
 		if pr, ok := prFromResult(r, agents); ok {
 			upsert(pr)
-		} else if !offline {
-			if key, ok := resultAllowsURLFallback(r); ok {
-				fallbackAllowed[key] = true
-			}
 		}
 	}
+	outcomes := classifyPRResults(results, agents)
 	for _, fb := range fallback {
 		key := normalizePRURL(fb.URL)
 		if key == "" {
@@ -879,7 +1367,14 @@ func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallba
 			}
 			continue
 		}
-		if offline || fallbackAllowed[key] || (fb.fromArtifact && failedURLs[key]) {
+		if offline {
+			upsert(fb)
+			continue
+		}
+		if outcomes.resolved[key] || outcomes.disproved[key] {
+			continue
+		}
+		if outcomes.legacyAllowed[key] || fb.trusted {
 			upsert(fb)
 		}
 	}
@@ -1164,6 +1659,38 @@ func hasGitDir(dir string) bool {
 	return err == nil
 }
 
+func hasLocalGitRepo(w *gateway.Workstream) bool {
+	if w == nil {
+		return false
+	}
+	if hasGitDir(w.Workspace) {
+		return true
+	}
+	for _, ag := range w.Agents {
+		if hasGitDir(ag.WorktreePath) {
+			return true
+		}
+	}
+	return false
+}
+
+// prGHFetcher returns how this window asks local gh about a PR: the test hook
+// when one is set, else the gh CLI on this computer when not following another
+// computer and the Workstream has a local checkout.
+func (a *App) prGHFetcher(w *gateway.Workstream) func(context.Context, prGHQuery) (prGHMeta, error) {
+	ws := &a.workstreams
+	if a.following() {
+		return nil
+	}
+	if ws.ghView != nil {
+		return ws.ghView
+	}
+	if ws.resolvePRs != nil || a.ctl == nil || !hasLocalGitRepo(w) {
+		return nil
+	}
+	return execGHPRView
+}
+
 func (pc *prCache) ghMeta(rawURL string) prGHMeta {
 	pc.ghMu.Lock()
 	defer pc.ghMu.Unlock()
@@ -1176,12 +1703,9 @@ func (a *App) ensureGHPRMeta(wsID string, list []workstreamPR) {
 		return
 	}
 	ws := &a.workstreams
-	fetch := ws.ghView
+	fetch := a.prGHFetcher(w)
 	if fetch == nil {
-		if ws.resolvePRs != nil || a.ctl == nil || !hasGitDir(w.Workspace) {
-			return
-		}
-		fetch = execGHPRView
+		return
 	}
 	pc := &ws.prs
 	now := a.cfg.Now()
@@ -1210,7 +1734,7 @@ func (a *App) ensureGHPRMeta(wsID string, list []workstreamPR) {
 	for _, prURL := range due {
 		go func(u string) {
 			tctx, cancel := context.WithTimeout(a.ctx, prGHTimeout)
-			meta, err := fetch(tctx, u)
+			meta, err := fetch(tctx, prGHQuery{URL: u})
 			cancel()
 			meta.at = a.cfg.Now()
 			pc.ghMu.Lock()
@@ -1235,15 +1759,68 @@ func (a *App) ensureGHPRMeta(wsID string, list []workstreamPR) {
 	}
 }
 
-func execGHPRView(ctx context.Context, prURL string) (prGHMeta, error) {
+func validGHBranchRef(branch string) bool {
+	if branch == "" || strings.HasPrefix(branch, "-") {
+		return false
+	}
+	for _, r := range branch {
+		if r <= ' ' || strings.ContainsRune("~^:?*[\\", r) {
+			return false
+		}
+	}
+	return true
+}
+
+func ghPRState(state string, draft bool) string {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "MERGED":
+		return "merged"
+	case "CLOSED":
+		return "closed"
+	case "OPEN":
+		if draft {
+			return "draft"
+		}
+		return "open"
+	}
+	return ""
+}
+
+func execGHPRView(ctx context.Context, q prGHQuery) (prGHMeta, error) {
 	if _, err := exec.LookPath("gh"); err != nil {
 		return prGHMeta{}, err
 	}
-	out, err := exec.CommandContext(ctx, "gh", "pr", "view", prURL, "--json", "statusCheckRollup,reviewDecision,mergeable").Output()
+	ref := ""
+	switch {
+	case q.URL != "":
+		if !isGitHubPRURL(q.URL) {
+			return prGHMeta{}, fmt.Errorf("not a GitHub pull request URL")
+		}
+		ref = q.URL
+	case q.Branch != "":
+		if !validGHBranchRef(q.Branch) {
+			return prGHMeta{}, fmt.Errorf("invalid branch name")
+		}
+		ref = q.Branch
+	default:
+		return prGHMeta{}, fmt.Errorf("no pull request reference")
+	}
+	cmd := exec.CommandContext(ctx, "gh", "pr", "view", ref, "--json",
+		"url,number,title,state,isDraft,headRefName,statusCheckRollup,reviewDecision,mergeable")
+	if q.Dir != "" {
+		cmd.Dir = q.Dir
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return prGHMeta{}, err
 	}
 	var payload struct {
+		URL               string `json:"url"`
+		Number            int    `json:"number"`
+		Title             string `json:"title"`
+		State             string `json:"state"`
+		IsDraft           bool   `json:"isDraft"`
+		HeadRefName       string `json:"headRefName"`
 		StatusCheckRollup []struct {
 			Status     string `json:"status"`
 			Conclusion string `json:"conclusion"`
@@ -1256,6 +1833,11 @@ func execGHPRView(ctx context.Context, prURL string) (prGHMeta, error) {
 		return prGHMeta{}, err
 	}
 	meta := prGHMeta{
+		URL:       normalizePRURL(payload.URL),
+		Number:    payload.Number,
+		Title:     strings.TrimSpace(payload.Title),
+		State:     ghPRState(payload.State, payload.IsDraft),
+		Branch:    strings.TrimSpace(payload.HeadRefName),
 		Review:    strings.ToUpper(strings.TrimSpace(payload.ReviewDecision)),
 		Mergeable: strings.ToUpper(strings.TrimSpace(payload.Mergeable)),
 	}
