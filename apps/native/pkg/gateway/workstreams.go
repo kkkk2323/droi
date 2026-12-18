@@ -38,6 +38,10 @@ const (
 	WorkstreamAgentArchivePath = "/workstreams/agent/archive"
 	// WorkstreamTasksPath lists a Workstream's structured tasks (GET).
 	WorkstreamTasksPath = "/workstreams/tasks"
+	// WorkstreamExperimentsPath answers the Experiments (ADR 0043) the task
+	// WorkstreamTaskQuery names links, as a WorkstreamExperiments (GET). A
+	// Host without them answers 404.
+	WorkstreamExperimentsPath = "/workstreams/experiments"
 	// WorkstreamFilesPath lists entries in a Workstream's Shared Folder (GET).
 	WorkstreamFilesPath = "/workstreams/files"
 	// WorkstreamFilePath reads (GET), writes (POST), or deletes (DELETE) one
@@ -50,6 +54,7 @@ const (
 	WorkstreamPrefixQuery = "prefix"
 	WorkstreamPathQuery   = "path"
 	WorkstreamStatusQuery = "status"
+	WorkstreamTaskQuery   = "task"
 )
 
 // MaxWorkstreamTitle is the longest name a Workstream may have, in
@@ -225,7 +230,9 @@ type WorkstreamAgentArchived struct {
 	Reason       string `json:"reason,omitempty"`
 }
 
-// WorkstreamTaskLink attaches a session, PR, document, or URL to a task.
+// WorkstreamTaskLink attaches a session, PR, document, URL or Experiment to a
+// task: Type is "session_id", "pr_url", "document", "url" or "experiment",
+// and an Experiment's Value is its file's path in the Shared Folder.
 type WorkstreamTaskLink struct {
 	Type  string `json:"type"`
 	Value string `json:"value"`
@@ -244,6 +251,70 @@ type WorkstreamTask struct {
 	Version   int                  `json:"version"`
 	CreatedAt string               `json:"createdAt"`
 	UpdatedAt string               `json:"updatedAt"`
+}
+
+// WorkstreamExperimentMetric is one measure of an Experiment. Every
+// Experiment carries its own copy of the definition (label, unit, direction,
+// goal, limit); the baseline's copy is the run's.
+type WorkstreamExperimentMetric struct {
+	// Name is the metric's key in the Experiment's file.
+	Name  string `json:"name"`
+	Label string `json:"label"`
+	// Unit "usd" and "percent" read as money and percent; any other shows
+	// after the value.
+	Unit string `json:"unit,omitempty"`
+	// Direction is "min" or "max", which way the metric improves; any other
+	// value is one a Client cannot judge.
+	Direction string   `json:"direction,omitempty"`
+	Baseline  *float64 `json:"baseline,omitempty"`
+	Value     *float64 `json:"value,omitempty"`
+	// Delta is the change against the baseline: percentage points for a
+	// "percent" metric, percent change for any other.
+	Delta *float64 `json:"delta,omitempty"`
+	// Noise is how far the value moves between repeats, in the metric's unit.
+	Noise *float64 `json:"noise,omitempty"`
+	Goal  *float64 `json:"goal,omitempty"`
+	// Limit is a bound every ranked result must hold: at most for "min", at
+	// least for "max".
+	Limit    *float64 `json:"limit,omitempty"`
+	Decimals *int     `json:"decimals,omitempty"`
+	// Key metrics are the ones a list shows as columns.
+	Key bool `json:"key,omitempty"`
+}
+
+// WorkstreamExperiment is one attempt of an autoresearch run (ADR 0043), read
+// from the file Path in the Workstream's Shared Folder. Status is "queued",
+// "running", "kept", "discarded" or "baseline" (the unchanged code every
+// other Experiment is measured against), or a value a newer skill writes.
+type WorkstreamExperiment struct {
+	ID         string                       `json:"id"`
+	Path       string                       `json:"path"`
+	Title      string                       `json:"title"`
+	Status     string                       `json:"status"`
+	Hypothesis string                       `json:"hypothesis,omitempty"`
+	Change     string                       `json:"change,omitempty"`
+	Metrics    []WorkstreamExperimentMetric `json:"metrics"`
+	CostUSD    *float64                     `json:"costUsd,omitempty"`
+	// Rank is its place among the results that hold every limit.
+	Rank         *int                 `json:"rank,omitempty"`
+	Notes        string               `json:"notes,omitempty"`
+	Links        []WorkstreamTaskLink `json:"links,omitempty"`
+	CreatedAt    string               `json:"createdAt,omitempty"`
+	ModifiedAtMs int64                `json:"modifiedAtMs,omitempty"`
+}
+
+// WorkstreamExperimentUnreadable is a file a task links as an Experiment that
+// is not one, with why.
+type WorkstreamExperimentUnreadable struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// WorkstreamExperiments are the Experiments a task links, in the order of its
+// links.
+type WorkstreamExperiments struct {
+	Experiments []WorkstreamExperiment           `json:"experiments"`
+	Unreadable  []WorkstreamExperimentUnreadable `json:"unreadable"`
 }
 
 // SharedFileEntry is one entry in a Workstream's Shared Folder.
@@ -295,6 +366,11 @@ type WorkstreamTaskStore interface {
 	ListTasks(ctx context.Context, workstreamID string, statuses []string) ([]WorkstreamTask, error)
 }
 
+// WorkstreamExperimentStore reads the Experiments a task links.
+type WorkstreamExperimentStore interface {
+	ListExperiments(ctx context.Context, workstreamID, taskID string) (WorkstreamExperiments, error)
+}
+
 // WorkstreamSharedFolder serves safe Shared Folder file operations.
 type WorkstreamSharedFolder interface {
 	ListSharedFiles(ctx context.Context, workstreamID, prefix string) ([]SharedFileEntry, error)
@@ -343,7 +419,7 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 		return http.StatusNotFound, nil
 	}
 	switch endpoint {
-	case WorkstreamsPath, WorkstreamTasksPath, WorkstreamFilesPath:
+	case WorkstreamsPath, WorkstreamTasksPath, WorkstreamExperimentsPath, WorkstreamFilesPath:
 		if r.Method != http.MethodGet {
 			return http.StatusMethodNotAllowed, nil
 		}
@@ -473,6 +549,30 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 				tasks = []WorkstreamTask{}
 			}
 			return http.StatusOK, tasks
+		}
+	case WorkstreamExperimentsPath:
+		store, ok := ws.(WorkstreamExperimentStore)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		id, task := q.Get(WorkstreamIDQuery), q.Get(WorkstreamTaskQuery)
+		if id == "" || task == "" {
+			return http.StatusBadRequest, errorBody{Error: "Workstream ID and task are required"}
+		}
+		var found WorkstreamExperiments
+		if found, err = store.ListExperiments(ctx, id, task); err == nil {
+			if found.Experiments == nil {
+				found.Experiments = []WorkstreamExperiment{}
+			}
+			if found.Unreadable == nil {
+				found.Unreadable = []WorkstreamExperimentUnreadable{}
+			}
+			for i := range found.Experiments {
+				if found.Experiments[i].Metrics == nil {
+					found.Experiments[i].Metrics = []WorkstreamExperimentMetric{}
+				}
+			}
+			return http.StatusOK, found
 		}
 	case WorkstreamFilesPath:
 		sf, ok := ws.(WorkstreamSharedFolder)
@@ -659,6 +759,14 @@ func (c *Client) WorkstreamTasks(ctx context.Context, workstreamID string, statu
 	var tasks []WorkstreamTask
 	err := c.workstreamCall(ctx, requestTimeout, 4<<20, http.MethodGet, WorkstreamTasksPath, q, nil, &tasks)
 	return tasks, err
+}
+
+// WorkstreamExperiments are the Experiments the task taskID of workstreamID
+// links. ErrNotFound is an older Host, without them.
+func (c *Client) WorkstreamExperiments(ctx context.Context, workstreamID, taskID string) (WorkstreamExperiments, error) {
+	var out WorkstreamExperiments
+	err := c.workstreamCall(ctx, requestTimeout, 16<<20, http.MethodGet, WorkstreamExperimentsPath, url.Values{WorkstreamIDQuery: {workstreamID}, WorkstreamTaskQuery: {taskID}}, nil, &out)
+	return out, err
 }
 
 // WorkstreamFiles lists entries in workstreamID's Shared Folder.

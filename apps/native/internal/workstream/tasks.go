@@ -144,6 +144,10 @@ func validateTaskLinks(links []gateway.WorkstreamTaskLink) ([]gateway.Workstream
 		l.Label = strings.TrimSpace(l.Label)
 		switch l.Type {
 		case "session_id", "pr_url", "document", "url":
+		case experimentLinkType:
+			if experimentIDOf(l.Value) == "" {
+				return nil, fmt.Errorf("an experiment link names an experiment's file in the shared folder, %s/<task id>/<id>.json or %[1]s/<id>.json, not %q", experimentsDirName, l.Value)
+			}
 		default:
 			return nil, fmt.Errorf("invalid link type %q", l.Type)
 		}

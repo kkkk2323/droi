@@ -97,3 +97,42 @@ test('archiving a workstream names it in the query, where the Gateway reads it',
   expect(calls[0]?.url.searchParams.get('token')).toBe('tok')
   expect(calls[0]?.init?.method).toBe('POST')
 })
+
+test('experiments of a task are read by workstream and task', async () => {
+  const calls: URL[] = []
+  const answer = {
+    experiments: [
+      {
+        id: 'E-01',
+        path: 'experiments/TASK-1/E-01.json',
+        title: 'Cache the graph',
+        status: 'kept',
+        metrics: [{ name: 'build_s', label: 'Build time', direction: 'min', value: 30, key: true }],
+        costUsd: 0.42,
+      },
+    ],
+    unreadable: [{ path: 'experiments/TASK-1/E-02.json', reason: 'it is not JSON' }],
+  }
+  const client = createWorkstreamsGatewayClient(
+    { gatewayUrl: 'http://127.0.0.1:41417', pairingToken: 'tok' },
+    (async (input: RequestInfo | URL) => {
+      calls.push(new URL(String(input)))
+      return new Response(JSON.stringify(answer), {
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as typeof fetch,
+  )
+
+  const found = await client.listExperiments('ws-1', 'TASK-1')
+  expect(found.experiments[0]?.metrics[0]?.value).toBe(30)
+  expect(found.unreadable[0]?.reason).toBe('it is not JSON')
+  expect(calls[0]?.pathname).toBe('/workstreams/experiments')
+  expect(calls[0]?.searchParams.get('id')).toBe('ws-1')
+  expect(calls[0]?.searchParams.get('task')).toBe('TASK-1')
+
+  const older = createWorkstreamsGatewayClient(
+    { gatewayUrl: 'http://127.0.0.1:41417', pairingToken: 'tok' },
+    (async () => new Response('', { status: 404 })) as typeof fetch,
+  )
+  await expect(older.listExperiments('ws-1', 'TASK-1')).rejects.toMatchObject({ unsupported: true })
+})

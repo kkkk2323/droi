@@ -256,38 +256,49 @@ func (c *Coordinator) ListSharedFiles(_ context.Context, wsID, prefix string) ([
 	return out, nil
 }
 
-// ReadSharedFile implements gateway.WorkstreamSharedFolder.
-func (c *Coordinator) ReadSharedFile(_ context.Context, wsID, relPath string) (gateway.SharedFileContent, error) {
+// readSharedRegular reads the file relPath names in wsID's Shared Folder: a
+// regular file inside it, reached through no link, of at most limit bytes.
+// clean is the path as the Shared Folder names it.
+func (c *Coordinator) readSharedRegular(wsID, relPath string, limit int64) (clean string, raw []byte, info fs.FileInfo, err error) {
 	realRoot, err := c.sharedRootFor(wsID)
 	if err != nil {
-		return gateway.SharedFileContent{}, err
+		return "", nil, nil, err
 	}
 	clean, segs, err := parseSharedPath(relPath)
 	if err != nil {
-		return gateway.SharedFileContent{}, err
+		return "", nil, nil, err
 	}
 	target, info, err := resolveExistingInside(realRoot, segs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return gateway.SharedFileContent{}, refuse("%s does not exist.", clean)
+			return "", nil, nil, refuse("%s does not exist.", clean)
 		}
-		return gateway.SharedFileContent{}, err
+		return "", nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return gateway.SharedFileContent{}, refuse("%s is not a regular file.", clean)
+		return "", nil, nil, refuse("%s is not a regular file.", clean)
 	}
 	if err := checkSingleLink(info); err != nil {
-		return gateway.SharedFileContent{}, err
+		return "", nil, nil, err
 	}
-	if info.Size() > maxSharedFileBytes {
-		return gateway.SharedFileContent{}, refuse("%s exceeds %d bytes.", clean, maxSharedFileBytes)
+	if info.Size() > limit {
+		return "", nil, nil, refuse("%s exceeds %d bytes.", clean, limit)
 	}
-	raw, err := os.ReadFile(target)
+	raw, err = os.ReadFile(target)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if int64(len(raw)) > limit {
+		return "", nil, nil, refuse("%s exceeds %d bytes.", clean, limit)
+	}
+	return clean, raw, info, nil
+}
+
+// ReadSharedFile implements gateway.WorkstreamSharedFolder.
+func (c *Coordinator) ReadSharedFile(_ context.Context, wsID, relPath string) (gateway.SharedFileContent, error) {
+	clean, raw, info, err := c.readSharedRegular(wsID, relPath, maxSharedFileBytes)
 	if err != nil {
 		return gateway.SharedFileContent{}, err
-	}
-	if int64(len(raw)) > maxSharedFileBytes {
-		return gateway.SharedFileContent{}, refuse("%s exceeds %d bytes.", clean, maxSharedFileBytes)
 	}
 	encoding := "utf8"
 	content := string(raw)

@@ -523,6 +523,10 @@ func (s *Services) GatewayWorkstreams() gateway.Workstreams {
 	return s.heldWS
 }
 
+// The Gateway answers 404 for an optional interface its Workstreams lack,
+// which is how a forgotten forwarder would show.
+var _ gateway.WorkstreamExperimentStore = (*heldWorkstreams)(nil)
+
 type heldWorkstreams struct {
 	mu       sync.Mutex
 	ws       *workstream.Coordinator
@@ -617,6 +621,14 @@ func (h *heldWorkstreams) ListTasks(ctx context.Context, wsID string, statuses [
 		return nil, err
 	}
 	return ws.ListTasks(ctx, wsID, statuses)
+}
+
+func (h *heldWorkstreams) ListExperiments(ctx context.Context, wsID, taskID string) (gateway.WorkstreamExperiments, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.WorkstreamExperiments{}, err
+	}
+	return ws.ListExperiments(ctx, wsID, taskID)
 }
 
 func (h *heldWorkstreams) ListSharedFiles(ctx context.Context, wsID, prefix string) ([]gateway.SharedFileEntry, error) {

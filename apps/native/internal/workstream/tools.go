@@ -68,8 +68,8 @@ var agentID = map[string]any{"type": "string", "description": "The agent's sessi
 var taskLinkSchema = map[string]any{
 	"type": "object",
 	"properties": map[string]any{
-		"type":  map[string]any{"type": "string", "enum": []string{"session_id", "pr_url", "document", "url"}},
-		"value": map[string]any{"type": "string"},
+		"type":  map[string]any{"type": "string", "enum": []string{"session_id", "pr_url", "document", "url", experimentLinkType}},
+		"value": map[string]any{"type": "string", "description": "An agent's session id, a pull request's URL, a file's path in the shared folder, any other page's URL, or, for an experiment, the path of the experiment's file in the shared folder (experiments/<task id>/<id>.json)."},
 		"label": map[string]any{"type": "string"},
 	},
 	"required":             []string{"type", "value"},
