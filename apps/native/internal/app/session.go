@@ -120,6 +120,9 @@ func (a *App) view(id string) *sessionView {
 				}
 				return workstreamCodeLink(code)
 			},
+			LoadImage: func(u string) (ui.ImageSource, error) {
+				return a.loadWorkstreamImage(id, u)
+			},
 			Quote:          v.quote,
 			ScrollShortcut: shortcut(CmdScrollToLatest),
 			Overlay:        v.turnRail,

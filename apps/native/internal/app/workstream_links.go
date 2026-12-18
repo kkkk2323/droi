@@ -1,9 +1,14 @@
 package app
 
 import (
+	"encoding/base64"
+	"errors"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
+
+	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 )
@@ -122,4 +127,43 @@ func (a *App) handleWorkstreamLink(sessionID, raw string) bool {
 		return true
 	}
 	return false
+}
+
+var errNotWorkstreamImage = errors.New("not a workstream shared image")
+
+func isWorkstreamImagePath(rel string) bool {
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
+		return true
+	}
+	return false
+}
+
+// loadWorkstreamImage loads a document:// image from the Workstream's Shared
+// Folder (e.g. ![Checkout](document://evidence/checkout.png)) through the
+// Gateway so outcome evidence renders inline and enlarges on click.
+func (a *App) loadWorkstreamImage(sessionID, rawURL string) (ui.ImageSource, error) {
+	kind, rel, ok := parseWorkstreamLink(rawURL)
+	if !ok || kind != "document" || !isWorkstreamImagePath(rel) {
+		return nil, errNotWorkstreamImage
+	}
+	gw := a.cfg.Gateway
+	wsID := a.workstreamIDForSession(sessionID)
+	if gw == nil || wsID == "" {
+		return nil, errNotWorkstreamImage
+	}
+	file, err := gw.ReadWorkstreamFile(a.ctx, wsID, rel)
+	if err != nil {
+		return nil, err
+	}
+	var data []byte
+	if strings.EqualFold(file.Encoding, "base64") {
+		data, err = base64.StdEncoding.DecodeString(file.Content)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		data = []byte(file.Content)
+	}
+	return ui.DecodeBitmap(data)
 }

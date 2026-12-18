@@ -1777,3 +1777,45 @@ func TestWorkstreamChatLinksOpenAgentDocumentAndTask(t *testing.T) {
 		return h.a.wsState("ws-1").Active == "agent-1"
 	})
 }
+
+func TestWorkstreamOutcomeEvidenceImageLoadsFromSharedFolder(t *testing.T) {
+	// 1x1 red PNG, base64 encoded.
+	const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	sc := workstreamsScenario()
+	sc.Sessions[1].Messages = []fakedaemon.Message{
+		{Role: "user", Text: "Show the new checkout page."},
+		{Role: "assistant", Text: "Captured the updated checkout:\n\n![Checkout screen](document://evidence/checkout.png)"},
+	}
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		sharedData: map[string]gateway.SharedFileContent{
+			"evidence/checkout.png": {
+				Path:     "evidence/checkout.png",
+				Content:  pngB64,
+				Encoding: "base64",
+			},
+			"plan.md": {
+				Path:     "plan.md",
+				Content:  "# Plan",
+				Encoding: "utf8",
+			},
+		},
+	}
+	h := workstreamsHarnessOf(t, sc, fake, nil)
+	h.openOrchestrator()
+	h.until("evidence image rendered as enlargeable button", func() bool {
+		return h.finds("Checkout screen")
+	})
+
+	// Direct check: image decodes to 1x1 bitmap; non-image and traversal are rejected.
+	src, err := h.a.loadWorkstreamImage("orch-1", "document://evidence/checkout.png")
+	if err != nil || src == nil {
+		t.Fatalf("loadWorkstreamImage valid png: src=%v err=%v", src, err)
+	}
+	if _, err := h.a.loadWorkstreamImage("orch-1", "document://plan.md"); err == nil {
+		t.Fatal("non-image document:// should be rejected")
+	}
+	if _, err := h.a.loadWorkstreamImage("orch-1", "document://../secret.png"); err == nil {
+		t.Fatal("traversal document:// image should be rejected")
+	}
+}

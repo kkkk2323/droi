@@ -93,6 +93,9 @@ type Env struct {
 	// CodeLink turns an inline-code span into a link destination when it
 	// returns ok == true (e.g. `TASK-1` -> task://TASK-1).
 	CodeLink func(code string) (dest string, ok bool)
+	// LoadImage, optional, loads an image URL (such as document://evidence/...)
+	// before falling back to local workspace image files.
+	LoadImage func(url string) (ui.ImageSource, error)
 	// Local tells whether the Daemon runs on this computer, where a
 	// background command's output file and process can be looked at; nil
 	// when it never does.
