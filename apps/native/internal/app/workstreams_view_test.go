@@ -1726,3 +1726,54 @@ func TestTasksTabEditsTaskAndHandlesVersionConflict(t *testing.T) {
 		return h.hasText("This task changed while you were editing it. Reloaded the latest version.")
 	})
 }
+
+func TestWorkstreamChatLinksOpenAgentDocumentAndTask(t *testing.T) {
+	sc := workstreamsScenario()
+	sc.Sessions[1].Messages = []fakedaemon.Message{
+		{Role: "user", Text: "Status?"},
+		{Role: "assistant", Text: "See [gRPC endpoints](agent://agent-1), [Migration Plan](document://plan.md), and `TASK-1`."},
+	}
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		tasks: []gateway.WorkstreamTask{
+			{ID: "TASK-1", Title: "Implement gRPC server", Status: "in_progress", Version: 1},
+		},
+		sharedData: map[string]gateway.SharedFileContent{
+			"plan.md": {Path: "plan.md", Content: "# Migration Plan\nAll endpoints.", Encoding: "utf-8"},
+		},
+	}
+	h := workstreamsHarnessOf(t, sc, fake, nil)
+	h.openOrchestrator()
+	h.until("chat links rendered", func() bool {
+		return h.hasText("gRPC endpoints") && h.hasText("Migration Plan") && h.hasText("TASK-1")
+	})
+
+	if !h.a.handleWorkstreamLink("orch-1", "document://plan.md#top") {
+		t.Fatal("document:// link not handled")
+	}
+	h.until("document preview opened", func() bool {
+		return h.hasText("plan.md") && h.hasText("# Migration Plan\nAll endpoints.")
+	})
+	h.click("Close")
+
+	if !h.a.handleWorkstreamLink("orch-1", "task://TASK-1") {
+		t.Fatal("task:// link not handled")
+	}
+	h.until("tasks tab opened from task link", func() bool {
+		return h.hasText("Implement gRPC server")
+	})
+	if !h.a.handleWorkstreamLink("orch-1", "task://TASK-1") {
+		t.Fatal("task:// link second call not handled")
+	}
+	h.until("edit task dialog opened from task link", func() bool {
+		return h.finds("Task title")
+	})
+	h.click("Cancel")
+
+	if !h.a.handleWorkstreamLink("orch-1", "agent://agent-1") {
+		t.Fatal("agent:// link not handled")
+	}
+	h.until("agent tab opened from agent link", func() bool {
+		return h.a.wsState("ws-1").Active == "agent-1"
+	})
+}

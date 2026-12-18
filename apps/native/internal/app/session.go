@@ -111,6 +111,15 @@ func (a *App) view(id string) *sessionView {
 					a.showPanel(v.ws.id, panelAgents)
 				}
 			},
+			OnLink: func(u string) bool {
+				return a.handleWorkstreamLink(id, u)
+			},
+			CodeLink: func(code string) (string, bool) {
+				if a.workstreamIDForSession(id) == "" {
+					return "", false
+				}
+				return workstreamCodeLink(code)
+			},
 			Quote:          v.quote,
 			ScrollShortcut: shortcut(CmdScrollToLatest),
 			Overlay:        v.turnRail,

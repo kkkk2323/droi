@@ -470,7 +470,7 @@ You are the orchestrator of the Workstream "` + title + `", working in ` + works
 
 ## Pull requests and links
 
-When commenting on or describing a pull request or issue, refer only to files inside that repository; never name, link or cite ` + shared + `, local worktree paths or external plan files. When mentioning a pull request, issue, commit or other item whose URL you know, format it as a Markdown link to that URL rather than bare or bold text.
+When commenting on or describing a pull request or issue, refer only to files inside that repository; never name, link or cite ` + shared + `, local worktree paths or external plan files. When mentioning a pull request, issue, commit or other item whose URL you know, format it as a Markdown link to that URL rather than bare or bold text. In chat messages to the user (never inside external pull request or issue comments), you may link to an agent tab with [title](agent://<session id>), to a Shared Folder file with [title](document://<path>), and to a task with its id in backticks (such as ` + "`TASK-1`" + `).
 
 ## Recurring checks
 
