@@ -523,6 +523,14 @@ func (s *Services) GatewayWorkstreams() gateway.Workstreams {
 	return s.heldWS
 }
 
+// The Gateway answers 404 for an optional interface its Workstreams lack,
+// which is how a forgotten forwarder would show.
+var (
+	_ gateway.WorkstreamTaskEditor      = (*heldWorkstreams)(nil)
+	_ gateway.WorkstreamExperimentStore = (*heldWorkstreams)(nil)
+	_ gateway.WorkstreamLedgerStore     = (*heldWorkstreams)(nil)
+)
+
 type heldWorkstreams struct {
 	mu       sync.Mutex
 	ws       *workstream.Coordinator
@@ -619,6 +627,30 @@ func (h *heldWorkstreams) ListTasks(ctx context.Context, wsID string, statuses [
 	return ws.ListTasks(ctx, wsID, statuses)
 }
 
+func (h *heldWorkstreams) UpdateTask(ctx context.Context, req gateway.UpdateWorkstreamTaskRequest) (gateway.WorkstreamTask, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.WorkstreamTask{}, err
+	}
+	return ws.UpdateTask(ctx, req)
+}
+
+func (h *heldWorkstreams) ListExperiments(ctx context.Context, wsID, taskID string) (gateway.WorkstreamExperiments, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.WorkstreamExperiments{}, err
+	}
+	return ws.ListExperiments(ctx, wsID, taskID)
+}
+
+func (h *heldWorkstreams) ListLedgers(ctx context.Context, wsID string) (gateway.WorkstreamLedgers, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.WorkstreamLedgers{}, err
+	}
+	return ws.ListLedgers(ctx, wsID)
+}
+
 func (h *heldWorkstreams) ListSharedFiles(ctx context.Context, wsID, prefix string) ([]gateway.SharedFileEntry, error) {
 	ws, err := h.get()
 	if err != nil {
@@ -662,14 +694,16 @@ func (h *heldWorkstreams) OnChange(fn func()) (unsubscribe func()) {
 	return ws.OnChange(fn)
 }
 
-// Overlay is the Runtime Overlay's additions: the Services' tool servers,
-// then app's, the app's extensions'. Droi's servers come first, so that an
-// extension's server of the same name cannot take their place.
+// Overlay is the Runtime Overlay's additions: the Services' tool servers
+// and the Workstream skills (ADR 0043), then app's, the app's extensions'.
+// Droi's come first, so that an extension's server or skill of the same name
+// cannot take their place. The skills need the Workstream tools, so a Host
+// without its tool servers carries none.
 func (s *Services) Overlay(app host.OverlayOptions) host.OverlayOptions {
 	if s == nil || s.Tools == nil {
 		return app
 	}
-	return s.Tools.Overlay().Add(app)
+	return s.Tools.Overlay().Add(host.OverlayOptions{Skills: workstream.Skills()}).Add(app)
 }
 
 // HideFromClients leaves tools out of every Client's Session (from droid

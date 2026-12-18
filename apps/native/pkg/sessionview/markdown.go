@@ -54,6 +54,10 @@ type Markdown struct {
 	// Enlarge, with Load, makes the images Load read clickable: a click
 	// hands the image and its description to Enlarge.
 	Enlarge func(bm *ui.Bitmap, label string)
+	// OnLink handles link clicks when set.
+	OnLink func(url string)
+	// CodeLink turns inline-code spans into links when set.
+	CodeLink func(code string) (string, bool)
 	// Own gives each view its own selection and context menu, for text
 	// outside the transcript's selectable rows.
 	Own bool
@@ -119,6 +123,8 @@ func (m *Markdown) Options(k *kit.Kit, st MarkdownStyle) *markdown.Options {
 		Theme:          &markdown.Theme{FontSize: k.Px(size), Font: k.Sans, CodeFont: k.Mono, Text: color, Strong: color, Code: t.Code},
 		Extensions:     mathExtensions,
 		InlineMath:     math.object,
+		OnLink:         m.OnLink,
+		CodeLink:       m.CodeLink,
 		LoadImage:      m.Load,
 		ShareSelection: !m.Own,
 	}
@@ -257,6 +263,8 @@ func (m *Markdown) tableOptions(base *markdown.Options, open bool, col float32) 
 		Theme:          &th,
 		Extensions:     base.Extensions,
 		InlineMath:     base.InlineMath,
+		OnLink:         m.OnLink,
+		CodeLink:       m.CodeLink,
 		LoadImage:      m.Load,
 		ShareSelection: !m.Own,
 	}
@@ -600,12 +608,26 @@ func (v *View) replySegments(text string, o *markdown.Options, streaming bool) {
 	})
 }
 
+func openExternalLink(u string) {
+	lower := strings.ToLower(strings.TrimSpace(u))
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
+		if c := ui.Current(); c != nil {
+			c.OpenURL(u)
+		}
+	}
+}
+
 var errNotLocalImage = errors.New("not an image on the computer")
 
 // loadImage reads an image a reply names by its path on the computer
 // through the Daemon, so a reply's screenshot shows over any connection
 // to it. Other images stay their descriptions.
 func (v *View) loadImage(url string) (ui.ImageSource, error) {
+	if v.env.LoadImage != nil {
+		if src, err := v.env.LoadImage(url); err == nil && src != nil {
+			return src, nil
+		}
+	}
 	path := attachments.LocalImagePath(url)
 	ctl := v.env.Controller
 	if path == "" || ctl == nil {

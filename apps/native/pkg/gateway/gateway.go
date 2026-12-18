@@ -517,7 +517,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		reply(w, status, body)
 	case WorkstreamsPath, WorkstreamCreatePath, WorkstreamSettingsPath, WorkstreamEditPath, WorkstreamArchivePath,
 		WorkstreamAgentInterruptPath, WorkstreamAgentRenamePath, WorkstreamAgentArchivePath,
-		WorkstreamTasksPath, WorkstreamFilesPath, WorkstreamFilePath:
+		WorkstreamTasksPath, WorkstreamTaskPath, WorkstreamExperimentsPath, WorkstreamLedgersPath, WorkstreamFilesPath, WorkstreamFilePath:
 		status, body := g.answerWorkstreams(w, r, path, q)
 		reply(w, status, body)
 	case ScriptModelsPath:

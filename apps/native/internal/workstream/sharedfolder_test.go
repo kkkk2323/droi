@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -97,9 +98,24 @@ func TestWriteSharedFileMCPTool(t *testing.T) {
 	if err != nil || !strings.Contains(out, `"path": "plan.md"`) {
 		t.Fatalf("write_shared_file: %q, %v", out, err)
 	}
+	// An agent writes its deliverables there too, into its own Workstream's
+	// folder only.
 	ag := f.spawn(made.OrchestratorID, "API", "Work")
-	if _, err := f.call(ToolWriteSharedFile, map[string]any{"path": "x.md", "content": "x"}, ag); err == nil {
-		t.Fatal("expected agent to be refused write_shared_file")
+	out, err = f.call(ToolWriteSharedFile, map[string]any{"path": "reports/api.md", "content": "Done.\n"}, ag)
+	if err != nil || !strings.Contains(out, `"path": "reports/api.md"`) {
+		t.Fatalf("an agent's write_shared_file: %q, %v", out, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(f.c.SharedFolder(made.WorkstreamID), "reports", "api.md")); err != nil || string(b) != "Done.\n" {
+		t.Fatalf("the agent's file: %q, %v", b, err)
+	}
+	if _, err := f.call(ToolWriteSharedFile, map[string]any{"path": "../x.md", "content": "x"}, ag); err == nil {
+		t.Fatal("an agent wrote outside the Shared Folder")
+	}
+	if slices.Contains(agentHidden(), hostToolsSelector(ToolWriteSharedFile)[0]) {
+		t.Fatal("write_shared_file is hidden from agents")
+	}
+	if _, err := f.call(ToolWriteSharedFile, map[string]any{"path": "x.md", "content": "x"}, "no-such-session"); err == nil {
+		t.Fatal("a Session of no Workstream wrote a shared file")
 	}
 }
 

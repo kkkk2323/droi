@@ -153,6 +153,9 @@ installed types before using an Expo module, and add Expo packages with
   (`DROI_LIVE_MODEL` defaults to `glm-5.3-flash`; the Daemon runs in a throwaway HOME so the key need not own this computer's Factory registration).
   `internal/hostrun`'s run the Host's Automations and Workstreams through its Gateway on Droi's droid
   (the newest under `~/Library/Application Support/Droi/droid/`; `DROID_PATH` picks another), macOS and Linux only
+- After moving to a new droid, `DROI_LIVE_USE_CLI_LOGIN=1 DROID_PATH=<droid> go test ./apps/native/pkg/host -run TestLiveOverlaySkills -v`
+  checks that it still lists the Workstream skills of the Runtime Overlay (ADR 0043). It uses this computer's droid login
+  and sends no message to a model.
 
 ## Factory login
 

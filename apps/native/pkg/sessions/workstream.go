@@ -23,6 +23,19 @@ func Workstream(tags []Tag) (id, role, orchestratorID string) {
 	return "", "", ""
 }
 
+// SkillAutoresearch is the skill by which an orchestrator improves a measured
+// metric by Experiments against a baseline (ADR 0043).
+const SkillAutoresearch = "autoresearch"
+
+// SkillLedger is the skill by which an orchestrator agrees an outcome promise,
+// verifies it independently, and maintains progress ledgers (ADR 0043).
+const SkillLedger = "ledger"
+
+// WorkstreamSkills are the skills Droi's Runtime Overlay carries for
+// Workstreams, by name. The Daemon offers them to every Session; a Client
+// shows them only where an orchestrator works.
+var WorkstreamSkills = []string{SkillAutoresearch, SkillLedger}
+
 // WorkstreamSymbols are the icons a Workstream can take, as the Host keeps
 // them (Lucide names), in the order the picker lists them.
 var WorkstreamSymbols = []string{

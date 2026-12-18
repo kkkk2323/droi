@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -84,6 +85,8 @@ type workstreamsState struct {
 	filesSig            *ui.Signal[filesSnapshot]
 	prsSig              *ui.Signal[prSnapshot]
 	tasksSig            *ui.Signal[tasksSnapshot]
+	experimentsVerSig   *ui.Signal[uint64]
+	ledgersVerSig       *ui.Signal[uint64]
 	remoteGoalSig       *ui.Signal[remoteGoalSnapshot]
 	remoteFilesSig      *ui.Signal[remoteFilesSnapshot]
 	ghPRVerSig          *ui.Signal[uint64]
@@ -93,7 +96,13 @@ type workstreamsState struct {
 	archiveForceVerSig  *ui.Signal[uint64]
 	filePreviewOpenSig  *ui.Signal[bool]
 	filePreviewVerSig   *ui.Signal[uint64]
+	editTaskOpenSig     *ui.Signal[bool]
+	editTaskVerSig      *ui.Signal[uint64]
 
+	// listMu guards list and knownOrch for background readers (image loader,
+	// slash/tools skill filtering) while the UI thread writes via setList.
+	listMu    sync.RWMutex
+	knownOrch map[string]bool
 	// list is nil until the first answer; older is a Host without
 	// Workstreams, an older Droi.
 	list      []gateway.Workstream
@@ -158,14 +167,22 @@ type workstreamsState struct {
 	subagentBFSSrc []sessions.Summary
 	subagentBFSSet bool
 	tasks          tasksCache
-	remoteFiles    remoteFilesCache
-	remoteGoal     remoteGoalCache
-	filePreview    *filePreviewState
-	renameAgent    *renameAgentState
-	archiveForce   *archiveAgentForceState
-	watchCancel    context.CancelFunc
-	watchGateway   *gateway.Client
-	watchStopped   bool
+	// experiments are the Experiments read for a task, and experimentsOpen
+	// whether the user opened or closed them, both by experimentsKey.
+	experiments       map[string]*experimentsCache
+	experimentsOpen   map[string]bool
+	remoteFiles       remoteFilesCache
+	remoteGoal        remoteGoalCache
+	ledgers           ledgersCache
+	filePreview       *filePreviewState
+	renameAgent       *renameAgentState
+	editTask          *editTaskState
+	pendingEditTaskWS string
+	pendingEditTaskID string
+	archiveForce      *archiveAgentForceState
+	watchCancel       context.CancelFunc
+	watchGateway      *gateway.Client
+	watchStopped      bool
 
 	// agentEls tracks Agent row elements for keyboard navigation.
 	agentEls map[string]ui.Element
@@ -265,6 +282,18 @@ func (ws *workstreamsState) ensure() {
 	if ws.tasksSig == nil {
 		ws.tasksSig = ui.NewSignalFunc(tasksSnapshot{}, sameTasksSnapshot)
 	}
+	if ws.experimentsVerSig == nil {
+		ws.experimentsVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.ledgersVerSig == nil {
+		ws.ledgersVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.experiments == nil {
+		ws.experiments = map[string]*experimentsCache{}
+	}
+	if ws.experimentsOpen == nil {
+		ws.experimentsOpen = map[string]bool{}
+	}
 	if ws.remoteGoalSig == nil {
 		ws.remoteGoalSig = ui.NewSignalFunc(remoteGoalSnapshot{}, sameRemoteGoalSnapshot)
 	}
@@ -291,6 +320,12 @@ func (ws *workstreamsState) ensure() {
 	}
 	if ws.filePreviewVerSig == nil {
 		ws.filePreviewVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.editTaskOpenSig == nil {
+		ws.editTaskOpenSig = ui.NewSignal(false)
+	}
+	if ws.editTaskVerSig == nil {
+		ws.editTaskVerSig = ui.NewSignal[uint64](0)
 	}
 }
 
@@ -328,6 +363,12 @@ func (ws *workstreamsState) bumpActivity() {
 	}
 }
 
+func (ws *workstreamsState) bumpExperimentsVer() {
+	if ws.experimentsVerSig != nil {
+		ws.experimentsVerSig.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
 func (ws *workstreamsState) bumpChecksVer() {
 	if ws.checksVerSig != nil {
 		ws.checksVerSig.Update(func(n uint64) uint64 { return n + 1 })
@@ -347,10 +388,59 @@ func (ws *workstreamsState) bumpWSUI() {
 }
 
 func (ws *workstreamsState) setList(list []gateway.Workstream) {
+	ws.listMu.Lock()
 	ws.list = list
+	if len(list) > 0 {
+		if ws.knownOrch == nil {
+			ws.knownOrch = map[string]bool{}
+		}
+		for _, w := range list {
+			if w.OrchestratorID != "" {
+				ws.knownOrch[w.OrchestratorID] = true
+			}
+		}
+	}
+	ws.listMu.Unlock()
 	if ws.listSig != nil {
 		ws.listSig.Set(list)
 	}
+}
+
+func (ws *workstreamsState) listSnapshot() []gateway.Workstream {
+	ws.listMu.RLock()
+	snap := ws.list
+	ws.listMu.RUnlock()
+	return snap
+}
+
+func (ws *workstreamsState) markOrchestrator(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	ws.listMu.Lock()
+	if ws.knownOrch == nil {
+		ws.knownOrch = map[string]bool{}
+	}
+	ws.knownOrch[sessionID] = true
+	ws.listMu.Unlock()
+}
+
+func (ws *workstreamsState) isOrchestrator(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	ws.listMu.RLock()
+	ok := ws.knownOrch[sessionID]
+	if !ok {
+		for _, w := range ws.list {
+			if w.OrchestratorID == sessionID {
+				ok = true
+				break
+			}
+		}
+	}
+	ws.listMu.RUnlock()
+	return ok
 }
 
 type pendingPrompts struct{ permissions, questions int }
@@ -371,7 +461,9 @@ type workstreamForm struct {
 	workspaceSig  *ui.Signal[string]
 	symbolSig     *ui.Signal[string]
 	symbolOpenSig *ui.Signal[bool]
-	errSig        *ui.Signal[formErr]
+	// starterSig is starterBlank or a gateway.NewWorkstream.Starter.
+	starterSig *ui.Signal[string]
+	errSig     *ui.Signal[formErr]
 }
 
 func (f *workstreamForm) ensure() {
@@ -386,6 +478,9 @@ func (f *workstreamForm) ensure() {
 	}
 	if f.symbolOpenSig == nil {
 		f.symbolOpenSig = ui.NewSignal(false)
+	}
+	if f.starterSig == nil {
+		f.starterSig = ui.NewSignal(starterBlank)
 	}
 	if f.errSig == nil {
 		f.errSig = ui.NewSignal(formErr{})
@@ -483,7 +578,20 @@ func (a *App) loadWorkstreams(force bool) {
 				ws.tasks.at = time.Time{}
 				ws.remoteFiles.at = time.Time{}
 				ws.remoteGoal.at = time.Time{}
+				ws.ledgers.at = time.Time{}
+				var newOrchs []string
+				for _, w := range list {
+					if w.OrchestratorID != "" && !ws.isOrchestrator(w.OrchestratorID) {
+						newOrchs = append(newOrchs, w.OrchestratorID)
+					}
+				}
 				ws.setList(list)
+				for _, id := range newOrchs {
+					if v := a.views[id]; v != nil {
+						v.slashStale()
+						v.toolsStale()
+					}
+				}
 				a.pruneWsStates()
 			}
 			a.recomputeWaiting()
@@ -518,6 +626,7 @@ func (a *App) startWorkstreamWatcher(gw *gateway.Client) {
 					a.workstreams.remoteGoal.at = time.Time{}
 					a.workstreams.files.at = time.Time{}
 					a.workstreams.goal.at = time.Time{}
+					a.workstreams.ledgers.at = time.Time{}
 					a.loadWorkstreams(true)
 				})
 			})

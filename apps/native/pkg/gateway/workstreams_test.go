@@ -92,6 +92,42 @@ func (f *fakeWorkstreams) ListTasks(_ context.Context, wsID string, statuses []s
 	return []WorkstreamTask{{ID: "TASK-1", Title: "Ship", Status: "todo", Version: 1}}, nil
 }
 
+func (f *fakeWorkstreams) UpdateTask(_ context.Context, req UpdateWorkstreamTaskRequest) (WorkstreamTask, error) {
+	if err := f.record(fmt.Sprintf("task-update %s:%s@%d", req.WorkstreamID, req.TaskID, req.Version)); err != nil {
+		return WorkstreamTask{}, err
+	}
+	if req.Version == 99 {
+		return WorkstreamTask{}, &ConflictError{Code: "revision_conflict", Reason: "stale version"}
+	}
+	title := "Ship"
+	if req.Title != nil {
+		title = *req.Title
+	}
+	status := "todo"
+	if req.Status != nil {
+		status = *req.Status
+	}
+	return WorkstreamTask{ID: req.TaskID, Title: title, Status: status, Version: req.Version + 1}, nil
+}
+
+func (f *fakeWorkstreams) ListExperiments(_ context.Context, wsID, taskID string) (WorkstreamExperiments, error) {
+	if err := f.record("experiments " + wsID + ":" + taskID); err != nil {
+		return WorkstreamExperiments{}, err
+	}
+	cost := 0.42
+	return WorkstreamExperiments{Experiments: []WorkstreamExperiment{{ID: "E-01", Path: "experiments/TASK-1/E-01.json", Title: "Cache the graph", Status: "kept", CostUSD: &cost}}}, nil
+}
+
+func (f *fakeWorkstreams) ListLedgers(_ context.Context, wsID string) (WorkstreamLedgers, error) {
+	if err := f.record("ledgers " + wsID); err != nil {
+		return WorkstreamLedgers{}, err
+	}
+	est := 0.5
+	return WorkstreamLedgers{
+		Ledgers: []WorkstreamLedger{{ID: "pay", Path: "ledgers/pay.json", Title: "Payments", Promised: true, ProgressEstimate: &est}},
+	}, nil
+}
+
 func (f *fakeWorkstreams) ListSharedFiles(_ context.Context, wsID, prefix string) ([]SharedFileEntry, error) {
 	if err := f.record("files " + wsID + ":" + prefix); err != nil {
 		return nil, err
@@ -329,7 +365,7 @@ func TestAWorkstreamRequestIsAnsweredWithinTheRelaysWait(t *testing.T) {
 }
 
 func TestWorkstreamAgentTasksFilesAndEventsEndpoints(t *testing.T) {
-	_, c, ws := workstreamsGateway(t)
+	g, c, ws := workstreamsGateway(t)
 	ctx := t.Context()
 
 	if err := c.InterruptWorkstreamAgent(ctx, "w1", "a1"); err != nil {
@@ -345,6 +381,27 @@ func TestWorkstreamAgentTasksFilesAndEventsEndpoints(t *testing.T) {
 	if err != nil || len(tasks) != 1 || tasks[0].ID != "TASK-1" {
 		t.Fatalf("tasks: %+v, %v", tasks, err)
 	}
+	found, err := c.WorkstreamExperiments(ctx, "w1", "TASK-1")
+	if err != nil || len(found.Experiments) != 1 || found.Experiments[0].ID != "E-01" || *found.Experiments[0].CostUSD != 0.42 {
+		t.Fatalf("experiments: %+v, %v", found, err)
+	}
+	// Empty lists are lists, never null, for a Client that maps over them.
+	experimentsURL := func(q url.Values) string { return workstreamURL(g.URL(), testToken, WorkstreamExperimentsPath, q) }
+	if status, body := do(t, "GET", experimentsURL(url.Values{WorkstreamIDQuery: {"w1"}, WorkstreamTaskQuery: {"TASK-1"}}), ""); status != 200 ||
+		body != `{"experiments":[{"id":"E-01","path":"experiments/TASK-1/E-01.json","title":"Cache the graph","status":"kept","metrics":[],"costUsd":0.42}],"unreadable":[]}` {
+		t.Fatal(status, body)
+	}
+	if status, body := do(t, "GET", experimentsURL(url.Values{WorkstreamIDQuery: {"w1"}}), ""); status != 400 || body != `{"error":"Workstream ID and task are required"}` {
+		t.Fatal(status, body)
+	}
+	if status, _ := do(t, "POST", experimentsURL(url.Values{WorkstreamIDQuery: {"w1"}, WorkstreamTaskQuery: {"TASK-1"}}), ""); status != 405 {
+		t.Fatal(status)
+	}
+	ws.fail = &RefusedRequest{Reason: "task TASK-9 not found"}
+	if status, body := do(t, "GET", experimentsURL(url.Values{WorkstreamIDQuery: {"w1"}, WorkstreamTaskQuery: {"TASK-9"}}), ""); status != 400 || body != `{"error":"task TASK-9 not found"}` {
+		t.Fatal(status, body)
+	}
+	ws.fail = nil
 	files, err := c.WorkstreamFiles(ctx, "w1", "notes")
 	if err != nil || len(files) != 1 || files[0].Path != "plan.md" {
 		t.Fatalf("files: %+v, %v", files, err)
@@ -413,6 +470,28 @@ func TestWorkstreamAgentTasksFilesAndEventsEndpoints(t *testing.T) {
 	}
 	if _, err := plainClient.WorkstreamTasks(ctx, "w1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("plain tasks: %v", err)
+	}
+	if _, err := plainClient.UpdateWorkstreamTask(ctx, UpdateWorkstreamTaskRequest{WorkstreamID: "w1", TaskID: "TASK-1", Version: 1}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("plain task update: %v", err)
+	}
+	doneStatus := "done"
+	updatedTask, err := c.UpdateWorkstreamTask(ctx, UpdateWorkstreamTaskRequest{WorkstreamID: "w1", TaskID: "TASK-1", Version: 1, Status: &doneStatus})
+	if err != nil || updatedTask.Status != "done" || updatedTask.Version != 2 {
+		t.Fatalf("task update: %+v, err=%v", updatedTask, err)
+	}
+	var revStatus *StatusError
+	if _, err := c.UpdateWorkstreamTask(ctx, UpdateWorkstreamTaskRequest{WorkstreamID: "w1", TaskID: "TASK-1", Version: 99, Status: &doneStatus}); !errors.As(err, &revStatus) || revStatus.Status != http.StatusConflict {
+		t.Fatalf("stale task update: %v", err)
+	}
+	if _, err := plainClient.WorkstreamExperiments(ctx, "w1", "TASK-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("plain experiments: %v", err)
+	}
+	if _, err := plainClient.WorkstreamLedgers(ctx, "w1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("plain ledgers: %v", err)
+	}
+	ledgersOut, err := c.WorkstreamLedgers(ctx, "w1")
+	if err != nil || len(ledgersOut.Ledgers) != 1 || ledgersOut.Ledgers[0].ID != "pay" {
+		t.Fatalf("ledgers: %+v, err=%v", ledgersOut, err)
 	}
 	if _, err := plainClient.WorkstreamFiles(ctx, "w1", ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("plain files: %v", err)

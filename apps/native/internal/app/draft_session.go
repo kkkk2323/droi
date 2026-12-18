@@ -169,7 +169,7 @@ func (a *App) readDraftItems(d *draftSession) {
 		return
 	}
 	np.mu.Lock()
-	d.slash = slash.FromDaemon(cmds.Commands, skillsShown(sk.Skills))
+	d.slash = slash.FromDaemon(cmds.Commands, a.skillsOf(id, sk.Skills))
 	np.mu.Unlock()
 	bump()
 }

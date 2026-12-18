@@ -219,6 +219,22 @@ _Avoid_: worker, subagent (that is a Task call's Session), child session
 A folder the Host keeps for each Workstream, outside the repository, where its Orchestrator and Workstream Agents leave plans, notes and hand-overs for each other.
 _Avoid_: scratch dir, notes folder, Scratch Workspace
 
+**Workstream Skill**:
+A way of working an Orchestrator follows from a skill the Host gives its Daemon, such as autoresearch (ADR 0043). It is words: the Host runs no loop for it, and what it records are files in the Shared Folder.
+_Avoid_: mode, workflow engine, plugin
+
+**Autoresearch Run**:
+One task of a Workstream that makes a measured metric better: the Orchestrator agrees the measurement with the user, has Workstream Agents try one change at a time against a baseline, and keeps what the measurement proves.
+_Avoid_: hill climb, tuning job, benchmark run
+
+**Experiment**:
+One attempt of an Autoresearch Run: a change, the values measured for it, and whether it was kept. The first is the baseline, the unchanged code every other is measured against. The run's task links its Experiments.
+_Avoid_: trial, run (on its own), test
+
+**Workstream Starter**:
+How a new Workstream sets out, chosen as it is started: Research has its Orchestrator begin an Autoresearch Run with the user's first message.
+_Avoid_: template, preset, Starter (on its own: those are the New session page's commands)
+
 **Workspace**:
 The directory on the computer that a Session operates in.
 _Avoid_: project, project dir, cwd, repo

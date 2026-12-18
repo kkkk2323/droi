@@ -69,6 +69,11 @@ type OverlayOptions struct {
 	Hooks map[string][]any
 	// Env is added to the environment of the Daemon's Sessions.
 	Env map[string]string
+	// Skills are skills the Daemon offers every Session, by name: each value
+	// is the skill's SKILL.md, frontmatter included (ADR 0043). droid lists
+	// them ahead of its built-in skills, so one with a built-in skill's name
+	// takes its place in every Session.
+	Skills map[string]string
 	// ApprovedAt is the time the approvals of MCPServers record, as the
 	// Daemon writes it; "" is now.
 	ApprovedAt string
@@ -109,6 +114,7 @@ func (o OverlayOptions) Add(more OverlayOptions) OverlayOptions {
 		o.Hooks = hooks
 	}
 	o.Env = mergeNew(o.Env, more.Env)
+	o.Skills = mergeNew(o.Skills, more.Skills)
 	if o.ApprovedAt == "" {
 		o.ApprovedAt = more.ApprovedAt
 	}
@@ -117,7 +123,7 @@ func (o OverlayOptions) Add(more OverlayOptions) OverlayOptions {
 
 // empty says whether o adds nothing.
 func (o OverlayOptions) empty() bool {
-	return len(o.CustomModels) == 0 && len(o.MCPServers) == 0 && !o.BlockOnMCPLoad && len(o.Hooks) == 0 && len(o.Env) == 0
+	return len(o.CustomModels) == 0 && len(o.MCPServers) == 0 && !o.BlockOnMCPLoad && len(o.Hooks) == 0 && len(o.Env) == 0 && len(o.Skills) == 0
 }
 
 // mergeNew is a copy of a with what of b's a has no key for.
@@ -189,6 +195,9 @@ func BuildRuntimeOverlayWith(m MemoryAttachment, o OverlayOptions) map[string]an
 				subMap(overlay, "mcpAutonomyOverrides")[name] = level
 			}
 		}
+	}
+	if len(o.Skills) > 0 {
+		overlay["skills"] = maps.Clone(o.Skills)
 	}
 	if len(o.Hooks) > 0 {
 		hooks := subMap(overlay, "hooks")

@@ -27,19 +27,23 @@ type fakeWorkstreams struct {
 	settings []gateway.WorkstreamSettings
 	archived []string
 	// made is what Create answers, or createErr; kept what Archive answers.
-	made         gateway.WorkstreamCreated
-	createErr    error
-	kept         []string
-	edits        []gateway.WorkstreamEdit
-	setGate      chan struct{}
-	interrupted  []string
-	renamed      []gateway.WorkstreamAgentAction
-	agentArch    []gateway.WorkstreamAgentAction
-	archConflict *gateway.ConflictError
-	tasks        []gateway.WorkstreamTask
-	sharedFiles  []gateway.SharedFileEntry
-	sharedData   map[string]gateway.SharedFileContent
-	changed      func()
+	made           gateway.WorkstreamCreated
+	createErr      error
+	kept           []string
+	edits          []gateway.WorkstreamEdit
+	setGate        chan struct{}
+	interrupted    []string
+	renamed        []gateway.WorkstreamAgentAction
+	agentArch      []gateway.WorkstreamAgentAction
+	archConflict   *gateway.ConflictError
+	tasks          []gateway.WorkstreamTask
+	experiments    map[string]gateway.WorkstreamExperiments
+	experimentsErr error
+	ledgers        gateway.WorkstreamLedgers
+	ledgersErr     error
+	sharedFiles    []gateway.SharedFileEntry
+	sharedData     map[string]gateway.SharedFileContent
+	changed        func()
 }
 
 func (f *fakeWorkstreams) OnChange(fn func()) func() {
@@ -96,6 +100,55 @@ func (f *fakeWorkstreams) ListTasks(_ context.Context, _ string, _ []string) ([]
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.tasks), nil
+}
+
+func (f *fakeWorkstreams) UpdateTask(_ context.Context, req gateway.UpdateWorkstreamTaskRequest) (gateway.WorkstreamTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.tasks {
+		if f.tasks[i].ID != req.TaskID {
+			continue
+		}
+		if f.tasks[i].Version != req.Version {
+			return gateway.WorkstreamTask{}, &gateway.ConflictError{Code: "revision_conflict", Reason: "stale version"}
+		}
+		if req.Title != nil {
+			f.tasks[i].Title = *req.Title
+		}
+		if req.Notes != nil {
+			f.tasks[i].Notes = *req.Notes
+		}
+		if req.Status != nil {
+			f.tasks[i].Status = *req.Status
+		}
+		if req.Stage != nil {
+			f.tasks[i].Stage = *req.Stage
+		}
+		f.tasks[i].Version++
+		return f.tasks[i], nil
+	}
+	return gateway.WorkstreamTask{}, &gateway.RefusedRequest{Reason: "task not found"}
+}
+
+func (f *fakeWorkstreams) ListExperiments(_ context.Context, _ string, taskID string) (gateway.WorkstreamExperiments, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.experimentsErr != nil {
+		return gateway.WorkstreamExperiments{}, f.experimentsErr
+	}
+	if f.experiments != nil {
+		return f.experiments[taskID], nil
+	}
+	return gateway.WorkstreamExperiments{}, nil
+}
+
+func (f *fakeWorkstreams) ListLedgers(_ context.Context, _ string) (gateway.WorkstreamLedgers, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ledgersErr != nil {
+		return gateway.WorkstreamLedgers{}, f.ledgersErr
+	}
+	return f.ledgers, nil
 }
 
 func (f *fakeWorkstreams) ListSharedFiles(_ context.Context, _ string, _ string) ([]gateway.SharedFileEntry, error) {

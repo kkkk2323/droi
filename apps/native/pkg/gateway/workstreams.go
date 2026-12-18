@@ -38,6 +38,14 @@ const (
 	WorkstreamAgentArchivePath = "/workstreams/agent/archive"
 	// WorkstreamTasksPath lists a Workstream's structured tasks (GET).
 	WorkstreamTasksPath = "/workstreams/tasks"
+	// WorkstreamTaskPath updates one task's title, notes, status or stage (POST).
+	WorkstreamTaskPath = "/workstreams/task"
+	// WorkstreamExperimentsPath answers the Experiments (ADR 0043) the task
+	// WorkstreamTaskQuery names links, as a WorkstreamExperiments (GET). A
+	// Host without them answers 404.
+	WorkstreamExperimentsPath = "/workstreams/experiments"
+	// WorkstreamLedgersPath reads a Workstream's progress ledgers (GET).
+	WorkstreamLedgersPath = "/workstreams/ledgers"
 	// WorkstreamFilesPath lists entries in a Workstream's Shared Folder (GET).
 	WorkstreamFilesPath = "/workstreams/files"
 	// WorkstreamFilePath reads (GET), writes (POST), or deletes (DELETE) one
@@ -50,7 +58,12 @@ const (
 	WorkstreamPrefixQuery = "prefix"
 	WorkstreamPathQuery   = "path"
 	WorkstreamStatusQuery = "status"
+	WorkstreamTaskQuery   = "task"
 )
+
+// WorkstreamStarterResearch is the NewWorkstream.Starter of an autoresearch
+// run.
+const WorkstreamStarterResearch = "research"
 
 // MaxWorkstreamTitle is the longest name a Workstream may have, in
 // characters.
@@ -154,9 +167,14 @@ type WorkstreamReport struct {
 // "" leaving it to the user; Symbol the name of its icon; Model and
 // ReasoningEffort are the orchestrator's, "" the Daemon's defaults.
 type NewWorkstream struct {
-	Title                string `json:"title"`
-	Workspace            string `json:"workspace"`
-	Goal                 string `json:"goal"`
+	Title     string `json:"title"`
+	Workspace string `json:"workspace"`
+	Goal      string `json:"goal"`
+	// Starter, optional, is how the Workstream sets out:
+	// WorkstreamStarterResearch has its orchestrator run autoresearch
+	// (ADR 0043) on the user's first message. A Host that does not know it
+	// refuses the request.
+	Starter              string `json:"starter,omitempty"`
 	Symbol               string `json:"symbol,omitempty"`
 	Model                string `json:"model"`
 	ReasoningEffort      string `json:"reasoningEffort"`
@@ -168,6 +186,10 @@ type NewWorkstream struct {
 type WorkstreamCreated struct {
 	WorkstreamID   string `json:"workstreamId"`
 	OrchestratorID string `json:"orchestratorId"`
+	// Starter is the NewWorkstream.Starter it set out with. A Host from
+	// before starters takes the request and answers none, which is how a
+	// Client that asked for one learns it was left out.
+	Starter string `json:"starter,omitempty"`
 }
 
 // WorkstreamSettings are a Workstream's new agent model settings.
@@ -225,7 +247,9 @@ type WorkstreamAgentArchived struct {
 	Reason       string `json:"reason,omitempty"`
 }
 
-// WorkstreamTaskLink attaches a session, PR, document, or URL to a task.
+// WorkstreamTaskLink attaches a session, PR, document, URL or Experiment to a
+// task: Type is "session_id", "pr_url", "document", "url" or "experiment",
+// and an Experiment's Value is its file's path in the Shared Folder.
 type WorkstreamTaskLink struct {
 	Type  string `json:"type"`
 	Value string `json:"value"`
@@ -244,6 +268,70 @@ type WorkstreamTask struct {
 	Version   int                  `json:"version"`
 	CreatedAt string               `json:"createdAt"`
 	UpdatedAt string               `json:"updatedAt"`
+}
+
+// WorkstreamExperimentMetric is one measure of an Experiment. Every
+// Experiment carries its own copy of the definition (label, unit, direction,
+// goal, limit); the baseline's copy is the run's.
+type WorkstreamExperimentMetric struct {
+	// Name is the metric's key in the Experiment's file.
+	Name  string `json:"name"`
+	Label string `json:"label"`
+	// Unit "usd" and "percent" read as money and percent; any other shows
+	// after the value.
+	Unit string `json:"unit,omitempty"`
+	// Direction is "min" or "max", which way the metric improves; any other
+	// value is one a Client cannot judge.
+	Direction string   `json:"direction,omitempty"`
+	Baseline  *float64 `json:"baseline,omitempty"`
+	Value     *float64 `json:"value,omitempty"`
+	// Delta is the change against the baseline: percentage points for a
+	// "percent" metric, percent change for any other.
+	Delta *float64 `json:"delta,omitempty"`
+	// Noise is how far the value moves between repeats, in the metric's unit.
+	Noise *float64 `json:"noise,omitempty"`
+	Goal  *float64 `json:"goal,omitempty"`
+	// Limit is a bound every ranked result must hold: at most for "min", at
+	// least for "max".
+	Limit    *float64 `json:"limit,omitempty"`
+	Decimals *int     `json:"decimals,omitempty"`
+	// Key metrics are the ones a list shows as columns.
+	Key bool `json:"key,omitempty"`
+}
+
+// WorkstreamExperiment is one attempt of an autoresearch run (ADR 0043), read
+// from the file Path in the Workstream's Shared Folder. Status is "queued",
+// "running", "kept", "discarded" or "baseline" (the unchanged code every
+// other Experiment is measured against), or a value a newer skill writes.
+type WorkstreamExperiment struct {
+	ID         string                       `json:"id"`
+	Path       string                       `json:"path"`
+	Title      string                       `json:"title"`
+	Status     string                       `json:"status"`
+	Hypothesis string                       `json:"hypothesis,omitempty"`
+	Change     string                       `json:"change,omitempty"`
+	Metrics    []WorkstreamExperimentMetric `json:"metrics"`
+	CostUSD    *float64                     `json:"costUsd,omitempty"`
+	// Rank is its place among the results that hold every limit.
+	Rank         *int                 `json:"rank,omitempty"`
+	Notes        string               `json:"notes,omitempty"`
+	Links        []WorkstreamTaskLink `json:"links,omitempty"`
+	CreatedAt    string               `json:"createdAt,omitempty"`
+	ModifiedAtMs int64                `json:"modifiedAtMs,omitempty"`
+}
+
+// WorkstreamExperimentUnreadable is a file a task links as an Experiment that
+// is not one, with why.
+type WorkstreamExperimentUnreadable struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// WorkstreamExperiments are the Experiments a task links, in the order of its
+// links.
+type WorkstreamExperiments struct {
+	Experiments []WorkstreamExperiment           `json:"experiments"`
+	Unreadable  []WorkstreamExperimentUnreadable `json:"unreadable"`
 }
 
 // SharedFileEntry is one entry in a Workstream's Shared Folder.
@@ -295,6 +383,99 @@ type WorkstreamTaskStore interface {
 	ListTasks(ctx context.Context, workstreamID string, statuses []string) ([]WorkstreamTask, error)
 }
 
+// UpdateWorkstreamTaskRequest changes a task's title, notes, status or stage
+// from a Client. Version must match the task's current version; a stale
+// version answers 409 with Code "revision_conflict".
+type UpdateWorkstreamTaskRequest struct {
+	WorkstreamID string  `json:"workstreamId"`
+	TaskID       string  `json:"taskId"`
+	Version      int     `json:"version"`
+	Title        *string `json:"title,omitempty"`
+	Notes        *string `json:"notes,omitempty"`
+	Status       *string `json:"status,omitempty"`
+	Stage        *string `json:"stage,omitempty"`
+}
+
+// WorkstreamTaskEditor updates structured tasks for a Workstream on behalf of
+// the user. A Host without it answers 404.
+type WorkstreamTaskEditor interface {
+	UpdateTask(ctx context.Context, req UpdateWorkstreamTaskRequest) (WorkstreamTask, error)
+}
+
+// WorkstreamExperimentStore reads the Experiments a task links.
+type WorkstreamExperimentStore interface {
+	ListExperiments(ctx context.Context, workstreamID, taskID string) (WorkstreamExperiments, error)
+}
+
+// WorkstreamLedgerDocument is a Shared Folder file pinned by a ledger.
+type WorkstreamLedgerDocument struct {
+	Path  string `json:"path"`
+	Label string `json:"label,omitempty"`
+}
+
+// WorkstreamLedgerAgent is an agent assigned to an effort in a ledger.
+type WorkstreamLedgerAgent struct {
+	SessionID  string `json:"sessionId"`
+	Assignment string `json:"assignment,omitempty"`
+}
+
+// WorkstreamLedgerEffort is one active area of work in a ledger.
+type WorkstreamLedgerEffort struct {
+	ID          string                  `json:"id"`
+	Title       string                  `json:"title"`
+	Description string                  `json:"description,omitempty"`
+	Agents      []WorkstreamLedgerAgent `json:"agents"`
+	TaskIDs     []string                `json:"taskIds,omitempty"`
+}
+
+// WorkstreamLedgerHistory is one recorded milestone or user decision in a ledger.
+type WorkstreamLedgerHistory struct {
+	ID          string   `json:"id"`
+	Title       string   `json:"title"`
+	Description string   `json:"description,omitempty"`
+	RecordedAt  string   `json:"recordedAt,omitempty"`
+	Kind        string   `json:"kind,omitempty"`
+	TaskIDs     []string `json:"taskIds,omitempty"`
+}
+
+// WorkstreamLedger is one progress ledger read from ledgers/<id>.json or
+// ledger/progress.json in the Workstream's Shared Folder.
+type WorkstreamLedger struct {
+	ID               string                     `json:"id"`
+	Path             string                     `json:"path"`
+	Title            string                     `json:"title,omitempty"`
+	About            string                     `json:"about,omitempty"`
+	Promised         bool                       `json:"promised,omitempty"`
+	State            string                     `json:"state,omitempty"`
+	ProgressEstimate *float64                   `json:"progressEstimate,omitempty"`
+	TaskIDs          []string                   `json:"taskIds,omitempty"`
+	Documents        []WorkstreamLedgerDocument `json:"documents"`
+	SkippedDocuments int                        `json:"skippedDocuments,omitempty"`
+	Status           string                     `json:"status,omitempty"`
+	Summary          string                     `json:"summary,omitempty"`
+	RemainingWork    string                     `json:"remainingWork,omitempty"`
+	Efforts          []WorkstreamLedgerEffort   `json:"efforts"`
+	History          []WorkstreamLedgerHistory  `json:"history"`
+	ModifiedAtMs     int64                      `json:"modifiedAtMs,omitempty"`
+}
+
+// WorkstreamLedgerUnreadable is a ledger file that could not be parsed or read.
+type WorkstreamLedgerUnreadable struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// WorkstreamLedgers are the ledgers of a Workstream.
+type WorkstreamLedgers struct {
+	Ledgers    []WorkstreamLedger           `json:"ledgers"`
+	Unreadable []WorkstreamLedgerUnreadable `json:"unreadable"`
+}
+
+// WorkstreamLedgerStore reads a Workstream's progress ledgers.
+type WorkstreamLedgerStore interface {
+	ListLedgers(ctx context.Context, workstreamID string) (WorkstreamLedgers, error)
+}
+
 // WorkstreamSharedFolder serves safe Shared Folder file operations.
 type WorkstreamSharedFolder interface {
 	ListSharedFiles(ctx context.Context, workstreamID, prefix string) ([]SharedFileEntry, error)
@@ -343,7 +524,7 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 		return http.StatusNotFound, nil
 	}
 	switch endpoint {
-	case WorkstreamsPath, WorkstreamTasksPath, WorkstreamFilesPath:
+	case WorkstreamsPath, WorkstreamTasksPath, WorkstreamExperimentsPath, WorkstreamLedgersPath, WorkstreamFilesPath:
 		if r.Method != http.MethodGet {
 			return http.StatusMethodNotAllowed, nil
 		}
@@ -473,6 +654,76 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 				tasks = []WorkstreamTask{}
 			}
 			return http.StatusOK, tasks
+		}
+	case WorkstreamTaskPath:
+		editor, ok := ws.(WorkstreamTaskEditor)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		var in UpdateWorkstreamTaskRequest
+		if status, err := readJSON(w, r, &in, maxWorkstreamBody); err != nil {
+			return status, errorBody{Error: err.Error()}
+		}
+		if in.WorkstreamID == "" || in.TaskID == "" || in.Version <= 0 {
+			return http.StatusBadRequest, errorBody{Error: "Workstream ID, task ID and version are required"}
+		}
+		var updated WorkstreamTask
+		if updated, err = editor.UpdateTask(ctx, in); err == nil {
+			return http.StatusOK, updated
+		}
+	case WorkstreamExperimentsPath:
+		store, ok := ws.(WorkstreamExperimentStore)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		id, task := q.Get(WorkstreamIDQuery), q.Get(WorkstreamTaskQuery)
+		if id == "" || task == "" {
+			return http.StatusBadRequest, errorBody{Error: "Workstream ID and task are required"}
+		}
+		var found WorkstreamExperiments
+		if found, err = store.ListExperiments(ctx, id, task); err == nil {
+			if found.Experiments == nil {
+				found.Experiments = []WorkstreamExperiment{}
+			}
+			if found.Unreadable == nil {
+				found.Unreadable = []WorkstreamExperimentUnreadable{}
+			}
+			for i := range found.Experiments {
+				if found.Experiments[i].Metrics == nil {
+					found.Experiments[i].Metrics = []WorkstreamExperimentMetric{}
+				}
+			}
+			return http.StatusOK, found
+		}
+	case WorkstreamLedgersPath:
+		store, ok := ws.(WorkstreamLedgerStore)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		id := q.Get(WorkstreamIDQuery)
+		if id == "" {
+			return http.StatusBadRequest, errorBody{Error: "No workstream given"}
+		}
+		var found WorkstreamLedgers
+		if found, err = store.ListLedgers(ctx, id); err == nil {
+			if found.Ledgers == nil {
+				found.Ledgers = []WorkstreamLedger{}
+			}
+			if found.Unreadable == nil {
+				found.Unreadable = []WorkstreamLedgerUnreadable{}
+			}
+			for i := range found.Ledgers {
+				if found.Ledgers[i].Documents == nil {
+					found.Ledgers[i].Documents = []WorkstreamLedgerDocument{}
+				}
+				if found.Ledgers[i].Efforts == nil {
+					found.Ledgers[i].Efforts = []WorkstreamLedgerEffort{}
+				}
+				if found.Ledgers[i].History == nil {
+					found.Ledgers[i].History = []WorkstreamLedgerHistory{}
+				}
+			}
+			return http.StatusOK, found
 		}
 	case WorkstreamFilesPath:
 		sf, ok := ws.(WorkstreamSharedFolder)
@@ -659,6 +910,30 @@ func (c *Client) WorkstreamTasks(ctx context.Context, workstreamID string, statu
 	var tasks []WorkstreamTask
 	err := c.workstreamCall(ctx, requestTimeout, 4<<20, http.MethodGet, WorkstreamTasksPath, q, nil, &tasks)
 	return tasks, err
+}
+
+// UpdateWorkstreamTask changes one task's title, notes, status or stage.
+// ErrNotFound is an older Host without task editing; *ConflictError is a stale version.
+func (c *Client) UpdateWorkstreamTask(ctx context.Context, req UpdateWorkstreamTaskRequest) (WorkstreamTask, error) {
+	var out WorkstreamTask
+	err := c.workstreamCall(ctx, requestTimeout, maxWorkstreamBody, http.MethodPost, WorkstreamTaskPath, nil, req, &out)
+	return out, err
+}
+
+// WorkstreamExperiments are the Experiments the task taskID of workstreamID
+// links. ErrNotFound is an older Host, without them.
+func (c *Client) WorkstreamExperiments(ctx context.Context, workstreamID, taskID string) (WorkstreamExperiments, error) {
+	var out WorkstreamExperiments
+	err := c.workstreamCall(ctx, requestTimeout, 16<<20, http.MethodGet, WorkstreamExperimentsPath, url.Values{WorkstreamIDQuery: {workstreamID}, WorkstreamTaskQuery: {taskID}}, nil, &out)
+	return out, err
+}
+
+// WorkstreamLedgers reads the progress ledgers of workstreamID. ErrNotFound is
+// an older Host without ledgers.
+func (c *Client) WorkstreamLedgers(ctx context.Context, workstreamID string) (WorkstreamLedgers, error) {
+	var out WorkstreamLedgers
+	err := c.workstreamCall(ctx, requestTimeout, 16<<20, http.MethodGet, WorkstreamLedgersPath, url.Values{WorkstreamIDQuery: {workstreamID}}, nil, &out)
+	return out, err
 }
 
 // WorkstreamFiles lists entries in workstreamID's Shared Folder.

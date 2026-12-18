@@ -220,34 +220,36 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 			a.paneEdge()
 		}
 		ui.Row().DragWindow().Style(
-			s.Height(k.Px(44)), s.NoShrink(true), s.PaddingX(k.Px(8)), s.Gap(k.Px(4)),
+			s.Height(k.Px(44)), s.NoShrink(true), s.PaddingX(k.Px(6)), s.Gap(k.Px(2)),
 			s.Align(s.Center), s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border),
 		).Children(func() {
-			ui.Row().Role(ui.RoleTabList).Label(L("Panel tabs")).Style(s.Grow(1), s.MinWidth(0), s.Gap(k.Px(2))).Children(func() {
-				for _, tab := range [][3]string{
-					{panelAgents, "bot", L("Agents")},
-					{panelTasks, "list-checks", L("Tasks")},
-					{panelGoal, "target", L("Goal")},
-					{panelPRs, "git-pull-request", L("PRs")},
-					{panelFiles, "file", L("Files")},
-				} {
-					name, icon, title := tab[0], tab[1], tab[2]
-					on := func() bool { return panelMemo.Get() == name }
-					ui.ButtonBase().Role(ui.RoleTab).Label(title).AccessSelected(on).Style(
-						s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
-						s.Height(k.Px(30)), s.PaddingX(k.Px(5)), s.Gap(k.Px(4)), s.Radius(k.Px(8)),
-						s.Cursor(s.CursorPointer), s.TextColor(t.MutedForeground),
-						s.Hover(s.Background(t.SidebarAccent.Alpha(0.5)), s.TextColor(t.Foreground)),
-						s.When(on, s.Background(t.SidebarAccent), s.TextColor(t.Foreground)),
-					).OnClick(func() {
-						a.setWsState(wsID, func(u *workstreamUI) { u.Panel = name })
-					}).Children(func() {
-						k.Icon(icon, 12, s.Color{})
-						k.Text(title, k.Dense(11, 12), k.Dense(16, 18)).Style(s.SingleLine(true))
-					})
-				}
+			ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Row().Role(ui.RoleTabList).Label(L("Panel tabs")).Style(s.Align(s.Center), s.Gap(k.Px(1))).Children(func() {
+					for _, tab := range [][3]string{
+						{panelAgents, "bot", L("Agents")},
+						{panelTasks, "list-checks", L("Tasks")},
+						{panelGoal, "target", L("Goal")},
+						{panelLedger, "layers", L("Ledger")},
+						{panelPRs, "git-pull-request", L("PRs")},
+						{panelFiles, "file", L("Files")},
+					} {
+						name, _, title := tab[0], tab[1], tab[2]
+						on := func() bool { return panelMemo.Get() == name }
+						ui.ButtonBase().Role(ui.RoleTab).Label(title).AccessSelected(on).Style(
+							s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+							s.Height(k.Px(28)), s.PaddingX(k.Px(7)), s.Radius(k.Px(7)),
+							s.Cursor(s.CursorPointer), s.TextColor(t.MutedForeground),
+							s.Hover(s.Background(t.SidebarAccent.Alpha(0.5)), s.TextColor(t.Foreground)),
+							s.When(on, s.Background(t.SidebarAccent), s.TextColor(t.Foreground)),
+						).OnClick(func() {
+							a.setWsState(wsID, func(u *workstreamUI) { u.Panel = name })
+						}).Children(func() {
+							k.Text(title, k.Dense(11, 12), k.Dense(16, 18)).Style(s.SingleLine(true), s.When(on, s.FontWeight(s.Medium)))
+						})
+					}
+				})
 			})
-			k.IconButton("panel-right-close", L("Hide panel"), 32).OnClick(func() {
+			k.IconButton("panel-right-close", L("Hide panel"), 28).OnClick(func() {
 				if drawer {
 					a.closeWorkstreamDrawer()
 				} else {
@@ -262,6 +264,8 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 				a.tasksPanel(wsID)
 			case panelGoal:
 				a.goalPanel(wsID)
+			case panelLedger:
+				a.ledgerPanel(wsID)
 			case panelPRs:
 				a.prsPanel(wsID)
 			case panelFiles:
@@ -1062,7 +1066,7 @@ func sameTasksSnapshot(a, b tasksSnapshot) bool {
 
 func sameWorkstreamTask(a, b gateway.WorkstreamTask) bool {
 	return a.ID == b.ID && a.Title == b.Title && a.Status == b.Status && a.Stage == b.Stage &&
-		slices.Equal(a.Links, b.Links)
+		a.Notes == b.Notes && a.Version == b.Version && slices.Equal(a.Links, b.Links)
 }
 
 type tasksCache struct {
@@ -1114,6 +1118,18 @@ func (a *App) loadTasks(wsID string, force bool) {
 			ws.tasksSig.Set(tasksSnapshot{
 				wsID: wsID, have: true, reading: false, unavail: tc.unavail, err: tc.err, list: tc.list,
 			})
+			if ws.pendingEditTaskWS == wsID && ws.pendingEditTaskID != "" {
+				target := ws.pendingEditTaskID
+				ws.pendingEditTaskWS, ws.pendingEditTaskID = "", ""
+				if err == nil {
+					for _, tk := range tc.list {
+						if tk.ID == target {
+							a.openEditTaskDialog(wsID, tk)
+							break
+						}
+					}
+				}
+			}
 		})
 	}()
 }
@@ -1160,6 +1176,7 @@ func (a *App) tasksPanel(wsID string) {
 			}
 			if a.findWorkstream(wsID) != nil {
 				a.loadTasks(wsID, false)
+				a.pollExperiments(wsID)
 			}
 			schedule()
 		})
@@ -1251,7 +1268,14 @@ func (a *App) tasksPanel(wsID string) {
 				}, k.Dense(11, 12), 16).Style(s.TextColor(t.MutedForeground), s.Grow(1))
 				k.IconButton("refresh-cw", L("Refresh tasks"), 26).
 					Disabled(func() bool { return ws.tasksSig.Get().reading }).
-					OnClick(func() { a.loadTasks(wsID, true) })
+					OnClick(func() {
+						a.loadTasks(wsID, true)
+						for _, task := range ws.tasksSig.Peek().list {
+							if experimentLinks(task) > 0 && ui.Untrack(func() bool { return a.experimentsShown(wsID, task) }) {
+								a.loadExperiments(wsID, task.ID, true)
+							}
+						}
+					})
 			})
 			if kind == tasksEmpty {
 				empty(L("No tasks yet"), L("Tasks created by the orchestrator show up here."))
@@ -1316,6 +1340,10 @@ func (a *App) tasksPanel(wsID string) {
 										ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.MinWidth(0)).Children(func() {
 											k.Text(tk.ID, 10, 14).Style(s.Font(k.Mono), s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.NoShrink(true))
 											k.Text(tk.Title, k.Dense(12, 13), k.Dense(18, 19.5)).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+											editTk := tk
+											k.IconButton("pencil", L("Edit task %s", tk.ID), 22).OnClick(func() {
+												a.openEditTaskDialog(wsID, editTk)
+											})
 										})
 										if tk.Stage != "" || ownerLabel != "" || prURL != "" {
 											ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.Wrap(true)).Children(func() {
@@ -1353,6 +1381,9 @@ func (a *App) tasksPanel(wsID string) {
 													})
 												}
 											})
+										}
+										if experimentLinks(tk) > 0 {
+											a.experimentsSection(wsID, tk)
 										}
 									})
 								}

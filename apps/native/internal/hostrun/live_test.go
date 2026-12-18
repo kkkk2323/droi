@@ -943,8 +943,8 @@ func TestLiveWorkstreams(t *testing.T) {
 	} else {
 		t.Logf("6: MCP tools the orchestrator's model is given: %v", given)
 	}
-	if given := mcpTools(t, ctx, lh.daemon, agent.SessionID); given["droi-workstream"] != 3 {
-		t.Errorf("6: the agent's model is given %v, want 3 tools of droi-workstream (report, read_task, list_tasks)", given)
+	if given := mcpTools(t, ctx, lh.daemon, agent.SessionID); given["droi-workstream"] != 4 {
+		t.Errorf("6: the agent's model is given %v, want 4 tools of droi-workstream (report, read_task, list_tasks, write_shared_file)", given)
 	} else {
 		t.Logf("6: MCP tools the agent's model is given: %v", given)
 	}
@@ -1045,8 +1045,8 @@ func TestLiveWorkstreams(t *testing.T) {
 		})
 		hidden := append(slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools), "mcp:droi-workstream/spawn_agent", "mcp:droi-workstream/send_message", "mcp:droi-workstream/rename_agent")
 		lh.checkHidden(t, "9: the handed-off agent", next, hidden)
-		if given := mcpTools(t, ctx, lh.daemon, next); given["droi-workstream"] != 3 {
-			t.Errorf("9: the handed-off agent's model is given %v, want 3 tools of droi-workstream", given)
+		if given := mcpTools(t, ctx, lh.daemon, next); given["droi-workstream"] != 4 {
+			t.Errorf("9: the handed-off agent's model is given %v, want 4 tools of droi-workstream", given)
 		} else {
 			t.Logf("9: MCP tools the handed-off agent's model is given: %v", given)
 		}
@@ -1059,8 +1059,8 @@ func TestLiveWorkstreams(t *testing.T) {
 			t.Fatalf("9: loading the handed-off agent after a restart: %v", err)
 		}
 		lh.checkHidden(t, "9: the handed-off agent after a Daemon restart", next, hidden)
-		if given := mcpTools(t, ctx, lh.daemon, next); given["droi-workstream"] != 3 {
-			t.Errorf("9: after a Daemon restart the handed-off agent's model is given %v, want 3 tools of droi-workstream", given)
+		if given := mcpTools(t, ctx, lh.daemon, next); given["droi-workstream"] != 4 {
+			t.Errorf("9: after a Daemon restart the handed-off agent's model is given %v, want 4 tools of droi-workstream", given)
 		} else {
 			t.Logf("9: after a Daemon restart, MCP tools the handed-off agent's model is given: %v", given)
 		}

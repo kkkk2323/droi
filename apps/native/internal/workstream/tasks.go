@@ -50,6 +50,7 @@ const (
 type TaskStatusEntry struct {
 	Status string `json:"status"`
 	Stage  string `json:"stage,omitempty"`
+	By     string `json:"by,omitempty"`
 	At     string `json:"at"`
 }
 
@@ -101,6 +102,62 @@ func (c *Coordinator) tasksDir(wsID string) string {
 	return filepath.Join(c.SharedFolder(wsID), tasksDirName)
 }
 
+// checkedTasksDir returns the real path of shared/tasks for wsID after
+// rejecting any symlink on the tasks directory itself or escape outside the
+// Workstream's Shared Folder. When create is false and tasks does not exist,
+// it returns os.ErrNotExist.
+func (c *Coordinator) checkedTasksDir(wsID string, create bool) (string, error) {
+	realRoot, err := c.sharedRootFor(wsID)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(realRoot, tasksDirName)
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if !create {
+			return "", os.ErrNotExist
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+		fi, err = os.Lstat(dir)
+	}
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", refuse("The tasks directory is not a plain folder.")
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	if !insideRoot(realRoot, resolved) {
+		return "", refuse("The tasks directory escapes the shared folder.")
+	}
+	return resolved, nil
+}
+
+// checkedTaskDir validates tasks/<id> inside tasksRoot without following symlinks.
+func checkedTaskDir(tasksRoot, id string) (string, error) {
+	dir := filepath.Join(tasksRoot, id)
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", errors.New("the task's folder is not a folder")
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	if !insideRoot(tasksRoot, resolved) {
+		return "", refuse("Task %s escapes the shared folder.", id)
+	}
+	return resolved, nil
+}
+
 func validTaskStatus(s string) bool {
 	switch s {
 	case TaskTodo, TaskInProgress, TaskInReview, TaskDone, TaskCanceled:
@@ -144,6 +201,10 @@ func validateTaskLinks(links []gateway.WorkstreamTaskLink) ([]gateway.Workstream
 		l.Label = strings.TrimSpace(l.Label)
 		switch l.Type {
 		case "session_id", "pr_url", "document", "url":
+		case experimentLinkType:
+			if experimentIDOf(l.Value) == "" {
+				return nil, fmt.Errorf("an experiment link names an experiment's file in the shared folder, %s/<task id>/<id>.json or %[1]s/<id>.json, not %q", experimentsDirName, l.Value)
+			}
 		default:
 			return nil, fmt.Errorf("invalid link type %q", l.Type)
 		}
@@ -195,7 +256,24 @@ func removeTaskLinks(existing, remove []gateway.WorkstreamTaskLink) []gateway.Wo
 	return out
 }
 
+// readTaskFile reads a task's record. Agents write in the Shared Folder with
+// their own file tools, so the record can be anything: one that is not a
+// plain file in a plain folder, or is larger than a Shared Folder file can
+// be, is refused rather than followed out of the folder or read whole.
 func readTaskFile(path string) (TaskRecord, error) {
+	if fi, err := os.Lstat(filepath.Dir(path)); err == nil && !fi.IsDir() {
+		return TaskRecord{}, errors.New("the task's folder is not a folder")
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return TaskRecord{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return TaskRecord{}, fmt.Errorf("%s is not a regular file", taskFileName)
+	}
+	if fi.Size() > maxSharedFileBytes {
+		return TaskRecord{}, fmt.Errorf("%s is larger than %d bytes", taskFileName, maxSharedFileBytes)
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return TaskRecord{}, err
@@ -233,10 +311,9 @@ func nextTaskNumber(root string) (int, error) {
 	}
 	entries, err := os.ReadDir(root)
 	if err == nil {
+		// Whatever has a task's name takes its number, a folder or not, so
+		// a new task is never written through a link an agent left there.
 		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
 			if m := taskNumRe.FindStringSubmatch(e.Name()); m != nil {
 				if n, err := strconv.Atoi(m[1]); err == nil && n >= next {
 					next = n + 1
@@ -285,7 +362,10 @@ func (c *Coordinator) createTask(wsID string, in taskCreateInput) (gateway.Works
 	m.Lock()
 	defer m.Unlock()
 
-	root := c.tasksDir(wsID)
+	root, err := c.checkedTasksDir(wsID, true)
+	if err != nil {
+		return gateway.WorkstreamTask{}, err
+	}
 	num, err := nextTaskNumber(root)
 	if err != nil {
 		return gateway.WorkstreamTask{}, err
@@ -326,7 +406,21 @@ func (c *Coordinator) readTask(wsID, taskID string) (gateway.WorkstreamTask, err
 	m.Lock()
 	defer m.Unlock()
 
-	rec, err := readTaskFile(filepath.Join(c.tasksDir(wsID), id, taskFileName))
+	root, err := c.checkedTasksDir(wsID, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return gateway.WorkstreamTask{}, fmt.Errorf("task %s not found", id)
+		}
+		return gateway.WorkstreamTask{}, err
+	}
+	dir, err := checkedTaskDir(root, id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return gateway.WorkstreamTask{}, fmt.Errorf("task %s not found", id)
+		}
+		return gateway.WorkstreamTask{}, err
+	}
+	rec, err := readTaskFile(filepath.Join(dir, taskFileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return gateway.WorkstreamTask{}, fmt.Errorf("task %s not found", id)
@@ -334,6 +428,41 @@ func (c *Coordinator) readTask(wsID, taskID string) (gateway.WorkstreamTask, err
 		return gateway.WorkstreamTask{}, err
 	}
 	return rec.toGateway(), nil
+}
+
+// UpdateTask implements gateway.WorkstreamTaskEditor for edits made by the user
+// in a Client. It records status/stage transitions with by: "user" and refuses
+// stale versions with *gateway.ConflictError.
+func (c *Coordinator) UpdateTask(_ context.Context, req gateway.UpdateWorkstreamTaskRequest) (gateway.WorkstreamTask, error) {
+	c.mu.Lock()
+	w := c.all[req.WorkstreamID]
+	c.mu.Unlock()
+	if w == nil {
+		return gateway.WorkstreamTask{}, refuse("There is no workstream %s.", req.WorkstreamID)
+	}
+	if req.Version <= 0 {
+		return gateway.WorkstreamTask{}, refuse("Task version must be positive.")
+	}
+	ver := req.Version
+	in := taskUpdateInput{
+		TaskID:          req.TaskID,
+		Title:           req.Title,
+		Notes:           req.Notes,
+		Status:          req.Status,
+		Stage:           req.Stage,
+		ClearStage:      req.Stage != nil && strings.TrimSpace(*req.Stage) == "",
+		ExpectedVersion: &ver,
+		By:              "user",
+	}
+	updated, err := c.updateTask(req.WorkstreamID, in)
+	if err != nil {
+		var conflict *gateway.ConflictError
+		if errors.As(err, &conflict) {
+			return gateway.WorkstreamTask{}, err
+		}
+		return gateway.WorkstreamTask{}, refuse("%s", err.Error())
+	}
+	return updated, nil
 }
 
 // ListTasks implements gateway.WorkstreamTaskStore.
@@ -363,7 +492,13 @@ func (c *Coordinator) listTasks(wsID string, statuses []string) ([]gateway.Works
 	m.Lock()
 	defer m.Unlock()
 
-	root := c.tasksDir(wsID)
+	root, err := c.checkedTasksDir(wsID, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []gateway.WorkstreamTask{}, nil, nil
+		}
+		return nil, nil, err
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -376,7 +511,9 @@ func (c *Coordinator) listTasks(wsID string, statuses []string) ([]gateway.Works
 		unreadable []unreadableTask
 	)
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		// A link where a task's folder should be goes on to readTaskFile,
+		// which says why it is no task.
+		if strings.HasPrefix(e.Name(), ".") || (!e.IsDir() && e.Type()&os.ModeSymlink == 0) {
 			continue
 		}
 		p := filepath.Join(root, e.Name(), taskFileName)
@@ -421,6 +558,7 @@ type taskUpdateInput struct {
 	AddLinks        []gateway.WorkstreamTaskLink
 	RemoveLinks     []gateway.WorkstreamTaskLink
 	ExpectedVersion *int
+	By              string
 }
 
 func (c *Coordinator) updateTask(wsID string, in taskUpdateInput) (gateway.WorkstreamTask, error) {
@@ -432,7 +570,20 @@ func (c *Coordinator) updateTask(wsID string, in taskUpdateInput) (gateway.Works
 	m.Lock()
 	defer m.Unlock()
 
-	dir := filepath.Join(c.tasksDir(wsID), id)
+	root, err := c.checkedTasksDir(wsID, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return gateway.WorkstreamTask{}, fmt.Errorf("task %s not found", id)
+		}
+		return gateway.WorkstreamTask{}, err
+	}
+	dir, err := checkedTaskDir(root, id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return gateway.WorkstreamTask{}, fmt.Errorf("task %s not found", id)
+		}
+		return gateway.WorkstreamTask{}, err
+	}
 	rec, err := readTaskFile(filepath.Join(dir, taskFileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -502,7 +653,7 @@ func (c *Coordinator) updateTask(wsID string, in taskUpdateInput) (gateway.Works
 	}
 	now := c.now()
 	if rec.Status != prevStatus || rec.Stage != prevStage {
-		rec.StatusHistory = append(rec.StatusHistory, TaskStatusEntry{Status: rec.Status, Stage: rec.Stage, At: now})
+		rec.StatusHistory = append(rec.StatusHistory, TaskStatusEntry{Status: rec.Status, Stage: rec.Stage, By: in.By, At: now})
 		if len(rec.StatusHistory) > maxTaskStatusHistory {
 			rec.StatusHistory = rec.StatusHistory[len(rec.StatusHistory)-maxTaskStatusHistory:]
 		}
@@ -525,9 +676,36 @@ func (c *Coordinator) deleteTask(wsID, taskID string) error {
 	m.Lock()
 	defer m.Unlock()
 
-	dir := filepath.Join(c.tasksDir(wsID), id)
-	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+	root, err := c.checkedTasksDir(wsID, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("task %s not found", id)
+		}
+		return err
+	}
+	dir := filepath.Join(root, id)
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("task %s not found", id)
+	}
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		// The record goes last, so a delete that fails part way leaves a
+		// task read_task still finds.
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.Name() == taskFileName {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		return err
@@ -536,10 +714,22 @@ func (c *Coordinator) deleteTask(wsID, taskID string) error {
 	return nil
 }
 
-func (c *Coordinator) prepareTaskHandOff(wsID, taskID string) (string, error) {
+// maxHandOffLinks is how many of a task's links a hand-off shows.
+const maxHandOffLinks = 10
+
+// prepareTaskHandOff is the block that opens a message handing the task to
+// an agent: its title, status, notes and links. An agent the task already
+// links to, by any of the Sessions in recipient, has had that block, so it
+// gets one line that names the task.
+func (c *Coordinator) prepareTaskHandOff(wsID, taskID string, recipient ...string) (string, error) {
 	t, err := c.readTask(wsID, taskID)
 	if err != nil {
 		return "", err
+	}
+	if slices.ContainsFunc(t.Links, func(l gateway.WorkstreamTaskLink) bool {
+		return l.Type == "session_id" && slices.Contains(recipient, l.Value)
+	}) {
+		return fmt.Sprintf("Task %s: %s (status: %s; use %s for its notes and links)", t.ID, t.Title, t.Status, ToolReadTask), nil
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Task %s: %s\nStatus: %s", t.ID, t.Title, t.Status)
@@ -552,12 +742,15 @@ func (c *Coordinator) prepareTaskHandOff(wsID, taskID string) (string, error) {
 	}
 	if len(t.Links) > 0 {
 		b.WriteString("Links:")
-		for _, l := range t.Links {
+		for _, l := range t.Links[:min(len(t.Links), maxHandOffLinks)] {
 			if l.Label != "" {
 				fmt.Fprintf(&b, " [%s] %s (%s)", l.Type, l.Value, l.Label)
 			} else {
 				fmt.Fprintf(&b, " [%s] %s", l.Type, l.Value)
 			}
+		}
+		if more := len(t.Links) - maxHandOffLinks; more > 0 {
+			fmt.Fprintf(&b, " (and %d more; use %s for all of them)", more, ToolReadTask)
 		}
 		b.WriteByte('\n')
 	}

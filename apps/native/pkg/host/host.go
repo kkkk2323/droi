@@ -346,6 +346,9 @@ func (h *Host) runtimeOverlay() string {
 	if h.cfg.Overlay != nil {
 		o = o.Add(h.cfg.Overlay())
 	}
+	if len(o.Skills) > 0 {
+		o.Skills = overlaySkills(h.DroidVersion(), o.Skills)
+	}
 	if m.Executable != "" || !o.empty() {
 		path := filepath.Join(h.cfg.UserData, "runtime-overlay.json")
 		if err := WriteRuntimeOverlay(path, BuildRuntimeOverlayWith(m, o)); err != nil {

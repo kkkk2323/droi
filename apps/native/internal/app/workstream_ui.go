@@ -21,6 +21,7 @@ const (
 	panelAgents = "agents"
 	panelTasks  = "tasks"
 	panelGoal   = "goal"
+	panelLedger = "ledger"
 	panelPRs    = "prs"
 	panelFiles  = "files"
 )
@@ -85,6 +86,8 @@ func (u workstreamUI) panel() string {
 		return panelFiles
 	case panelGoal:
 		return panelGoal
+	case panelLedger:
+		return panelLedger
 	case panelPRs:
 		return panelPRs
 	}

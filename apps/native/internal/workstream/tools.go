@@ -23,7 +23,8 @@ import (
 // Host tool bridge.
 const ServerName = "droi-workstream"
 
-// The tools: the orchestrator's, the shared task tools, and an agent's report.
+// The tools: the orchestrator's, the ones every participant has (reading
+// tasks and writing in the Shared Folder), and an agent's report.
 const (
 	ToolSpawnAgent      = "spawn_agent"
 	ToolSendMessage     = "send_message"
@@ -52,7 +53,7 @@ var OrchestratorDisabledBuiltinTools = []string{
 
 var orchestratorOnlyTools = []string{
 	ToolSpawnAgent, ToolSendMessage, ToolListAgents, ToolInterruptAgent, ToolRenameAgent, ToolArchiveAgent,
-	ToolCreateTask, ToolUpdateTask, ToolDeleteTask, ToolWriteSharedFile,
+	ToolCreateTask, ToolUpdateTask, ToolDeleteTask,
 }
 
 var orchestratorTools = []string{
@@ -67,8 +68,8 @@ var agentID = map[string]any{"type": "string", "description": "The agent's sessi
 var taskLinkSchema = map[string]any{
 	"type": "object",
 	"properties": map[string]any{
-		"type":  map[string]any{"type": "string", "enum": []string{"session_id", "pr_url", "document", "url"}},
-		"value": map[string]any{"type": "string"},
+		"type":  map[string]any{"type": "string", "enum": []string{"session_id", "pr_url", "document", "url", experimentLinkType}},
+		"value": map[string]any{"type": "string", "description": "An agent's session id, a pull request's URL, a file's path in the shared folder, any other page's URL, or, for an experiment, the path of the experiment's file in the shared folder (experiments/<task id>/<id>.json)."},
 		"label": map[string]any{"type": "string"},
 	},
 	"required":             []string{"type", "value"},
@@ -135,10 +136,10 @@ var toolList = []map[string]any{
 	},
 	{
 		"name":        ToolReport,
-		"description": "Report to the orchestrator that leads you: when a task is done, when you are blocked, or when you find something that changes the plan.",
+		"description": "Report to the orchestrator that leads you: when a task is done, when you open a pull request, when you are blocked, or when you find something that changes the plan.",
 		"inputSchema": object(map[string]any{
 			"kind":    map[string]any{"type": "string", "enum": []string{"done", "blocked", "update"}, "description": "done, blocked or update."},
-			"message": map[string]any{"type": "string", "description": "What you did or found, where (files, commits, branch), how you checked it, and what is left or what you need."},
+			"message": map[string]any{"type": "string", "description": "What you did or found, where (files, commits, branch, pull request URL), how you checked it, what the user decided in your session, and what is left or what you need."},
 		}, "kind", "message"),
 	},
 	{
@@ -265,6 +266,27 @@ func (c *Coordinator) Call(ctx context.Context, tool string, args map[string]any
 			payload["unreadable"] = unreadable
 		}
 		return jsonResult(payload)
+	case ToolWriteSharedFile:
+		w := c.participantWorkstream(ctx, sessionID)
+		if w == nil {
+			if title := c.archivedTitle(sessionID); title != "" {
+				return mcpserver.Result{}, fmt.Errorf("The workstream %q is archived.", title)
+			}
+			return mcpserver.Result{}, fmt.Errorf("Only a participant of a Droi workstream can call %s.", tool)
+		}
+		createOnly, _ := args["create_only"].(bool)
+		meta, err := c.WriteSharedFile(ctx, gateway.WriteSharedFileRequest{
+			ID:              w.ID,
+			Path:            str(args, "path"),
+			Content:         strRaw(args, "content"),
+			Encoding:        "utf8",
+			BaseFingerprint: str(args, "base_fingerprint"),
+			CreateOnly:      createOnly,
+		})
+		if err != nil {
+			return mcpserver.Result{}, err
+		}
+		return jsonResult(meta)
 	}
 
 	known := false
@@ -392,20 +414,6 @@ func (c *Coordinator) Call(ctx context.Context, tool string, args map[string]any
 			return mcpserver.Result{}, err
 		}
 		return jsonResult(map[string]any{"task_id": taskID, "deleted": true})
-	case ToolWriteSharedFile:
-		createOnly, _ := args["create_only"].(bool)
-		meta, err := c.WriteSharedFile(ctx, gateway.WriteSharedFileRequest{
-			ID:              w.ID,
-			Path:            str(args, "path"),
-			Content:         strRaw(args, "content"),
-			Encoding:        "utf8",
-			BaseFingerprint: str(args, "base_fingerprint"),
-			CreateOnly:      createOnly,
-		})
-		if err != nil {
-			return mcpserver.Result{}, err
-		}
-		return jsonResult(meta)
 	}
 
 	if tool == ToolSendMessage {
@@ -418,7 +426,10 @@ func (c *Coordinator) Call(ctx context.Context, tool string, args map[string]any
 			return mcpserver.Result{}, errors.New("message is empty.")
 		}
 		if taskID != "" {
-			block, err := c.prepareTaskHandOff(w.ID, taskID)
+			c.mu.Lock()
+			sessions := append([]string{a.SessionID}, a.PreviousSessionIDs...)
+			c.mu.Unlock()
+			block, err := c.prepareTaskHandOff(w.ID, taskID, sessions...)
 			if err != nil {
 				return mcpserver.Result{}, err
 			}

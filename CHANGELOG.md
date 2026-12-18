@@ -1,3 +1,19 @@
+## Unreleased
+
+### Added
+
+- Synced Workstreams with droid 1.36.1 workflows (ADR 0043): added the Runtime Overlay `autoresearch` and `ledger` skills, the **Research** starter in Desktop and Phone App, lenient Experiment (`GET /workstreams/experiments`) and Ledger (`GET /workstreams/ledgers`) readers, collapsible Experiments tables in the Tasks view, and the **Ledger** tab on Desktop and Phone App (#383).
+- Added user-editable tasks (`POST /workstreams/task` with optimistic version conflict checking and `by: "user"` status history): full task editing dialog on Desktop and quick status switcher on Phone App (#383).
+- Added clickable in-chat Workstream links (`[title](agent://<id>)`, `[title](document://<path>)`, and `` `TASK-<n>` ``) and inline enlargeable outcome evidence images (`![alt](document://evidence/<file>.png)`) loaded from the Shared Folder via the Gateway (#383).
+
+### Changed
+
+- Hardened Workstream task file reads (`os.Lstat`, symlink and size guards), ordered task deletion to remove `task.json` last, shortened repeat task hand-offs to linked agents with a 10-link cap, enabled `write_shared_file` for Workstream Agents, hid `ListOrganizationSessions`/`ViewOrganizationSession`, and added eight prompt alignment rules (#383).
+
+### Fixed
+
+- Fixed Phone App's `workstreams.archive(id)` to pass `id` as a query parameter matching the Gateway contract (#383).
+
 ## 1.104.2 - 2026-12-18
 
 ### Fixed

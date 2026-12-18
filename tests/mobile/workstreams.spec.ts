@@ -311,3 +311,280 @@ test('older gateways without /workstreams/tasks answer cleanly on mobile', async
     'Not supported by this host.',
   )
 })
+
+test('tasks sheet renders linked experiments, opens experiment files, and handles older hosts', async ({
+  page,
+  fakeDaemon,
+}) => {
+  await page.route(
+    (url) => url.pathname === '/workstreams/tasks',
+    (route) =>
+      route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: [
+          {
+            id: 'TASK-1',
+            title: 'Cut checkout p95 latency',
+            status: 'in_progress',
+            stage: 'optimize',
+            links: [
+              { type: 'experiment', value: 'experiments/exp-000.json' },
+              { type: 'experiment', value: 'experiments/exp-002.json' },
+              { type: 'experiment', value: 'experiments/broken.json' },
+            ],
+            version: 1,
+            createdAt: '2026-12-01T00:00:00Z',
+            updatedAt: '2026-12-01T00:00:00Z',
+          },
+        ],
+      }),
+  )
+  await page.route(
+    (url) => url.pathname === '/workstreams/experiments',
+    (route) =>
+      route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: {
+          experiments: [
+            {
+              id: 'EXP-002',
+              path: 'experiments/exp-002.json',
+              title: 'Batch price lookup',
+              status: 'kept',
+              rank: 1,
+              costUsd: 0.35,
+              metrics: [
+                {
+                  name: 'p95',
+                  label: 'p95',
+                  key: true,
+                  direction: 'min',
+                  unit: 'ms',
+                  value: 290,
+                  baseline: 420,
+                  delta: -31,
+                },
+              ],
+            },
+            {
+              id: 'EXP-000',
+              path: 'experiments/exp-000.json',
+              title: 'Baseline checkout',
+              status: 'baseline',
+              metrics: [
+                {
+                  name: 'p95',
+                  label: 'p95',
+                  key: true,
+                  direction: 'min',
+                  unit: 'ms',
+                  value: 420,
+                  baseline: 420,
+                },
+              ],
+            },
+          ],
+          unreadable: [{ path: 'experiments/broken.json', reason: 'invalid JSON' }],
+        },
+      }),
+  )
+  await page.route(
+    (url) => url.pathname === '/workstreams/file',
+    (route) =>
+      route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: {
+          path: 'experiments/exp-002.json',
+          content: '{"id":"EXP-002","title":"Batch price lookup"}',
+          encoding: 'utf-8',
+          size: 45,
+          fingerprint: 'exp2',
+          modifiedAtMs: 1700000000000,
+        },
+      }),
+  )
+
+  await pairPhone(page, fakeDaemon)
+  await pickSession(page, /Payments migration/)
+  await page.getByRole('button', { name: /3 agents/ }).click()
+  const dialog = page.getByRole('dialog', { name: 'Agents' })
+  await dialog.getByRole('tab', { name: 'Tasks' }).click()
+
+  const tasksDialog = page.getByRole('dialog', { name: 'Tasks' })
+  await expect(tasksDialog).toContainText('3 experiments')
+  await expect(tasksDialog).toContainText('1 kept')
+  await expect(tasksDialog).toContainText('Batch price lookup')
+  await expect(tasksDialog).toContainText('290 ms')
+  await expect(tasksDialog).toContainText('−31%')
+  await expect(tasksDialog).toContainText('$0.35')
+  await expect(tasksDialog).toContainText('1 linked file is not an experiment')
+
+  // Click experiment row to preview its Shared Folder JSON, then return to Tasks.
+  await tasksDialog.getByRole('listitem', { name: 'Experiment EXP-002, Kept #1' }).click()
+  const filesDialog = page.getByRole('dialog', { name: 'Files' })
+  await expect(filesDialog).toContainText('experiments/exp-002.json')
+  await expect(filesDialog).toContainText('Batch price lookup')
+  await filesDialog.getByRole('button', { name: 'Back to tasks' }).click()
+  await expect(page.getByRole('dialog', { name: 'Tasks' })).toBeVisible()
+})
+
+test('new workstream sheet lets the user pick the Research starter', async ({
+  page,
+  fakeDaemon,
+}) => {
+  let sentBody: Record<string, unknown> | null = null
+  await page.route(
+    (url) => url.pathname === '/workstreams/create',
+    async (route) => {
+      sentBody = route.request().postDataJSON() as Record<string, unknown>
+      await route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: {
+          workstreamId: 'ws-research',
+          orchestratorId: orchestrator.sessionId,
+          starter: 'research',
+        },
+      })
+    },
+  )
+
+  await pairPhone(page, fakeDaemon)
+  await openSessionList(page)
+  await page.getByRole('button', { name: 'New workstream' }).click()
+  const dialog = page.getByRole('dialog', { name: 'New Workstream' })
+  await dialog.getByLabel('Workstream name').fill('Optimize query planner')
+  await dialog.getByRole('radio', { name: 'Research' }).click()
+  await expect(dialog).toContainText('autoresearch')
+  await dialog.getByRole('button', { name: 'Start' }).click()
+  await expect
+    .poll(() => sentBody)
+    .toMatchObject({
+      title: 'Optimize query planner',
+      starter: 'research',
+    })
+})
+
+test('tasks sheet lets the user change task status and handles 409 conflicts', async ({
+  page,
+  fakeDaemon,
+}) => {
+  let currentStatus = 'todo'
+  let currentVersion = 1
+  let conflictNext = false
+  let lastUpdate: Record<string, unknown> | null = null
+
+  await page.route(
+    (url) => url.pathname === '/workstreams/tasks',
+    (route) =>
+      route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: [
+          {
+            id: 'TASK-1',
+            title: 'Ship mobile status toggle',
+            status: currentStatus,
+            version: currentVersion,
+            createdAt: '2026-12-01T00:00:00Z',
+            updatedAt: '2026-12-01T00:00:00Z',
+          },
+        ],
+      }),
+  )
+  await page.route(
+    (url) => url.pathname === '/workstreams/task',
+    async (route) => {
+      const body = route.request().postDataJSON() as Record<string, unknown>
+      lastUpdate = body
+      if (conflictNext) {
+        conflictNext = false
+        currentVersion = 5
+        await route.fulfill({
+          status: 409,
+          headers: { 'access-control-allow-origin': '*' },
+          json: { code: 'revision_conflict', reason: 'stale version' },
+        })
+        return
+      }
+      currentStatus = String(body.status ?? currentStatus)
+      currentVersion += 1
+      await route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: {
+          id: 'TASK-1',
+          title: 'Ship mobile status toggle',
+          status: currentStatus,
+          version: currentVersion,
+          createdAt: '2026-12-01T00:00:00Z',
+          updatedAt: '2026-12-01T00:00:00Z',
+        },
+      })
+    },
+  )
+
+  await pairPhone(page, fakeDaemon)
+  await pickSession(page, /Payments migration/)
+  await page.getByRole('button', { name: /3 agents/ }).click()
+  const dialog = page.getByRole('dialog', { name: 'Agents' })
+  await dialog.getByRole('tab', { name: 'Tasks' }).click()
+
+  const tasksDialog = page.getByRole('dialog', { name: 'Tasks' })
+  await tasksDialog.getByRole('button', { name: 'Change status of TASK-1' }).click()
+  await tasksDialog.getByRole('radio', { name: 'Done' }).click()
+  await expect
+    .poll(() => lastUpdate)
+    .toMatchObject({
+      taskId: 'TASK-1',
+      version: 1,
+      status: 'done',
+    })
+  await expect(tasksDialog.getByRole('group', { name: 'Done' })).toContainText(
+    'Ship mobile status toggle',
+  )
+
+  conflictNext = true
+  await tasksDialog.getByRole('button', { name: 'Change status of TASK-1' }).click()
+  await tasksDialog.getByRole('radio', { name: 'In progress' }).click()
+  await expect(tasksDialog).toContainText(
+    'This task changed elsewhere. Reloaded the latest version.',
+  )
+})
+
+test('workstream sheet renders ledgers in the Ledger tab', async ({ page, fakeDaemon }) => {
+  await page.route(
+    (url) => url.pathname === '/workstreams/ledgers',
+    (route) =>
+      route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: {
+          ledgers: [
+            {
+              id: 'pay',
+              path: 'ledgers/pay.json',
+              title: 'Payment gRPC migration',
+              promised: true,
+              progressEstimate: 0.65,
+              status: 'Porting billing RPCs',
+              summary: 'Checkout complete.',
+              remainingWork: 'Cut over clients.',
+              documents: [],
+              efforts: [{ id: 'e1', title: 'Billing endpoints', agents: [] }],
+              history: [],
+            },
+          ],
+          unreadable: [],
+        },
+      }),
+  )
+
+  await pairPhone(page, fakeDaemon)
+  await pickSession(page, /Payments migration/)
+  await page.getByRole('button', { name: /3 agents/ }).click()
+  const dialog = page.getByRole('dialog', { name: 'Agents' })
+  await dialog.getByRole('tab', { name: 'Ledger' }).click()
+
+  const ledgerDialog = page.getByRole('dialog', { name: 'Ledger' })
+  await expect(ledgerDialog).toContainText('Payment gRPC migration')
+  await expect(ledgerDialog).toContainText('65%')
+  await expect(ledgerDialog).toContainText('Porting billing RPCs')
+  await expect(ledgerDialog).toContainText('Billing endpoints')
+})

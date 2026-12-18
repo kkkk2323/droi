@@ -185,6 +185,9 @@ export const GATEWAY_WORKSTREAM_AGENT_INTERRUPT_PATH = '/workstreams/agent/inter
 export const GATEWAY_WORKSTREAM_AGENT_RENAME_PATH = '/workstreams/agent/rename'
 export const GATEWAY_WORKSTREAM_AGENT_ARCHIVE_PATH = '/workstreams/agent/archive'
 export const GATEWAY_WORKSTREAM_TASKS_PATH = '/workstreams/tasks'
+export const GATEWAY_WORKSTREAM_TASK_PATH = '/workstreams/task'
+export const GATEWAY_WORKSTREAM_EXPERIMENTS_PATH = '/workstreams/experiments'
+export const GATEWAY_WORKSTREAM_LEDGERS_PATH = '/workstreams/ledgers'
 export const GATEWAY_WORKSTREAM_FILES_PATH = '/workstreams/files'
 export const GATEWAY_WORKSTREAM_FILE_PATH = '/workstreams/file'
 
@@ -192,6 +195,7 @@ export const GATEWAY_WORKSTREAM_ID_QUERY = 'id'
 export const GATEWAY_WORKSTREAM_STATUS_QUERY = 'status'
 export const GATEWAY_WORKSTREAM_PREFIX_QUERY = 'prefix'
 export const GATEWAY_WORKSTREAM_PATH_QUERY = 'path'
+export const GATEWAY_WORKSTREAM_TASK_QUERY = 'task'
 
 export interface GatewayWorkstreamReport {
   kind: string
@@ -226,10 +230,15 @@ export interface GatewayWorkstream {
   agents: GatewayWorkstreamAgent[]
 }
 
+/** The `starter` of an autoresearch run (ADR 0043). */
+export const WORKSTREAM_STARTER_RESEARCH = 'research'
+
 export interface CreateWorkstreamRequest {
   title: string
   workspace: string
   goal?: string
+  /** How the Workstream sets out; a Host that does not have the starter refuses the request. */
+  starter?: string
   symbol?: string
   model?: string
   reasoningEffort?: string
@@ -240,6 +249,8 @@ export interface CreateWorkstreamRequest {
 export interface WorkstreamCreated {
   workstreamId: string
   orchestratorId: string
+  /** The starter it set out with; absent from a Host older than starters, which leaves one out. */
+  starter?: string
 }
 
 export interface WorkstreamArchived {
@@ -252,6 +263,7 @@ export interface WorkstreamAgentArchived {
   reason?: string
 }
 
+/** `type` is `session_id`, `pr_url`, `document`, `url` or `experiment`. */
 export interface WorkstreamTaskLink {
   type: string
   value: string
@@ -269,6 +281,117 @@ export interface WorkstreamTask {
   version: number
   createdAt: string
   updatedAt: string
+}
+
+export interface UpdateWorkstreamTaskRequest {
+  workstreamId: string
+  taskId: string
+  version: number
+  title?: string
+  notes?: string
+  status?: string
+  stage?: string
+}
+
+/** One measure of an Experiment; `name` is its key in the Experiment's file. */
+export interface WorkstreamExperimentMetric {
+  name: string
+  label: string
+  /** `usd` and `percent` read as money and percent; any other shows after the value. */
+  unit?: string
+  /** `min` or `max`, which way the metric improves; any other value cannot be judged. */
+  direction?: string
+  baseline?: number
+  value?: number
+  /** The change against the baseline: percentage points for `percent`, percent change otherwise. */
+  delta?: number
+  /** How far the value moves between repeats, in the metric's unit. */
+  noise?: number
+  goal?: number
+  /** A bound every ranked result must hold: at most for `min`, at least for `max`. */
+  limit?: number
+  decimals?: number
+  /** Key metrics are the ones a list shows as columns. */
+  key?: boolean
+}
+
+/**
+ * One attempt of an autoresearch run (ADR 0043), read from the file `path` in the
+ * Workstream's Shared Folder. `status` is `queued`, `running`, `kept`, `discarded` or
+ * `baseline`, or a value a newer skill writes.
+ */
+export interface WorkstreamExperiment {
+  id: string
+  path: string
+  title: string
+  status: string
+  hypothesis?: string
+  change?: string
+  metrics: WorkstreamExperimentMetric[]
+  costUsd?: number
+  /** Its place among the results that hold every limit. */
+  rank?: number
+  notes?: string
+  links?: WorkstreamTaskLink[]
+  createdAt?: string
+  modifiedAtMs?: number
+}
+
+/** The Experiments a task links, and the linked files that are not one, each with why. */
+export interface WorkstreamExperiments {
+  experiments: WorkstreamExperiment[]
+  unreadable: { path: string; reason: string }[]
+}
+
+export interface WorkstreamLedgerDocument {
+  path: string
+  label?: string
+}
+
+export interface WorkstreamLedgerAgent {
+  sessionId: string
+  assignment?: string
+}
+
+export interface WorkstreamLedgerEffort {
+  id: string
+  title: string
+  description?: string
+  agents: WorkstreamLedgerAgent[]
+  taskIds?: string[]
+}
+
+export interface WorkstreamLedgerHistory {
+  id: string
+  title: string
+  description?: string
+  recordedAt?: string
+  kind?: string
+  taskIds?: string[]
+}
+
+export interface WorkstreamLedger {
+  id: string
+  path: string
+  title?: string
+  about?: string
+  promised?: boolean
+  state?: string
+  progressEstimate?: number
+  taskIds?: string[]
+  documents: WorkstreamLedgerDocument[]
+  skippedDocuments?: number
+  status?: string
+  summary?: string
+  remainingWork?: string
+  efforts: WorkstreamLedgerEffort[]
+  history: WorkstreamLedgerHistory[]
+  modifiedAtMs?: number
+}
+
+export interface WorkstreamLedgers {
+  ledgers: WorkstreamLedger[]
+  unreadable: { path: string; reason: string }[]
 }
 
 export interface SharedFileEntry {
@@ -296,6 +419,7 @@ export function gatewayWorkstreamUrl(
     statuses?: readonly string[]
     prefix?: string
     path?: string
+    task?: string
   },
 ): string {
   const url = gatewayEndpoint(gatewayHttpUrl, endpoint)
@@ -306,5 +430,6 @@ export function gatewayWorkstreamUrl(
   }
   if (params?.prefix) url.searchParams.set(GATEWAY_WORKSTREAM_PREFIX_QUERY, params.prefix)
   if (params?.path) url.searchParams.set(GATEWAY_WORKSTREAM_PATH_QUERY, params.path)
+  if (params?.task) url.searchParams.set(GATEWAY_WORKSTREAM_TASK_QUERY, params.task)
   return url.toString()
 }

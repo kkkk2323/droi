@@ -87,6 +87,15 @@ type Env struct {
 	// OpenAgents shows the list of the Workstream's agents; nil leaves the
 	// list_agents row without the click.
 	OpenAgents func()
+	// OnLink handles clicks on Markdown links; returning false falls back to
+	// opening http/https/mailto URLs in the system browser.
+	OnLink func(url string) bool
+	// CodeLink turns an inline-code span into a link destination when it
+	// returns ok == true (e.g. `TASK-1` -> task://TASK-1).
+	CodeLink func(code string) (dest string, ok bool)
+	// LoadImage, optional, loads an image URL (such as document://evidence/...)
+	// before falling back to local workspace image files.
+	LoadImage func(url string) (ui.ImageSource, error)
 	// Local tells whether the Daemon runs on this computer, where a
 	// background command's output file and process can be looked at; nil
 	// when it never does.
@@ -331,6 +340,16 @@ func New(id string, env Env) *View {
 		return &subagents.Links{ByToolUse: by, RunOf: v.subagentRun, Latest: subagents.LatestCalls(entries, by)}
 	}, func(a, b *subagents.Links) bool { return a == b })
 	v.md.Load = v.loadImage
+	if env.OnLink != nil {
+		onLink := env.OnLink
+		v.md.OnLink = func(u string) {
+			if onLink(u) {
+				return
+			}
+			openExternalLink(u)
+		}
+	}
+	v.md.CodeLink = env.CodeLink
 	v.md.Enlarge = func(bm *ui.Bitmap, label string) {
 		v.zoomImgSig.Set(zoomState{bm: bm, label: label})
 		v.zoomOpenSig.Set(true)

@@ -58,6 +58,7 @@ func (a *App) phoneList() {
 	a.renameAgentDialog()
 	a.archiveAgentForceDialog()
 	a.remoteFilePreviewDialog()
+	a.editTaskDialog()
 }
 
 // pickImages asks for images to attach, off the UI thread: the app's own

@@ -1520,3 +1520,368 @@ func TestPRsTabContextMenuOpensAgentAndCachesQueries(t *testing.T) {
 		return h.a.wsState("ws-1").Active == "agent-1"
 	})
 }
+
+func TestTasksTabShowsLinkedExperimentsAndOpensFile(t *testing.T) {
+	rank1 := 1
+	p95Base, p95Best, p95Bad := 420.0, 290.0, 510.0
+	p95BestDelta, p95BadDelta := -31.0, 21.4
+	memBase, memBest, memBad, memLimit := 180.0, 175.0, 240.0, 200.0
+	memBestDelta, memBadDelta := -2.8, 33.3
+	cost := 0.35
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		tasks: []gateway.WorkstreamTask{
+			{
+				ID:     "TASK-1",
+				Title:  "Cut checkout p95 latency",
+				Status: "in_progress",
+				Stage:  "optimize",
+				Links: []gateway.WorkstreamTaskLink{
+					{Type: "experiment", Value: "experiments/exp-000.json"},
+					{Type: "experiment", Value: "experiments/exp-001.json"},
+					{Type: "experiment", Value: "experiments/exp-002.json"},
+					{Type: "experiment", Value: "experiments/broken.json"},
+				},
+			},
+			{
+				ID:     "TASK-2",
+				Title:  "Trim cold start",
+				Status: "done",
+				Links: []gateway.WorkstreamTaskLink{
+					{Type: "experiment", Value: "experiments/exp-010.json"},
+				},
+			},
+		},
+		experiments: map[string]gateway.WorkstreamExperiments{
+			"TASK-1": {
+				Experiments: []gateway.WorkstreamExperiment{
+					{
+						ID: "EXP-000", Path: "experiments/exp-000.json", Title: "Baseline checkout", Status: "baseline",
+						Metrics: []gateway.WorkstreamExperimentMetric{
+							{Name: "p95", Label: "p95", Key: true, Direction: "min", Unit: "ms", Value: &p95Base, Baseline: &p95Base},
+							{Name: "mem", Label: "RSS", Key: true, Direction: "min", Unit: "MB", Value: &memBase, Baseline: &memBase, Limit: &memLimit},
+						},
+					},
+					{
+						ID: "EXP-001", Path: "experiments/exp-001.json", Title: "Preload all catalogs", Status: "discarded",
+						Metrics: []gateway.WorkstreamExperimentMetric{
+							{Name: "p95", Label: "p95", Key: true, Direction: "min", Unit: "ms", Value: &p95Bad, Baseline: &p95Base, Delta: &p95BadDelta},
+							{Name: "mem", Label: "RSS", Key: true, Direction: "min", Unit: "MB", Value: &memBad, Baseline: &memBase, Delta: &memBadDelta, Limit: &memLimit},
+						},
+					},
+					{
+						ID: "EXP-002", Path: "experiments/exp-002.json", Title: "Batch price lookup", Status: "kept", Rank: &rank1, CostUSD: &cost,
+						Metrics: []gateway.WorkstreamExperimentMetric{
+							{Name: "p95", Label: "p95", Key: true, Direction: "min", Unit: "ms", Value: &p95Best, Baseline: &p95Base, Delta: &p95BestDelta},
+							{Name: "mem", Label: "RSS", Key: true, Direction: "min", Unit: "MB", Value: &memBest, Baseline: &memBase, Delta: &memBestDelta, Limit: &memLimit},
+						},
+					},
+				},
+				Unreadable: []gateway.WorkstreamExperimentUnreadable{
+					{Path: "experiments/broken.json", Reason: "invalid JSON"},
+				},
+			},
+			"TASK-2": {
+				Experiments: []gateway.WorkstreamExperiment{
+					{ID: "EXP-010", Path: "experiments/exp-010.json", Title: "Lazy load fonts", Status: "kept", Rank: &rank1},
+				},
+			},
+		},
+		sharedData: map[string]gateway.SharedFileContent{
+			"experiments/exp-002.json": {
+				Path:     "experiments/exp-002.json",
+				Content:  `{"id":"EXP-002","title":"Batch price lookup","status":"kept"}`,
+				Encoding: "utf-8",
+			},
+		},
+	}
+
+	h := workstreamsHarness(t, fake, nil)
+	h.openOrchestrator()
+	h.click("Tasks")
+	h.until("in-progress task experiments auto-open", func() bool {
+		return h.hasText("4 experiments") &&
+			h.hasText("1 kept") &&
+			h.hasText("EXP-002") &&
+			h.hasText("Batch price lookup") &&
+			h.hasText("Kept #1") &&
+			h.hasText("290 ms") &&
+			h.hasText("−31%") &&
+			h.hasText("$0.35") &&
+			h.hasText("1 linked file is not an experiment")
+	})
+
+	// Baseline sorts first, then Kept #1, then Discarded.
+	if !(h.indexOfText("EXP-000") < h.indexOfText("EXP-002") && h.indexOfText("EXP-002") < h.indexOfText("EXP-001")) {
+		t.Fatalf("unexpected experiment order: %q", h.tt.Texts())
+	}
+	// Done task's experiments start collapsed.
+	if h.hasText("EXP-010") {
+		t.Fatalf("done task experiments should start collapsed: %q", h.tt.Texts())
+	}
+
+	h.shot("workstream-tasks-experiments")
+
+	// Expand done task's experiments.
+	h.click("Experiments of TASK-2")
+	h.until("done task experiment shown", func() bool { return h.hasText("EXP-010") && h.hasText("Lazy load fonts") })
+
+	// Click an experiment row to open its Shared Folder file preview.
+	h.click("Experiment EXP-002, Kept #1")
+	h.until("experiment file preview opened", func() bool {
+		return h.hasText("experiments/exp-002.json") && h.hasText(`{"id":"EXP-002","title":"Batch price lookup","status":"kept"}`)
+	})
+
+	// Close preview and collapse TASK-1's experiments.
+	h.click("Close")
+	h.click("Experiments of TASK-1")
+	h.until("task 1 experiments collapsed", func() bool { return !h.hasText("EXP-002") })
+}
+
+// olderHostWorkstreams serves Workstreams and Tasks, but does not implement
+// gateway.WorkstreamExperimentStore (like a Host running an older Droi).
+type olderHostWorkstreams struct {
+	inner *fakeWorkstreams
+}
+
+func (o *olderHostWorkstreams) List(ctx context.Context) ([]gateway.Workstream, error) {
+	return o.inner.List(ctx)
+}
+func (o *olderHostWorkstreams) Create(ctx context.Context, w gateway.NewWorkstream) (gateway.WorkstreamCreated, error) {
+	return o.inner.Create(ctx, w)
+}
+func (o *olderHostWorkstreams) SetAgentSettings(ctx context.Context, s gateway.WorkstreamSettings) error {
+	return o.inner.SetAgentSettings(ctx, s)
+}
+func (o *olderHostWorkstreams) Archive(ctx context.Context, id string) ([]string, error) {
+	return o.inner.Archive(ctx, id)
+}
+func (o *olderHostWorkstreams) ListTasks(ctx context.Context, wsID string, statuses []string) ([]gateway.WorkstreamTask, error) {
+	return o.inner.ListTasks(ctx, wsID, statuses)
+}
+
+func TestTasksTabShowsOlderHostNoticeForExperiments(t *testing.T) {
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		tasks: []gateway.WorkstreamTask{
+			{
+				ID:     "TASK-1",
+				Title:  "Cut checkout p95 latency",
+				Status: "in_progress",
+				Links:  []gateway.WorkstreamTaskLink{{Type: "experiment", Value: "experiments/exp-000.json"}},
+			},
+		},
+	}
+	h := startHarnessGateway(t, workstreamsScenario(), "", "", func(o *gateway.Options) {
+		o.Workstreams = &olderHostWorkstreams{inner: fake}
+	}, nil)
+	closeTransport(t, h)
+	h.openOrchestrator()
+	h.click("Tasks")
+	h.until("older host notice", func() bool {
+		return h.hasText("The computer this workstream runs on has an older Droi that cannot read experiments. Update Droi there to see them.")
+	})
+}
+
+func TestTasksTabEditsTaskAndHandlesVersionConflict(t *testing.T) {
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		tasks: []gateway.WorkstreamTask{
+			{
+				ID:      "TASK-1",
+				Title:   "Implement gRPC server",
+				Notes:   "Initial notes",
+				Status:  "in_progress",
+				Stage:   "implement",
+				Version: 1,
+			},
+		},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	h.openOrchestrator()
+	h.click("Tasks")
+	h.until("task shown", func() bool { return h.hasText("Implement gRPC server") && h.finds("Edit task TASK-1") })
+
+	h.click("Edit task TASK-1")
+	h.until("edit dialog open", func() bool { return h.finds("Task title") && h.finds("Task stage") && h.finds("Task notes") })
+	h.replaceText("Task title", "Ship gRPC server v2")
+	h.replaceText("Task stage", "verify")
+	h.shot("workstream-edit-task-dialog")
+	h.click("Save")
+
+	h.until("updated task shown", func() bool {
+		return h.hasText("Ship gRPC server v2") && h.hasText("verify") && !h.finds("Task title")
+	})
+
+	// Open edit dialog again, bump server version behind the user's back, verify 409 notice.
+	h.click("Edit task TASK-1")
+	h.until("edit dialog reopened", func() bool { return h.finds("Task title") })
+	fake.mu.Lock()
+	fake.tasks[0].Version = 5
+	fake.tasks[0].Title = "Updated by orchestrator"
+	fake.mu.Unlock()
+	h.replaceText("Task title", "Conflicting title")
+	h.click("Save")
+	h.until("conflict notice shown and latest title reloaded", func() bool {
+		return h.hasText("This task changed while you were editing it. Reloaded the latest version.") &&
+			h.a.workstreams.editTask != nil &&
+			h.a.workstreams.editTask.version == 5 &&
+			h.a.workstreams.editTask.titleSig.Peek() == "Updated by orchestrator"
+	})
+	// Saving again now uses reloaded version 5 and succeeds.
+	h.replaceText("Task title", "Merged after conflict")
+	h.click("Save")
+	h.until("saved after conflict", func() bool {
+		return h.hasText("Merged after conflict") && !h.finds("Task title")
+	})
+}
+
+func TestWorkstreamChatLinksOpenAgentDocumentAndTask(t *testing.T) {
+	sc := workstreamsScenario()
+	sc.Sessions[1].Messages = []fakedaemon.Message{
+		{Role: "user", Text: "Status?"},
+		{Role: "assistant", Text: "See [gRPC endpoints](agent://agent-1), [Migration Plan](document://plan.md), and `TASK-1`."},
+	}
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		tasks: []gateway.WorkstreamTask{
+			{ID: "TASK-1", Title: "Implement gRPC server", Status: "in_progress", Version: 1},
+		},
+		sharedData: map[string]gateway.SharedFileContent{
+			"plan.md": {Path: "plan.md", Content: "# Migration Plan\nAll endpoints.", Encoding: "utf-8"},
+		},
+	}
+	h := workstreamsHarnessOf(t, sc, fake, nil)
+	h.openOrchestrator()
+	h.until("chat links rendered", func() bool {
+		return h.hasText("gRPC endpoints") && h.hasText("Migration Plan") && h.hasText("TASK-1")
+	})
+
+	if !h.a.handleWorkstreamLink("orch-1", "document://plan.md#top") {
+		t.Fatal("document:// link not handled")
+	}
+	h.until("document preview opened", func() bool {
+		return h.hasText("plan.md") && h.hasText("# Migration Plan\nAll endpoints.")
+	})
+	h.click("Close")
+
+	// First click when tasks cache is cold must load tasks AND open Edit task.
+	if !h.a.handleWorkstreamLink("orch-1", "task://TASK-1") {
+		t.Fatal("task:// link not handled")
+	}
+	h.until("tasks tab and edit task dialog opened on first click", func() bool {
+		return h.hasText("Implement gRPC server") && h.finds("Task title")
+	})
+	h.click("Cancel")
+
+	if !h.a.handleWorkstreamLink("orch-1", "agent://agent-1") {
+		t.Fatal("agent:// link not handled")
+	}
+	h.until("agent tab opened from agent link", func() bool {
+		return h.a.wsState("ws-1").Active == "agent-1"
+	})
+}
+
+func TestWorkstreamOutcomeEvidenceImageLoadsFromSharedFolder(t *testing.T) {
+	// 1x1 red PNG, base64 encoded.
+	const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	sc := workstreamsScenario()
+	sc.Sessions[1].Messages = []fakedaemon.Message{
+		{Role: "user", Text: "Show the new checkout page."},
+		{Role: "assistant", Text: "Captured the updated checkout:\n\n![Checkout screen](document://evidence/checkout.png)"},
+	}
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		sharedData: map[string]gateway.SharedFileContent{
+			"evidence/checkout.png": {
+				Path:     "evidence/checkout.png",
+				Content:  pngB64,
+				Encoding: "base64",
+			},
+			"plan.md": {
+				Path:     "plan.md",
+				Content:  "# Plan",
+				Encoding: "utf8",
+			},
+		},
+	}
+	h := workstreamsHarnessOf(t, sc, fake, nil)
+	h.openOrchestrator()
+	h.until("evidence image rendered as enlargeable button", func() bool {
+		return h.finds("Checkout screen")
+	})
+
+	// Direct check: image decodes to 1x1 bitmap; non-image and traversal are rejected.
+	src, err := h.a.loadWorkstreamImage("orch-1", "document://evidence/checkout.png")
+	if err != nil || src == nil {
+		t.Fatalf("loadWorkstreamImage valid png: src=%v err=%v", src, err)
+	}
+	if _, err := h.a.loadWorkstreamImage("orch-1", "document://plan.md"); err == nil {
+		t.Fatal("non-image document:// should be rejected")
+	}
+	if _, err := h.a.loadWorkstreamImage("orch-1", "document://../secret.png"); err == nil {
+		t.Fatal("traversal document:// image should be rejected")
+	}
+}
+
+func TestLedgerTabListsLedgersAndOpensDocumentsAndAgents(t *testing.T) {
+	est := 0.65
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		ledgers: gateway.WorkstreamLedgers{
+			Ledgers: []gateway.WorkstreamLedger{
+				{
+					ID:               "pay",
+					Path:             "ledgers/pay.json",
+					Title:            "Payment gRPC migration",
+					Promised:         true,
+					ProgressEstimate: &est,
+					Status:           "Porting billing RPCs",
+					Summary:          "Checkout complete; billing service underway.",
+					RemainingWork:    "Cut over web client and run load test.",
+					Documents:        []gateway.WorkstreamLedgerDocument{{Path: "promises/pay/promise.md", Label: "Promise"}},
+					Efforts: []gateway.WorkstreamLedgerEffort{
+						{
+							ID:          "eff-1",
+							Title:       "Billing endpoints",
+							Description: "Moving charge and refund to gRPC",
+							Agents:      []gateway.WorkstreamLedgerAgent{{SessionID: "agent-1", Assignment: "gRPC endpoints"}},
+						},
+					},
+					History: []gateway.WorkstreamLedgerHistory{
+						{ID: "h1", Title: "Approved zero-downtime rollout", Kind: "decision"},
+					},
+				},
+			},
+			Unreadable: []gateway.WorkstreamLedgerUnreadable{{Path: "ledgers/bad.json", Reason: "invalid JSON"}},
+		},
+		sharedData: map[string]gateway.SharedFileContent{
+			"promises/pay/promise.md": {Path: "promises/pay/promise.md", Content: "# Promise\nZero downtime.", Encoding: "utf8"},
+		},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	h.openOrchestrator()
+	h.click("Ledger")
+	h.until("ledger rendered", func() bool {
+		return h.hasText("Payment gRPC migration") &&
+			h.hasText("Promised") &&
+			h.hasText("65%") &&
+			h.hasText("Porting billing RPCs") &&
+			h.hasText("Billing endpoints") &&
+			h.hasText("Approved zero-downtime rollout") &&
+			h.hasText("1 ledger file could not be read")
+	})
+
+	h.shot("workstream-ledger-tab")
+
+	h.click("Open document Promise")
+	h.until("promise doc preview opened", func() bool {
+		return h.hasText("promises/pay/promise.md") && h.hasText("# Promise\nZero downtime.")
+	})
+	h.click("Close")
+
+	h.click("Open agent gRPC endpoints")
+	h.until("agent opened from ledger effort", func() bool {
+		return h.a.wsState("ws-1").Active == "agent-1"
+	})
+}
