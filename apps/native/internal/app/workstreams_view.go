@@ -162,7 +162,7 @@ type workstreamsState struct {
 	goalMD         sessionview.Markdown
 	prs            prCache
 	resolvePRs     func(context.Context, protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error)
-	ghView         func(context.Context, string) (prGHMeta, error)
+	ghView         func(context.Context, prGHQuery) (prGHMeta, error)
 	subagentBFS    map[string][]sessions.Summary
 	subagentBFSSrc []sessions.Summary
 	subagentBFSSet bool
