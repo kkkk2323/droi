@@ -35,15 +35,19 @@ func (a *App) loadLedgers(wsID string, force bool) {
 	}
 	ws.ensure()
 	lc := &ws.ledgers
-	stale := force || !lc.have || lc.wsID != wsID || a.cfg.Now().Sub(lc.at) >= panelPollInterval
-	if !stale || lc.reading {
+	switching := lc.wsID != wsID
+	stale := force || !lc.have || switching || a.cfg.Now().Sub(lc.at) >= panelPollInterval
+	if !stale || (lc.reading && !switching) {
 		return
+	}
+	if switching {
+		lc.have, lc.unavail, lc.err, lc.found = false, false, "", gateway.WorkstreamLedgers{}
 	}
 	lc.reading = true
 	lc.wsID = wsID
 	lc.gen++
 	gen := lc.gen
-	if force {
+	if force || switching {
 		ws.ledgersVerSig.Set(ws.ledgersVerSig.Peek() + 1)
 	}
 
@@ -90,8 +94,43 @@ func (a *App) ledgerPanel(wsID string) {
 	ws := &a.workstreams
 	ws.ensure()
 	k, t := a.kit, a.kit.T
+	c := ui.Current()
 
-	a.loadLedgers(wsID, false)
+	var cancel func()
+	alive := true
+	ui.OnCleanup(func() {
+		alive = false
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	})
+	var schedule func()
+	schedule = func() {
+		if !alive || wsID == "" || a.cfg.Gateway == nil {
+			return
+		}
+		cancel = c.After(panelPollInterval, func() {
+			if !alive {
+				return
+			}
+			a.loadLedgers(wsID, false)
+			schedule()
+		})
+	}
+	ui.Watch(func() bool {
+		return a.workstreamReactive(wsID) != nil && a.cfg.Gateway != nil
+	}, func(ready, _ bool) {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		if !ready {
+			return
+		}
+		a.loadLedgers(wsID, false)
+		schedule()
+	})
 
 	empty := func(title, body string) {
 		ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(k.Px(4)), s.PaddingX(k.Px(24))).Children(func() {
@@ -104,7 +143,7 @@ func (a *App) ledgerPanel(wsID string) {
 
 	ui.DynamicOn(ws.ledgersVerSig.Get, func(_ uint64) {
 		lc := ws.ledgers
-		if lc.wsID != wsID || (!lc.have && lc.reading) {
+		if lc.wsID != wsID || !lc.have {
 			empty(L("Loading ledgers…"), "")
 			return
 		}

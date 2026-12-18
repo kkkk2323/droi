@@ -626,6 +626,7 @@ func (a *App) startWorkstreamWatcher(gw *gateway.Client) {
 					a.workstreams.remoteGoal.at = time.Time{}
 					a.workstreams.files.at = time.Time{}
 					a.workstreams.goal.at = time.Time{}
+					a.workstreams.ledgers.at = time.Time{}
 					a.loadWorkstreams(true)
 				})
 			})
