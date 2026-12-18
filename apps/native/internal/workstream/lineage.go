@@ -10,8 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kkkk2323/droid-sdk-go/protocol"
-
 	"github.com/kkkk2323/droi/apps/native/internal/memory"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 )
@@ -328,15 +326,11 @@ func activeAgent(w *Workstream, id string) *Agent {
 // any intermediate hops), in prev's place, and follows it instead, without the
 // tools its role does without: droid hands off with none hidden.
 func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next string, intermediate ...string) bool {
-	var (
-		hidden []string
-		isOrch bool
-	)
+	var hidden []string
 	c.mu.Lock()
 	switch a := agentIn(w, prev); {
 	case w.OrchestratorID == prev:
 		hidden = orchestratorHidden()
-		isOrch = true
 	case a != nil:
 		hidden = agentHidden()
 	default:
@@ -348,12 +342,6 @@ func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next st
 	if err := c.cfg.Sessions.Load(ctx, next, hidden...); err != nil {
 		c.cfg.Log("following " + next + ": " + err.Error())
 		return false
-	}
-	if isOrch {
-		limit := orchestratorCompactionTokenLimit
-		if err := c.cfg.Sessions.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: next, CompactionTokenLimit: &limit}); err != nil {
-			c.cfg.Log("setting compaction token limit on handed-off orchestrator " + next + ": " + err.Error())
-		}
 	}
 	c.mu.Lock()
 	switch a := agentIn(w, prev); {

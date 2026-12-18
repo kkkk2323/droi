@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -91,9 +92,6 @@ type Spec struct {
 	// (hosttools.Selector).
 	DisabledTools            []string
 	DisableInactivityTimeout bool
-	// CompactionTokenLimit, when positive, asks the Daemon for a custom
-	// compaction threshold (e.g. 300k for Workstream orchestrators).
-	CompactionTokenLimit float64
 }
 
 // Opened is a Session as the Daemon started it: the settings it answered.
@@ -403,12 +401,6 @@ func (r *Runner) Open(ctx context.Context, s Spec) (Opened, error) {
 	if w := res.Worktree; w != nil {
 		o.WorktreePath, o.WorktreeBranch = w.Path, w.Branch
 	}
-	if s.CompactionTokenLimit > 0 {
-		limit := s.CompactionTokenLimit
-		if err := r.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: o.SessionID, CompactionTokenLimit: &limit}); err != nil {
-			r.log("setting compaction token limit on " + o.SessionID + ": " + err.Error())
-		}
-	}
 	if s.SkipPermissions || s.DisableInactivityTimeout {
 		// The Controller keeps a Session's spawn options from its loads, not
 		// from initialize_session: without this load, the worker a reload
@@ -655,8 +647,12 @@ func (r *Runner) Archive(ctx context.Context, sessionID string) error {
 	if err := r.StopTurn(ctx, sessionID); err != nil {
 		return err
 	}
-	if _, err := cl.ArchiveSession(ctx, protocol.ArchiveSessionParams{SessionID: sessionID}); err != nil {
+	res, err := cl.ArchiveSession(ctx, protocol.ArchiveSessionParams{SessionID: sessionID})
+	if err != nil {
 		return err
+	}
+	if !res.Success {
+		return fmt.Errorf("the Daemon did not archive the Session %s", sessionID)
 	}
 	if err := r.ctl.CloseSession(ctx, protocol.CloseSessionParams{SessionID: sessionID}); err != nil {
 		r.log("close an archived Session: " + err.Error())

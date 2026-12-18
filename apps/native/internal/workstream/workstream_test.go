@@ -58,11 +58,14 @@ type fixture struct {
 	swallow func(method, sessionID string) bool
 	// gone are the Sessions archived from a Client: the Daemon no longer
 	// loads or archives them.
-	gone        map[string]bool
-	extraOpened []protocol.DaemonOpenedSessionInfo
-	notifyCh    chan []byte
-	refused     []string
-	logs        []string
+	gone map[string]bool
+	// archiveNoSuccessID answers daemon.archive_session with success: false
+	// for that Session.
+	archiveNoSuccessID string
+	extraOpened        []protocol.DaemonOpenedSessionInfo
+	notifyCh           chan []byte
+	refused            []string
+	logs               []string
 }
 
 func run(t *testing.T, dir string, args ...string) string {
@@ -209,7 +212,14 @@ func (f *fixture) answer(method, sessionID string) map[string]any {
 		return map[string]any{"result": map[string]any{"sessions": f.extraOpened}}
 	}
 	if f.swallow != nil && f.swallow(method, sessionID) {
-		return map[string]any{"result": map[string]any{}}
+		result := map[string]any{}
+		if method == "daemon.archive_session" {
+			result["success"] = true
+		}
+		return map[string]any{"result": result}
+	}
+	if method == "daemon.archive_session" && f.archiveNoSuccessID != "" && sessionID == f.archiveNoSuccessID {
+		return map[string]any{"result": map[string]any{"success": false}}
 	}
 	var e *droid.RPCError
 	switch {
@@ -1293,8 +1303,8 @@ func TestArchivingAWorkstreamArchivesItsAgentsAndOrchestratorAndNamesTheKeptWork
 	if _, err := f.call(ToolSpawnAgent, map[string]any{"title": "X", "prompt": "Y"}, made.OrchestratorID); err == nil || !strings.Contains(err.Error(), `The workstream "Payments" is archived`) {
 		t.Fatalf("an archived orchestrator spawned: %v", err)
 	}
-	if _, err := f.c.Archive(f.ctx, made.WorkstreamID); err == nil {
-		t.Fatal("archived twice")
+	if _, err := f.c.Archive(f.ctx, made.WorkstreamID); err != nil {
+		t.Fatalf("archiving an archived workstream again: %v", err)
 	}
 }
 
@@ -1328,6 +1338,76 @@ func TestArchivingAWorkstreamStopsEveryWorkingAgentAtOnce(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	if got := f.messages(made.OrchestratorID); len(got) != 1 {
 		t.Fatalf("orchestrator messages %q", got)
+	}
+}
+
+func TestArchivingAnArchivedWorkstreamReconcilesSessionsTheDaemonStillHasOpen(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+	nextOrch := f.handOff(made.OrchestratorID)
+	nextAgent := f.handOff(agent)
+	web := f.spawn(made.OrchestratorID, "Web", "Move the web client.")
+	f.waitFor("Web's turn to end", func() bool { return !f.agent(made.WorkstreamID, web).Awaiting })
+	f.idle(web)
+	f.c.List(f.ctx)
+	// The Host record was archived before, while the Daemon still has every
+	// Session open, as when an archive leaves Sessions behind. One agent is
+	// marked archived in the record, the other is not.
+	archivedAt := "2026-12-18T07:58:37Z"
+	f.c.mu.Lock()
+	w := f.c.all[made.WorkstreamID]
+	w.ArchivedAt = archivedAt
+	for _, a := range w.Agents {
+		if a.SessionID != web {
+			a.ArchivedAt = archivedAt
+		}
+	}
+	f.c.save(w)
+	f.c.mu.Unlock()
+	sessions := []string{made.OrchestratorID, nextOrch, agent, nextAgent, web}
+	mark := len(f.requests("daemon.archive_session"))
+	if _, err := f.c.Archive(f.ctx, made.WorkstreamID); err != nil {
+		t.Fatalf("archiving an archived workstream again: %v", err)
+	}
+	archived := f.sessionIDs("daemon.archive_session")[mark:]
+	for _, id := range sessions {
+		if !slices.Contains(archived, id) {
+			t.Errorf("%s is not archived on the retry: %v", id, archived)
+		}
+	}
+	if got := loadAll(f.dir, func(string) {})[made.WorkstreamID].ArchivedAt; got != archivedAt {
+		t.Fatalf("archivedAt changed from %q to %q", archivedAt, got)
+	}
+}
+
+func TestAnArchiveTheDaemonReportsUnsuccessfulLeavesTheWorkstreamActive(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.idle(made.OrchestratorID)
+	f.idle(agent)
+	f.mu.Lock()
+	f.archiveNoSuccessID = made.OrchestratorID
+	f.mu.Unlock()
+	if _, err := f.c.Archive(f.ctx, made.WorkstreamID); err == nil {
+		t.Fatal("no error when the Daemon reports the archive unsuccessful")
+	}
+	if w := loadAll(f.dir, func(string) {})[made.WorkstreamID]; w.ArchivedAt != "" {
+		t.Fatalf("archived despite a failed orchestrator archive: %q", w.ArchivedAt)
+	}
+	f.mu.Lock()
+	f.archiveNoSuccessID = ""
+	f.mu.Unlock()
+	if _, err := f.c.Archive(f.ctx, made.WorkstreamID); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if w := loadAll(f.dir, func(string) {})[made.WorkstreamID]; w.ArchivedAt == "" {
+		t.Fatal("not archived after the retry")
 	}
 }
 
@@ -1793,6 +1873,30 @@ func TestArchivingAWorkstreamArchivesTheSessionsItsSessionsWereHandedOffFrom(t *
 	for _, id := range []string{agent, nextAgent, nextOrch} {
 		if !slices.Contains(archived, id) {
 			t.Errorf("%s is not archived: %v", id, archived)
+		}
+	}
+}
+
+func TestOrchestratorDoesNotOverrideTheGlobalCompactionLimit(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.idle(agent)
+	next := f.handOff(made.OrchestratorID)
+	if _, err := f.call(ToolListAgents, nil, next); err != nil {
+		t.Fatal(err)
+	}
+	if next == made.OrchestratorID {
+		t.Fatal("the handoff did not start a new orchestrator")
+	}
+	for _, p := range f.requests("daemon.update_session_settings") {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(p, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if v, ok := raw["compactionTokenLimit"]; ok {
+			t.Fatalf("update_session_settings set compactionTokenLimit=%s: %s", v, p)
 		}
 	}
 }
