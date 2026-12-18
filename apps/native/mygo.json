@@ -2,7 +2,7 @@
   "name": "Droi",
   "slug": "droi",
   "identifier": "com.droi.app",
-  "version": "1.106.0",
+  "version": "1.106.1",
   "icon": "resources/icon.png",
   "out": "build",
   "updates": {

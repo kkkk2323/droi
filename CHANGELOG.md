@@ -1,3 +1,13 @@
+## 1.106.1 - 2026-12-18
+
+### Fixed
+
+- Fixed Workstreams that open on a saved agent tab (from a route jump or the startup restore) staying on the loading placeholder forever: the active agent Session now loads when its Workstream opens, with each Session loaded once (#386).
+
+### Changed
+
+- Clicking a Workstream row in the sidebar, or pressing its Cmd-number shortcut, now opens the Workstream's orchestrator Session and keeps the open agent tabs, instead of restoring the last active agent tab (#386).
+
 ## 1.106.0 - 2026-12-18
 
 ### Added
