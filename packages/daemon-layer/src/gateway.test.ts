@@ -77,3 +77,23 @@ test('workstreams gateway client parses JSON and flags 404/409/503 errors', asyn
     elsewhere: true,
   })
 })
+
+test('archiving a workstream names it in the query, where the Gateway reads it', async () => {
+  const calls: { url: URL; init: RequestInit | undefined }[] = []
+  const client = createWorkstreamsGatewayClient(
+    { gatewayUrl: 'http://127.0.0.1:41417', pairingToken: 'tok' },
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: new URL(String(input)), init })
+      return new Response(JSON.stringify({ keptWorktrees: ['/wt/a1'] }), {
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as typeof fetch,
+  )
+
+  await expect(client.archive('ws-1')).resolves.toEqual({ keptWorktrees: ['/wt/a1'] })
+  expect(calls).toHaveLength(1)
+  expect(calls[0]?.url.pathname).toBe('/workstreams/archive')
+  expect(calls[0]?.url.searchParams.get('id')).toBe('ws-1')
+  expect(calls[0]?.url.searchParams.get('token')).toBe('tok')
+  expect(calls[0]?.init?.method).toBe('POST')
+})

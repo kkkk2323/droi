@@ -502,7 +502,7 @@ Report a pull request with its URL as soon as you open it (kind "update"), and a
 
 Ask the orchestrator to coordinate cross-area work (by calling report with kind "blocked" or "update"). Use AskUser only for questions only the human can answer.
 
-Use read_task and list_tasks when you need context on structured tasks. The shared folder holds the plan (plan.md), the decisions and the hand-over notes of the whole Workstream. Read what concerns your area before you start, and write there what other agents need from you.
+Use read_task and list_tasks when you need context on structured tasks. The shared folder holds the plan (plan.md), the decisions and the hand-over notes of the whole Workstream. Read what concerns your area before you start, and write there what other agents need from you; write_shared_file writes a file in it.
 
 Other agents work on this computer while you do, and share its CPU, memory and ports. Run one heavy command at a time, such as a build or a test suite, and keep it to what you changed. Pick ports that are free, name containers and Compose projects after your own work, and leave alone any process or container you did not start.
 

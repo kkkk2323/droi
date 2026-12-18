@@ -195,7 +195,24 @@ func removeTaskLinks(existing, remove []gateway.WorkstreamTaskLink) []gateway.Wo
 	return out
 }
 
+// readTaskFile reads a task's record. Agents write in the Shared Folder with
+// their own file tools, so the record can be anything: one that is not a
+// plain file in a plain folder, or is larger than a Shared Folder file can
+// be, is refused rather than followed out of the folder or read whole.
 func readTaskFile(path string) (TaskRecord, error) {
+	if fi, err := os.Lstat(filepath.Dir(path)); err == nil && !fi.IsDir() {
+		return TaskRecord{}, errors.New("the task's folder is not a folder")
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return TaskRecord{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return TaskRecord{}, fmt.Errorf("%s is not a regular file", taskFileName)
+	}
+	if fi.Size() > maxSharedFileBytes {
+		return TaskRecord{}, fmt.Errorf("%s is larger than %d bytes", taskFileName, maxSharedFileBytes)
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return TaskRecord{}, err
@@ -233,10 +250,9 @@ func nextTaskNumber(root string) (int, error) {
 	}
 	entries, err := os.ReadDir(root)
 	if err == nil {
+		// Whatever has a task's name takes its number, a folder or not, so
+		// a new task is never written through a link an agent left there.
 		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
 			if m := taskNumRe.FindStringSubmatch(e.Name()); m != nil {
 				if n, err := strconv.Atoi(m[1]); err == nil && n >= next {
 					next = n + 1
@@ -376,7 +392,9 @@ func (c *Coordinator) listTasks(wsID string, statuses []string) ([]gateway.Works
 		unreadable []unreadableTask
 	)
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		// A link where a task's folder should be goes on to readTaskFile,
+		// which says why it is no task.
+		if strings.HasPrefix(e.Name(), ".") || (!e.IsDir() && e.Type()&os.ModeSymlink == 0) {
 			continue
 		}
 		p := filepath.Join(root, e.Name(), taskFileName)
@@ -526,8 +544,28 @@ func (c *Coordinator) deleteTask(wsID, taskID string) error {
 	defer m.Unlock()
 
 	dir := filepath.Join(c.tasksDir(wsID), id)
-	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("task %s not found", id)
+	}
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		// The record goes last, so a delete that fails part way leaves a
+		// task read_task still finds.
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.Name() == taskFileName {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		return err
@@ -536,10 +574,22 @@ func (c *Coordinator) deleteTask(wsID, taskID string) error {
 	return nil
 }
 
-func (c *Coordinator) prepareTaskHandOff(wsID, taskID string) (string, error) {
+// maxHandOffLinks is how many of a task's links a hand-off shows.
+const maxHandOffLinks = 10
+
+// prepareTaskHandOff is the block that opens a message handing the task to
+// an agent: its title, status, notes and links. An agent the task already
+// links to, by any of the Sessions in recipient, has had that block, so it
+// gets one line that names the task.
+func (c *Coordinator) prepareTaskHandOff(wsID, taskID string, recipient ...string) (string, error) {
 	t, err := c.readTask(wsID, taskID)
 	if err != nil {
 		return "", err
+	}
+	if slices.ContainsFunc(t.Links, func(l gateway.WorkstreamTaskLink) bool {
+		return l.Type == "session_id" && slices.Contains(recipient, l.Value)
+	}) {
+		return fmt.Sprintf("Task %s: %s (status: %s; use %s for its notes and links)", t.ID, t.Title, t.Status, ToolReadTask), nil
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Task %s: %s\nStatus: %s", t.ID, t.Title, t.Status)
@@ -552,12 +602,15 @@ func (c *Coordinator) prepareTaskHandOff(wsID, taskID string) (string, error) {
 	}
 	if len(t.Links) > 0 {
 		b.WriteString("Links:")
-		for _, l := range t.Links {
+		for _, l := range t.Links[:min(len(t.Links), maxHandOffLinks)] {
 			if l.Label != "" {
 				fmt.Fprintf(&b, " [%s] %s (%s)", l.Type, l.Value, l.Label)
 			} else {
 				fmt.Fprintf(&b, " [%s] %s", l.Type, l.Value)
 			}
+		}
+		if more := len(t.Links) - maxHandOffLinks; more > 0 {
+			fmt.Fprintf(&b, " (and %d more; use %s for all of them)", more, ToolReadTask)
 		}
 		b.WriteByte('\n')
 	}

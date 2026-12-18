@@ -115,7 +115,7 @@ export function createWorkstreamsGatewayClient(
       return (await res.json()) as WorkstreamCreated
     },
     async archive(id) {
-      const res = await postJson(GATEWAY_WORKSTREAM_ARCHIVE_PATH, { id })
+      const res = await request(GATEWAY_WORKSTREAM_ARCHIVE_PATH, { method: 'POST' }, { id })
       return (await res.json()) as WorkstreamArchived
     },
     async interruptAgent(workstreamId, agentId) {
