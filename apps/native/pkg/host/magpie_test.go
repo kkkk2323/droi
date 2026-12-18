@@ -114,6 +114,42 @@ func TestMagpieCustomModels(t *testing.T) {
 	}
 }
 
+// One model served by two providers and by its routing group has the same
+// display_name on each, so the picker tells them apart by the gateway's Label.
+func TestMagpieDisplayNamePrefersTheLabel(t *testing.T) {
+	t.Parallel()
+	cat := MagpieCatalog{Models: []MagpieModel{
+		{ID: "auto/deepseek-v4.1-flash-1214", Name: "DeepSeek V4.1 Flash 1214",
+			Label: "DeepSeek V4.1 Flash 1214 · routing group"},
+		{ID: "openrouter/deepseek/deepseek-v4.1-flash-1214", Name: "DeepSeek V4.1 Flash 1214",
+			Label: "DeepSeek V4.1 Flash 1214 · OpenRouter"},
+		{ID: "redpill/deepseek/deepseek-v4.1-flash-1214", Name: "DeepSeek V4.1 Flash 1214"},
+	}}
+	got := MagpieCustomModels(cat)
+	names := make([]any, 0, len(got))
+	for _, entry := range got {
+		names = append(names, entry.(map[string]any)["displayName"])
+	}
+	want := []any{
+		"Magpie · DeepSeek V4.1 Flash 1214 · routing group",
+		"Magpie · DeepSeek V4.1 Flash 1214 · OpenRouter",
+		"Magpie · DeepSeek V4.1 Flash 1214",
+	}
+	if !reflect.DeepEqual(names, want) {
+		t.Errorf("names %v, want %v", names, want)
+	}
+	// A Label the gateway changes reaches the picker only through a restart,
+	// as a new display name does.
+	a := MagpieCatalog{BaseURL: "http://127.0.0.1:3425", Models: []MagpieModel{
+		{ID: "a/b", Name: "B", Label: "B · OpenRouter"},
+	}}
+	b := a
+	b.Models = []MagpieModel{{ID: "a/b", Name: "B", Label: "B · routing group"}}
+	if sameMagpieModels(a, b) {
+		t.Error("a new label reaches the picker only through a restart")
+	}
+}
+
 // droid resolves a custom model only by an id that starts with "custom:"; an
 // entry without it is listed and then ignored, and the Session runs another
 // model without saying so.

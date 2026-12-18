@@ -47,8 +47,13 @@ type MagpieModalities struct {
 // MagpieModel is one model the gateway offers.
 type MagpieModel struct {
 	// ID is the name the gateway knows it by, "provider/model".
-	ID              string           `json:"id"`
+	ID string `json:"id"`
+	// Name is the model's own name, the same for every provider of it and for
+	// its routing group; Label adds what tells them apart ("… · routing
+	// group", "… · OpenRouter"), so the picker shows the Label when there is
+	// one.
 	Name            string           `json:"display_name"`
+	Label           string           `json:"magpie_label"`
 	MaxOutputTokens int              `json:"max_output_tokens"`
 	Modalities      MagpieModalities `json:"modalities"`
 }
@@ -346,12 +351,17 @@ type magpieModelFacts struct {
 }
 
 func magpieFacts(m MagpieModel) magpieModelFacts {
-	return magpieModelFacts{name: m.Name, output: m.MaxOutputTokens, images: m.Images()}
+	return magpieModelFacts{name: MagpieDisplayName(m), output: m.MaxOutputTokens, images: m.Images()}
 }
 
-// MagpieDisplayName is what the picker calls a Magpie model.
+// MagpieDisplayName is what the picker calls a Magpie model. The gateway's
+// Label comes first: one model can be served by several providers and by its
+// routing group, and each of those is the same name without it.
 func MagpieDisplayName(m MagpieModel) string {
-	name := strings.TrimSpace(m.Name)
+	name := strings.TrimSpace(m.Label)
+	if name == "" {
+		name = strings.TrimSpace(m.Name)
+	}
 	if name == "" {
 		name = m.ID
 	}

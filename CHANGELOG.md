@@ -1,3 +1,9 @@
+## 1.104.2 - 2026-12-18
+
+### Fixed
+
+- The model picker's Magpie tab now names a model by Magpie's own label, so a model two providers serve and its routing group are told apart ("DeepSeek V4.1 Flash 1214 · routing group", "· OpenRouter", "· RedPill") instead of showing up as entries with the same name. A model Magpie sends without a label keeps its display name.
+
 ## 1.104.1 - 2026-12-15
 
 ### Changed
