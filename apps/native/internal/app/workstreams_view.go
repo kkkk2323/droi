@@ -85,6 +85,7 @@ type workstreamsState struct {
 	prsSig              *ui.Signal[prSnapshot]
 	tasksSig            *ui.Signal[tasksSnapshot]
 	experimentsVerSig   *ui.Signal[uint64]
+	ledgersVerSig       *ui.Signal[uint64]
 	remoteGoalSig       *ui.Signal[remoteGoalSnapshot]
 	remoteFilesSig      *ui.Signal[remoteFilesSnapshot]
 	ghPRVerSig          *ui.Signal[uint64]
@@ -167,6 +168,7 @@ type workstreamsState struct {
 	experimentsOpen map[string]bool
 	remoteFiles     remoteFilesCache
 	remoteGoal      remoteGoalCache
+	ledgers         ledgersCache
 	filePreview     *filePreviewState
 	renameAgent     *renameAgentState
 	editTask        *editTaskState
@@ -275,6 +277,9 @@ func (ws *workstreamsState) ensure() {
 	}
 	if ws.experimentsVerSig == nil {
 		ws.experimentsVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.ledgersVerSig == nil {
+		ws.ledgersVerSig = ui.NewSignal[uint64](0)
 	}
 	if ws.experiments == nil {
 		ws.experiments = map[string]*experimentsCache{}

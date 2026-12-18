@@ -118,6 +118,16 @@ func (f *fakeWorkstreams) ListExperiments(_ context.Context, wsID, taskID string
 	return WorkstreamExperiments{Experiments: []WorkstreamExperiment{{ID: "E-01", Path: "experiments/TASK-1/E-01.json", Title: "Cache the graph", Status: "kept", CostUSD: &cost}}}, nil
 }
 
+func (f *fakeWorkstreams) ListLedgers(_ context.Context, wsID string) (WorkstreamLedgers, error) {
+	if err := f.record("ledgers " + wsID); err != nil {
+		return WorkstreamLedgers{}, err
+	}
+	est := 0.5
+	return WorkstreamLedgers{
+		Ledgers: []WorkstreamLedger{{ID: "pay", Path: "ledgers/pay.json", Title: "Payments", Promised: true, ProgressEstimate: &est}},
+	}, nil
+}
+
 func (f *fakeWorkstreams) ListSharedFiles(_ context.Context, wsID, prefix string) ([]SharedFileEntry, error) {
 	if err := f.record("files " + wsID + ":" + prefix); err != nil {
 		return nil, err
@@ -475,6 +485,13 @@ func TestWorkstreamAgentTasksFilesAndEventsEndpoints(t *testing.T) {
 	}
 	if _, err := plainClient.WorkstreamExperiments(ctx, "w1", "TASK-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("plain experiments: %v", err)
+	}
+	if _, err := plainClient.WorkstreamLedgers(ctx, "w1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("plain ledgers: %v", err)
+	}
+	ledgersOut, err := c.WorkstreamLedgers(ctx, "w1")
+	if err != nil || len(ledgersOut.Ledgers) != 1 || ledgersOut.Ledgers[0].ID != "pay" {
+		t.Fatalf("ledgers: %+v, err=%v", ledgersOut, err)
 	}
 	if _, err := plainClient.WorkstreamFiles(ctx, "w1", ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("plain files: %v", err)

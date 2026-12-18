@@ -187,6 +187,7 @@ export const GATEWAY_WORKSTREAM_AGENT_ARCHIVE_PATH = '/workstreams/agent/archive
 export const GATEWAY_WORKSTREAM_TASKS_PATH = '/workstreams/tasks'
 export const GATEWAY_WORKSTREAM_TASK_PATH = '/workstreams/task'
 export const GATEWAY_WORKSTREAM_EXPERIMENTS_PATH = '/workstreams/experiments'
+export const GATEWAY_WORKSTREAM_LEDGERS_PATH = '/workstreams/ledgers'
 export const GATEWAY_WORKSTREAM_FILES_PATH = '/workstreams/files'
 export const GATEWAY_WORKSTREAM_FILE_PATH = '/workstreams/file'
 
@@ -339,6 +340,57 @@ export interface WorkstreamExperiment {
 /** The Experiments a task links, and the linked files that are not one, each with why. */
 export interface WorkstreamExperiments {
   experiments: WorkstreamExperiment[]
+  unreadable: { path: string; reason: string }[]
+}
+
+export interface WorkstreamLedgerDocument {
+  path: string
+  label?: string
+}
+
+export interface WorkstreamLedgerAgent {
+  sessionId: string
+  assignment?: string
+}
+
+export interface WorkstreamLedgerEffort {
+  id: string
+  title: string
+  description?: string
+  agents: WorkstreamLedgerAgent[]
+  taskIds?: string[]
+}
+
+export interface WorkstreamLedgerHistory {
+  id: string
+  title: string
+  description?: string
+  recordedAt?: string
+  kind?: string
+  taskIds?: string[]
+}
+
+export interface WorkstreamLedger {
+  id: string
+  path: string
+  title?: string
+  about?: string
+  promised?: boolean
+  state?: string
+  progressEstimate?: number
+  taskIds?: string[]
+  documents: WorkstreamLedgerDocument[]
+  skippedDocuments?: number
+  status?: string
+  summary?: string
+  remainingWork?: string
+  efforts: WorkstreamLedgerEffort[]
+  history: WorkstreamLedgerHistory[]
+  modifiedAtMs?: number
+}
+
+export interface WorkstreamLedgers {
+  ledgers: WorkstreamLedger[]
   unreadable: { path: string; reason: string }[]
 }
 

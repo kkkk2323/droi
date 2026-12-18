@@ -7,6 +7,7 @@ import type {
   SharedFileEntry,
   WorkstreamExperiment,
   WorkstreamExperiments,
+  WorkstreamLedgers,
   WorkstreamTask,
 } from '@droi/daemon-layer/gateway'
 import type { SessionSummary } from '@droi/daemon-layer/sessions'
@@ -44,7 +45,7 @@ import { radius, space } from '../ui/theme'
 import { useColors } from '../ui/use-colors'
 import { useConnectedComputer } from './connected-computer'
 
-type SheetTab = 'agents' | 'tasks' | 'files'
+type SheetTab = 'agents' | 'tasks' | 'ledger' | 'files'
 
 interface TaskExperimentsState {
   loading: boolean
@@ -144,6 +145,21 @@ export function AgentsButton({
     }
   }
 
+  const [ledgers, setLedgers] = useState<WorkstreamLedgers | null>(null)
+  const [ledgersLoading, setLedgersLoading] = useState(false)
+  const [ledgersErr, setLedgersErr] = useState<string | null>(null)
+
+  const loadLedgers = () => {
+    if (!workstreamId) return
+    setLedgersLoading(true)
+    setLedgersErr(null)
+    void connection.workstreams
+      .listLedgers(workstreamId)
+      .then((res) => setLedgers(res))
+      .catch((err: unknown) => setLedgersErr(errorText(err)))
+      .finally(() => setLedgersLoading(false))
+  }
+
   const [files, setFiles] = useState<SharedFileEntry[]>([])
   const [filesLoading, setFilesLoading] = useState(false)
   const [filesErr, setFilesErr] = useState<string | null>(null)
@@ -230,7 +246,8 @@ export function AgentsButton({
   const groups = groupAgents(agents, activity)
   const waiting = groups.waiting.length
   const label = `${agentCount(agents.length)}${waiting > 0 ? `, ${waiting} waiting on you` : ''}`
-  const sheetTitle = tab === 'agents' ? 'Agents' : tab === 'tasks' ? 'Tasks' : 'Files'
+  const sheetTitle =
+    tab === 'agents' ? 'Agents' : tab === 'tasks' ? 'Tasks' : tab === 'ledger' ? 'Ledger' : 'Files'
 
   const runInterrupt = async (agentId: string) => {
     if (!workstreamId || actionBusy) return
@@ -337,9 +354,16 @@ export function AgentsButton({
       <Sheet visible={open} title={sheetTitle} onClose={resetOnClose}>
         {workstreamId ? (
           <View role="tablist" aria-label="Workstream panel" style={styles.tabs}>
-            {(['agents', 'tasks', 'files'] as const).map((t) => {
+            {(['agents', 'tasks', 'ledger', 'files'] as const).map((t) => {
               const active = tab === t
-              const tabLabel = t === 'agents' ? 'Agents' : t === 'tasks' ? 'Tasks' : 'Files'
+              const tabLabel =
+                t === 'agents'
+                  ? 'Agents'
+                  : t === 'tasks'
+                    ? 'Tasks'
+                    : t === 'ledger'
+                      ? 'Ledger'
+                      : 'Files'
               return (
                 <Pressable
                   key={t}
@@ -349,6 +373,7 @@ export function AgentsButton({
                     setTab(t)
                     setFilePreview(null)
                     if (t === 'tasks') loadTasks()
+                    else if (t === 'ledger') loadLedgers()
                     else if (t === 'files') loadFiles()
                   }}
                   style={[styles.tabButton, active ? { backgroundColor: colors.accent } : null]}
@@ -677,6 +702,92 @@ export function AgentsButton({
                   )
                 })}
               </>
+            )}
+          </ScrollView>
+        ) : null}
+
+        {tab === 'ledger' ? (
+          <ScrollView style={styles.list}>
+            {ledgersLoading ? (
+              <View style={styles.centerRow}>
+                <Spinner size={14} color={colors.mutedForeground} />
+                <Text tone="muted" size="xs">
+                  Loading ledgers…
+                </Text>
+              </View>
+            ) : ledgersErr ? (
+              <Text tone="muted" size="sm" style={styles.empty}>
+                {ledgersErr}
+              </Text>
+            ) : !ledgers || ledgers.ledgers.length === 0 ? (
+              <Text tone="muted" size="sm" style={styles.empty}>
+                No ledgers yet. Run /ledger in the orchestrator to track progress here.
+              </Text>
+            ) : (
+              ledgers.ledgers.map((l) => {
+                const stateLabel =
+                  l.state === 'done' ? 'Done' : l.state === 'dropped' ? 'Dropped' : 'Open'
+                const pct =
+                  l.progressEstimate !== undefined
+                    ? `${Math.round(Math.max(0, Math.min(1, l.progressEstimate)) * 100)}%`
+                    : null
+                return (
+                  <View
+                    key={l.path}
+                    role="listitem"
+                    aria-label={`${l.title || l.id}, ${stateLabel}`}
+                    style={[styles.taskCard, { borderColor: colors.border }]}
+                  >
+                    <View style={styles.taskHeader}>
+                      <Text size="sm" weight="semibold" style={styles.expTitle} numberOfLines={1}>
+                        {l.title || l.id}
+                      </Text>
+                      {pct ? (
+                        <Text size="xs" mono tone="muted">
+                          {pct}
+                        </Text>
+                      ) : null}
+                      <Text
+                        size="xs"
+                        weight="medium"
+                        style={{
+                          color:
+                            l.state === 'done'
+                              ? colors.success
+                              : l.state === 'dropped'
+                                ? colors.mutedForeground
+                                : colors.working,
+                        }}
+                      >
+                        {stateLabel}
+                      </Text>
+                    </View>
+                    {l.status ? <Text size="xs">{l.status}</Text> : null}
+                    {l.summary ? (
+                      <Text size="xs" tone="muted">
+                        {l.summary}
+                      </Text>
+                    ) : null}
+                    {l.remainingWork ? (
+                      <Text size="xs" tone="muted">
+                        Remaining: {l.remainingWork}
+                      </Text>
+                    ) : null}
+                    {l.efforts.map((eff) => (
+                      <View key={eff.id} style={styles.expRow}>
+                        <Text size="xs" weight="medium">
+                          {eff.title}
+                        </Text>
+                        {eff.description ? (
+                          <Text size="xs" tone="muted">
+                            {eff.description}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ))}
+                  </View>
+                )
+              })
             )}
           </ScrollView>
         ) : null}

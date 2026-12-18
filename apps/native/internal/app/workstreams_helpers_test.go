@@ -39,6 +39,8 @@ type fakeWorkstreams struct {
 	tasks          []gateway.WorkstreamTask
 	experiments    map[string]gateway.WorkstreamExperiments
 	experimentsErr error
+	ledgers        gateway.WorkstreamLedgers
+	ledgersErr     error
 	sharedFiles    []gateway.SharedFileEntry
 	sharedData     map[string]gateway.SharedFileContent
 	changed        func()
@@ -138,6 +140,15 @@ func (f *fakeWorkstreams) ListExperiments(_ context.Context, _ string, taskID st
 		return f.experiments[taskID], nil
 	}
 	return gateway.WorkstreamExperiments{}, nil
+}
+
+func (f *fakeWorkstreams) ListLedgers(_ context.Context, _ string) (gateway.WorkstreamLedgers, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ledgersErr != nil {
+		return gateway.WorkstreamLedgers{}, f.ledgersErr
+	}
+	return f.ledgers, nil
 }
 
 func (f *fakeWorkstreams) ListSharedFiles(_ context.Context, _ string, _ string) ([]gateway.SharedFileEntry, error) {

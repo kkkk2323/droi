@@ -16,11 +16,17 @@ import (
 //go:embed skills/autoresearch.md
 var autoresearchSkill string
 
+//go:embed skills/ledger.md
+var ledgerSkill string
+
 // Skills are the Workstream skills (sessions.WorkstreamSkills) by name, each
 // its SKILL.md. droid lists an overlay's skill ahead of its built-in ones,
 // so a name here must be one no ordinary Session's built-in skill has.
 func Skills() map[string]string {
-	return map[string]string{sessions.SkillAutoresearch: autoresearchSkill}
+	return map[string]string{
+		sessions.SkillAutoresearch: autoresearchSkill,
+		sessions.SkillLedger:       ledgerSkill,
+	}
 }
 
 // researchBrief is what the Research starter tells an Orchestrator before

@@ -548,3 +548,43 @@ test('tasks sheet lets the user change task status and handles 409 conflicts', a
     'This task changed elsewhere. Reloaded the latest version.',
   )
 })
+
+test('workstream sheet renders ledgers in the Ledger tab', async ({ page, fakeDaemon }) => {
+  await page.route(
+    (url) => url.pathname === '/workstreams/ledgers',
+    (route) =>
+      route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: {
+          ledgers: [
+            {
+              id: 'pay',
+              path: 'ledgers/pay.json',
+              title: 'Payment gRPC migration',
+              promised: true,
+              progressEstimate: 0.65,
+              status: 'Porting billing RPCs',
+              summary: 'Checkout complete.',
+              remainingWork: 'Cut over clients.',
+              documents: [],
+              efforts: [{ id: 'e1', title: 'Billing endpoints', agents: [] }],
+              history: [],
+            },
+          ],
+          unreadable: [],
+        },
+      }),
+  )
+
+  await pairPhone(page, fakeDaemon)
+  await pickSession(page, /Payments migration/)
+  await page.getByRole('button', { name: /3 agents/ }).click()
+  const dialog = page.getByRole('dialog', { name: 'Agents' })
+  await dialog.getByRole('tab', { name: 'Ledger' }).click()
+
+  const ledgerDialog = page.getByRole('dialog', { name: 'Ledger' })
+  await expect(ledgerDialog).toContainText('Payment gRPC migration')
+  await expect(ledgerDialog).toContainText('65%')
+  await expect(ledgerDialog).toContainText('Porting billing RPCs')
+  await expect(ledgerDialog).toContainText('Billing endpoints')
+})

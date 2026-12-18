@@ -6,6 +6,7 @@ import {
   GATEWAY_WORKSTREAM_ARCHIVE_PATH,
   GATEWAY_WORKSTREAM_CREATE_PATH,
   GATEWAY_WORKSTREAM_EXPERIMENTS_PATH,
+  GATEWAY_WORKSTREAM_LEDGERS_PATH,
   GATEWAY_WORKSTREAM_FILES_PATH,
   GATEWAY_WORKSTREAM_FILE_PATH,
   GATEWAY_WORKSTREAM_TASKS_PATH,
@@ -20,6 +21,7 @@ import {
   type WorkstreamCreated,
   type UpdateWorkstreamTaskRequest,
   type WorkstreamExperiments,
+  type WorkstreamLedgers,
   type WorkstreamTask,
 } from './gateway'
 
@@ -63,6 +65,8 @@ export interface WorkstreamsGatewayClient {
   updateTask(req: UpdateWorkstreamTaskRequest): Promise<WorkstreamTask>
   /** The Experiments the task links; an older Host rejects with `unsupported`. */
   listExperiments(workstreamId: string, taskId: string): Promise<WorkstreamExperiments>
+  /** Reads a Workstream's progress ledgers; an older Host rejects with `unsupported`. */
+  listLedgers(workstreamId: string): Promise<WorkstreamLedgers>
   listFiles(workstreamId: string, prefix?: string): Promise<SharedFileEntry[]>
   readFile(workstreamId: string, path: string): Promise<SharedFileContent>
 }
@@ -159,6 +163,14 @@ export function createWorkstreamsGatewayClient(
         { id: workstreamId, task: taskId },
       )
       return (await res.json()) as WorkstreamExperiments
+    },
+    async listLedgers(workstreamId) {
+      const res = await request(
+        GATEWAY_WORKSTREAM_LEDGERS_PATH,
+        { method: 'GET' },
+        { id: workstreamId },
+      )
+      return (await res.json()) as WorkstreamLedgers
     },
     async listFiles(workstreamId, prefix) {
       const res = await request(

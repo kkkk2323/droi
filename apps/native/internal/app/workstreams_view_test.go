@@ -1819,3 +1819,65 @@ func TestWorkstreamOutcomeEvidenceImageLoadsFromSharedFolder(t *testing.T) {
 		t.Fatal("traversal document:// image should be rejected")
 	}
 }
+
+func TestLedgerTabListsLedgersAndOpensDocumentsAndAgents(t *testing.T) {
+	est := 0.65
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		ledgers: gateway.WorkstreamLedgers{
+			Ledgers: []gateway.WorkstreamLedger{
+				{
+					ID:               "pay",
+					Path:             "ledgers/pay.json",
+					Title:            "Payment gRPC migration",
+					Promised:         true,
+					ProgressEstimate: &est,
+					Status:           "Porting billing RPCs",
+					Summary:          "Checkout complete; billing service underway.",
+					RemainingWork:    "Cut over web client and run load test.",
+					Documents:        []gateway.WorkstreamLedgerDocument{{Path: "promises/pay/promise.md", Label: "Promise"}},
+					Efforts: []gateway.WorkstreamLedgerEffort{
+						{
+							ID:          "eff-1",
+							Title:       "Billing endpoints",
+							Description: "Moving charge and refund to gRPC",
+							Agents:      []gateway.WorkstreamLedgerAgent{{SessionID: "agent-1", Assignment: "gRPC endpoints"}},
+						},
+					},
+					History: []gateway.WorkstreamLedgerHistory{
+						{ID: "h1", Title: "Approved zero-downtime rollout", Kind: "decision"},
+					},
+				},
+			},
+			Unreadable: []gateway.WorkstreamLedgerUnreadable{{Path: "ledgers/bad.json", Reason: "invalid JSON"}},
+		},
+		sharedData: map[string]gateway.SharedFileContent{
+			"promises/pay/promise.md": {Path: "promises/pay/promise.md", Content: "# Promise\nZero downtime.", Encoding: "utf8"},
+		},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	h.openOrchestrator()
+	h.click("Ledger")
+	h.until("ledger rendered", func() bool {
+		return h.hasText("Payment gRPC migration") &&
+			h.hasText("Promised") &&
+			h.hasText("65%") &&
+			h.hasText("Porting billing RPCs") &&
+			h.hasText("Billing endpoints") &&
+			h.hasText("Approved zero-downtime rollout") &&
+			h.hasText("1 ledger file could not be read")
+	})
+
+	h.shot("workstream-ledger-tab")
+
+	h.click("Open document Promise")
+	h.until("promise doc preview opened", func() bool {
+		return h.hasText("promises/pay/promise.md") && h.hasText("# Promise\nZero downtime.")
+	})
+	h.click("Close")
+
+	h.click("Open agent gRPC endpoints")
+	h.until("agent opened from ledger effort", func() bool {
+		return h.a.wsState("ws-1").Active == "agent-1"
+	})
+}
