@@ -1,3 +1,16 @@
+## 1.105.1 - 2026-12-18
+
+### Changed
+
+- Unified the Orchestrator and Agent model controls in Workstream settings onto the shared combined model-and-reasoning picker (`ModelEffortField`), removing the separate reasoning rows (#384).
+
+### Fixed
+
+- Constrained model field triggers (`ModelField`, `ModelFieldOr`, `ModelEffortField`) to stay within their setting row with single-line ellipsis truncation and full-name tooltips so long model names no longer overflow the Workstream settings dialog (#384).
+- Made Workstream archiving idempotent when the Host record is already marked archived while Daemon sessions remain open, and checked `ArchiveSessionResult.Success` in `hostsession.Runner.Archive` so failed Daemon archives do not prematurely mark a Workstream archived (#384).
+- Removed the hardcoded 300k compaction token limit on Workstream orchestrator sessions so new and handed-off Workstreams respect the user's configured default and per-model compaction limits instead of overwriting `~/.factory/settings.json` (#384).
+- Fixed the Workstream PRs panel missing opened pull requests by including task `pr_url` links, falling back to local `gh pr view` when the Daemon cannot resolve status, keeping trusted artifact/task PRs visible on unavailable lookups, and reading the worktree's current branch from `.git/HEAD` (#384).
+
 ## 1.105.0 - 2026-12-18
 
 ### Added
