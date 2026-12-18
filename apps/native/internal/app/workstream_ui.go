@@ -199,6 +199,16 @@ func (a *App) openAgent(wsID, agent string) {
 	}
 }
 
+// openOrchestratorInSidebar shows a Workstream on its orchestrator Session
+// from the sidebar's or a shortcut's choice, keeping the agent tabs that were
+// open.
+func (a *App) openOrchestratorInSidebar(wsID, orchID string) {
+	if st := a.wsState(wsID); st.Active != "" {
+		a.setWsState(wsID, func(u *workstreamUI) { u.Active = "" })
+	}
+	a.Go(Route{Name: "session", SessionID: orchID})
+}
+
 // showAgent loads agent's Session for the tab that shows it, and marks it
 // seen.
 func (a *App) showAgent(agent string) {
@@ -345,6 +355,12 @@ func (a *App) sessionPage(id string) {
 		v := a.view(cur.sessionID)
 		if cur.isWS {
 			v.SetFoldActivity(!cur.agentShown)
+			// Go opens only the orchestrator's Session. A Workstream that opens
+			// on a saved agent tab must load that agent too, or its view stays
+			// on the loading placeholder forever.
+			if cur.agentShown {
+				a.showAgent(cur.sessionID)
+			}
 		}
 	})
 

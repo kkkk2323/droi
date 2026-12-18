@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
+	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 )
 
 // Command is an action the menu bar, its shortcut and the window's buttons
@@ -66,7 +67,14 @@ func (a *App) Run(id string) {
 		n, _ := strconv.Atoi(rest)
 		numbered := a.numberedSessions()
 		if n >= 1 && n <= len(numbered) {
-			a.Go(Route{Name: "session", SessionID: numbered[n-1]})
+			target := numbered[n-1]
+			if sel := findSummary(a.allListed(), target); sel != nil {
+				if wsID, role, _ := sessions.Workstream(sel.Tags); wsID != "" && role == sessions.WorkstreamOrchestrator {
+					a.openOrchestratorInSidebar(wsID, target)
+					return
+				}
+			}
+			a.Go(Route{Name: "session", SessionID: target})
 		}
 	}
 }
