@@ -525,7 +525,11 @@ func (s *Services) GatewayWorkstreams() gateway.Workstreams {
 
 // The Gateway answers 404 for an optional interface its Workstreams lack,
 // which is how a forgotten forwarder would show.
-var _ gateway.WorkstreamExperimentStore = (*heldWorkstreams)(nil)
+var (
+	_ gateway.WorkstreamTaskEditor      = (*heldWorkstreams)(nil)
+	_ gateway.WorkstreamExperimentStore = (*heldWorkstreams)(nil)
+	_ gateway.WorkstreamLedgerStore     = (*heldWorkstreams)(nil)
+)
 
 type heldWorkstreams struct {
 	mu       sync.Mutex
@@ -623,12 +627,28 @@ func (h *heldWorkstreams) ListTasks(ctx context.Context, wsID string, statuses [
 	return ws.ListTasks(ctx, wsID, statuses)
 }
 
+func (h *heldWorkstreams) UpdateTask(ctx context.Context, req gateway.UpdateWorkstreamTaskRequest) (gateway.WorkstreamTask, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.WorkstreamTask{}, err
+	}
+	return ws.UpdateTask(ctx, req)
+}
+
 func (h *heldWorkstreams) ListExperiments(ctx context.Context, wsID, taskID string) (gateway.WorkstreamExperiments, error) {
 	ws, err := h.get()
 	if err != nil {
 		return gateway.WorkstreamExperiments{}, err
 	}
 	return ws.ListExperiments(ctx, wsID, taskID)
+}
+
+func (h *heldWorkstreams) ListLedgers(ctx context.Context, wsID string) (gateway.WorkstreamLedgers, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.WorkstreamLedgers{}, err
+	}
+	return ws.ListLedgers(ctx, wsID)
 }
 
 func (h *heldWorkstreams) ListSharedFiles(ctx context.Context, wsID, prefix string) ([]gateway.SharedFileEntry, error) {

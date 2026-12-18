@@ -1066,7 +1066,7 @@ func sameTasksSnapshot(a, b tasksSnapshot) bool {
 
 func sameWorkstreamTask(a, b gateway.WorkstreamTask) bool {
 	return a.ID == b.ID && a.Title == b.Title && a.Status == b.Status && a.Stage == b.Stage &&
-		slices.Equal(a.Links, b.Links)
+		a.Notes == b.Notes && a.Version == b.Version && slices.Equal(a.Links, b.Links)
 }
 
 type tasksCache struct {

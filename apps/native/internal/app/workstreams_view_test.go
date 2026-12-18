@@ -1722,8 +1722,17 @@ func TestTasksTabEditsTaskAndHandlesVersionConflict(t *testing.T) {
 	fake.mu.Unlock()
 	h.replaceText("Task title", "Conflicting title")
 	h.click("Save")
-	h.until("conflict notice shown", func() bool {
-		return h.hasText("This task changed while you were editing it. Reloaded the latest version.")
+	h.until("conflict notice shown and latest title reloaded", func() bool {
+		return h.hasText("This task changed while you were editing it. Reloaded the latest version.") &&
+			h.a.workstreams.editTask != nil &&
+			h.a.workstreams.editTask.version == 5 &&
+			h.a.workstreams.editTask.titleSig.Peek() == "Updated by orchestrator"
+	})
+	// Saving again now uses reloaded version 5 and succeeds.
+	h.replaceText("Task title", "Merged after conflict")
+	h.click("Save")
+	h.until("saved after conflict", func() bool {
+		return h.hasText("Merged after conflict") && !h.finds("Task title")
 	})
 }
 

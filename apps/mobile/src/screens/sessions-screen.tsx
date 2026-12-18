@@ -44,6 +44,7 @@ function Sessions({
   const [wsStarter, setWsStarter] = useState<'' | 'research'>('')
   const [wsCreating, setWsCreating] = useState(false)
   const [wsErr, setWsErr] = useState<string | null>(null)
+  const [wsStarterFallbackOrch, setWsStarterFallbackOrch] = useState<string | null>(null)
   const { computer, sessions, unread, runs } = connected
   useReopenLastSession(computer.id, (id) => connected.find(id) !== null)
   const computerTitle = (
@@ -63,6 +64,7 @@ function Sessions({
           setWsGoal('')
           setWsStarter('')
           setWsErr(null)
+          setWsStarterFallbackOrch(null)
           const recentCwd =
             sessions.sessions.find((s) => s.cwd && !s.cwd.includes('/.factory/scratch/'))?.cwd ??
             sessions.sessions[0]?.cwd ??
@@ -230,54 +232,78 @@ function Sessions({
             </Text>
           ) : null}
           <View style={styles.wsButtons}>
-            <Button
-              label="Cancel"
-              variant="secondary"
-              disabled={wsCreating}
-              onPress={() => setNewWsOpen(false)}
-            />
-            <Button
-              label={wsCreating ? 'Starting…' : 'Start'}
-              disabled={wsCreating}
-              onPress={() => {
-                const title = wsTitle.trim()
-                const workspace = wsWorkspace.trim()
-                if (!title) {
-                  setWsErr('Workstream name is required.')
-                  return
-                }
-                if (!workspace) {
-                  setWsErr('Working directory is required.')
-                  return
-                }
-                setWsCreating(true)
-                setWsErr(null)
-                void connection.workstreams
-                  .create({
-                    title,
-                    workspace,
-                    ...(wsGoal.trim() ? { goal: wsGoal.trim() } : {}),
-                    ...(wsStarter ? { starter: wsStarter } : {}),
-                  })
-                  .then((created) => {
-                    setNewWsOpen(false)
-                    connected.open(created.orchestratorId)
-                  })
-                  .catch((err: unknown) => {
-                    if (err instanceof WorkstreamGatewayError && err.unsupported) {
-                      setWsErr(
-                        'This Droi host is older and cannot create workstreams from the phone.',
-                      )
-                    } else {
-                      setWsErr(err instanceof Error ? err.message : 'Could not create workstream.')
+            {wsStarterFallbackOrch ? (
+              <Button
+                label="Open workstream"
+                onPress={() => {
+                  const orch = wsStarterFallbackOrch
+                  setWsStarterFallbackOrch(null)
+                  setNewWsOpen(false)
+                  connected.open(orch)
+                }}
+                style={styles.grow}
+              />
+            ) : (
+              <>
+                <Button
+                  label="Cancel"
+                  variant="secondary"
+                  disabled={wsCreating}
+                  onPress={() => setNewWsOpen(false)}
+                />
+                <Button
+                  label={wsCreating ? 'Starting…' : 'Start'}
+                  disabled={wsCreating}
+                  onPress={() => {
+                    const title = wsTitle.trim()
+                    const workspace = wsWorkspace.trim()
+                    if (!title) {
+                      setWsErr('Workstream name is required.')
+                      return
                     }
-                  })
-                  .finally(() => {
-                    setWsCreating(false)
-                  })
-              }}
-              style={styles.grow}
-            />
+                    if (!workspace) {
+                      setWsErr('Working directory is required.')
+                      return
+                    }
+                    setWsCreating(true)
+                    setWsErr(null)
+                    void connection.workstreams
+                      .create({
+                        title,
+                        workspace,
+                        ...(wsGoal.trim() ? { goal: wsGoal.trim() } : {}),
+                        ...(wsStarter ? { starter: wsStarter } : {}),
+                      })
+                      .then((created) => {
+                        if (wsStarter && created.starter !== wsStarter) {
+                          setWsStarterFallbackOrch(created.orchestratorId)
+                          setWsErr(
+                            'This computer runs an older Droi that does not support the Research starter. The workstream was created without autoresearch.',
+                          )
+                          return
+                        }
+                        setNewWsOpen(false)
+                        connected.open(created.orchestratorId)
+                      })
+                      .catch((err: unknown) => {
+                        if (err instanceof WorkstreamGatewayError && err.unsupported) {
+                          setWsErr(
+                            'This Droi host is older and cannot create workstreams from the phone.',
+                          )
+                        } else {
+                          setWsErr(
+                            err instanceof Error ? err.message : 'Could not create workstream.',
+                          )
+                        }
+                      })
+                      .finally(() => {
+                        setWsCreating(false)
+                      })
+                  }}
+                  style={styles.grow}
+                />
+              </>
+            )}
           </View>
         </View>
       </Sheet>

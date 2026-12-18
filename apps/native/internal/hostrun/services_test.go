@@ -55,6 +55,15 @@ func TestServicesOfferTheWorkstreamsChangesAndEditing(t *testing.T) {
 	if _, ok := s.GatewayWorkstreams().(gateway.WorkstreamEditor); !ok {
 		t.Fatal("the Gateway's Workstreams do not edit")
 	}
+	if _, ok := s.GatewayWorkstreams().(gateway.WorkstreamTaskEditor); !ok {
+		t.Fatal("the Gateway's Workstreams do not edit tasks")
+	}
+	if _, ok := s.GatewayWorkstreams().(gateway.WorkstreamExperimentStore); !ok {
+		t.Fatal("the Gateway's Workstreams do not list experiments")
+	}
+	if _, ok := s.GatewayWorkstreams().(gateway.WorkstreamLedgerStore); !ok {
+		t.Fatal("the Gateway's Workstreams do not list ledgers")
+	}
 }
 
 func TestServicesCarryTheRegisteredToolServersAndTheHiddenTools(t *testing.T) {

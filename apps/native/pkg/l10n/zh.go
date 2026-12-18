@@ -1997,4 +1997,5 @@ var zh = map[string]string{
 	"Current efforts":                   "当前进展",
 	"History":                           "历史记录",
 	"Decision":                          "决策",
+	"This task changed while you were editing it. Close and reopen to reload.": "编辑期间该任务已被修改，请关闭并重新打开以加载最新版本。",
 }

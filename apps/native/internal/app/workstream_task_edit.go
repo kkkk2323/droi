@@ -74,6 +74,14 @@ func (a *App) submitEditTask() {
 
 	go func() {
 		updated, err := gw.UpdateWorkstreamTask(a.ctx, req)
+		var latestList []gateway.WorkstreamTask
+		var latestErr error
+		var conflict *gateway.ConflictError
+		var statusErr *gateway.StatusError
+		isConflict := err != nil && (errors.As(err, &conflict) || (errors.As(err, &statusErr) && statusErr.Status == http.StatusConflict))
+		if isConflict {
+			latestList, latestErr = gw.WorkstreamTasks(a.ctx, req.WorkstreamID)
+		}
 		a.post(func() {
 			cur := ws.editTask
 			if cur != st {
@@ -81,12 +89,40 @@ func (a *App) submitEditTask() {
 			}
 			cur.saving = false
 			if err != nil {
-				var conflict *gateway.ConflictError
-				var statusErr *gateway.StatusError
 				switch {
-				case errors.As(err, &conflict) || (errors.As(err, &statusErr) && statusErr.Status == http.StatusConflict):
-					cur.err = L("This task changed while you were editing it. Reloaded the latest version.")
-					a.loadTasks(req.WorkstreamID, true)
+				case isConflict:
+					if latestErr == nil {
+						ws.tasks.wsID = req.WorkstreamID
+						ws.tasks.have = true
+						ws.tasks.unavail = false
+						ws.tasks.err = ""
+						ws.tasks.at = a.cfg.Now()
+						ws.tasks.list = latestList
+						ws.tasksSig.Set(tasksSnapshot{
+							wsID: req.WorkstreamID, have: true, reading: ws.tasks.reading, list: latestList,
+						})
+						foundLatest := false
+						for _, tk := range latestList {
+							if tk.ID == req.TaskID {
+								cur.version = tk.Version
+								cur.titleSig.Set(tk.Title)
+								cur.statusSig.Set(tk.Status)
+								cur.stageSig.Set(tk.Stage)
+								cur.notesSig.Set(tk.Notes)
+								foundLatest = true
+								break
+							}
+						}
+						if foundLatest {
+							cur.err = L("This task changed while you were editing it. Reloaded the latest version.")
+						} else {
+							ws.editTask = nil
+							ws.editTaskOpenSig.Set(false)
+							return
+						}
+					} else {
+						cur.err = L("This task changed while you were editing it. Close and reopen to reload.")
+					}
 				case errors.Is(err, gateway.ErrNotFound):
 					cur.err = L("The computer this workstream runs on has an older Droi that cannot edit tasks. Update Droi there to edit them.")
 				default:
