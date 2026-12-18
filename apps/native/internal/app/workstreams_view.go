@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -98,6 +99,10 @@ type workstreamsState struct {
 	editTaskOpenSig     *ui.Signal[bool]
 	editTaskVerSig      *ui.Signal[uint64]
 
+	// listMu guards list and knownOrch for background readers (image loader,
+	// slash/tools skill filtering) while the UI thread writes via setList.
+	listMu    sync.RWMutex
+	knownOrch map[string]bool
 	// list is nil until the first answer; older is a Host without
 	// Workstreams, an older Droi.
 	list      []gateway.Workstream
@@ -164,18 +169,20 @@ type workstreamsState struct {
 	tasks          tasksCache
 	// experiments are the Experiments read for a task, and experimentsOpen
 	// whether the user opened or closed them, both by experimentsKey.
-	experiments     map[string]*experimentsCache
-	experimentsOpen map[string]bool
-	remoteFiles     remoteFilesCache
-	remoteGoal      remoteGoalCache
-	ledgers         ledgersCache
-	filePreview     *filePreviewState
-	renameAgent     *renameAgentState
-	editTask        *editTaskState
-	archiveForce    *archiveAgentForceState
-	watchCancel     context.CancelFunc
-	watchGateway    *gateway.Client
-	watchStopped    bool
+	experiments       map[string]*experimentsCache
+	experimentsOpen   map[string]bool
+	remoteFiles       remoteFilesCache
+	remoteGoal        remoteGoalCache
+	ledgers           ledgersCache
+	filePreview       *filePreviewState
+	renameAgent       *renameAgentState
+	editTask          *editTaskState
+	pendingEditTaskWS string
+	pendingEditTaskID string
+	archiveForce      *archiveAgentForceState
+	watchCancel       context.CancelFunc
+	watchGateway      *gateway.Client
+	watchStopped      bool
 
 	// agentEls tracks Agent row elements for keyboard navigation.
 	agentEls map[string]ui.Element
@@ -381,10 +388,59 @@ func (ws *workstreamsState) bumpWSUI() {
 }
 
 func (ws *workstreamsState) setList(list []gateway.Workstream) {
+	ws.listMu.Lock()
 	ws.list = list
+	if len(list) > 0 {
+		if ws.knownOrch == nil {
+			ws.knownOrch = map[string]bool{}
+		}
+		for _, w := range list {
+			if w.OrchestratorID != "" {
+				ws.knownOrch[w.OrchestratorID] = true
+			}
+		}
+	}
+	ws.listMu.Unlock()
 	if ws.listSig != nil {
 		ws.listSig.Set(list)
 	}
+}
+
+func (ws *workstreamsState) listSnapshot() []gateway.Workstream {
+	ws.listMu.RLock()
+	snap := ws.list
+	ws.listMu.RUnlock()
+	return snap
+}
+
+func (ws *workstreamsState) markOrchestrator(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	ws.listMu.Lock()
+	if ws.knownOrch == nil {
+		ws.knownOrch = map[string]bool{}
+	}
+	ws.knownOrch[sessionID] = true
+	ws.listMu.Unlock()
+}
+
+func (ws *workstreamsState) isOrchestrator(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	ws.listMu.RLock()
+	ok := ws.knownOrch[sessionID]
+	if !ok {
+		for _, w := range ws.list {
+			if w.OrchestratorID == sessionID {
+				ok = true
+				break
+			}
+		}
+	}
+	ws.listMu.RUnlock()
+	return ok
 }
 
 type pendingPrompts struct{ permissions, questions int }
@@ -522,7 +578,20 @@ func (a *App) loadWorkstreams(force bool) {
 				ws.tasks.at = time.Time{}
 				ws.remoteFiles.at = time.Time{}
 				ws.remoteGoal.at = time.Time{}
+				ws.ledgers.at = time.Time{}
+				var newOrchs []string
+				for _, w := range list {
+					if w.OrchestratorID != "" && !ws.isOrchestrator(w.OrchestratorID) {
+						newOrchs = append(newOrchs, w.OrchestratorID)
+					}
+				}
 				ws.setList(list)
+				for _, id := range newOrchs {
+					if v := a.views[id]; v != nil {
+						v.slashStale()
+						v.toolsStale()
+					}
+				}
 				a.pruneWsStates()
 			}
 			a.recomputeWaiting()

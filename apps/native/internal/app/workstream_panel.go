@@ -1118,6 +1118,18 @@ func (a *App) loadTasks(wsID string, force bool) {
 			ws.tasksSig.Set(tasksSnapshot{
 				wsID: wsID, have: true, reading: false, unavail: tc.unavail, err: tc.err, list: tc.list,
 			})
+			if ws.pendingEditTaskWS == wsID && ws.pendingEditTaskID != "" {
+				target := ws.pendingEditTaskID
+				ws.pendingEditTaskWS, ws.pendingEditTaskID = "", ""
+				if err == nil {
+					for _, tk := range tc.list {
+						if tk.ID == target {
+							a.openEditTaskDialog(wsID, tk)
+							break
+						}
+					}
+				}
+			}
 		})
 	}()
 }

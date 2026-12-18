@@ -349,3 +349,52 @@ func TestCoordinatorUpdateTaskRecordsUserAndChecksVersion(t *testing.T) {
 		t.Fatalf("clear stage: %+v, err=%v", cleared, err)
 	}
 }
+
+func TestTasksRefuseSymlinkTasksDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need developer mode on Windows")
+	}
+	f := newFixture(t, fakeScenarioOK())
+	made := f.create("", "")
+
+	outside := t.TempDir()
+	outsideTaskDir := filepath.Join(outside, "TASK-1")
+	if err := os.MkdirAll(outsideTaskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := []byte(`{"id":"TASK-1","title":"Outside","status":"todo","version":1,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}` + "\n")
+	if err := os.WriteFile(filepath.Join(outsideTaskDir, taskFileName), orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	shared := f.c.SharedFolder(made.WorkstreamID)
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(shared, tasksDirName)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.call(ToolCreateTask, map[string]any{"title": "Escape"}, made.OrchestratorID); err == nil {
+		t.Fatal("create_task followed symlinked tasks directory")
+	}
+	if _, err := f.call(ToolListTasks, map[string]any{}, made.OrchestratorID); err == nil {
+		t.Fatal("list_tasks followed symlinked tasks directory")
+	}
+	if _, err := f.call(ToolReadTask, map[string]any{"task_id": "TASK-1"}, made.OrchestratorID); err == nil {
+		t.Fatal("read_task followed symlinked tasks directory")
+	}
+	if _, err := f.call(ToolUpdateTask, map[string]any{"task_id": "TASK-1", "title": "Overwrite"}, made.OrchestratorID); err == nil {
+		t.Fatal("update_task followed symlinked tasks directory")
+	}
+	if _, err := f.call(ToolDeleteTask, map[string]any{"task_id": "TASK-1"}, made.OrchestratorID); err == nil {
+		t.Fatal("delete_task followed symlinked tasks directory")
+	}
+	// Confirm outside files were neither modified nor deleted.
+	got, err := os.ReadFile(filepath.Join(outsideTaskDir, taskFileName))
+	if err != nil || string(got) != string(orig) {
+		t.Fatalf("outside task modified or removed: err=%v, got=%q", err, got)
+	}
+	if _, err := os.Stat(filepath.Join(outside, taskNextFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".next written outside shared folder: err=%v", err)
+	}
+}

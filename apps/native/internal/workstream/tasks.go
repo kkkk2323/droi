@@ -102,6 +102,62 @@ func (c *Coordinator) tasksDir(wsID string) string {
 	return filepath.Join(c.SharedFolder(wsID), tasksDirName)
 }
 
+// checkedTasksDir returns the real path of shared/tasks for wsID after
+// rejecting any symlink on the tasks directory itself or escape outside the
+// Workstream's Shared Folder. When create is false and tasks does not exist,
+// it returns os.ErrNotExist.
+func (c *Coordinator) checkedTasksDir(wsID string, create bool) (string, error) {
+	realRoot, err := c.sharedRootFor(wsID)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(realRoot, tasksDirName)
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if !create {
+			return "", os.ErrNotExist
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+		fi, err = os.Lstat(dir)
+	}
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", refuse("The tasks directory is not a plain folder.")
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	if !insideRoot(realRoot, resolved) {
+		return "", refuse("The tasks directory escapes the shared folder.")
+	}
+	return resolved, nil
+}
+
+// checkedTaskDir validates tasks/<id> inside tasksRoot without following symlinks.
+func checkedTaskDir(tasksRoot, id string) (string, error) {
+	dir := filepath.Join(tasksRoot, id)
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", errors.New("the task's folder is not a folder")
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	if !insideRoot(tasksRoot, resolved) {
+		return "", refuse("Task %s escapes the shared folder.", id)
+	}
+	return resolved, nil
+}
+
 func validTaskStatus(s string) bool {
 	switch s {
 	case TaskTodo, TaskInProgress, TaskInReview, TaskDone, TaskCanceled:
@@ -306,7 +362,10 @@ func (c *Coordinator) createTask(wsID string, in taskCreateInput) (gateway.Works
 	m.Lock()
 	defer m.Unlock()
 
-	root := c.tasksDir(wsID)
+	root, err := c.checkedTasksDir(wsID, true)
+	if err != nil {
+		return gateway.WorkstreamTask{}, err
+	}
 	num, err := nextTaskNumber(root)
 	if err != nil {
 		return gateway.WorkstreamTask{}, err
@@ -347,7 +406,21 @@ func (c *Coordinator) readTask(wsID, taskID string) (gateway.WorkstreamTask, err
 	m.Lock()
 	defer m.Unlock()
 
-	rec, err := readTaskFile(filepath.Join(c.tasksDir(wsID), id, taskFileName))
+	root, err := c.checkedTasksDir(wsID, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return gateway.WorkstreamTask{}, fmt.Errorf("task %s not found", id)
+		}
+		return gateway.WorkstreamTask{}, err
+	}
+	dir, err := checkedTaskDir(root, id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return gateway.WorkstreamTask{}, fmt.Errorf("task %s not found", id)
+		}
+		return gateway.WorkstreamTask{}, err
+	}
+	rec, err := readTaskFile(filepath.Join(dir, taskFileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return gateway.WorkstreamTask{}, fmt.Errorf("task %s not found", id)
@@ -419,7 +492,13 @@ func (c *Coordinator) listTasks(wsID string, statuses []string) ([]gateway.Works
 	m.Lock()
 	defer m.Unlock()
 
-	root := c.tasksDir(wsID)
+	root, err := c.checkedTasksDir(wsID, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []gateway.WorkstreamTask{}, nil, nil
+		}
+		return nil, nil, err
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -491,7 +570,20 @@ func (c *Coordinator) updateTask(wsID string, in taskUpdateInput) (gateway.Works
 	m.Lock()
 	defer m.Unlock()
 
-	dir := filepath.Join(c.tasksDir(wsID), id)
+	root, err := c.checkedTasksDir(wsID, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return gateway.WorkstreamTask{}, fmt.Errorf("task %s not found", id)
+		}
+		return gateway.WorkstreamTask{}, err
+	}
+	dir, err := checkedTaskDir(root, id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return gateway.WorkstreamTask{}, fmt.Errorf("task %s not found", id)
+		}
+		return gateway.WorkstreamTask{}, err
+	}
 	rec, err := readTaskFile(filepath.Join(dir, taskFileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -584,7 +676,14 @@ func (c *Coordinator) deleteTask(wsID, taskID string) error {
 	m.Lock()
 	defer m.Unlock()
 
-	dir := filepath.Join(c.tasksDir(wsID), id)
+	root, err := c.checkedTasksDir(wsID, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("task %s not found", id)
+		}
+		return err
+	}
+	dir := filepath.Join(root, id)
 	fi, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("task %s not found", id)

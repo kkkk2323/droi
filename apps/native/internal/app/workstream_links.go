@@ -82,7 +82,7 @@ func (a *App) workstreamIDForSession(sessionID string) string {
 		}
 	}
 	a.mu.Unlock()
-	for _, w := range a.workstreams.list {
+	for _, w := range a.workstreams.listSnapshot() {
 		if w.OrchestratorID == sessionID {
 			return w.ID
 		}
@@ -118,11 +118,13 @@ func (a *App) handleWorkstreamLink(sessionID, raw string) bool {
 		if ws.tasks.wsID == wsID {
 			for _, tk := range ws.tasks.list {
 				if tk.ID == target {
+					ws.pendingEditTaskWS, ws.pendingEditTaskID = "", ""
 					a.openEditTaskDialog(wsID, tk)
 					return true
 				}
 			}
 		}
+		ws.pendingEditTaskWS, ws.pendingEditTaskID = wsID, target
 		a.loadTasks(wsID, true)
 		return true
 	}

@@ -368,6 +368,7 @@ func (a *App) startWorkstream() {
 		if in.Starter != "" && made.Starter != in.Starter {
 			a.briefStarterMissing(made.OrchestratorID)
 		}
+		ws.markOrchestrator(made.OrchestratorID)
 		go a.refreshList()
 		a.Go(Route{Name: "session", SessionID: made.OrchestratorID})
 	})

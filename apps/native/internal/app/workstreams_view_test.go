@@ -1765,17 +1765,12 @@ func TestWorkstreamChatLinksOpenAgentDocumentAndTask(t *testing.T) {
 	})
 	h.click("Close")
 
+	// First click when tasks cache is cold must load tasks AND open Edit task.
 	if !h.a.handleWorkstreamLink("orch-1", "task://TASK-1") {
 		t.Fatal("task:// link not handled")
 	}
-	h.until("tasks tab opened from task link", func() bool {
-		return h.hasText("Implement gRPC server")
-	})
-	if !h.a.handleWorkstreamLink("orch-1", "task://TASK-1") {
-		t.Fatal("task:// link second call not handled")
-	}
-	h.until("edit task dialog opened from task link", func() bool {
-		return h.finds("Task title")
+	h.until("tasks tab and edit task dialog opened on first click", func() bool {
+		return h.hasText("Implement gRPC server") && h.finds("Task title")
 	})
 	h.click("Cancel")
 

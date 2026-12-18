@@ -163,6 +163,9 @@ func (a *App) skillsOf(id string, list []protocol.SkillInfo) []protocol.SkillInf
 	if _, role, _ := a.sessionWorkstream(id); role == sessions.WorkstreamOrchestrator {
 		return out
 	}
+	if a.workstreams.isOrchestrator(id) {
+		return out
+	}
 	return slices.DeleteFunc(out, func(sk protocol.SkillInfo) bool { return slices.Contains(sessions.WorkstreamSkills, sk.Name) })
 }
 
