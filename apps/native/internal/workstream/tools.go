@@ -135,10 +135,10 @@ var toolList = []map[string]any{
 	},
 	{
 		"name":        ToolReport,
-		"description": "Report to the orchestrator that leads you: when a task is done, when you are blocked, or when you find something that changes the plan.",
+		"description": "Report to the orchestrator that leads you: when a task is done, when you open a pull request, when you are blocked, or when you find something that changes the plan.",
 		"inputSchema": object(map[string]any{
 			"kind":    map[string]any{"type": "string", "enum": []string{"done", "blocked", "update"}, "description": "done, blocked or update."},
-			"message": map[string]any{"type": "string", "description": "What you did or found, where (files, commits, branch), how you checked it, and what is left or what you need."},
+			"message": map[string]any{"type": "string", "description": "What you did or found, where (files, commits, branch, pull request URL), how you checked it, what the user decided in your session, and what is left or what you need."},
 		}, "kind", "message"),
 	},
 	{
