@@ -10,7 +10,7 @@ import { WorkstreamGatewayError } from '@droi/daemon-layer/workstreams-client'
 import { Stack, useFocusEffect, useNavigation, useRouter } from 'expo-router'
 import { Network, Settings, SquarePen } from 'lucide-react-native'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { StyleSheet, TextInput, View } from 'react-native'
+import { Pressable, StyleSheet, TextInput, View } from 'react-native'
 import { lastSessionOf, pairedComputers } from '../computers/store'
 import { ConnectionGate } from '../connection/connection-notices'
 import { ComputerMenu, ComputerTitle } from '../sessions/computer-switch'
@@ -41,6 +41,7 @@ function Sessions({
   const [wsTitle, setWsTitle] = useState('')
   const [wsWorkspace, setWsWorkspace] = useState('')
   const [wsGoal, setWsGoal] = useState('')
+  const [wsStarter, setWsStarter] = useState<'' | 'research'>('')
   const [wsCreating, setWsCreating] = useState(false)
   const [wsErr, setWsErr] = useState<string | null>(null)
   const { computer, sessions, unread, runs } = connected
@@ -60,6 +61,7 @@ function Sessions({
         onPress={() => {
           setWsTitle('')
           setWsGoal('')
+          setWsStarter('')
           setWsErr(null)
           const recentCwd =
             sessions.sessions.find((s) => s.cwd && !s.cwd.includes('/.factory/scratch/'))?.cwd ??
@@ -164,6 +166,46 @@ function Sessions({
             ]}
           />
           <Text size="xs" weight="medium" tone="muted">
+            Start with
+          </Text>
+          <View role="radiogroup" aria-label="Start with" style={styles.starterRow}>
+            {(
+              [
+                { value: '', label: 'Blank' },
+                { value: 'research', label: 'Research' },
+              ] as const
+            ).map((opt) => {
+              const selected = wsStarter === opt.value
+              return (
+                <Pressable
+                  key={opt.label}
+                  role="radio"
+                  aria-checked={selected}
+                  aria-label={opt.label}
+                  disabled={wsCreating}
+                  onPress={() => setWsStarter(opt.value)}
+                  style={[
+                    styles.starterOption,
+                    {
+                      borderColor: selected ? colors.unread : colors.border,
+                      backgroundColor: selected ? colors.accent : colors.background,
+                    },
+                  ]}
+                >
+                  <Text size="sm" weight={selected ? 'semibold' : 'regular'}>
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              )
+            })}
+          </View>
+          {wsStarter === 'research' ? (
+            <Text size="xs" tone="muted">
+              The orchestrator runs autoresearch: it agrees a metric and how to measure it with you,
+              then has agents try changes against a baseline and keeps what the measurement proves.
+            </Text>
+          ) : null}
+          <Text size="xs" weight="medium" tone="muted">
             Goal (optional)
           </Text>
           <TextInput
@@ -215,6 +257,7 @@ function Sessions({
                     title,
                     workspace,
                     ...(wsGoal.trim() ? { goal: wsGoal.trim() } : {}),
+                    ...(wsStarter ? { starter: wsStarter } : {}),
                   })
                   .then((created) => {
                     setNewWsOpen(false)
@@ -281,5 +324,15 @@ const styles = StyleSheet.create({
     fontSize: fontSize.base,
   },
   wsButtons: { flexDirection: 'row', gap: space.sm },
+  starterRow: { flexDirection: 'row', gap: space.sm },
+  starterOption: {
+    flex: 1,
+    minHeight: 36,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: space.md,
+  },
   grow: { flex: 1 },
 })

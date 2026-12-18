@@ -2,13 +2,39 @@
 // agents, tasks, and shared folder files in a sheet, and an agent's title
 // leads back to its orchestrator.
 import { useDaemonConnection } from '@droi/daemon-layer/connection-context'
-import type { SharedFileContent, SharedFileEntry, WorkstreamTask } from '@droi/daemon-layer/gateway'
+import type {
+  SharedFileContent,
+  SharedFileEntry,
+  WorkstreamExperiment,
+  WorkstreamExperiments,
+  WorkstreamTask,
+} from '@droi/daemon-layer/gateway'
 import type { SessionSummary } from '@droi/daemon-layer/sessions'
 import type { SessionRef } from '@droi/daemon-layer/subagents'
 import { useSessionActivity } from '@droi/daemon-layer/use-session-activity'
+import {
+  breaksLimit,
+  experimentLinksCount,
+  experimentStatusTitle,
+  keyMetrics,
+  metricDelta,
+  metricStanding,
+  metricValue,
+  sortedExperiments,
+} from '@droi/daemon-layer/workstream-experiments'
 import { agentCount, groupAgents, type AgentStatus } from '@droi/daemon-layer/workstreams'
 import { WorkstreamGatewayError } from '@droi/daemon-layer/workstreams-client'
-import { ChevronLeft, CircleAlert, CircleDashed, FileText, Network } from 'lucide-react-native'
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CircleAlert,
+  CircleDashed,
+  FileText,
+  FlaskConical,
+  Network,
+  TriangleAlert,
+} from 'lucide-react-native'
 import { useState } from 'react'
 import { Linking, Pressable, ScrollView, StyleSheet, View } from 'react-native'
 import { Spinner } from '../ui/activity'
@@ -19,6 +45,21 @@ import { useColors } from '../ui/use-colors'
 import { useConnectedComputer } from './connected-computer'
 
 type SheetTab = 'agents' | 'tasks' | 'files'
+
+interface TaskExperimentsState {
+  loading: boolean
+  loaded: boolean
+  unavailable: boolean
+  error: string | null
+  data: WorkstreamExperiments | null
+}
+
+const OLDER_HOST_EXPERIMENTS_MSG =
+  'The computer this workstream runs on has an older Droi that cannot read experiments. Update Droi there to see them.'
+
+function isTaskExperimentsAutoOpen(task: WorkstreamTask): boolean {
+  return task.status === 'in_progress' || task.status === 'in_review'
+}
 
 const GROUPS: ReadonlyArray<{ status: AgentStatus; label: string }> = [
   { status: 'waiting', label: 'Waiting on you' },
@@ -65,16 +106,56 @@ export function AgentsButton({
   const [forceArchiveAgent, setForceArchiveAgent] = useState<string | null>(null)
   const [confirmArchiveWs, setConfirmArchiveWs] = useState(false)
 
-  // Tasks & shared files state.
+  // Tasks, experiments & shared files state.
   const [tasks, setTasks] = useState<WorkstreamTask[]>([])
   const [tasksLoading, setTasksLoading] = useState(false)
   const [tasksErr, setTasksErr] = useState<string | null>(null)
+  const [experimentsByTask, setExperimentsByTask] = useState<Record<string, TaskExperimentsState>>(
+    {},
+  )
+  const [experimentsOpen, setExperimentsOpen] = useState<Record<string, boolean>>({})
 
   const [files, setFiles] = useState<SharedFileEntry[]>([])
   const [filesLoading, setFilesLoading] = useState(false)
   const [filesErr, setFilesErr] = useState<string | null>(null)
   const [filePreview, setFilePreview] = useState<SharedFileContent | null>(null)
+  const [previewReturnTab, setPreviewReturnTab] = useState<'tasks' | 'files'>('files')
   const [previewLoading, setPreviewLoading] = useState(false)
+
+  const loadExperiments = (taskId: string) => {
+    if (!workstreamId) return
+    setExperimentsByTask((prev) => ({
+      ...prev,
+      [taskId]: {
+        loading: true,
+        loaded: prev[taskId]?.loaded ?? false,
+        unavailable: false,
+        error: null,
+        data: prev[taskId]?.data ?? null,
+      },
+    }))
+    void connection.workstreams
+      .listExperiments(workstreamId, taskId)
+      .then((data) => {
+        setExperimentsByTask((prev) => ({
+          ...prev,
+          [taskId]: { loading: false, loaded: true, unavailable: false, error: null, data },
+        }))
+      })
+      .catch((err: unknown) => {
+        const unavailable = err instanceof WorkstreamGatewayError && err.unsupported
+        setExperimentsByTask((prev) => ({
+          ...prev,
+          [taskId]: {
+            loading: false,
+            loaded: true,
+            unavailable,
+            error: unavailable ? null : errorText(err),
+            data: null,
+          },
+        }))
+      })
+  }
 
   const loadTasks = () => {
     if (!workstreamId) return
@@ -82,7 +163,14 @@ export function AgentsButton({
     setTasksErr(null)
     void connection.workstreams
       .listTasks(workstreamId)
-      .then((res) => setTasks(res))
+      .then((res) => {
+        setTasks(res)
+        for (const task of res) {
+          if (experimentLinksCount(task) > 0 && isTaskExperimentsAutoOpen(task)) {
+            loadExperiments(task.id)
+          }
+        }
+      })
       .catch((err: unknown) => setTasksErr(errorText(err)))
       .finally(() => setTasksLoading(false))
   }
@@ -161,13 +249,15 @@ export function AgentsButton({
     }
   }
 
-  const openPreview = async (path: string) => {
+  const openPreview = async (path: string, returnTab: 'tasks' | 'files' = 'files') => {
     if (!workstreamId || previewLoading) return
     setPreviewLoading(true)
+    setPreviewReturnTab(returnTab)
     setFilesErr(null)
     try {
       const content = await connection.workstreams.readFile(workstreamId, path)
       setFilePreview(content)
+      if (returnTab === 'tasks') setTab('files')
     } catch (err) {
       setFilesErr(errorText(err))
     } finally {
@@ -466,6 +556,23 @@ export function AgentsButton({
                               ) : null}
                             </View>
                           ) : null}
+                          {experimentLinksCount(task) > 0 ? (
+                            <TaskExperimentsSection
+                              task={task}
+                              expanded={experimentsOpen[task.id] ?? isTaskExperimentsAutoOpen(task)}
+                              state={experimentsByTask[task.id]}
+                              onToggle={() => {
+                                const next = !(
+                                  experimentsOpen[task.id] ?? isTaskExperimentsAutoOpen(task)
+                                )
+                                setExperimentsOpen((prev) => ({ ...prev, [task.id]: next }))
+                                if (next && !experimentsByTask[task.id]?.loaded) {
+                                  loadExperiments(task.id)
+                                }
+                              }}
+                              onOpenExperiment={(path) => void openPreview(path, 'tasks')}
+                            />
+                          ) : null}
                         </View>
                       )
                     })}
@@ -482,13 +589,16 @@ export function AgentsButton({
               <View style={styles.previewHeader}>
                 <Pressable
                   role="button"
-                  aria-label="Back to files"
-                  onPress={() => setFilePreview(null)}
+                  aria-label={previewReturnTab === 'tasks' ? 'Back to tasks' : 'Back to files'}
+                  onPress={() => {
+                    setFilePreview(null)
+                    if (previewReturnTab === 'tasks') setTab('tasks')
+                  }}
                   style={styles.back}
                 >
                   <ChevronLeft size={14} color={colors.mutedForeground} strokeWidth={2} />
                   <Text size="xs" tone="muted">
-                    Files
+                    {previewReturnTab === 'tasks' ? 'Tasks' : 'Files'}
                   </Text>
                 </Pressable>
                 <Text size="xs" mono numberOfLines={1} style={styles.shrink}>
@@ -542,6 +652,190 @@ export function AgentsButton({
         ) : null}
       </Sheet>
     </>
+  )
+}
+
+function TaskExperimentsSection({
+  task,
+  expanded,
+  state,
+  onToggle,
+  onOpenExperiment,
+}: {
+  task: WorkstreamTask
+  expanded: boolean
+  state: TaskExperimentsState | undefined
+  onToggle: () => void
+  onOpenExperiment: (path: string) => void
+}) {
+  const colors = useColors()
+  const count = experimentLinksCount(task)
+  const countLabel = count === 1 ? '1 experiment' : `${count} experiments`
+  const keptCount = state?.data?.experiments.filter((exp) => exp.status === 'kept').length ?? 0
+
+  return (
+    <View style={styles.expSection}>
+      <Pressable
+        role="button"
+        aria-label={`Experiments of ${task.id}`}
+        aria-expanded={expanded}
+        onPress={onToggle}
+        style={({ pressed }) => [
+          styles.expToggle,
+          pressed ? { backgroundColor: colors.accent } : null,
+        ]}
+      >
+        {expanded ? (
+          <ChevronDown size={13} color={colors.mutedForeground} strokeWidth={2} />
+        ) : (
+          <ChevronRight size={13} color={colors.mutedForeground} strokeWidth={2} />
+        )}
+        <FlaskConical size={12} color={colors.mutedForeground} strokeWidth={1.75} />
+        <Text size="xs" weight="medium" tone="muted">
+          {countLabel}
+        </Text>
+        {keptCount > 0 ? (
+          <Text size="xs" weight="medium" style={{ color: colors.success }}>
+            {keptCount} kept
+          </Text>
+        ) : null}
+      </Pressable>
+
+      {expanded ? (
+        !state || (state.loading && !state.loaded) ? (
+          <View style={styles.expStatusRow}>
+            <Spinner size={12} color={colors.mutedForeground} />
+            <Text role="status" size="xs" tone="muted">
+              Loading experiments…
+            </Text>
+          </View>
+        ) : state.unavailable ? (
+          <Text role="status" size="xs" tone="muted" style={styles.expNote}>
+            {OLDER_HOST_EXPERIMENTS_MSG}
+          </Text>
+        ) : state.error && (!state.data || state.data.experiments.length === 0) ? (
+          <Text role="status" size="xs" tone="muted" style={styles.expNote}>
+            Could not load experiments: {state.error}
+          </Text>
+        ) : state.data ? (
+          <View role="list" aria-label={`Experiments of ${task.id}`} style={styles.expList}>
+            {sortedExperiments(state.data.experiments).map((exp) => (
+              <ExperimentRow
+                key={exp.path}
+                experiment={exp}
+                onPress={() => onOpenExperiment(exp.path)}
+              />
+            ))}
+            {state.data.unreadable.length > 0 ? (
+              <View
+                role="status"
+                aria-label={
+                  state.data.unreadable.length === 1
+                    ? '1 linked file is not an experiment'
+                    : `${state.data.unreadable.length} linked files are not experiments`
+                }
+                style={styles.expStatusRow}
+              >
+                <TriangleAlert size={12} color={colors.attention} strokeWidth={2} />
+                <Text size="xs" style={{ color: colors.attention }}>
+                  {state.data.unreadable.length === 1
+                    ? '1 linked file is not an experiment'
+                    : `${state.data.unreadable.length} linked files are not experiments`}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        ) : null
+      ) : null}
+    </View>
+  )
+}
+
+function ExperimentRow({
+  experiment,
+  onPress,
+}: {
+  experiment: WorkstreamExperiment
+  onPress: () => void
+}) {
+  const colors = useColors()
+  const baseStatus = experimentStatusTitle(experiment.status)
+  const status =
+    experiment.status === 'kept' && experiment.rank !== undefined
+      ? `${baseStatus} #${experiment.rank}`
+      : baseStatus
+  const statusColor =
+    experiment.status === 'kept'
+      ? colors.success
+      : experiment.status === 'running'
+        ? colors.working
+        : colors.mutedForeground
+  const dim = experiment.status === 'discarded' || experiment.status === 'queued'
+  const metrics = keyMetrics(experiment)
+
+  return (
+    <Pressable
+      role="listitem"
+      aria-label={`Experiment ${experiment.id}, ${status}`}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.expRow,
+        dim ? styles.expDim : null,
+        pressed ? { backgroundColor: colors.accent } : null,
+      ]}
+    >
+      <View style={styles.expRowTop}>
+        <Text size="xs" mono weight="medium" tone="muted">
+          {experiment.id}
+        </Text>
+        <Text size="xs" numberOfLines={1} style={styles.expTitle}>
+          {experiment.title || experiment.id}
+        </Text>
+        <Text size="xs" weight="medium" style={{ color: statusColor }}>
+          {status}
+        </Text>
+      </View>
+      {metrics.length > 0 || experiment.costUsd !== undefined ? (
+        <View style={styles.expMetrics}>
+          {metrics.map((m) => {
+            const value = metricValue(m, m.value) || '—'
+            const delta = experiment.status !== 'baseline' ? metricDelta(m) : ''
+            const standing = metricStanding(m)
+            const over = breaksLimit(m)
+            const deltaColor =
+              standing === 'better'
+                ? colors.success
+                : standing === 'worse'
+                  ? colors.destructiveForeground
+                  : colors.mutedForeground
+            return (
+              <View key={m.name} style={styles.expMetricItem}>
+                <Text size="xs" tone="muted">
+                  {m.label}
+                </Text>
+                <Text
+                  size="xs"
+                  mono
+                  style={over ? { color: colors.destructiveForeground } : undefined}
+                >
+                  {value}
+                </Text>
+                {delta ? (
+                  <Text size="xs" mono style={{ color: deltaColor }}>
+                    {delta}
+                  </Text>
+                ) : null}
+              </View>
+            )
+          })}
+          {experiment.costUsd !== undefined ? (
+            <Text size="xs" mono tone="muted">
+              {metricValue({ unit: 'usd' }, experiment.costUsd)}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+    </Pressable>
   )
 }
 
@@ -683,6 +977,36 @@ const styles = StyleSheet.create({
     gap: space.xs,
   },
   taskHeader: { flexDirection: 'row', alignItems: 'center', gap: space.xs },
+  expSection: { gap: space.xs, marginTop: 2 },
+  expToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.xs,
+    paddingVertical: 4,
+    paddingHorizontal: space.xs,
+    marginHorizontal: -space.xs,
+    borderRadius: radius.sm,
+  },
+  expList: { gap: 2 },
+  expRow: {
+    gap: 2,
+    paddingVertical: 4,
+    paddingHorizontal: space.xs,
+    marginHorizontal: -space.xs,
+    borderRadius: radius.sm,
+  },
+  expDim: { opacity: 0.72 },
+  expRowTop: { flexDirection: 'row', alignItems: 'center', gap: space.xs },
+  expTitle: { flex: 1, flexShrink: 1 },
+  expMetrics: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: space.sm },
+  expMetricItem: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  expStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.xs,
+    paddingVertical: 2,
+  },
+  expNote: { paddingVertical: 2 },
   previewWrap: { gap: space.sm },
   previewHeader: {
     flexDirection: 'row',
