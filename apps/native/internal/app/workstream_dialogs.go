@@ -45,8 +45,75 @@ func (a *App) openNewWorkstream() {
 	ws.newOpenSig.Set(true)
 }
 
+// New Workstream templates: each sets the orchestrator off with a starter or
+// a first goal. Research is the Host's autoresearch starter; the others send
+// their goal as the orchestrator's first message, so an older Host runs them
+// too.
+const (
+	templateCoreEngineering = "engineering"
+	templateMigration       = "migration"
+	templateBigProject      = "big-project"
+	templateBugSecurity     = "bug-security"
+)
+
+// workstreamTemplate is one choice of the New Workstream dialog's Start with
+// grid: its label, one-line summary, the icon it wears and the goal the
+// orchestrator starts with.
+type workstreamTemplate struct {
+	ID      string
+	Symbol  string
+	Label   string
+	Summary string
+	Goal    string
+}
+
+// workstreamTemplates lists the New Workstream dialog's choices, words read
+// in the language in force.
+func workstreamTemplates() []workstreamTemplate {
+	return []workstreamTemplate{
+		{ID: starterBlank, Symbol: "circle", Label: L("Blank"), Summary: L("Start with just a name; you say what to do.")},
+		{ID: gateway.WorkstreamStarterResearch, Symbol: "flask-conical", Label: L("Research"), Summary: L("Autoresearch against a measured metric.")},
+		{ID: templateCoreEngineering, Symbol: "wrench", Label: L("Core Engineering"), Summary: L("Features, refactor and architecture."),
+			Goal: L("Start this workstream as a Core Engineering effort: get oriented in the repository and its conventions, write the plan to plan.md in the shared folder, then delegate the first pieces of work to agents and keep me posted.")},
+		{ID: templateMigration, Symbol: "git-branch", Label: L("Migration"), Summary: L("Upgrades, frameworks or data moves."),
+			Goal: L("Start this workstream as a migration: inventory what has to move and its risks, write the migration plan to plan.md in the shared folder, then begin with the first safe step and keep me posted.")},
+		{ID: templateBigProject, Symbol: "layers", Label: L("Big Project"), Summary: L("Break a large goal into parallel tracks."),
+			Goal: L("Start this workstream as a big project: split the outcome into independent tracks, write the breakdown to plan.md in the shared folder, then delegate the first tracks to agents and keep me posted.")},
+		{ID: templateBugSecurity, Symbol: "shield-check", Label: L("Bug & Security Fix"), Summary: L("Reproduce, fix and verify defects."),
+			Goal: L("Start this workstream as a bug and security fix: reproduce the problem, find the root cause, write the fix plan to plan.md in the shared folder, then fix it and add regression coverage.")},
+	}
+}
+
+// findWorkstreamTemplate returns the template with id, or the Blank one.
+func findWorkstreamTemplate(id string) workstreamTemplate {
+	templates := workstreamTemplates()
+	for _, tpl := range templates {
+		if tpl.ID == id {
+			return tpl
+		}
+	}
+	return templates[0]
+}
+
+// newWorkstreamForTemplate is what the Host is asked to start for the
+// dialog's template: Research goes as the Host's starter, the other templates
+// send their goal as the orchestrator's first message, and Blank sends
+// neither.
+func newWorkstreamForTemplate(name, workspace, symbol, template string) gateway.NewWorkstream {
+	in := newWorkstreamOf(name, workspace, symbol, starterBlank)
+	tpl := findWorkstreamTemplate(template)
+	switch tpl.ID {
+	case starterBlank:
+	case gateway.WorkstreamStarterResearch:
+		in.Starter = gateway.WorkstreamStarterResearch
+	default:
+		in.Goal = tpl.Goal
+	}
+	return in
+}
+
 // newWorkstreamDialog is the dialog that starts a Workstream: a symbol and a
-// name, the folder its orchestrator works in, and the starter it sets out
+// name, the folder its orchestrator works in, and the template it sets out
 // with. Enter in the name starts it.
 func (a *App) newWorkstreamDialog() {
 	ws := &a.workstreams
@@ -223,11 +290,40 @@ func (a *App) newWorkstreamDialog() {
 
 			ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
 				label(L("Start with"), false)
-				ui.Row().Children(func() {
-					k.Segmented(L("Start with"), f.starterSig, []kit.Option{
-						{Value: starterBlank, Label: L("Blank")},
-						{Value: gateway.WorkstreamStarterResearch, Label: L("Research")},
-					})
+				ui.Column().Role(ui.RoleRadioGroup).Label(L("Start with")).Style(s.Gap(k.Px(6))).Children(func() {
+					templates := workstreamTemplates()
+					for i := 0; i < len(templates); i += 3 {
+						row := templates[i:min(i+3, len(templates))]
+						ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Stretch)).Children(func() {
+							for _, item := range row {
+								tpl := item
+								on := func() bool { return f.starterSig.Get() == tpl.ID }
+								ui.ButtonBase().Key("template:"+tpl.ID).Role(ui.RoleRadio).Label(tpl.Label).
+									Checked(on).
+									Style(
+										s.Direction(s.Vertical), s.Align(s.Start), s.Justify(s.Start),
+										s.NoShrink(false), s.Grow(1), s.Basis(0), s.MinWidth(0), s.AlignSelf(s.Stretch),
+										s.Padding(k.Px(6), k.Px(7)), s.Radius(k.Px(8)), s.Gap(k.Px(2)),
+										s.Background(t.Popover), theme.Border(t.Border), s.Cursor(s.CursorPointer),
+										s.Hover(s.Background(t.Muted.Alpha(0.6))),
+										s.When(on, s.BorderColor(t.Tint), s.Background(t.Tint.Alpha(0.06))),
+									).
+									OnClick(func() { f.starterSig.Set(tpl.ID) }).
+									Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(5)), s.Width(s.Fill)).Children(func() {
+											k.Icon(tpl.Symbol, 13, t.Foreground)
+											k.Text(tpl.Label, k.Dense(12, 13), 16).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+											ui.Show(on, func() {
+												k.Icon("circle-check", 13, t.Tint)
+											})
+										})
+										if tpl.Summary != "" {
+											k.Text(tpl.Summary, 10, 13.5).Style(s.TextColor(t.MutedForeground))
+										}
+									})
+							}
+						})
+					}
 				})
 				ui.Show(func() bool { return f.starterSig.Get() == gateway.WorkstreamStarterResearch }, func() {
 					k.Text(L("The orchestrator runs autoresearch: it agrees a metric and how to measure it with you, then has agents try changes against a baseline and keeps what the measurement proves."),
@@ -356,7 +452,7 @@ func (a *App) startWorkstream() {
 	if fe.msg != "" || gw == nil {
 		return
 	}
-	in := newWorkstreamOf(name, workspace, f.symbolSig.Peek(), f.starterSig.Peek())
+	in := newWorkstreamForTemplate(name, workspace, f.symbolSig.Peek(), f.starterSig.Peek())
 	var made gateway.WorkstreamCreated
 	a.wsAct("start", func() (string, error) {
 		var err error
