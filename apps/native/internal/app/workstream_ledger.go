@@ -638,17 +638,18 @@ func ledgerByID(ledgers []gateway.WorkstreamLedger, id string) (gateway.Workstre
 func (a *App) ledgerSwitcher(lc *ledgersCache) {
 	k, t := a.kit, a.kit.T
 	selSig := lc.selection()
-	chipBase := s.Of(
-		s.Height(k.Px(24)), s.PaddingX(k.Px(8)), s.Gap(k.Px(5)), s.Radius(k.Px(6)),
+	chipStyle := s.Of(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.NoShrink(true),
+		s.Height(k.Px(k.Dense(28, 30))), s.PaddingX(k.Px(9)), s.Radius(k.Px(6)),
 		s.Background(s.Transparent), s.TextColor(t.MutedForeground), s.FontWeight(s.Regular),
-		s.Cursor(s.CursorPointer), s.NoShrink(true),
+		s.Cursor(s.CursorPointer),
 		s.Hover(s.TextColor(t.Foreground)),
 		s.Checked(k.RaisedStyle(), s.TextColor(t.Foreground), s.FontWeight(s.Medium)),
 	)
 	ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
 		k.Text(L("All ledgers"), 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground))
 		ui.Row().Role(ui.RoleRadioGroup).Label(L("All ledgers")).Style(
-			s.Wrap(true), s.Gap(k.Px(2)), s.Padding(k.Px(2)), s.Radius(k.Px(8)), s.Background(t.SegmentTrack),
+			s.Wrap(true), s.Align(s.Center), s.Gap(k.Px(2)), s.Padding(k.Px(2)), s.Radius(k.Px(8)), s.Background(t.SegmentTrack),
 		).Children(func() {
 			for _, item := range lc.found.Ledgers {
 				l := item
@@ -663,11 +664,16 @@ func (a *App) ledgerSwitcher(lc *ledgersCache) {
 						}
 						return l.ID == lc.found.Ledgers[0].ID
 					}).
-					BaseStyle(chipBase).
+					Style(chipStyle).
 					OnClick(func() { selSig.Set(l.ID) }).
 					Children(func() {
-						ui.Box().Style(s.Width(k.Px(6)), s.Height(k.Px(6)), s.Radius(k.Px(3)), s.Background(ledgerStateColor(t, l.State))).Children(func() {})
-						k.Text(name, 11, 15).Style(s.SingleLine(true))
+						ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.MinWidth(0)).Children(func() {
+							ui.Box().Style(
+								s.Width(k.Px(6)), s.Height(k.Px(6)), s.Radius(k.Px(3)),
+								s.Background(ledgerStateColor(t, l.State)), s.NoShrink(true),
+							).Children(func() {})
+							k.Text(name, 11, 15).Style(s.SingleLine(true), s.MinWidth(0), s.Shrink(1))
+						})
 					})
 			}
 		})

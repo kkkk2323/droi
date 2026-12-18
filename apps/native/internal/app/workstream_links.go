@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
+	"github.com/kkkk2323/droi/apps/native/pkg/sessionview"
 )
 
 var workstreamTaskCodeRe = regexp.MustCompile(`^TASK-[0-9]+$`)
@@ -93,6 +94,45 @@ func (a *App) workstreamIDForSession(sessionID string) string {
 		}
 	}
 	return ""
+}
+
+// workstreamTaskInfo is what a transcript's task:// links and TASK-n
+// references say of task taskID in sessionID's Workstream, from the tasks
+// loaded for it. It reads a non-tracking snapshot: link colors may call it
+// outside a tracked scope.
+func (a *App) workstreamTaskInfo(sessionID, taskID string) (sessionview.TaskInfo, bool) {
+	wsID := a.workstreamIDForSession(sessionID)
+	if wsID == "" || taskID == "" {
+		return sessionview.TaskInfo{}, false
+	}
+	ws := &a.workstreams
+	ws.ensure()
+	snap := ws.tasksSig.Peek()
+	if snap.wsID != wsID {
+		return sessionview.TaskInfo{}, false
+	}
+	for _, tk := range snap.list {
+		if tk.ID == taskID {
+			return sessionview.TaskInfo{ID: tk.ID, Title: tk.Title, Status: tk.Status}, true
+		}
+	}
+	return sessionview.TaskInfo{}, false
+}
+
+// workstreamRev returns a revision of the Workstream's agents and tasks that
+// changes when either does. sessionview reads it inside the reactive effect
+// behind link colors, so the dots of agent:// and task:// links follow state
+// changes in place.
+func (a *App) workstreamRev(sessionID string) uint64 {
+	ws := &a.workstreams
+	ws.ensure()
+	rev := ws.activityVerSig.Get()
+	_ = ws.listSig.Get()
+	_ = ws.tasksSig.Get()
+	if a.workstreamIDForSession(sessionID) == "" {
+		return 0
+	}
+	return rev
 }
 
 func (a *App) handleWorkstreamLink(sessionID, raw string) bool {
