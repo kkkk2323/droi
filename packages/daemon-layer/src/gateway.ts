@@ -228,10 +228,15 @@ export interface GatewayWorkstream {
   agents: GatewayWorkstreamAgent[]
 }
 
+/** The `starter` of an autoresearch run (ADR 0043). */
+export const WORKSTREAM_STARTER_RESEARCH = 'research'
+
 export interface CreateWorkstreamRequest {
   title: string
   workspace: string
   goal?: string
+  /** How the Workstream sets out; a Host that does not have the starter refuses the request. */
+  starter?: string
   symbol?: string
   model?: string
   reasoningEffort?: string
@@ -242,6 +247,8 @@ export interface CreateWorkstreamRequest {
 export interface WorkstreamCreated {
   workstreamId: string
   orchestratorId: string
+  /** The starter it set out with; absent from a Host older than starters, which leaves one out. */
+  starter?: string
 }
 
 export interface WorkstreamArchived {

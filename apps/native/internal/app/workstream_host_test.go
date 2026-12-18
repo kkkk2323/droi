@@ -1,11 +1,13 @@
 package app
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/kkkk2323/droid-sdk-go/protocol"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/defaults"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
@@ -186,4 +188,117 @@ func TestTheComposerBarKeepsItsWordsOnAWidePage(t *testing.T) {
 	h.click("Fix the login race")
 	h.until("the bar", func() bool { return h.hasText("Spec") && h.hasText("Skills") })
 	h.assertClean()
+}
+
+// The dialog's Research choice goes to the Host as the starter, and Blank as
+// none.
+func TestTheNewDialogSendsTheStarter(t *testing.T) {
+	fake := &fakeWorkstreams{made: gateway.WorkstreamCreated{WorkstreamID: "ws-2", OrchestratorID: "orch-1", Starter: gateway.WorkstreamStarterResearch}}
+	h := workstreamsHarness(t, fake, nil)
+	h.until("the Session list", func() bool { return h.hasText("Payment migration lead") })
+	h.click("New Workstream")
+	h.until("the dialog", func() bool { return h.finds("Workstream name") && h.finds("Research") })
+	if h.hasText("The orchestrator runs autoresearch") {
+		t.Fatal("Blank explains Research")
+	}
+	h.click("Research")
+	h.until("what Research does", func() bool { return h.hasText("The orchestrator runs autoresearch") })
+	h.shot("new-workstream-research")
+	h.click("Workstream name")
+	h.tt.Type("Faster build")
+	h.frame()
+	h.tt.Key(0, ui.KeyEnter)
+	h.until("created", func() bool { c, _, _ := fake.calls(); return len(c) == 1 })
+	if c, _, _ := fake.calls(); c[0].Starter != gateway.WorkstreamStarterResearch || c[0].Goal != "" {
+		t.Fatalf("created %+v", c)
+	}
+	h.until("the orchestrator's page", func() bool { return h.a.Route().SessionID == "orch-1" })
+	// The Host applied the starter, so the window adds nothing of its own.
+	h.settle()
+	if n := h.count(protocol.MethodAddUserMessage); n != 0 {
+		t.Fatalf("%d messages sent to the orchestrator", n)
+	}
+
+	// The dialog opens on Blank again.
+	h.click("New Workstream")
+	h.until("the dialog", func() bool { return h.finds("Workstream name") })
+	if h.hasText("The orchestrator runs autoresearch") {
+		t.Fatal("the dialog kept the last starter")
+	}
+	h.click("Workstream name")
+	h.tt.Type("Billing")
+	h.frame()
+	h.tt.Key(0, ui.KeyEnter)
+	h.until("created", func() bool { c, _, _ := fake.calls(); return len(c) == 2 })
+	if c, _, _ := fake.calls(); c[1].Starter != "" {
+		t.Fatalf("created %+v", c[1])
+	}
+}
+
+// A Host from before starters starts the Workstream without one and does not
+// say so: the orchestrator is told, for its model alone and without a turn,
+// to tell the user.
+func TestAnOlderHostsOrchestratorIsToldTheStarterWasLeftOut(t *testing.T) {
+	fake := &fakeWorkstreams{made: gateway.WorkstreamCreated{WorkstreamID: "ws-2", OrchestratorID: "orch-1"}}
+	h := workstreamsHarness(t, fake, nil)
+	h.until("the Session list", func() bool { return h.hasText("Payment migration lead") })
+	h.click("New Workstream")
+	h.until("the dialog", func() bool { return h.finds("Workstream name") && h.finds("Research") })
+	h.click("Research")
+	h.click("Workstream name")
+	h.tt.Type("Faster build")
+	h.frame()
+	h.tt.Key(0, ui.KeyEnter)
+	p := h.sent(protocol.MethodAddUserMessage, func(p map[string]any) bool { return p["sessionId"] == "orch-1" })
+	text, _ := p["text"].(string)
+	if p["skipAgentLoop"] != true || p["visibility"] != "llm_only" ||
+		!strings.HasPrefix(text, "<system-reminder>\nThe user chose the Research starter") || !strings.HasSuffix(text, "\n</system-reminder>") {
+		t.Fatalf("the brief %v", p)
+	}
+}
+
+// The Daemon offers the Workstream skills to every Session; the window shows
+// them only where an orchestrator works.
+func TestTheWorkstreamSkillsShowOnlyInAnOrchestratorsSession(t *testing.T) {
+	sc := workstreamsScenario()
+	sc.Input = map[string]any{"skills": []map[string]any{
+		{"name": "autoresearch", "description": "Improve a measured metric"},
+		{"name": "wait-what", "description": "Explain the last step"},
+	}}
+	h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
+	clear := func() {
+		h.a.views[h.a.Route().SessionID].composer.textSig.Set("")
+		h.frame()
+	}
+
+	h.openSession("Fix the login race")
+	h.focusComposer()
+	h.suggests(h.sessionText, "/wa", "/wait-what")
+	clear()
+	h.typeInto("/autor")
+	h.settle()
+	if h.finds("/autoresearch") {
+		t.Fatalf("a Session of no Workstream is offered /autoresearch: %q", h.tt.Texts())
+	}
+	clear()
+
+	h.openOrchestrator()
+	h.focusComposer()
+	h.suggests(h.sessionText, "/autor", "/autoresearch")
+	clear()
+
+	// An agent gets its work from its orchestrator, and a draft leads nothing.
+	list := []protocol.SkillInfo{{Name: "autoresearch", Content: "body"}, {Name: "wait-what"}}
+	for id, want := range map[string][]string{"orch-1": {"autoresearch", "wait-what"}, "agent-1": {"wait-what"}, "a-draft": {"wait-what"}} {
+		var got []string
+		for _, sk := range h.a.skillsOf(id, list) {
+			got = append(got, sk.Name)
+			if sk.Content != "" {
+				t.Errorf("%s keeps the body of %s", id, sk.Name)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("the skills of %s: %v, want %v", id, got, want)
+		}
+	}
 }

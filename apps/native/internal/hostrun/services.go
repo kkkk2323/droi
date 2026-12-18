@@ -674,14 +674,16 @@ func (h *heldWorkstreams) OnChange(fn func()) (unsubscribe func()) {
 	return ws.OnChange(fn)
 }
 
-// Overlay is the Runtime Overlay's additions: the Services' tool servers,
-// then app's, the app's extensions'. Droi's servers come first, so that an
-// extension's server of the same name cannot take their place.
+// Overlay is the Runtime Overlay's additions: the Services' tool servers
+// and the Workstream skills (ADR 0043), then app's, the app's extensions'.
+// Droi's come first, so that an extension's server or skill of the same name
+// cannot take their place. The skills need the Workstream tools, so a Host
+// without its tool servers carries none.
 func (s *Services) Overlay(app host.OverlayOptions) host.OverlayOptions {
 	if s == nil || s.Tools == nil {
 		return app
 	}
-	return s.Tools.Overlay().Add(app)
+	return s.Tools.Overlay().Add(host.OverlayOptions{Skills: workstream.Skills()}).Add(app)
 }
 
 // HideFromClients leaves tools out of every Client's Session (from droid

@@ -33,6 +33,7 @@ func (a *App) openNewWorkstream() {
 	ws.form.nameSig.Set("")
 	ws.form.symbolSig.Set(sessions.DefaultWorkstreamSymbol)
 	ws.form.symbolOpenSig.Set(false)
+	ws.form.starterSig.Set(starterBlank)
 	ws.form.errSig.Set(formErr{})
 	workspace := ""
 	if recent := a.recentWorkspaces(a.listedNow()); len(recent) > 0 {
@@ -46,8 +47,8 @@ func (a *App) openNewWorkstream() {
 }
 
 // newWorkstreamDialog is the dialog that starts a Workstream: a symbol and a
-// name, and the folder its orchestrator works in. Enter in the name starts
-// it.
+// name, the folder its orchestrator works in, and the starter it sets out
+// with. Enter in the name starts it.
 func (a *App) newWorkstreamDialog() {
 	ws := &a.workstreams
 	ws.ensure()
@@ -221,6 +222,20 @@ func (a *App) newWorkstreamDialog() {
 				})
 			})
 
+			ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
+				label(L("Start with"), false)
+				ui.Row().Children(func() {
+					k.Segmented(L("Start with"), f.starterSig, []kit.Option{
+						{Value: starterBlank, Label: L("Blank")},
+						{Value: gateway.WorkstreamStarterResearch, Label: L("Research")},
+					})
+				})
+				ui.Show(func() bool { return f.starterSig.Get() == gateway.WorkstreamStarterResearch }, func() {
+					k.Text(L("The orchestrator runs autoresearch: it agrees a metric and how to measure it with you, then has agents try changes against a baseline and keeps what the measurement proves."),
+						k.Dense(11, 12), k.Dense(16, 18)).Style(s.TextColor(t.MutedForeground))
+				})
+			})
+
 			a.workstreamNotice()
 
 			ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(6))).Children(func() {
@@ -342,7 +357,7 @@ func (a *App) startWorkstream() {
 	if fe.msg != "" || gw == nil {
 		return
 	}
-	in := newWorkstreamOf(name, workspace, f.symbolSig.Peek())
+	in := newWorkstreamOf(name, workspace, f.symbolSig.Peek(), f.starterSig.Peek())
 	var made gateway.WorkstreamCreated
 	a.wsAct("start", func() (string, error) {
 		var err error
@@ -350,6 +365,9 @@ func (a *App) startWorkstream() {
 		return "", err
 	}, func(err error) string { return a.startFailed(err) }, func() {
 		ws.newOpenSig.Set(false)
+		if in.Starter != "" && made.Starter != in.Starter {
+			a.briefStarterMissing(made.OrchestratorID)
+		}
 		go a.refreshList()
 		a.Go(Route{Name: "session", SessionID: made.OrchestratorID})
 	})

@@ -344,6 +344,10 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 	if workspace == "" {
 		return gateway.WorkstreamCreated{}, refuse("Choose a workspace.")
 	}
+	brief, ok := starterBrief(in.Starter)
+	if !ok {
+		return gateway.WorkstreamCreated{}, refuse("This Droi has no starter %q.", in.Starter)
+	}
 	if info, err := os.Stat(workspace); err != nil || !info.IsDir() {
 		return gateway.WorkstreamCreated{}, refuse("%s is not a folder on this computer.", workspace)
 	}
@@ -389,6 +393,14 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 	c.save(w)
 	c.mu.Unlock()
 	c.noteOrchestratorActivity(w.ID, c.cfg.Now())
+	// The starter's brief goes ahead of the first message, the goal's or the
+	// user's. The Workstream stands without it: the user can run the
+	// skill's command in the orchestrator's Session.
+	if brief != "" {
+		if err := c.cfg.Sessions.Brief(ctx, opened.SessionID, brief); err != nil {
+			c.cfg.Log("the orchestrator " + opened.SessionID + " started but did not get its starter's brief: " + err.Error())
+		}
+	}
 	// Sent once recorded, so that the orchestrator's first tool call finds
 	// it. The Workstream stands without it: the user can type the goal in
 	// the orchestrator's Session.
@@ -397,7 +409,7 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 			c.cfg.Log("the orchestrator " + opened.SessionID + " started but did not get the goal: " + err.Error())
 		}
 	}
-	return gateway.WorkstreamCreated{WorkstreamID: w.ID, OrchestratorID: opened.SessionID}, nil
+	return gateway.WorkstreamCreated{WorkstreamID: w.ID, OrchestratorID: opened.SessionID, Starter: strings.TrimSpace(in.Starter)}, nil
 }
 
 // goalRetryWait is the pause before the goal is sent a second time.

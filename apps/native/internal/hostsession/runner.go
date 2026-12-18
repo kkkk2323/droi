@@ -527,6 +527,22 @@ func (r *Runner) SendTurn(ctx context.Context, sessionID, text string) (string, 
 	return r.prompt(ctx, sessionID, text)
 }
 
+// Brief gives a Session words for its model alone, as a system reminder. It
+// starts no turn: the model reads it with the Session's next message.
+func (r *Runner) Brief(ctx context.Context, sessionID, text string) error {
+	if err := r.ensureFollowed(ctx, sessionID); err != nil {
+		return err
+	}
+	skip := true
+	_, err := r.ctl.AddUserMessage(ctx, protocol.AddUserMessageParams{
+		SessionID:     sessionID,
+		Text:          "<system-reminder>\n" + text + "\n</system-reminder>",
+		SkipAgentLoop: &skip,
+		Visibility:    protocol.MessageVisibilityLLMOnly,
+	})
+	return err
+}
+
 // Unarchive restores an archived Session in the Daemon.
 func (r *Runner) Unarchive(ctx context.Context, sessionID string) error {
 	cl, err := r.ctl.Client()

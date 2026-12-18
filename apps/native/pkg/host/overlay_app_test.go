@@ -149,3 +149,46 @@ func TestTheSystemPromptAdditionAddsTheApps(t *testing.T) {
 		t.Errorf("both: %q", got)
 	}
 }
+
+func TestTheRuntimeOverlayCarriesSkills(t *testing.T) {
+	t.Parallel()
+	skill := "---\nname: autoresearch\ndescription: Improve a metric.\n---\n\n# Autoresearch\n"
+	o := OverlayOptions{Skills: map[string]string{"autoresearch": skill}}
+	if o.empty() {
+		t.Error("options with a skill are empty")
+	}
+	overlay := BuildRuntimeOverlayWith(MemoryAttachment{}, o)
+	b, err := json.Marshal(overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Skills map[string]string `json:"skills"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil || !reflect.DeepEqual(got.Skills, o.Skills) {
+		t.Errorf("the overlay %s", b)
+	}
+	if _, has := BuildRuntimeOverlayWith(MemoryAttachment{}, OverlayOptions{Env: map[string]string{"K": "v"}})["skills"]; has {
+		t.Error("an overlay without skills has the key")
+	}
+	// The first to name a skill keeps it, as with servers.
+	added := o.Add(OverlayOptions{Skills: map[string]string{"autoresearch": "another", "ledger": "more"}})
+	if added.Skills["autoresearch"] != skill || added.Skills["ledger"] != "more" || len(o.Skills) != 1 {
+		t.Errorf("added %+v", added.Skills)
+	}
+}
+
+func TestADroidOlderThanOverlaySkillsGetsNone(t *testing.T) {
+	t.Parallel()
+	skills := map[string]string{"autoresearch": "text"}
+	for version, want := range map[string]bool{
+		"1.32.3": true, "1.32.4": true, "1.36.1": true, "2.0.0": true,
+		"1.32.2": false, "1.12.1": false, MinDroid: false,
+		// A version that cannot be read is taken for a newer one.
+		"": true, "dev": true,
+	} {
+		if got := overlaySkills(version, skills) != nil; got != want {
+			t.Errorf("droid %q gets skills: %v, want %v", version, got, want)
+		}
+	}
+}

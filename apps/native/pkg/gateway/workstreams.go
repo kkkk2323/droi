@@ -57,6 +57,10 @@ const (
 	WorkstreamTaskQuery   = "task"
 )
 
+// WorkstreamStarterResearch is the NewWorkstream.Starter of an autoresearch
+// run.
+const WorkstreamStarterResearch = "research"
+
 // MaxWorkstreamTitle is the longest name a Workstream may have, in
 // characters.
 const MaxWorkstreamTitle = 120
@@ -159,9 +163,14 @@ type WorkstreamReport struct {
 // "" leaving it to the user; Symbol the name of its icon; Model and
 // ReasoningEffort are the orchestrator's, "" the Daemon's defaults.
 type NewWorkstream struct {
-	Title                string `json:"title"`
-	Workspace            string `json:"workspace"`
-	Goal                 string `json:"goal"`
+	Title     string `json:"title"`
+	Workspace string `json:"workspace"`
+	Goal      string `json:"goal"`
+	// Starter, optional, is how the Workstream sets out:
+	// WorkstreamStarterResearch has its orchestrator run autoresearch
+	// (ADR 0043) on the user's first message. A Host that does not know it
+	// refuses the request.
+	Starter              string `json:"starter,omitempty"`
 	Symbol               string `json:"symbol,omitempty"`
 	Model                string `json:"model"`
 	ReasoningEffort      string `json:"reasoningEffort"`
@@ -173,6 +182,10 @@ type NewWorkstream struct {
 type WorkstreamCreated struct {
 	WorkstreamID   string `json:"workstreamId"`
 	OrchestratorID string `json:"orchestratorId"`
+	// Starter is the NewWorkstream.Starter it set out with. A Host from
+	// before starters takes the request and answers none, which is how a
+	// Client that asked for one learns it was left out.
+	Starter string `json:"starter,omitempty"`
 }
 
 // WorkstreamSettings are a Workstream's new agent model settings.

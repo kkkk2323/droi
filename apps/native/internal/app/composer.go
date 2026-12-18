@@ -301,7 +301,7 @@ func (v *sessionView) fetchSlashItems() {
 			failed()
 			return
 		}
-		items := slash.FromDaemon(cmds.Commands, skillsShown(sk.Skills))
+		items := slash.FromDaemon(cmds.Commands, v.a.skillsOf(v.id, sk.Skills))
 		v.a.post(func() { cs.slashSig.Set(items) })
 	}()
 }

@@ -18,6 +18,20 @@ const MinDroid = "0.233.0"
 // and MCP selectors (mcp:<server>/<tool>) in disabledToolIds.
 const hiddenToolsDroid = "1.2.0"
 
+// overlaySkillsDroid is the oldest droid known to take skills in its
+// --settings file: read in 1.32.3's sources, and run on 1.32.4. What an
+// older one does with the key was not checked, so it gets none.
+const overlaySkillsDroid = "1.32.3"
+
+// overlaySkills is skills for a droid of version: none for one older than
+// overlaySkillsDroid. A version that cannot be read is taken for a newer one.
+func overlaySkills(version string, skills map[string]string) map[string]string {
+	if olderThan(version, overlaySkillsDroid) {
+		return nil
+	}
+	return skills
+}
+
 // OlderThanMinDroid reports that version, as `droid --version` prints it,
 // is older than MinDroid. A version it cannot read is not.
 func OlderThanMinDroid(version string) bool { return olderThan(version, MinDroid) }

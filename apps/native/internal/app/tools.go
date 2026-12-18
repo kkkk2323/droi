@@ -1,6 +1,7 @@
 package app
 
 import (
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/brand"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
+	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
@@ -153,6 +155,17 @@ func skillsShown(list []protocol.SkillInfo) []protocol.SkillInfo {
 	return out
 }
 
+// skillsOf are the skills Session id's menus show, of what the Daemon
+// listed: the Workstream skills only where an orchestrator works. The Daemon
+// offers them to every Session, since the Runtime Overlay is one for all.
+func (a *App) skillsOf(id string, list []protocol.SkillInfo) []protocol.SkillInfo {
+	out := skillsShown(list)
+	if _, role, _ := a.sessionWorkstream(id); role == sessions.WorkstreamOrchestrator {
+		return out
+	}
+	return slices.DeleteFunc(out, func(sk protocol.SkillInfo) bool { return slices.Contains(sessions.WorkstreamSkills, sk.Name) })
+}
+
 // loadTools lists the Session's skills, servers and tools when the last
 // list is older than 30 seconds: the droid CLI or the Factory App may have
 // switched one meanwhile.
@@ -185,7 +198,7 @@ func (v *sessionView) loadTools() {
 		if err1 != nil {
 			ts.skillsErr = err1.Error()
 		} else {
-			ts.skills = skillsShown(sk.Skills)
+			ts.skills = v.a.skillsOf(v.id, sk.Skills)
 			ts.projectAvailable = sk.ProjectAvailable != nil && *sk.ProjectAvailable
 		}
 		if err2 != nil {

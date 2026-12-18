@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/kkkk2323/droi/apps/native/internal/automationwork"
 	"github.com/kkkk2323/droi/apps/native/internal/hosttools"
+	"github.com/kkkk2323/droi/apps/native/internal/workstream"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 )
@@ -71,6 +73,14 @@ func TestServicesCarryTheRegisteredToolServersAndTheHiddenTools(t *testing.T) {
 	}
 	if ws := own.MCPServers["droi-workstream"]; ws.Autonomy != "low" || !ws.Approved {
 		t.Fatalf("droi-workstream %+v", ws)
+	}
+	// The Workstream skills ride with the tools they name, and an
+	// extension's skill cannot take the name of one of them.
+	if !reflect.DeepEqual(own.Skills, workstream.Skills()) {
+		t.Fatalf("the overlay's skills: %v", own.Skills)
+	}
+	if got := s.Overlay(host.OverlayOptions{Skills: map[string]string{"autoresearch": "another", "corp": "theirs"}}).Skills; got["autoresearch"] != own.Skills["autoresearch"] || got["corp"] != "theirs" {
+		t.Fatalf("an extension's skills: %v", got)
 	}
 	if s.Workstreams == nil || s.GatewayWorkstreams() == nil {
 		t.Fatal("no Workstreams")

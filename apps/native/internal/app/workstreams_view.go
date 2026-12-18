@@ -371,7 +371,9 @@ type workstreamForm struct {
 	workspaceSig  *ui.Signal[string]
 	symbolSig     *ui.Signal[string]
 	symbolOpenSig *ui.Signal[bool]
-	errSig        *ui.Signal[formErr]
+	// starterSig is starterBlank or a gateway.NewWorkstream.Starter.
+	starterSig *ui.Signal[string]
+	errSig     *ui.Signal[formErr]
 }
 
 func (f *workstreamForm) ensure() {
@@ -386,6 +388,9 @@ func (f *workstreamForm) ensure() {
 	}
 	if f.symbolOpenSig == nil {
 		f.symbolOpenSig = ui.NewSignal(false)
+	}
+	if f.starterSig == nil {
+		f.starterSig = ui.NewSignal(starterBlank)
 	}
 	if f.errSig == nil {
 		f.errSig = ui.NewSignal(formErr{})

@@ -6,17 +6,55 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kkkk2323/droid-sdk-go/protocol"
+
 	"github.com/kkkk2323/droi/apps/native/pkg/defaults"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessionview"
 )
 
-// newWorkstreamOf is what the Host is asked to start: the name, the folder and
-// the symbol; the first message comes from the user in the orchestrator's
-// page.
-func newWorkstreamOf(name, workspace, symbol string) gateway.NewWorkstream {
-	return gateway.NewWorkstream{Title: name, Workspace: workspace, Symbol: symbol}
+// starterBlank is the New Workstream dialog's choice of no starter.
+const starterBlank = "blank"
+
+// newWorkstreamOf is what the Host is asked to start: the name, the folder,
+// the symbol and the starter; the first message comes from the user in the
+// orchestrator's page.
+func newWorkstreamOf(name, workspace, symbol, starter string) gateway.NewWorkstream {
+	if starter == starterBlank {
+		starter = ""
+	}
+	return gateway.NewWorkstream{Title: name, Workspace: workspace, Symbol: symbol, Starter: starter}
+}
+
+// starterMissingBrief is what the orchestrator is told when the user chose a
+// starter and the Host, an older Droi, started the Workstream without it.
+// Such a Host does not say so, and the window shows no notice once the
+// dialog closes, so the orchestrator tells the user with its first answer.
+const starterMissingBrief = `The user chose the Research starter for this Workstream, but the Droi that runs it is older than the window that started it and has no autoresearch. When the user's next message arrives, tell them that first, and that updating Droi on that computer brings it; then go on with their message as usual.`
+
+// briefStarterMissing sends starterMissingBrief to the orchestrator orch, for
+// its model alone and without starting a turn.
+func (a *App) briefStarterMissing(orch string) {
+	if a.ctl == nil || orch == "" {
+		return
+	}
+	go func() {
+		cl, err := a.ctl.Client()
+		if err != nil {
+			return
+		}
+		if _, err := cl.LoadSession(a.ctx, protocol.LoadSessionParams{SessionID: orch}); err != nil {
+			return
+		}
+		skip := true
+		_, _ = cl.AddUserMessage(a.ctx, protocol.AddUserMessageParams{
+			SessionID:     orch,
+			Text:          "<system-reminder>\n" + starterMissingBrief + "\n</system-reminder>",
+			SkipAgentLoop: &skip,
+			Visibility:    protocol.MessageVisibilityLLMOnly,
+		})
+	}()
 }
 
 // editWorkstream gives Workstream id a new name or symbol; nil leaves one as it
