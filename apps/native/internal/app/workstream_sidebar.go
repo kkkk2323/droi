@@ -232,7 +232,13 @@ func (a *App) workstreamRow(sessionID string, initial sessions.Summary) {
 					s.Direction(s.Vertical), s.Align(s.Stretch), s.Justify(s.Start),
 					s.Grow(1), s.MinWidth(0), s.Gap(k.Px(2)), s.Cursor(s.CursorPointer),
 				).
-				OnClick(func() { a.Go(Route{Name: "session", SessionID: sessionID}) }).
+				OnClick(func() {
+					if id := wsID(); id != "" {
+						a.openOrchestratorInSidebar(id, sessionID)
+						return
+					}
+					a.Go(Route{Name: "session", SessionID: sessionID})
+				}).
 				Children(func() {
 					ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center), s.MinHeight(k.Px(22))).Children(func() {
 						kit.TextOf(k, func() string { return sumMemo.Get().Title }, k.Dense(12, 13), k.Dense(18, 19.5)).Style(
