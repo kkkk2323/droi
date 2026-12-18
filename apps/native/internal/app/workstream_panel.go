@@ -1160,6 +1160,7 @@ func (a *App) tasksPanel(wsID string) {
 			}
 			if a.findWorkstream(wsID) != nil {
 				a.loadTasks(wsID, false)
+				a.pollExperiments(wsID)
 			}
 			schedule()
 		})
@@ -1251,7 +1252,14 @@ func (a *App) tasksPanel(wsID string) {
 				}, k.Dense(11, 12), 16).Style(s.TextColor(t.MutedForeground), s.Grow(1))
 				k.IconButton("refresh-cw", L("Refresh tasks"), 26).
 					Disabled(func() bool { return ws.tasksSig.Get().reading }).
-					OnClick(func() { a.loadTasks(wsID, true) })
+					OnClick(func() {
+						a.loadTasks(wsID, true)
+						for _, task := range ws.tasksSig.Peek().list {
+							if experimentLinks(task) > 0 && ui.Untrack(func() bool { return a.experimentsShown(wsID, task) }) {
+								a.loadExperiments(wsID, task.ID, true)
+							}
+						}
+					})
 			})
 			if kind == tasksEmpty {
 				empty(L("No tasks yet"), L("Tasks created by the orchestrator show up here."))
@@ -1353,6 +1361,9 @@ func (a *App) tasksPanel(wsID string) {
 													})
 												}
 											})
+										}
+										if experimentLinks(tk) > 0 {
+											a.experimentsSection(wsID, tk)
 										}
 									})
 								}

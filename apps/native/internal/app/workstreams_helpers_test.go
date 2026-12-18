@@ -27,19 +27,21 @@ type fakeWorkstreams struct {
 	settings []gateway.WorkstreamSettings
 	archived []string
 	// made is what Create answers, or createErr; kept what Archive answers.
-	made         gateway.WorkstreamCreated
-	createErr    error
-	kept         []string
-	edits        []gateway.WorkstreamEdit
-	setGate      chan struct{}
-	interrupted  []string
-	renamed      []gateway.WorkstreamAgentAction
-	agentArch    []gateway.WorkstreamAgentAction
-	archConflict *gateway.ConflictError
-	tasks        []gateway.WorkstreamTask
-	sharedFiles  []gateway.SharedFileEntry
-	sharedData   map[string]gateway.SharedFileContent
-	changed      func()
+	made           gateway.WorkstreamCreated
+	createErr      error
+	kept           []string
+	edits          []gateway.WorkstreamEdit
+	setGate        chan struct{}
+	interrupted    []string
+	renamed        []gateway.WorkstreamAgentAction
+	agentArch      []gateway.WorkstreamAgentAction
+	archConflict   *gateway.ConflictError
+	tasks          []gateway.WorkstreamTask
+	experiments    map[string]gateway.WorkstreamExperiments
+	experimentsErr error
+	sharedFiles    []gateway.SharedFileEntry
+	sharedData     map[string]gateway.SharedFileContent
+	changed        func()
 }
 
 func (f *fakeWorkstreams) OnChange(fn func()) func() {
@@ -96,6 +98,18 @@ func (f *fakeWorkstreams) ListTasks(_ context.Context, _ string, _ []string) ([]
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.tasks), nil
+}
+
+func (f *fakeWorkstreams) ListExperiments(_ context.Context, _ string, taskID string) (gateway.WorkstreamExperiments, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.experimentsErr != nil {
+		return gateway.WorkstreamExperiments{}, f.experimentsErr
+	}
+	if f.experiments != nil {
+		return f.experiments[taskID], nil
+	}
+	return gateway.WorkstreamExperiments{}, nil
 }
 
 func (f *fakeWorkstreams) ListSharedFiles(_ context.Context, _ string, _ string) ([]gateway.SharedFileEntry, error) {

@@ -1520,3 +1520,165 @@ func TestPRsTabContextMenuOpensAgentAndCachesQueries(t *testing.T) {
 		return h.a.wsState("ws-1").Active == "agent-1"
 	})
 }
+
+func TestTasksTabShowsLinkedExperimentsAndOpensFile(t *testing.T) {
+	rank1 := 1
+	p95Base, p95Best, p95Bad := 420.0, 290.0, 510.0
+	p95BestDelta, p95BadDelta := -31.0, 21.4
+	memBase, memBest, memBad, memLimit := 180.0, 175.0, 240.0, 200.0
+	memBestDelta, memBadDelta := -2.8, 33.3
+	cost := 0.35
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		tasks: []gateway.WorkstreamTask{
+			{
+				ID:     "TASK-1",
+				Title:  "Cut checkout p95 latency",
+				Status: "in_progress",
+				Stage:  "optimize",
+				Links: []gateway.WorkstreamTaskLink{
+					{Type: "experiment", Value: "experiments/exp-000.json"},
+					{Type: "experiment", Value: "experiments/exp-001.json"},
+					{Type: "experiment", Value: "experiments/exp-002.json"},
+					{Type: "experiment", Value: "experiments/broken.json"},
+				},
+			},
+			{
+				ID:     "TASK-2",
+				Title:  "Trim cold start",
+				Status: "done",
+				Links: []gateway.WorkstreamTaskLink{
+					{Type: "experiment", Value: "experiments/exp-010.json"},
+				},
+			},
+		},
+		experiments: map[string]gateway.WorkstreamExperiments{
+			"TASK-1": {
+				Experiments: []gateway.WorkstreamExperiment{
+					{
+						ID: "EXP-000", Path: "experiments/exp-000.json", Title: "Baseline checkout", Status: "baseline",
+						Metrics: []gateway.WorkstreamExperimentMetric{
+							{Name: "p95", Label: "p95", Key: true, Direction: "min", Unit: "ms", Value: &p95Base, Baseline: &p95Base},
+							{Name: "mem", Label: "RSS", Key: true, Direction: "min", Unit: "MB", Value: &memBase, Baseline: &memBase, Limit: &memLimit},
+						},
+					},
+					{
+						ID: "EXP-001", Path: "experiments/exp-001.json", Title: "Preload all catalogs", Status: "discarded",
+						Metrics: []gateway.WorkstreamExperimentMetric{
+							{Name: "p95", Label: "p95", Key: true, Direction: "min", Unit: "ms", Value: &p95Bad, Baseline: &p95Base, Delta: &p95BadDelta},
+							{Name: "mem", Label: "RSS", Key: true, Direction: "min", Unit: "MB", Value: &memBad, Baseline: &memBase, Delta: &memBadDelta, Limit: &memLimit},
+						},
+					},
+					{
+						ID: "EXP-002", Path: "experiments/exp-002.json", Title: "Batch price lookup", Status: "kept", Rank: &rank1, CostUSD: &cost,
+						Metrics: []gateway.WorkstreamExperimentMetric{
+							{Name: "p95", Label: "p95", Key: true, Direction: "min", Unit: "ms", Value: &p95Best, Baseline: &p95Base, Delta: &p95BestDelta},
+							{Name: "mem", Label: "RSS", Key: true, Direction: "min", Unit: "MB", Value: &memBest, Baseline: &memBase, Delta: &memBestDelta, Limit: &memLimit},
+						},
+					},
+				},
+				Unreadable: []gateway.WorkstreamExperimentUnreadable{
+					{Path: "experiments/broken.json", Reason: "invalid JSON"},
+				},
+			},
+			"TASK-2": {
+				Experiments: []gateway.WorkstreamExperiment{
+					{ID: "EXP-010", Path: "experiments/exp-010.json", Title: "Lazy load fonts", Status: "kept", Rank: &rank1},
+				},
+			},
+		},
+		sharedData: map[string]gateway.SharedFileContent{
+			"experiments/exp-002.json": {
+				Path:     "experiments/exp-002.json",
+				Content:  `{"id":"EXP-002","title":"Batch price lookup","status":"kept"}`,
+				Encoding: "utf-8",
+			},
+		},
+	}
+
+	h := workstreamsHarness(t, fake, nil)
+	h.openOrchestrator()
+	h.click("Tasks")
+	h.until("in-progress task experiments auto-open", func() bool {
+		return h.hasText("4 experiments") &&
+			h.hasText("1 kept") &&
+			h.hasText("EXP-002") &&
+			h.hasText("Batch price lookup") &&
+			h.hasText("Kept #1") &&
+			h.hasText("290 ms") &&
+			h.hasText("−31%") &&
+			h.hasText("$0.35") &&
+			h.hasText("1 linked file is not an experiment")
+	})
+
+	// Baseline sorts first, then Kept #1, then Discarded.
+	if !(h.indexOfText("EXP-000") < h.indexOfText("EXP-002") && h.indexOfText("EXP-002") < h.indexOfText("EXP-001")) {
+		t.Fatalf("unexpected experiment order: %q", h.tt.Texts())
+	}
+	// Done task's experiments start collapsed.
+	if h.hasText("EXP-010") {
+		t.Fatalf("done task experiments should start collapsed: %q", h.tt.Texts())
+	}
+
+	h.shot("workstream-tasks-experiments")
+
+	// Expand done task's experiments.
+	h.click("Experiments of TASK-2")
+	h.until("done task experiment shown", func() bool { return h.hasText("EXP-010") && h.hasText("Lazy load fonts") })
+
+	// Click an experiment row to open its Shared Folder file preview.
+	h.click("Experiment EXP-002, Kept #1")
+	h.until("experiment file preview opened", func() bool {
+		return h.hasText("experiments/exp-002.json") && h.hasText(`{"id":"EXP-002","title":"Batch price lookup","status":"kept"}`)
+	})
+
+	// Close preview and collapse TASK-1's experiments.
+	h.click("Close")
+	h.click("Experiments of TASK-1")
+	h.until("task 1 experiments collapsed", func() bool { return !h.hasText("EXP-002") })
+}
+
+// olderHostWorkstreams serves Workstreams and Tasks, but does not implement
+// gateway.WorkstreamExperimentStore (like a Host running an older Droi).
+type olderHostWorkstreams struct {
+	inner *fakeWorkstreams
+}
+
+func (o *olderHostWorkstreams) List(ctx context.Context) ([]gateway.Workstream, error) {
+	return o.inner.List(ctx)
+}
+func (o *olderHostWorkstreams) Create(ctx context.Context, w gateway.NewWorkstream) (gateway.WorkstreamCreated, error) {
+	return o.inner.Create(ctx, w)
+}
+func (o *olderHostWorkstreams) SetAgentSettings(ctx context.Context, s gateway.WorkstreamSettings) error {
+	return o.inner.SetAgentSettings(ctx, s)
+}
+func (o *olderHostWorkstreams) Archive(ctx context.Context, id string) ([]string, error) {
+	return o.inner.Archive(ctx, id)
+}
+func (o *olderHostWorkstreams) ListTasks(ctx context.Context, wsID string, statuses []string) ([]gateway.WorkstreamTask, error) {
+	return o.inner.ListTasks(ctx, wsID, statuses)
+}
+
+func TestTasksTabShowsOlderHostNoticeForExperiments(t *testing.T) {
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		tasks: []gateway.WorkstreamTask{
+			{
+				ID:     "TASK-1",
+				Title:  "Cut checkout p95 latency",
+				Status: "in_progress",
+				Links:  []gateway.WorkstreamTaskLink{{Type: "experiment", Value: "experiments/exp-000.json"}},
+			},
+		},
+	}
+	h := startHarnessGateway(t, workstreamsScenario(), "", "", func(o *gateway.Options) {
+		o.Workstreams = &olderHostWorkstreams{inner: fake}
+	}, nil)
+	closeTransport(t, h)
+	h.openOrchestrator()
+	h.click("Tasks")
+	h.until("older host notice", func() bool {
+		return h.hasText("The computer this workstream runs on has an older Droi that cannot read experiments. Update Droi there to see them.")
+	})
+}

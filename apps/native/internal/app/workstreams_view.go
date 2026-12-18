@@ -84,6 +84,7 @@ type workstreamsState struct {
 	filesSig            *ui.Signal[filesSnapshot]
 	prsSig              *ui.Signal[prSnapshot]
 	tasksSig            *ui.Signal[tasksSnapshot]
+	experimentsVerSig   *ui.Signal[uint64]
 	remoteGoalSig       *ui.Signal[remoteGoalSnapshot]
 	remoteFilesSig      *ui.Signal[remoteFilesSnapshot]
 	ghPRVerSig          *ui.Signal[uint64]
@@ -158,14 +159,18 @@ type workstreamsState struct {
 	subagentBFSSrc []sessions.Summary
 	subagentBFSSet bool
 	tasks          tasksCache
-	remoteFiles    remoteFilesCache
-	remoteGoal     remoteGoalCache
-	filePreview    *filePreviewState
-	renameAgent    *renameAgentState
-	archiveForce   *archiveAgentForceState
-	watchCancel    context.CancelFunc
-	watchGateway   *gateway.Client
-	watchStopped   bool
+	// experiments are the Experiments read for a task, and experimentsOpen
+	// whether the user opened or closed them, both by experimentsKey.
+	experiments     map[string]*experimentsCache
+	experimentsOpen map[string]bool
+	remoteFiles     remoteFilesCache
+	remoteGoal      remoteGoalCache
+	filePreview     *filePreviewState
+	renameAgent     *renameAgentState
+	archiveForce    *archiveAgentForceState
+	watchCancel     context.CancelFunc
+	watchGateway    *gateway.Client
+	watchStopped    bool
 
 	// agentEls tracks Agent row elements for keyboard navigation.
 	agentEls map[string]ui.Element
@@ -265,6 +270,15 @@ func (ws *workstreamsState) ensure() {
 	if ws.tasksSig == nil {
 		ws.tasksSig = ui.NewSignalFunc(tasksSnapshot{}, sameTasksSnapshot)
 	}
+	if ws.experimentsVerSig == nil {
+		ws.experimentsVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.experiments == nil {
+		ws.experiments = map[string]*experimentsCache{}
+	}
+	if ws.experimentsOpen == nil {
+		ws.experimentsOpen = map[string]bool{}
+	}
 	if ws.remoteGoalSig == nil {
 		ws.remoteGoalSig = ui.NewSignalFunc(remoteGoalSnapshot{}, sameRemoteGoalSnapshot)
 	}
@@ -325,6 +339,12 @@ func (ws *workstreamsState) trackActivity() {
 func (ws *workstreamsState) bumpActivity() {
 	if ws.activityVerSig != nil {
 		ws.activityVerSig.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
+func (ws *workstreamsState) bumpExperimentsVer() {
+	if ws.experimentsVerSig != nil {
+		ws.experimentsVerSig.Update(func(n uint64) uint64 { return n + 1 })
 	}
 }
 
