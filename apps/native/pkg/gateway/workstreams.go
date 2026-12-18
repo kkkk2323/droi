@@ -38,6 +38,8 @@ const (
 	WorkstreamAgentArchivePath = "/workstreams/agent/archive"
 	// WorkstreamTasksPath lists a Workstream's structured tasks (GET).
 	WorkstreamTasksPath = "/workstreams/tasks"
+	// WorkstreamTaskPath updates one task's title, notes, status or stage (POST).
+	WorkstreamTaskPath = "/workstreams/task"
 	// WorkstreamExperimentsPath answers the Experiments (ADR 0043) the task
 	// WorkstreamTaskQuery names links, as a WorkstreamExperiments (GET). A
 	// Host without them answers 404.
@@ -379,6 +381,25 @@ type WorkstreamTaskStore interface {
 	ListTasks(ctx context.Context, workstreamID string, statuses []string) ([]WorkstreamTask, error)
 }
 
+// UpdateWorkstreamTaskRequest changes a task's title, notes, status or stage
+// from a Client. Version must match the task's current version; a stale
+// version answers 409 with Code "revision_conflict".
+type UpdateWorkstreamTaskRequest struct {
+	WorkstreamID string  `json:"workstreamId"`
+	TaskID       string  `json:"taskId"`
+	Version      int     `json:"version"`
+	Title        *string `json:"title,omitempty"`
+	Notes        *string `json:"notes,omitempty"`
+	Status       *string `json:"status,omitempty"`
+	Stage        *string `json:"stage,omitempty"`
+}
+
+// WorkstreamTaskEditor updates structured tasks for a Workstream on behalf of
+// the user. A Host without it answers 404.
+type WorkstreamTaskEditor interface {
+	UpdateTask(ctx context.Context, req UpdateWorkstreamTaskRequest) (WorkstreamTask, error)
+}
+
 // WorkstreamExperimentStore reads the Experiments a task links.
 type WorkstreamExperimentStore interface {
 	ListExperiments(ctx context.Context, workstreamID, taskID string) (WorkstreamExperiments, error)
@@ -562,6 +583,22 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 				tasks = []WorkstreamTask{}
 			}
 			return http.StatusOK, tasks
+		}
+	case WorkstreamTaskPath:
+		editor, ok := ws.(WorkstreamTaskEditor)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		var in UpdateWorkstreamTaskRequest
+		if status, err := readJSON(w, r, &in, maxWorkstreamBody); err != nil {
+			return status, errorBody{Error: err.Error()}
+		}
+		if in.WorkstreamID == "" || in.TaskID == "" || in.Version <= 0 {
+			return http.StatusBadRequest, errorBody{Error: "Workstream ID, task ID and version are required"}
+		}
+		var updated WorkstreamTask
+		if updated, err = editor.UpdateTask(ctx, in); err == nil {
+			return http.StatusOK, updated
 		}
 	case WorkstreamExperimentsPath:
 		store, ok := ws.(WorkstreamExperimentStore)
@@ -772,6 +809,14 @@ func (c *Client) WorkstreamTasks(ctx context.Context, workstreamID string, statu
 	var tasks []WorkstreamTask
 	err := c.workstreamCall(ctx, requestTimeout, 4<<20, http.MethodGet, WorkstreamTasksPath, q, nil, &tasks)
 	return tasks, err
+}
+
+// UpdateWorkstreamTask changes one task's title, notes, status or stage.
+// ErrNotFound is an older Host without task editing; *ConflictError is a stale version.
+func (c *Client) UpdateWorkstreamTask(ctx context.Context, req UpdateWorkstreamTaskRequest) (WorkstreamTask, error) {
+	var out WorkstreamTask
+	err := c.workstreamCall(ctx, requestTimeout, maxWorkstreamBody, http.MethodPost, WorkstreamTaskPath, nil, req, &out)
+	return out, err
 }
 
 // WorkstreamExperiments are the Experiments the task taskID of workstreamID

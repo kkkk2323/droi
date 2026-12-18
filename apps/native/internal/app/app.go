@@ -1646,6 +1646,7 @@ func (a *App) mountMainShell() {
 	a.renameAgentDialog()
 	a.archiveAgentForceDialog()
 	a.remoteFilePreviewDialog()
+	a.editTaskDialog()
 	if a.cfg.Phone {
 		a.phoneEdgeBack()
 	}

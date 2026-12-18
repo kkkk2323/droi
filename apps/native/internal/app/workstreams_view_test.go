@@ -1682,3 +1682,47 @@ func TestTasksTabShowsOlderHostNoticeForExperiments(t *testing.T) {
 		return h.hasText("The computer this workstream runs on has an older Droi that cannot read experiments. Update Droi there to see them.")
 	})
 }
+
+func TestTasksTabEditsTaskAndHandlesVersionConflict(t *testing.T) {
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		tasks: []gateway.WorkstreamTask{
+			{
+				ID:      "TASK-1",
+				Title:   "Implement gRPC server",
+				Notes:   "Initial notes",
+				Status:  "in_progress",
+				Stage:   "implement",
+				Version: 1,
+			},
+		},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	h.openOrchestrator()
+	h.click("Tasks")
+	h.until("task shown", func() bool { return h.hasText("Implement gRPC server") && h.finds("Edit task TASK-1") })
+
+	h.click("Edit task TASK-1")
+	h.until("edit dialog open", func() bool { return h.finds("Task title") && h.finds("Task stage") && h.finds("Task notes") })
+	h.replaceText("Task title", "Ship gRPC server v2")
+	h.replaceText("Task stage", "verify")
+	h.shot("workstream-edit-task-dialog")
+	h.click("Save")
+
+	h.until("updated task shown", func() bool {
+		return h.hasText("Ship gRPC server v2") && h.hasText("verify") && !h.finds("Task title")
+	})
+
+	// Open edit dialog again, bump server version behind the user's back, verify 409 notice.
+	h.click("Edit task TASK-1")
+	h.until("edit dialog reopened", func() bool { return h.finds("Task title") })
+	fake.mu.Lock()
+	fake.tasks[0].Version = 5
+	fake.tasks[0].Title = "Updated by orchestrator"
+	fake.mu.Unlock()
+	h.replaceText("Task title", "Conflicting title")
+	h.click("Save")
+	h.until("conflict notice shown", func() bool {
+		return h.hasText("This task changed while you were editing it. Reloaded the latest version.")
+	})
+}

@@ -185,6 +185,7 @@ export const GATEWAY_WORKSTREAM_AGENT_INTERRUPT_PATH = '/workstreams/agent/inter
 export const GATEWAY_WORKSTREAM_AGENT_RENAME_PATH = '/workstreams/agent/rename'
 export const GATEWAY_WORKSTREAM_AGENT_ARCHIVE_PATH = '/workstreams/agent/archive'
 export const GATEWAY_WORKSTREAM_TASKS_PATH = '/workstreams/tasks'
+export const GATEWAY_WORKSTREAM_TASK_PATH = '/workstreams/task'
 export const GATEWAY_WORKSTREAM_EXPERIMENTS_PATH = '/workstreams/experiments'
 export const GATEWAY_WORKSTREAM_FILES_PATH = '/workstreams/files'
 export const GATEWAY_WORKSTREAM_FILE_PATH = '/workstreams/file'
@@ -279,6 +280,16 @@ export interface WorkstreamTask {
   version: number
   createdAt: string
   updatedAt: string
+}
+
+export interface UpdateWorkstreamTaskRequest {
+  workstreamId: string
+  taskId: string
+  version: number
+  title?: string
+  notes?: string
+  status?: string
+  stage?: string
 }
 
 /** One measure of an Experiment; `name` is its key in the Experiment's file. */

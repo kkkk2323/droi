@@ -92,6 +92,24 @@ func (f *fakeWorkstreams) ListTasks(_ context.Context, wsID string, statuses []s
 	return []WorkstreamTask{{ID: "TASK-1", Title: "Ship", Status: "todo", Version: 1}}, nil
 }
 
+func (f *fakeWorkstreams) UpdateTask(_ context.Context, req UpdateWorkstreamTaskRequest) (WorkstreamTask, error) {
+	if err := f.record(fmt.Sprintf("task-update %s:%s@%d", req.WorkstreamID, req.TaskID, req.Version)); err != nil {
+		return WorkstreamTask{}, err
+	}
+	if req.Version == 99 {
+		return WorkstreamTask{}, &ConflictError{Code: "revision_conflict", Reason: "stale version"}
+	}
+	title := "Ship"
+	if req.Title != nil {
+		title = *req.Title
+	}
+	status := "todo"
+	if req.Status != nil {
+		status = *req.Status
+	}
+	return WorkstreamTask{ID: req.TaskID, Title: title, Status: status, Version: req.Version + 1}, nil
+}
+
 func (f *fakeWorkstreams) ListExperiments(_ context.Context, wsID, taskID string) (WorkstreamExperiments, error) {
 	if err := f.record("experiments " + wsID + ":" + taskID); err != nil {
 		return WorkstreamExperiments{}, err
@@ -442,6 +460,18 @@ func TestWorkstreamAgentTasksFilesAndEventsEndpoints(t *testing.T) {
 	}
 	if _, err := plainClient.WorkstreamTasks(ctx, "w1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("plain tasks: %v", err)
+	}
+	if _, err := plainClient.UpdateWorkstreamTask(ctx, UpdateWorkstreamTaskRequest{WorkstreamID: "w1", TaskID: "TASK-1", Version: 1}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("plain task update: %v", err)
+	}
+	doneStatus := "done"
+	updatedTask, err := c.UpdateWorkstreamTask(ctx, UpdateWorkstreamTaskRequest{WorkstreamID: "w1", TaskID: "TASK-1", Version: 1, Status: &doneStatus})
+	if err != nil || updatedTask.Status != "done" || updatedTask.Version != 2 {
+		t.Fatalf("task update: %+v, err=%v", updatedTask, err)
+	}
+	var revStatus *StatusError
+	if _, err := c.UpdateWorkstreamTask(ctx, UpdateWorkstreamTaskRequest{WorkstreamID: "w1", TaskID: "TASK-1", Version: 99, Status: &doneStatus}); !errors.As(err, &revStatus) || revStatus.Status != http.StatusConflict {
+		t.Fatalf("stale task update: %v", err)
 	}
 	if _, err := plainClient.WorkstreamExperiments(ctx, "w1", "TASK-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("plain experiments: %v", err)

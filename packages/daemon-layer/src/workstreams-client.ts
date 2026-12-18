@@ -9,6 +9,7 @@ import {
   GATEWAY_WORKSTREAM_FILES_PATH,
   GATEWAY_WORKSTREAM_FILE_PATH,
   GATEWAY_WORKSTREAM_TASKS_PATH,
+  GATEWAY_WORKSTREAM_TASK_PATH,
   gatewayWorkstreamUrl,
   type CreateWorkstreamRequest,
   type GatewayWorkstream,
@@ -17,6 +18,7 @@ import {
   type WorkstreamAgentArchived,
   type WorkstreamArchived,
   type WorkstreamCreated,
+  type UpdateWorkstreamTaskRequest,
   type WorkstreamExperiments,
   type WorkstreamTask,
 } from './gateway'
@@ -57,6 +59,8 @@ export interface WorkstreamsGatewayClient {
     force?: boolean,
   ): Promise<WorkstreamAgentArchived>
   listTasks(workstreamId: string, statuses?: readonly string[]): Promise<WorkstreamTask[]>
+  /** Updates a task's title, notes, status or stage; rejects with conflict on stale version. */
+  updateTask(req: UpdateWorkstreamTaskRequest): Promise<WorkstreamTask>
   /** The Experiments the task links; an older Host rejects with `unsupported`. */
   listExperiments(workstreamId: string, taskId: string): Promise<WorkstreamExperiments>
   listFiles(workstreamId: string, prefix?: string): Promise<SharedFileEntry[]>
@@ -143,6 +147,10 @@ export function createWorkstreamsGatewayClient(
         { id: workstreamId, ...(statuses ? { statuses } : {}) },
       )
       return (await res.json()) as WorkstreamTask[]
+    },
+    async updateTask(req) {
+      const res = await postJson(GATEWAY_WORKSTREAM_TASK_PATH, req)
+      return (await res.json()) as WorkstreamTask
     },
     async listExperiments(workstreamId, taskId) {
       const res = await request(

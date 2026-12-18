@@ -94,6 +94,8 @@ type workstreamsState struct {
 	archiveForceVerSig  *ui.Signal[uint64]
 	filePreviewOpenSig  *ui.Signal[bool]
 	filePreviewVerSig   *ui.Signal[uint64]
+	editTaskOpenSig     *ui.Signal[bool]
+	editTaskVerSig      *ui.Signal[uint64]
 
 	// list is nil until the first answer; older is a Host without
 	// Workstreams, an older Droi.
@@ -167,6 +169,7 @@ type workstreamsState struct {
 	remoteGoal      remoteGoalCache
 	filePreview     *filePreviewState
 	renameAgent     *renameAgentState
+	editTask        *editTaskState
 	archiveForce    *archiveAgentForceState
 	watchCancel     context.CancelFunc
 	watchGateway    *gateway.Client
@@ -305,6 +308,12 @@ func (ws *workstreamsState) ensure() {
 	}
 	if ws.filePreviewVerSig == nil {
 		ws.filePreviewVerSig = ui.NewSignal[uint64](0)
+	}
+	if ws.editTaskOpenSig == nil {
+		ws.editTaskOpenSig = ui.NewSignal(false)
+	}
+	if ws.editTaskVerSig == nil {
+		ws.editTaskVerSig = ui.NewSignal[uint64](0)
 	}
 }
 

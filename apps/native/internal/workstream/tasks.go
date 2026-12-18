@@ -50,6 +50,7 @@ const (
 type TaskStatusEntry struct {
 	Status string `json:"status"`
 	Stage  string `json:"stage,omitempty"`
+	By     string `json:"by,omitempty"`
 	At     string `json:"at"`
 }
 
@@ -356,6 +357,41 @@ func (c *Coordinator) readTask(wsID, taskID string) (gateway.WorkstreamTask, err
 	return rec.toGateway(), nil
 }
 
+// UpdateTask implements gateway.WorkstreamTaskEditor for edits made by the user
+// in a Client. It records status/stage transitions with by: "user" and refuses
+// stale versions with *gateway.ConflictError.
+func (c *Coordinator) UpdateTask(_ context.Context, req gateway.UpdateWorkstreamTaskRequest) (gateway.WorkstreamTask, error) {
+	c.mu.Lock()
+	w := c.all[req.WorkstreamID]
+	c.mu.Unlock()
+	if w == nil {
+		return gateway.WorkstreamTask{}, refuse("There is no workstream %s.", req.WorkstreamID)
+	}
+	if req.Version <= 0 {
+		return gateway.WorkstreamTask{}, refuse("Task version must be positive.")
+	}
+	ver := req.Version
+	in := taskUpdateInput{
+		TaskID:          req.TaskID,
+		Title:           req.Title,
+		Notes:           req.Notes,
+		Status:          req.Status,
+		Stage:           req.Stage,
+		ClearStage:      req.Stage != nil && strings.TrimSpace(*req.Stage) == "",
+		ExpectedVersion: &ver,
+		By:              "user",
+	}
+	updated, err := c.updateTask(req.WorkstreamID, in)
+	if err != nil {
+		var conflict *gateway.ConflictError
+		if errors.As(err, &conflict) {
+			return gateway.WorkstreamTask{}, err
+		}
+		return gateway.WorkstreamTask{}, refuse("%s", err.Error())
+	}
+	return updated, nil
+}
+
 // ListTasks implements gateway.WorkstreamTaskStore.
 func (c *Coordinator) ListTasks(_ context.Context, wsID string, statuses []string) ([]gateway.WorkstreamTask, error) {
 	c.mu.Lock()
@@ -443,6 +479,7 @@ type taskUpdateInput struct {
 	AddLinks        []gateway.WorkstreamTaskLink
 	RemoveLinks     []gateway.WorkstreamTaskLink
 	ExpectedVersion *int
+	By              string
 }
 
 func (c *Coordinator) updateTask(wsID string, in taskUpdateInput) (gateway.WorkstreamTask, error) {
@@ -524,7 +561,7 @@ func (c *Coordinator) updateTask(wsID string, in taskUpdateInput) (gateway.Works
 	}
 	now := c.now()
 	if rec.Status != prevStatus || rec.Stage != prevStage {
-		rec.StatusHistory = append(rec.StatusHistory, TaskStatusEntry{Status: rec.Status, Stage: rec.Stage, At: now})
+		rec.StatusHistory = append(rec.StatusHistory, TaskStatusEntry{Status: rec.Status, Stage: rec.Stage, By: in.By, At: now})
 		if len(rec.StatusHistory) > maxTaskStatusHistory {
 			rec.StatusHistory = rec.StatusHistory[len(rec.StatusHistory)-maxTaskStatusHistory:]
 		}

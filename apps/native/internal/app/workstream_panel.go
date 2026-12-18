@@ -1324,6 +1324,10 @@ func (a *App) tasksPanel(wsID string) {
 										ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.MinWidth(0)).Children(func() {
 											k.Text(tk.ID, 10, 14).Style(s.Font(k.Mono), s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.NoShrink(true))
 											k.Text(tk.Title, k.Dense(12, 13), k.Dense(18, 19.5)).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+											editTk := tk
+											k.IconButton("pencil", L("Edit task %s", tk.ID), 22).OnClick(func() {
+												a.openEditTaskDialog(wsID, editTk)
+											})
 										})
 										if tk.Stage != "" || ownerLabel != "" || prURL != "" {
 											ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(6)), s.Wrap(true)).Children(func() {

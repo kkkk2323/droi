@@ -115,6 +115,35 @@ export function AgentsButton({
   )
   const [experimentsOpen, setExperimentsOpen] = useState<Record<string, boolean>>({})
 
+  const [taskStatusBusy, setTaskStatusBusy] = useState<string | null>(null)
+  const [taskStatusErr, setTaskStatusErr] = useState<string | null>(null)
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null)
+
+  const changeTaskStatus = async (task: WorkstreamTask, nextStatus: string) => {
+    if (!workstreamId || taskStatusBusy || nextStatus === task.status) return
+    setTaskStatusBusy(task.id)
+    setTaskStatusErr(null)
+    try {
+      const updated = await connection.workstreams.updateTask({
+        workstreamId,
+        taskId: task.id,
+        version: task.version,
+        status: nextStatus,
+      })
+      setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)))
+      setEditingTaskId(null)
+    } catch (err) {
+      if (err instanceof WorkstreamGatewayError && err.conflict) {
+        setTaskStatusErr('This task changed elsewhere. Reloaded the latest version.')
+        loadTasks()
+      } else {
+        setTaskStatusErr(errorText(err))
+      }
+    } finally {
+      setTaskStatusBusy(null)
+    }
+  }
+
   const [files, setFiles] = useState<SharedFileEntry[]>([])
   const [filesLoading, setFilesLoading] = useState(false)
   const [filesErr, setFilesErr] = useState<string | null>(null)
@@ -193,6 +222,8 @@ export function AgentsButton({
     setForceArchiveAgent(null)
     setConfirmArchiveWs(false)
     setActionErr(null)
+    setTaskStatusErr(null)
+    setEditingTaskId(null)
     setFilePreview(null)
   }
 
@@ -497,88 +528,155 @@ export function AgentsButton({
                 No tasks yet.
               </Text>
             ) : (
-              TASK_GROUPS.map(({ status, label: groupLabel }) => {
-                const group = tasks.filter((t) => t.status === status)
-                if (group.length === 0) return null
-                return (
-                  <View key={status} role="group" aria-label={groupLabel} style={styles.group}>
-                    <Text
-                      role="heading"
-                      size="xs"
-                      weight="medium"
-                      tone="muted"
-                      style={styles.groupTitle}
-                    >
-                      {groupLabel}
-                    </Text>
-                    {group.map((task) => {
-                      const sessionLink = task.links?.find(
-                        (l) => l.type === 'session_id' || l.type === 'session',
-                      )
-                      const prLink = task.links?.find((l) => l.type === 'pr_url' || l.type === 'pr')
-                      const targetId = sessionLink ? resolveAgentId(sessionLink.value) : null
-                      return (
-                        <View
-                          key={task.id}
-                          style={[styles.taskCard, { borderColor: colors.border }]}
-                        >
-                          <View style={styles.taskHeader}>
-                            <Text size="xs" mono tone="muted">
-                              {task.id}
-                            </Text>
-                            {task.stage ? (
-                              <Text size="xs" tone="muted">
-                                · {task.stage}
+              <>
+                {taskStatusErr ? (
+                  <Text
+                    role="alert"
+                    size="xs"
+                    style={[styles.empty, { color: colors.destructiveForeground }]}
+                  >
+                    {taskStatusErr}
+                  </Text>
+                ) : null}
+                {TASK_GROUPS.map(({ status, label: groupLabel }) => {
+                  const group = tasks.filter((t) => t.status === status)
+                  if (group.length === 0) return null
+                  return (
+                    <View key={status} role="group" aria-label={groupLabel} style={styles.group}>
+                      <Text
+                        role="heading"
+                        size="xs"
+                        weight="medium"
+                        tone="muted"
+                        style={styles.groupTitle}
+                      >
+                        {groupLabel}
+                      </Text>
+                      {group.map((task) => {
+                        const sessionLink = task.links?.find(
+                          (l) => l.type === 'session_id' || l.type === 'session',
+                        )
+                        const prLink = task.links?.find(
+                          (l) => l.type === 'pr_url' || l.type === 'pr',
+                        )
+                        const targetId = sessionLink ? resolveAgentId(sessionLink.value) : null
+                        return (
+                          <View
+                            key={task.id}
+                            style={[styles.taskCard, { borderColor: colors.border }]}
+                          >
+                            <View style={styles.taskHeader}>
+                              <Text size="xs" mono tone="muted">
+                                {task.id}
                               </Text>
+                              {task.stage ? (
+                                <Text size="xs" tone="muted">
+                                  · {task.stage}
+                                </Text>
+                              ) : null}
+                              <Pressable
+                                role="button"
+                                aria-label={`Change status of ${task.id}`}
+                                aria-expanded={editingTaskId === task.id}
+                                onPress={() => {
+                                  setTaskStatusErr(null)
+                                  setEditingTaskId((prev) => (prev === task.id ? null : task.id))
+                                }}
+                                style={({ pressed }) => [
+                                  styles.statusChip,
+                                  { borderColor: colors.border },
+                                  pressed ? { backgroundColor: colors.accent } : null,
+                                ]}
+                              >
+                                <Text size="xs" tone="muted">
+                                  {groupLabel}
+                                </Text>
+                              </Pressable>
+                            </View>
+                            <Text size="sm" weight="medium">
+                              {task.title}
+                            </Text>
+                            {editingTaskId === task.id ? (
+                              <View
+                                role="radiogroup"
+                                aria-label={`Status of ${task.id}`}
+                                style={styles.actionRow}
+                              >
+                                {TASK_GROUPS.map((opt) => {
+                                  const current = opt.status === task.status
+                                  return (
+                                    <Pressable
+                                      key={opt.status}
+                                      role="radio"
+                                      aria-checked={current}
+                                      aria-label={opt.label}
+                                      disabled={taskStatusBusy === task.id}
+                                      onPress={() => void changeTaskStatus(task, opt.status)}
+                                      style={[
+                                        styles.statusOption,
+                                        {
+                                          borderColor: current ? colors.unread : colors.border,
+                                          backgroundColor: current
+                                            ? colors.accent
+                                            : colors.background,
+                                        },
+                                      ]}
+                                    >
+                                      <Text size="xs" weight={current ? 'semibold' : 'regular'}>
+                                        {opt.label}
+                                      </Text>
+                                    </Pressable>
+                                  )
+                                })}
+                              </View>
+                            ) : null}
+                            {targetId || prLink ? (
+                              <View style={styles.actionRow}>
+                                {targetId ? (
+                                  <Button
+                                    label={sessionLink?.label || 'Open agent'}
+                                    variant="secondary"
+                                    onPress={() => {
+                                      resetOnClose()
+                                      connected?.open(targetId)
+                                    }}
+                                  />
+                                ) : null}
+                                {prLink ? (
+                                  <Button
+                                    label={prLink.label || 'Open PR'}
+                                    variant="secondary"
+                                    onPress={() => void Linking.openURL(prLink.value)}
+                                  />
+                                ) : null}
+                              </View>
+                            ) : null}
+                            {experimentLinksCount(task) > 0 ? (
+                              <TaskExperimentsSection
+                                task={task}
+                                expanded={
+                                  experimentsOpen[task.id] ?? isTaskExperimentsAutoOpen(task)
+                                }
+                                state={experimentsByTask[task.id]}
+                                onToggle={() => {
+                                  const next = !(
+                                    experimentsOpen[task.id] ?? isTaskExperimentsAutoOpen(task)
+                                  )
+                                  setExperimentsOpen((prev) => ({ ...prev, [task.id]: next }))
+                                  if (next && !experimentsByTask[task.id]?.loaded) {
+                                    loadExperiments(task.id)
+                                  }
+                                }}
+                                onOpenExperiment={(path) => void openPreview(path, 'tasks')}
+                              />
                             ) : null}
                           </View>
-                          <Text size="sm" weight="medium">
-                            {task.title}
-                          </Text>
-                          {targetId || prLink ? (
-                            <View style={styles.actionRow}>
-                              {targetId ? (
-                                <Button
-                                  label={sessionLink?.label || 'Open agent'}
-                                  variant="secondary"
-                                  onPress={() => {
-                                    resetOnClose()
-                                    connected?.open(targetId)
-                                  }}
-                                />
-                              ) : null}
-                              {prLink ? (
-                                <Button
-                                  label={prLink.label || 'Open PR'}
-                                  variant="secondary"
-                                  onPress={() => void Linking.openURL(prLink.value)}
-                                />
-                              ) : null}
-                            </View>
-                          ) : null}
-                          {experimentLinksCount(task) > 0 ? (
-                            <TaskExperimentsSection
-                              task={task}
-                              expanded={experimentsOpen[task.id] ?? isTaskExperimentsAutoOpen(task)}
-                              state={experimentsByTask[task.id]}
-                              onToggle={() => {
-                                const next = !(
-                                  experimentsOpen[task.id] ?? isTaskExperimentsAutoOpen(task)
-                                )
-                                setExperimentsOpen((prev) => ({ ...prev, [task.id]: next }))
-                                if (next && !experimentsByTask[task.id]?.loaded) {
-                                  loadExperiments(task.id)
-                                }
-                              }}
-                              onOpenExperiment={(path) => void openPreview(path, 'tasks')}
-                            />
-                          ) : null}
-                        </View>
-                      )
-                    })}
-                  </View>
-                )
-              })
+                        )
+                      })}
+                    </View>
+                  )
+                })}
+              </>
             )}
           </ScrollView>
         ) : null}
@@ -977,6 +1075,19 @@ const styles = StyleSheet.create({
     gap: space.xs,
   },
   taskHeader: { flexDirection: 'row', alignItems: 'center', gap: space.xs },
+  statusChip: {
+    marginLeft: 'auto',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: radius.sm,
+    paddingHorizontal: space.xs,
+    paddingVertical: 2,
+  },
+  statusOption: {
+    borderWidth: 1,
+    borderRadius: radius.sm,
+    paddingHorizontal: space.sm,
+    paddingVertical: 4,
+  },
   expSection: { gap: space.xs, marginTop: 2 },
   expToggle: {
     flexDirection: 'row',

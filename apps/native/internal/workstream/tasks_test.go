@@ -3,6 +3,7 @@ package workstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -290,5 +291,61 @@ func TestATaskHandOffShowsAtMostTenLinks(t *testing.T) {
 	got := f.lastSentText(f.c.all[made.WorkstreamID].Agents[0].SessionID)
 	if !strings.Contains(got, "[url] https://example.com/10 (and 2 more; use read_task for all of them)\n") || strings.Contains(got, "https://example.com/11") {
 		t.Fatalf("the hand-off %q", got)
+	}
+}
+
+func TestCoordinatorUpdateTaskRecordsUserAndChecksVersion(t *testing.T) {
+	f := newFixture(t, fakeScenarioOK())
+	made := f.create("", "")
+	if _, err := f.call(ToolCreateTask, map[string]any{"title": "Ship billing", "notes": "initial"}, made.OrchestratorID); err != nil {
+		t.Fatal(err)
+	}
+
+	title, status, stage, notes := "Ship v2 billing", TaskInReview, "qa", "updated by user"
+	updated, err := f.c.UpdateTask(context.Background(), gateway.UpdateWorkstreamTaskRequest{
+		WorkstreamID: made.WorkstreamID,
+		TaskID:       "TASK-1",
+		Version:      1,
+		Title:        &title,
+		Status:       &status,
+		Stage:        &stage,
+		Notes:        &notes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Title != title || updated.Status != TaskInReview || updated.Stage != "qa" || updated.Notes != notes || updated.Version != 2 {
+		t.Fatalf("unexpected updated task: %+v", updated)
+	}
+	rec, err := readTaskFile(filepath.Join(f.c.SharedFolder(made.WorkstreamID), tasksDirName, "TASK-1", taskFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.StatusHistory) < 2 || rec.StatusHistory[len(rec.StatusHistory)-1].By != "user" {
+		t.Fatalf("status history did not record by=user: %+v", rec.StatusHistory)
+	}
+
+	// Stale version returns *gateway.ConflictError.
+	_, err = f.c.UpdateTask(context.Background(), gateway.UpdateWorkstreamTaskRequest{
+		WorkstreamID: made.WorkstreamID,
+		TaskID:       "TASK-1",
+		Version:      1,
+		Status:       &status,
+	})
+	var conflict *gateway.ConflictError
+	if !errors.As(err, &conflict) || conflict.Code != "revision_conflict" {
+		t.Fatalf("stale version err = %v, want *ConflictError revision_conflict", err)
+	}
+
+	// Clearing stage with empty string works.
+	empty := ""
+	cleared, err := f.c.UpdateTask(context.Background(), gateway.UpdateWorkstreamTaskRequest{
+		WorkstreamID: made.WorkstreamID,
+		TaskID:       "TASK-1",
+		Version:      2,
+		Stage:        &empty,
+	})
+	if err != nil || cleared.Stage != "" || cleared.Version != 3 {
+		t.Fatalf("clear stage: %+v, err=%v", cleared, err)
 	}
 }

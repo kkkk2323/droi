@@ -100,6 +100,34 @@ func (f *fakeWorkstreams) ListTasks(_ context.Context, _ string, _ []string) ([]
 	return slices.Clone(f.tasks), nil
 }
 
+func (f *fakeWorkstreams) UpdateTask(_ context.Context, req gateway.UpdateWorkstreamTaskRequest) (gateway.WorkstreamTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.tasks {
+		if f.tasks[i].ID != req.TaskID {
+			continue
+		}
+		if f.tasks[i].Version != req.Version {
+			return gateway.WorkstreamTask{}, &gateway.ConflictError{Code: "revision_conflict", Reason: "stale version"}
+		}
+		if req.Title != nil {
+			f.tasks[i].Title = *req.Title
+		}
+		if req.Notes != nil {
+			f.tasks[i].Notes = *req.Notes
+		}
+		if req.Status != nil {
+			f.tasks[i].Status = *req.Status
+		}
+		if req.Stage != nil {
+			f.tasks[i].Stage = *req.Stage
+		}
+		f.tasks[i].Version++
+		return f.tasks[i], nil
+	}
+	return gateway.WorkstreamTask{}, &gateway.RefusedRequest{Reason: "task not found"}
+}
+
 func (f *fakeWorkstreams) ListExperiments(_ context.Context, _ string, taskID string) (gateway.WorkstreamExperiments, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

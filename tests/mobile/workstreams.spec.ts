@@ -463,3 +463,88 @@ test('new workstream sheet lets the user pick the Research starter', async ({
       starter: 'research',
     })
 })
+
+test('tasks sheet lets the user change task status and handles 409 conflicts', async ({
+  page,
+  fakeDaemon,
+}) => {
+  let currentStatus = 'todo'
+  let currentVersion = 1
+  let conflictNext = false
+  let lastUpdate: Record<string, unknown> | null = null
+
+  await page.route(
+    (url) => url.pathname === '/workstreams/tasks',
+    (route) =>
+      route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: [
+          {
+            id: 'TASK-1',
+            title: 'Ship mobile status toggle',
+            status: currentStatus,
+            version: currentVersion,
+            createdAt: '2026-12-01T00:00:00Z',
+            updatedAt: '2026-12-01T00:00:00Z',
+          },
+        ],
+      }),
+  )
+  await page.route(
+    (url) => url.pathname === '/workstreams/task',
+    async (route) => {
+      const body = route.request().postDataJSON() as Record<string, unknown>
+      lastUpdate = body
+      if (conflictNext) {
+        conflictNext = false
+        currentVersion = 5
+        await route.fulfill({
+          status: 409,
+          headers: { 'access-control-allow-origin': '*' },
+          json: { code: 'revision_conflict', reason: 'stale version' },
+        })
+        return
+      }
+      currentStatus = String(body.status ?? currentStatus)
+      currentVersion += 1
+      await route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: {
+          id: 'TASK-1',
+          title: 'Ship mobile status toggle',
+          status: currentStatus,
+          version: currentVersion,
+          createdAt: '2026-12-01T00:00:00Z',
+          updatedAt: '2026-12-01T00:00:00Z',
+        },
+      })
+    },
+  )
+
+  await pairPhone(page, fakeDaemon)
+  await pickSession(page, /Payments migration/)
+  await page.getByRole('button', { name: /3 agents/ }).click()
+  const dialog = page.getByRole('dialog', { name: 'Agents' })
+  await dialog.getByRole('tab', { name: 'Tasks' }).click()
+
+  const tasksDialog = page.getByRole('dialog', { name: 'Tasks' })
+  await tasksDialog.getByRole('button', { name: 'Change status of TASK-1' }).click()
+  await tasksDialog.getByRole('radio', { name: 'Done' }).click()
+  await expect
+    .poll(() => lastUpdate)
+    .toMatchObject({
+      taskId: 'TASK-1',
+      version: 1,
+      status: 'done',
+    })
+  await expect(tasksDialog.getByRole('group', { name: 'Done' })).toContainText(
+    'Ship mobile status toggle',
+  )
+
+  conflictNext = true
+  await tasksDialog.getByRole('button', { name: 'Change status of TASK-1' }).click()
+  await tasksDialog.getByRole('radio', { name: 'In progress' }).click()
+  await expect(tasksDialog).toContainText(
+    'This task changed elsewhere. Reloaded the latest version.',
+  )
+})
