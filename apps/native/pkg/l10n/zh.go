@@ -2087,4 +2087,14 @@ var zh = map[string]string{
 	"Agents start with this model. Unset inherits the orchestrator's model.": "Agent 默认使用的模型。留空时继承编排模型。",
 	"Expand panel":  "展开面板",
 	"Restore panel": "还原面板",
+
+	// Markdown local and web links
+	"Click to open folder":            "点击打开文件夹",
+	"Click to open in browser":        "点击在浏览器中打开",
+	"File not found":                  "未找到文件",
+	"Folder not found":                "未找到文件夹",
+	"Only available on this computer": "仅在本机可用",
+	"Open link":                       "打开链接",
+	"Show in Folder":                  "在文件夹中显示",
+	"Copy path":                       "复制路径",
 }

@@ -67,6 +67,13 @@ func TestReadFileSkipsAFileThatIsNotAnImage(t *testing.T) {
 	}
 }
 
+func TestReadFileSkipsADirectory(t *testing.T) {
+	img, ok, err := ReadFile(t.TempDir(), "dir")
+	if ok || err != nil || img != (Image{}) {
+		t.Fatalf("img=%+v ok=%v err=%v, want skipped directory", img, ok, err)
+	}
+}
+
 // A TIFF, as Safari drags its pictures, goes as a PNG.
 func TestFromBytesTakesATIFF(t *testing.T) {
 	var b bytes.Buffer

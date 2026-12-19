@@ -22,6 +22,9 @@ import (
 // fits MaxImageEdge; a small one goes as it is. ok is false for a file that
 // is not an image.
 func ReadFile(path, id string) (img Image, ok bool, err error) {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return Image{}, false, nil
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Image{}, false, err

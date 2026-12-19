@@ -68,6 +68,17 @@ type Markdown struct {
 	// LinkColor reads it in MyGo's reactive effect so links rebuild when the
 	// state behind their dots changes.
 	WorkstreamRev func() uint64
+	// Local reports whether the Daemon runs on this computer, where local
+	// file and folder links may be opened; nil means the same computer.
+	Local func() bool
+	// Cwd returns the Session's working directory for relative local links.
+	Cwd func() string
+	// OpenLocal opens a path with the system's default application; nil uses
+	// the platform's opener. Tests inject it to record paths.
+	OpenLocal func(path string) error
+	// RevealLocal shows a path in the system's file manager; nil uses the
+	// platform's revealer. Tests inject it to record paths.
+	RevealLocal func(path string) error
 	// Own gives each view its own selection and context menu, for text
 	// outside the transcript's selectable rows.
 	Own bool
@@ -76,6 +87,11 @@ type Markdown struct {
 	opts       map[MarkdownStyle]*markdown.Options
 	images     sync.Map // url → ui.ImageSource
 	roomSig    *ui.Signal[mdRoom]
+
+	statMu    sync.Mutex
+	statCache map[string]localStatEntry
+	// statFn is an optional existence check for tests; nil uses os.Stat.
+	statFn func(path string) (exists, isDir bool)
 }
 
 const (
@@ -129,11 +145,18 @@ func (m *Markdown) Options(k *kit.Kit, st MarkdownStyle) *markdown.Options {
 		size = k.Dense(st.Size, st.Roomy)
 	}
 	math := &inlineMath{font: k.Sans, color: color}
+	onLink := m.OnLink
+	if onLink == nil && (m.Local != nil || m.OpenLocal != nil || m.RevealLocal != nil || m.Cwd != nil) {
+		onLink = m.openLink
+	}
 	o := &markdown.Options{
-		Theme:      &markdown.Theme{FontSize: k.Px(size), Font: k.Sans, CodeFont: k.Mono, Text: color, Strong: color, Code: t.Code},
+		Theme: &markdown.Theme{
+			FontSize: k.Px(size), Font: k.Sans, CodeFont: k.Mono,
+			Text: color, Strong: color, Code: t.Code, Link: t.Tint,
+		},
 		Extensions: mathExtensions,
 		InlineMath: math.object,
-		OnLink:     m.OnLink,
+		OnLink:     onLink,
 		CodeLink:   m.CodeLink,
 		LinkIcon: func(dest string, size float32) (markdown.InlineObject, bool) {
 			return m.linkIcon(k, dest, size)
@@ -144,6 +167,7 @@ func (m *Markdown) Options(k *kit.Kit, st MarkdownStyle) *markdown.Options {
 		Preview: func(dest string) func(tip ui.Element) {
 			return m.linkPreview(k, dest)
 		},
+		LinkMenu:       m.linkMenu,
 		LoadImage:      m.Load,
 		ShareSelection: !m.Own,
 	}
@@ -282,11 +306,12 @@ func (m *Markdown) tableOptions(base *markdown.Options, open bool, col float32) 
 		Theme:          &th,
 		Extensions:     base.Extensions,
 		InlineMath:     base.InlineMath,
-		OnLink:         m.OnLink,
+		OnLink:         base.OnLink,
 		CodeLink:       m.CodeLink,
 		LinkIcon:       base.LinkIcon,
 		LinkColor:      base.LinkColor,
 		Preview:        base.Preview,
+		LinkMenu:       base.LinkMenu,
 		LoadImage:      m.Load,
 		ShareSelection: !m.Own,
 	}
@@ -628,15 +653,6 @@ func (v *View) replySegments(text string, o *markdown.Options, streaming bool) {
 			}
 		}
 	})
-}
-
-func openExternalLink(u string) {
-	lower := strings.ToLower(strings.TrimSpace(u))
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
-		if c := ui.Current(); c != nil {
-			c.OpenURL(u)
-		}
-	}
 }
 
 var errNotLocalImage = errors.New("not an image on the computer")

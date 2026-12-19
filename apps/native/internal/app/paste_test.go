@@ -178,3 +178,47 @@ func TestPastingCopiedFilesAddsTheirPaths(t *testing.T) {
 		t.Fatalf("the Session's images: %+v", imgs)
 	}
 }
+
+func TestPastingCopiedDirectoryAddsItsPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "My Folder")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{dir}
+	h := newHarnessWith(t, sessionsScenario(), "", func(cfg *Config) {
+		cfg.ReadFiles = func() []string { return files }
+	})
+	h.until("the Session list", func() bool { return h.hasText("Fix the login race") })
+	h.click("New session")
+	h.until("the start button", func() bool { _, ok := h.tt.Find("Start session"); return ok })
+	h.click("Message")
+	h.tt.Key(ui.Cmd, ui.KeyV)
+	h.frame()
+	want := strconv.Quote(dir) + " "
+	if got := h.a.newPage.textSig.Peek(); got != want {
+		t.Fatalf("the New session page's text is %q, want %q", got, want)
+	}
+	if imgs := h.a.newPage.imagesSig.Peek(); len(imgs) != 0 {
+		t.Fatalf("the New session page attached %d images from a directory", len(imgs))
+	}
+
+	h.openSession("Fix the login race")
+	h.until("the composer", func() bool {
+		if _, ok := h.tt.Find("Message composer"); !ok {
+			return false
+		}
+		_ = h.tt.Click("Message")
+		h.frame()
+		h.tt.Command("paste")
+		h.frame()
+		v := h.a.views[h.a.Route().SessionID]
+		return v != nil && v.composer.textSig.Peek() != ""
+	})
+	v := h.a.views[h.a.Route().SessionID]
+	if got := v.composer.textSig.Peek(); got != want {
+		t.Fatalf("the Session's text is %q, want %q", got, want)
+	}
+	if imgs := v.composer.imagesSig.Peek(); len(imgs) != 0 {
+		t.Fatalf("the Session attached %d images from a directory", len(imgs))
+	}
+}

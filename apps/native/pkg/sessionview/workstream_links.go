@@ -180,24 +180,22 @@ func encodedLinkColor(c s.Color, step uint8) s.Color {
 // linkIcon paints the leading mark of an inline Workstream link: a 6px status
 // dot for agent:// and task://, a 10px file-text mark for document://.
 func (m *Markdown) linkIcon(k *kit.Kit, dest string, size float32) (markdown.InlineObject, bool) {
-	kind, target, ok := workstream.ParseLink(dest)
-	if !ok {
-		return markdown.InlineObject{}, false
+	if kind, target, ok := workstream.ParseLink(dest); ok {
+		t := k.T
+		switch kind {
+		case workstream.LinkAgent:
+			info, found := m.agentInfo(target)
+			look := agentLinkLook(k, info, found)
+			return dotObject(k.Px(6), k.Px(4), look.dot.color, look.dot.hollow), true
+		case workstream.LinkTask:
+			info, found := m.taskInfo(target)
+			look := taskLinkLook(k, info, found)
+			return dotObject(k.Px(6), k.Px(4), look.dot.color, look.dot.hollow), true
+		case workstream.LinkDocument:
+			return fileObject(k.Px(10), k.Px(4), t.MutedForeground.Alpha(0.75)), true
+		}
 	}
-	t := k.T
-	switch kind {
-	case workstream.LinkAgent:
-		info, found := m.agentInfo(target)
-		look := agentLinkLook(k, info, found)
-		return dotObject(k.Px(6), k.Px(4), look.dot.color, look.dot.hollow), true
-	case workstream.LinkTask:
-		info, found := m.taskInfo(target)
-		look := taskLinkLook(k, info, found)
-		return dotObject(k.Px(6), k.Px(4), look.dot.color, look.dot.hollow), true
-	case workstream.LinkDocument:
-		return fileObject(k.Px(10), k.Px(4), t.MutedForeground.Alpha(0.75)), true
-	}
-	return markdown.InlineObject{}, false
+	return m.ordinaryLinkIcon(k, dest)
 }
 
 // dotObject paints a dot of side d in the left of a box d + gap wide, so the
@@ -261,20 +259,19 @@ func (m *Markdown) linkColor(k *kit.Kit, dest string) (s.Color, bool) {
 // linkPreview returns MyGo's rich tooltip for a Workstream link. Unknown
 // destinations return nil so the ordinary link tooltip stays untouched.
 func (m *Markdown) linkPreview(k *kit.Kit, dest string) func(tip ui.Element) {
-	kind, target, ok := workstream.ParseLink(dest)
-	if !ok {
-		return nil
-	}
-	return func(tip ui.Element) {
-		switch kind {
-		case workstream.LinkAgent:
-			m.agentPreview(k, target, tip)
-		case workstream.LinkDocument:
-			m.documentPreview(k, target, tip)
-		case workstream.LinkTask:
-			m.taskPreview(k, target, tip)
+	if kind, target, ok := workstream.ParseLink(dest); ok {
+		return func(tip ui.Element) {
+			switch kind {
+			case workstream.LinkAgent:
+				m.agentPreview(k, target, tip)
+			case workstream.LinkDocument:
+				m.documentPreview(k, target, tip)
+			case workstream.LinkTask:
+				m.taskPreview(k, target, tip)
+			}
 		}
 	}
+	return m.ordinaryLinkPreview(k, dest)
 }
 
 func styleLinkTip(k *kit.Kit, t *theme.Tokens, tip ui.Element) {
