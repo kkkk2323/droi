@@ -304,45 +304,45 @@ func (m *Markdown) revealLocal(path string) {
 
 func (m *Markdown) ordinaryLinkIcon(k *kit.Kit, dest string) (markdown.InlineObject, bool) {
 	if isWebLink(dest) {
-		return arrowObject(k.Px(10), k.Px(3), k.T.Tint.Alpha(0.75)), true
+		return badgeIconObject(k, "globe", k.T.MutedForeground), true
 	}
 	link, ok := m.resolveLocalLink(dest)
 	if !ok {
 		return markdown.InlineObject{}, false
 	}
-	c := k.T.Tint.Alpha(0.85)
+	color := k.T.MutedForeground
+	if !link.localMode || !link.exists {
+		color = color.Alpha(0.6)
+	}
+	iconName := "file-text"
 	if link.isDir {
-		return folderObject(k.Px(10), k.Px(4), c), true
+		iconName = "folder"
 	}
-	return fileObject(k.Px(10), k.Px(4), c), true
+	return badgeIconObject(k, iconName, color), true
 }
 
-func folderObject(d, gap float32, c s.Color) markdown.InlineObject {
+// badgeIconObject paints the V3-A micro badge: a 17/18px neutral rounded
+// square with a 11px Lucide role icon, followed by a 4/5px gap before the
+// link text.
+func badgeIconObject(k *kit.Kit, name string, iconColor s.Color) markdown.InlineObject {
+	t := k.T
+	side := k.Px(k.Dense(17, 18))
+	gap := k.Px(k.Dense(4, 5))
+	radius := k.Px(4)
+	iconSize := k.Px(11)
+	svg := icons.Stroked(name, 1.75)
 	return markdown.InlineObject{
-		Width: d + gap, Height: d * 0.8, Depth: d * 0.2,
+		Width: side + gap, Height: side * 16 / 20, Depth: side * 4 / 20,
 		Draw: func(p *ui.Painter, r ui.Rect) {
-			side := min(d, r.H)
 			box := ui.Rect{X: r.X, Y: r.Y + (r.H-side)/2, W: side, H: side}
-			x0, x1 := box.X+side*0.08, box.X+side*0.92
-			top, bottom := box.Y+side*0.3, box.Y+side*0.88
-			p.Border(ui.Rect{X: x0, Y: top, W: x1 - x0, H: bottom - top}, c, 1, side*0.16)
-			tabTop := box.Y + side*0.14
-			p.Line(x0, top, x0, tabTop, 1, c)
-			p.Line(x0, tabTop, box.X+side*0.4, tabTop, 1, c)
-			p.Line(box.X+side*0.4, tabTop, box.X+side*0.53, top, 1, c)
-		},
-	}
-}
-
-var arrowUpRightSVG = icons.Stroked("arrow-up-right", 2.5)
-
-func arrowObject(d, gap float32, c s.Color) markdown.InlineObject {
-	return markdown.InlineObject{
-		Width: d + gap, Height: d * 0.8, Depth: d * 0.2,
-		Draw: func(p *ui.Painter, r ui.Rect) {
-			side := min(d, r.H)
-			box := ui.Rect{X: r.X, Y: r.Y + (r.H-side)/2, W: side, H: side}
-			p.Icon(arrowUpRightSVG, box, c)
+			p.Fill(box, t.Muted, radius)
+			p.Border(box, t.Border.Alpha(0.65), 1, radius)
+			iconRect := ui.Rect{
+				X: box.X + (side-iconSize)/2,
+				Y: box.Y + (side-iconSize)/2,
+				W: iconSize, H: iconSize,
+			}
+			p.Icon(svg, iconRect, iconColor)
 		},
 	}
 }
@@ -413,7 +413,7 @@ func (m *Markdown) ordinaryLinkPreview(k *kit.Kit, dest string) func(tip ui.Elem
 				host = u.Host
 			}
 			styleLinkTip(k, t, tip)
-			linkTipHeader(k, t, nil, "", host)
+			linkTipHeader(k, t, nil, "globe", host)
 			linkTipLine2(k, t, compactWebURL(dest)+" · "+l10n.L("Click to open in browser"))
 		}
 	}

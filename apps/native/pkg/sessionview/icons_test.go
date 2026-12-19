@@ -78,6 +78,10 @@ func sessionViewIconNames(t *testing.T) map[string]string {
 				switch sel.Sel.Name {
 				case "Icon", "IconButton", "View", "ViewStroked", "Dynamic", "DynamicStroked", "Stroked":
 					addExpr(e.Name(), x.Args[0])
+				case "badgeIconObject":
+					if len(x.Args) > 1 {
+						addExpr(e.Name(), x.Args[1])
+					}
 				}
 			case *ast.AssignStmt:
 				for i, lhs := range x.Lhs {
@@ -137,7 +141,7 @@ func iconExists(name string) (ok bool) {
 
 func TestSessionViewIconsExist(t *testing.T) {
 	names := sessionViewIconNames(t)
-	required := []string{"list-todo", "bot", "send", "users", "square", "pencil", "archive", "file-text"}
+	required := []string{"list-todo", "bot", "send", "users", "square", "pencil", "archive", "file-text", "folder", "globe"}
 	for _, name := range required {
 		if _, ok := names[name]; !ok {
 			t.Errorf("icon scan missed required icon %q (found %v)", name, names)

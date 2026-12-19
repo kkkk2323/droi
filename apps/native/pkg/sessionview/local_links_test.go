@@ -208,17 +208,35 @@ func localLinkFixture(t *testing.T) (file, dir, missing string, src string) {
 }
 
 func TestLocalAndWebLinkTooltips(t *testing.T) {
-	file, dir, _, src := localLinkFixture(t)
+	file, dir, missing, src := localLinkFixture(t)
 	m := linkTestMarkdown()
 	m.Local = func() bool { return true }
 	tt, o := renderLocalLinks(t, m, src)
-	if o.Theme.Link != theme.Of(theme.Light).Tint {
-		t.Errorf("Theme.Link = %+v, want Tint", o.Theme.Link)
+	light := theme.Of(theme.Light)
+	wantLink := light.Foreground.Mix(light.Tint, 0.55)
+	if o.Theme.Link != wantLink {
+		t.Errorf("Theme.Link = %+v, want ink blue %+v", o.Theme.Link, wantLink)
 	}
-	if c, ok := m.linkColor(kit.New(theme.Light, theme.FontChoice(""), theme.TextSize(""), 1), "https://github.com/kkkk2323/droi"); ok || c.IsSet() {
+	if o.Theme.LinkWeight != s.Medium {
+		t.Errorf("Theme.LinkWeight = %v, want Medium", o.Theme.LinkWeight)
+	}
+	k := kit.New(theme.Light, theme.FontChoice(""), theme.TextSize(""), 1)
+	if c, ok := m.linkColor(k, "https://github.com/kkkk2323/droi"); ok || c.IsSet() {
 		t.Errorf("web link overrode Theme.Link: %+v %v", c, ok)
 	}
-	// Ordinary links render with a leading icon and theme blue text.
+	fileURL := (&url.URL{Scheme: "file", Path: file}).String()
+	if c, ok := m.linkColor(k, fileURL); ok || c.IsSet() {
+		t.Errorf("existing local link overrode Theme.Link: %+v %v", c, ok)
+	}
+	missingURL := (&url.URL{Scheme: "file", Path: missing}).String()
+	if c, ok := m.linkColor(k, missingURL); !ok || c != light.MutedForeground {
+		t.Errorf("missing local link color = %+v %v, want MutedForeground %+v", c, ok, light.MutedForeground)
+	}
+	remote := &Markdown{Local: func() bool { return false }}
+	if c, ok := remote.linkColor(k, fileURL); !ok || c != light.MutedForeground {
+		t.Errorf("remote local link color = %+v %v, want MutedForeground %+v", c, ok, light.MutedForeground)
+	}
+	// Ordinary links render with a leading badge icon and ink-blue text.
 	texts := strings.Join(tt.Texts(), "\n")
 	for _, want := range []string{"￼⁠PDF 图文版", "￼⁠交付目录", "￼⁠网页"} {
 		if !strings.Contains(texts, want) {
@@ -226,9 +244,9 @@ func TestLocalAndWebLinkTooltips(t *testing.T) {
 		}
 	}
 	band := findRoleLink(t, tt, "PDF 图文版")
-	blue := countNear(tt.Image(), ui.Rect{X: band.X - 4, Y: band.Y, W: band.W + 8, H: band.H}, theme.Of(theme.Light).Tint, 60)
+	blue := countNear(tt.Image(), ui.Rect{X: band.X - 4, Y: band.Y, W: band.W + 8, H: band.H}, wantLink, 60)
 	if blue == 0 {
-		t.Errorf("PDF link is not drawn in theme Tint: %+v", band)
+		t.Errorf("PDF link is not drawn in ink blue: %+v", band)
 	}
 
 	hoverRoleLink(t, tt, "PDF 图文版")
@@ -238,6 +256,7 @@ func TestLocalAndWebLinkTooltips(t *testing.T) {
 	if want := compactDisplayPath(file); !tt.HasText(want) {
 		t.Errorf("file tooltip should show its path %q: %q", want, tt.Texts())
 	}
+	assertNoRawURIs(t, tt, "file://")
 
 	tt.MoveTo(ui.Point{X: 0, Y: 0})
 	tt.Advance(time.Second)
@@ -252,6 +271,7 @@ func TestLocalAndWebLinkTooltips(t *testing.T) {
 	if !tt.HasText("github.com") || !tt.HasText("github.com/kkkk2323/droi") || !tt.HasText("Click to open in browser") {
 		t.Errorf("web tooltip missing: %q", tt.Texts())
 	}
+	assertNoRawURIs(t, tt, "https://", "http://")
 
 	tt.MoveTo(ui.Point{X: 0, Y: 0})
 	tt.Advance(time.Second)
@@ -259,6 +279,7 @@ func TestLocalAndWebLinkTooltips(t *testing.T) {
 	if !tt.HasText("missing.pdf") || !tt.HasText("File not found") {
 		t.Errorf("missing file tooltip missing: %q", tt.Texts())
 	}
+	assertNoRawURIs(t, tt, "file://")
 
 	tt.MoveTo(ui.Point{X: 0, Y: 0})
 	tt.Advance(time.Second)
@@ -407,20 +428,29 @@ func TestOrdinaryIconExceptionsAndGaps(t *testing.T) {
 	if m.linkPreview(k, "#section") != nil || m.linkPreview(k, "mailto:a@example.com") != nil {
 		t.Error("anchor or mailto got a custom preview")
 	}
-	web, ok := m.linkIcon(k, "https://example.com", 13)
-	if !ok {
-		t.Fatal("web icon missing")
-	}
-	if got := web.Width - (web.Height + web.Depth); got < k.Px(3)-0.01 {
-		t.Errorf("web arrow gap = %.1f, want >= %.1f", got, k.Px(3))
-	}
-	for _, dest := range []string{"file:///tmp/a.pdf", "file:///tmp/dir/"} {
+	side := k.Px(k.Dense(17, 18))
+	gap := k.Px(k.Dense(4, 5))
+	for _, dest := range []string{"https://example.com", "file:///tmp/a.pdf", "file:///tmp/dir/"} {
 		obj, ok := m.linkIcon(k, dest, 13)
 		if !ok {
-			t.Fatalf("local icon missing for %s", dest)
+			t.Fatalf("badge icon missing for %s", dest)
+		}
+		if obj.Height != side*16/20 || obj.Depth != side*4/20 || obj.Width != side+gap {
+			t.Errorf("%s badge = %.1fx%.1f (height+depth %.1f), want %.1fx%.1f with %.1fpx gap",
+				dest, obj.Width, obj.Height, obj.Height+obj.Depth, side+gap, side, gap)
 		}
 		if got := obj.Width - (obj.Height + obj.Depth); got < k.Px(4)-0.01 {
 			t.Errorf("%s gap = %.1f, want >= %.1f", dest, got, k.Px(4))
+		}
+	}
+}
+
+func TestInkBlueLinkContrast(t *testing.T) {
+	for _, name := range theme.Names {
+		tok := theme.Of(name)
+		link := tok.Foreground.Mix(tok.Tint, 0.55)
+		if got := contrastRatio(link, tok.Background); got < 4.5 {
+			t.Errorf("%s ink-blue link contrast = %.2f:1, want >= 4.5:1", name, got)
 		}
 	}
 }

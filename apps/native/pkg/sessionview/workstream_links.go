@@ -177,11 +177,11 @@ func encodedLinkColor(c s.Color, step uint8) s.Color {
 	return c
 }
 
-// linkIcon paints the leading mark of an inline Workstream link: a 6px status
-// dot for agent:// and task://, a 10px file-text mark for document://.
+// linkIcon paints the leading mark of an inline Workstream or ordinary link:
+// a 6px status dot for agent:// and task://, and the V3-A micro badge for
+// document:// and ordinary local/web links.
 func (m *Markdown) linkIcon(k *kit.Kit, dest string, size float32) (markdown.InlineObject, bool) {
 	if kind, target, ok := workstream.ParseLink(dest); ok {
-		t := k.T
 		switch kind {
 		case workstream.LinkAgent:
 			info, found := m.agentInfo(target)
@@ -192,7 +192,7 @@ func (m *Markdown) linkIcon(k *kit.Kit, dest string, size float32) (markdown.Inl
 			look := taskLinkLook(k, info, found)
 			return dotObject(k.Px(6), k.Px(4), look.dot.color, look.dot.hollow), true
 		case workstream.LinkDocument:
-			return fileObject(k.Px(10), k.Px(4), t.MutedForeground.Alpha(0.75)), true
+			return badgeIconObject(k, "file-text", k.T.MutedForeground), true
 		}
 	}
 	return m.ordinaryLinkIcon(k, dest)
@@ -215,43 +215,29 @@ func dotObject(d, gap float32, c s.Color, hollow bool) markdown.InlineObject {
 	}
 }
 
-// fileObject paints a file-text mark of side d in the left of a box d + gap
-// wide, leaving the same breathing room before the link text.
-func fileObject(d, gap float32, c s.Color) markdown.InlineObject {
-	return markdown.InlineObject{
-		Width: d + gap, Height: d * 0.8, Depth: d * 0.2,
-		Draw: func(p *ui.Painter, r ui.Rect) {
-			side := min(d, r.H)
-			box := ui.Rect{X: r.X, Y: r.Y + (r.H-side)/2, W: side, H: side}
-			page := ui.Rect{X: box.X + side*0.15, Y: box.Y + side*0.05, W: side * 0.7, H: side * 0.9}
-			p.Border(page, c, 1, side*0.16)
-			lx0, lx1 := box.X+side*0.32, box.X+side*0.68
-			p.Line(lx0, box.Y+side*0.42, lx1, box.Y+side*0.42, 1, c)
-			p.Line(lx0, box.Y+side*0.62, lx1, box.Y+side*0.62, 1, c)
-		},
-	}
-}
-
 // linkColor gives Workstream links their neutral foreground, archived and
-// canceled links the muted one, and leaves every other link to Theme.Link.
+// canceled links the muted one, missing or remote-only local links the muted
+// foreground, and leaves other links to Theme.Link.
 func (m *Markdown) linkColor(k *kit.Kit, dest string) (s.Color, bool) {
-	kind, target, ok := workstream.ParseLink(dest)
-	if !ok {
+	t := k.T
+	if kind, target, ok := workstream.ParseLink(dest); ok {
+		m.touchWorkstreamRev()
+		switch kind {
+		case workstream.LinkAgent:
+			info, found := m.agentInfo(target)
+			look := agentLinkLook(k, info, found)
+			return encodedLinkColor(look.text, look.step), true
+		case workstream.LinkDocument:
+			return t.Foreground, true
+		case workstream.LinkTask:
+			info, found := m.taskInfo(target)
+			look := taskLinkLook(k, info, found)
+			return encodedLinkColor(look.text, look.step), true
+		}
 		return s.Color{}, false
 	}
-	m.touchWorkstreamRev()
-	t := k.T
-	switch kind {
-	case workstream.LinkAgent:
-		info, found := m.agentInfo(target)
-		look := agentLinkLook(k, info, found)
-		return encodedLinkColor(look.text, look.step), true
-	case workstream.LinkDocument:
-		return t.Foreground, true
-	case workstream.LinkTask:
-		info, found := m.taskInfo(target)
-		look := taskLinkLook(k, info, found)
-		return encodedLinkColor(look.text, look.step), true
+	if link, ok := m.resolveLocalLink(dest); ok && (!link.localMode || !link.exists) {
+		return t.MutedForeground, true
 	}
 	return s.Color{}, false
 }

@@ -152,7 +152,9 @@ func (m *Markdown) Options(k *kit.Kit, st MarkdownStyle) *markdown.Options {
 	o := &markdown.Options{
 		Theme: &markdown.Theme{
 			FontSize: k.Px(size), Font: k.Sans, CodeFont: k.Mono,
-			Text: color, Strong: color, Code: t.Code, Link: t.Tint,
+			Text: color, Strong: color, Code: t.Code,
+			Link:       t.Foreground.Mix(t.Tint, 0.55),
+			LinkWeight: s.Medium,
 		},
 		Extensions: mathExtensions,
 		InlineMath: math.object,
