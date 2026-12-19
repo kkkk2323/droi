@@ -1,15 +1,20 @@
 package app
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 	"github.com/kkkk2323/droid-sdk-go/session"
 
 	"github.com/kkkk2323/droi/apps/native/internal/alerts"
+	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
+	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 )
 
 func accessNamedRole(tt *ui.Tester, role ui.AccessRole, name string) (ui.AccessInfo, bool) {
@@ -292,4 +297,253 @@ func TestAutomationStoreAlertAndSessionTimesAlertOnlyOnce(t *testing.T) {
 		t.Errorf("alert for %q, want run-1", notes[0].SessionID)
 	}
 	_ = alerts.Completion
+}
+
+func droiAutomationRunSpec(sessionID, title, automationID, name, runID string) fakedaemon.SessionSpec {
+	return fakedaemon.SessionSpec{
+		Title: title,
+		Cwd:   "/data/automations/" + automationID,
+		Messages: []fakedaemon.Message{
+			{Role: "user", Text: "Run the automation."},
+			{Role: "assistant", Text: "Finished."},
+		},
+		Extra: map[string]any{
+			"sessionId": sessionID,
+			"tags": []map[string]any{{"name": sessions.DroiAutomationTag, "metadata": map[string]string{
+				"automationId": automationID, "automationName": name, "trigger": "schedule", "runId": runID,
+			}}},
+		},
+	}
+}
+
+func daemonAutomationRunSpec(sessionID, title, automationID, name string) fakedaemon.SessionSpec {
+	return fakedaemon.SessionSpec{
+		Title: title,
+		Cwd:   "/data/automations/" + automationID,
+		Messages: []fakedaemon.Message{
+			{Role: "user", Text: "Run the automation."},
+			{Role: "assistant", Text: "Finished."},
+		},
+		Extra: map[string]any{
+			"sessionId": sessionID,
+			"tags": []map[string]any{{"name": sessions.AutomationTag, "metadata": map[string]string{
+				"automationId": automationID, "automationName": name, "type": "run",
+			}}},
+		},
+	}
+}
+
+func sessionIDByTitle(h *harness, title string) string {
+	for _, s := range h.d.Sessions {
+		if s.Title == title {
+			return s.SessionID
+		}
+	}
+	return ""
+}
+
+func openOrdinarySession(t *testing.T, h *harness) string {
+	t.Helper()
+	id := sessionIDByTitle(h, "Fix the login race")
+	if id == "" {
+		t.Fatal("no Fix the login race Session")
+	}
+	h.openRow("Fix the login race", id)
+	h.until("an ordinary Session open", func() bool {
+		r := h.a.Route()
+		return r.Name == "session" && r.SessionID == id
+	})
+	return id
+}
+
+func endAutomationRun(h *harness, ids ...string) {
+	for _, id := range ids {
+		h.times.Working(id)
+		h.times.Ended(id)
+	}
+}
+
+func sidebarRunY(t *testing.T, tt *ui.Tester, title string) float32 {
+	t.Helper()
+	info, ok := accessNamedRole(tt, ui.RoleButton, title)
+	if !ok {
+		t.Fatalf("no sidebar run button %q", title)
+	}
+	return info.Bounds.Y
+}
+
+func hasSidebarRun(tt *ui.Tester, title string) bool {
+	_, ok := accessNamedRole(tt, ui.RoleButton, title)
+	return ok
+}
+
+// Finished Automation runs stay in the outermost sidebar as clickable
+// Sessions with their status and unread mark; opening each clears it and
+// removes it from the group.
+func TestSidebarShowsFinishedAutomationStatesAndOpensRuns(t *testing.T) {
+	started := yesterdayNoon()
+	next := nextNineInHostZone(t)
+	run := func(runID, sessionID, status string) *gateway.AutomationRun {
+		return &gateway.AutomationRun{RunID: runID, SessionID: sessionID, Trigger: "schedule", Status: status, StartedAt: started, EndedAt: started}
+	}
+	sc := fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{
+		{Title: "Fix the login race", Cwd: "/Users/dev/acme-web", Messages: []fakedaemon.Message{{Role: "user", Text: "Fix it"}}},
+		droiAutomationRunSpec("run-ok", "[Automation] Build report", "auto-ok", "Build report", "r-ok"),
+		droiAutomationRunSpec("run-fail", "[Automation] Deploy failed", "auto-fail", "Deploy failed", "r-fail"),
+		droiAutomationRunSpec("run-int", "[Automation] Sync interrupted", "auto-int", "Sync interrupted", "r-int"),
+		daemonAutomationRunSpec("run-legacy", "[Automation] Legacy digest", "legacy", "Legacy digest"),
+	}}
+	fake := &fakeAutomations{
+		list: []gateway.Automation{
+			{ID: "auto-ok", Name: "Build report", Prompt: "Build it.", Schedule: "0 9 * * *", NextRunAt: next, LastRun: run("r-ok", "run-ok", "succeeded")},
+			{ID: "auto-fail", Name: "Deploy failed", Prompt: "Deploy it.", Schedule: "0 9 * * *", NextRunAt: next},
+			{ID: "auto-int", Name: "Sync interrupted", Prompt: "Sync it.", Schedule: "0 9 * * *", NextRunAt: next, LastRun: run("r-int", "run-int", "interrupted")},
+		},
+		runs: map[string][]gateway.AutomationRun{
+			"auto-fail": {*run("r-fail", "run-fail", "failed")},
+		},
+	}
+	h := automationsHarnessOn(t, sc, fake, nil)
+	waitTimesBaseline(t, h)
+	openOrdinarySession(t, h)
+	endAutomationRun(h, "run-ok", "run-fail", "run-int", "run-legacy")
+
+	runs := []struct{ title, id string }{
+		{"[Automation] Build report", "run-ok"},
+		{"[Automation] Deploy failed", "run-fail"},
+		{"[Automation] Sync interrupted", "run-int"},
+		{"[Automation] Legacy digest", "run-legacy"},
+	}
+	h.until("the finished Automation runs in the sidebar", func() bool {
+		return h.hasText("Automation runs") && !h.hasText("Running automations") &&
+			h.hasText("[Automation] Build report") && h.hasText("[Automation] Deploy failed") &&
+			h.hasText("[Automation] Sync interrupted") && h.hasText("[Automation] Legacy digest") &&
+			h.hasText("Succeeded") && h.hasText("Failed") && h.hasText("Interrupted") && h.hasText("Finished")
+	})
+	if fake.runsRead() == 0 {
+		t.Fatal("the sidebar did not load the missing run status")
+	}
+
+	byY := append([]struct{ title, id string }(nil), runs...)
+	slices.SortStableFunc(byY, func(a, b struct{ title, id string }) int {
+		return cmp.Compare(sidebarRunY(t, h.tt, a.title), sidebarRunY(t, h.tt, b.title))
+	})
+	shortcuts := h.a.numberedSessions()
+	if len(shortcuts) < len(runs) {
+		t.Fatalf("shortcuts = %v", shortcuts)
+	}
+	for i, run := range byY {
+		if shortcuts[i] != run.id {
+			t.Errorf("shortcut %d = %q, want %q (%v)", i+1, shortcuts[i], run.id, shortcuts)
+		}
+	}
+
+	for _, run := range runs {
+		h.click(run.title)
+		h.until("the run Session open", func() bool {
+			r := h.a.Route()
+			return r.Name == "session" && r.SessionID == run.id
+		})
+		h.until("the run marked read", func() bool { return !h.a.unreadSessions()[run.id] })
+		h.until("the run row gone", func() bool { return !hasSidebarRun(h.tt, run.title) })
+	}
+	h.until("the Automation runs group hidden", func() bool { return !h.hasText("Automation runs") })
+}
+
+// Working and waiting Automation runs show in the Running automations group
+// with their status, and the Automations row describes both.
+func TestSidebarShowsRunningAndWaitingAutomations(t *testing.T) {
+	sc := fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{
+		{Title: "Fix the login race", Cwd: "/Users/dev/acme-web", Messages: []fakedaemon.Message{{Role: "user", Text: "Fix it"}}},
+		droiAutomationRunSpec("run-live", "[Automation] Live check", "auto-live", "Live check", "r-live"),
+		droiAutomationRunSpec("run-wait", "[Automation] Waiting check", "auto-wait", "Waiting check", "r-wait"),
+	}}
+	fake := &fakeAutomations{list: []gateway.Automation{
+		{ID: "auto-live", Name: "Live check", Prompt: "Check it.", Schedule: "0 9 * * *", NextRunAt: nextNineInHostZone(t)},
+		{ID: "auto-wait", Name: "Waiting check", Prompt: "Check it.", Schedule: "0 9 * * *", NextRunAt: nextNineInHostZone(t)},
+	}}
+	h := automationsHarnessOn(t, sc, fake, nil)
+	waitTimesBaseline(t, h)
+	openOrdinarySession(t, h)
+	for id, state := range map[string]string{"run-live": "thinking", "run-wait": "waiting_for_tool_confirmation"} {
+		if err := h.d.Notify(id, map[string]any{"type": "droid_working_state_changed", "newState": state}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.until("the running and waiting Automations", func() bool {
+		return h.hasText("Running automations") && !h.hasText("Automation runs") &&
+			h.hasText("[Automation] Live check") && h.hasText("[Automation] Waiting check") &&
+			h.hasText("Working") && h.hasText("Needs input")
+	})
+	h.until("the Automations row busy description", func() bool {
+		return automationUnreadDescription(h.tt) == "1 working · 1 waiting for input"
+	})
+	h.click("[Automation] Live check")
+	h.until("the live run open", func() bool {
+		r := h.a.Route()
+		return r.Name == "session" && r.SessionID == "run-live"
+	})
+}
+
+// A working run, a waiting run and unread finished runs share the sidebar
+// group, live first, and both marks on the Automations row.
+func TestSidebarShowsLiveAndUnreadAutomationRunsTogether(t *testing.T) {
+	started := yesterdayNoon()
+	next := nextNineInHostZone(t)
+	run := func(runID, sessionID, status string) *gateway.AutomationRun {
+		return &gateway.AutomationRun{RunID: runID, SessionID: sessionID, Trigger: "schedule", Status: status, StartedAt: started, EndedAt: started}
+	}
+	sc := fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{
+		{Title: "Fix the login race", Cwd: "/Users/dev/acme-web", Messages: []fakedaemon.Message{{Role: "user", Text: "Fix it"}}},
+		droiAutomationRunSpec("run-live", "[Automation] Live check", "auto-live", "Live check", "r-live"),
+		droiAutomationRunSpec("run-wait", "[Automation] Waiting check", "auto-wait", "Waiting check", "r-wait"),
+		droiAutomationRunSpec("run-ok", "[Automation] Build report", "auto-ok", "Build report", "r-ok"),
+		droiAutomationRunSpec("run-fail", "[Automation] Deploy failed", "auto-fail", "Deploy failed", "r-fail"),
+	}}
+	fake := &fakeAutomations{list: []gateway.Automation{
+		{ID: "auto-live", Name: "Live check", Prompt: "Check it.", Schedule: "0 9 * * *", NextRunAt: next},
+		{ID: "auto-wait", Name: "Waiting check", Prompt: "Check it.", Schedule: "0 9 * * *", NextRunAt: next},
+		{ID: "auto-ok", Name: "Build report", Prompt: "Build it.", Schedule: "0 9 * * *", NextRunAt: next, LastRun: run("r-ok", "run-ok", "succeeded")},
+		{ID: "auto-fail", Name: "Deploy failed", Prompt: "Deploy it.", Schedule: "0 9 * * *", NextRunAt: next, LastRun: run("r-fail", "run-fail", "failed")},
+	}}
+	h := automationsHarnessOn(t, sc, fake, nil)
+	waitTimesBaseline(t, h)
+	openOrdinarySession(t, h)
+	for id, state := range map[string]string{"run-live": "thinking", "run-wait": "waiting_for_tool_confirmation"} {
+		if err := h.d.Notify(id, map[string]any{"type": "droid_working_state_changed", "newState": state}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	endAutomationRun(h, "run-ok", "run-fail")
+
+	h.until("the mixed Automations group", func() bool {
+		return h.hasText("Automation runs") && !h.hasText("Running automations") &&
+			h.hasText("[Automation] Live check") && h.hasText("[Automation] Waiting check") &&
+			h.hasText("[Automation] Build report") && h.hasText("[Automation] Deploy failed") &&
+			h.hasText("Working") && h.hasText("Needs input") && h.hasText("Succeeded") && h.hasText("Failed")
+	})
+	h.until("the Automations row with both marks", func() bool {
+		return automationUnreadDescription(h.tt) == "2 unread automation runs · 1 working · 1 waiting for input"
+	})
+
+	live := map[string]bool{"[Automation] Live check": true, "[Automation] Waiting check": true}
+	finished := []string{"[Automation] Build report", "[Automation] Deploy failed"}
+	for liveTitle := range live {
+		for _, doneTitle := range finished {
+			if sidebarRunY(t, h.tt, liveTitle) >= sidebarRunY(t, h.tt, doneTitle) {
+				t.Errorf("%q is not above finished run %q", liveTitle, doneTitle)
+			}
+		}
+	}
+	got := h.a.numberedSessions()
+	if len(got) < 4 {
+		t.Fatalf("shortcuts = %v", got)
+	}
+	first := map[string]bool{got[0]: true, got[1]: true}
+	if !first["run-live"] || !first["run-wait"] {
+		t.Errorf("the first two shortcuts = %v, want the live runs first", got[:4])
+	}
+	if !slices.Contains(got[:4], "run-ok") || !slices.Contains(got[:4], "run-fail") {
+		t.Errorf("the unread runs are not among the first four shortcuts: %v", got[:4])
+	}
 }

@@ -14,6 +14,8 @@ import (
 
 	"github.com/kkkk2323/droi/apps/native/internal/activity"
 	"github.com/kkkk2323/droi/apps/native/internal/archive"
+	"github.com/kkkk2323/droi/apps/native/internal/automations"
+	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
@@ -267,6 +269,122 @@ func (a *App) automationHasUnreadRun(id string) bool {
 	return false
 }
 
+// automationRunID is a run Session's run id from its Automation tag, "" when
+// it has none.
+func automationRunID(tags []sessions.Tag) string {
+	for _, t := range tags {
+		if t.Name == sessions.AutomationTag && t.Metadata["type"] == "run" || t.Name == sessions.DroiAutomationTag {
+			return t.Metadata["runId"]
+		}
+	}
+	return ""
+}
+
+func automationRunMatches(r gateway.AutomationRun, sessionID, runID string) bool {
+	return r.SessionID != "" && r.SessionID == sessionID || runID != "" && r.RunID == runID
+}
+
+// finishedAutomationStatus is a run status in words, "" for one that is not
+// finished or not known.
+func finishedAutomationStatus(status string) string {
+	if status == "" {
+		return ""
+	}
+	switch automations.RunLabel(status) {
+	case "Succeeded":
+		return "Succeeded"
+	case "Failed":
+		return "Failed"
+	case "Interrupted":
+		return "Interrupted"
+	}
+	return ""
+}
+
+func automationRunStatusIn(list []gateway.Automation, runs []gateway.AutomationRun, aid, sessionID, runID string) string {
+	for _, r := range runs {
+		if automationRunMatches(r, sessionID, runID) {
+			if status := finishedAutomationStatus(r.Status); status != "" {
+				return status
+			}
+		}
+	}
+	for i := range list {
+		e := list[i]
+		if e.ID != aid || e.LastRun == nil || !automationRunMatches(*e.LastRun, sessionID, runID) {
+			continue
+		}
+		if status := finishedAutomationStatus(e.LastRun.Status); status != "" {
+			return status
+		}
+	}
+	return ""
+}
+
+// automationRunStatus is the finished status of an Automation run Session
+// from the read runs first and the Automation's LastRun second. Reactive.
+func (a *App) automationRunStatus(sum sessions.Summary) string {
+	aid, _ := sessions.AutomationRun(sum.Tags)
+	if aid == "" {
+		return ""
+	}
+	st := &a.automations
+	st.init()
+	return automationRunStatusIn(st.listSig.Get(), st.runsSig.Get()[aid], aid, sum.SessionID, automationRunID(sum.Tags))
+}
+
+// automationRunNeedsLoading names the Automation whose runs the sidebar
+// should read to know sum's status: a listed Automation whose status neither
+// its runs nor LastRun has. Reactive.
+func (a *App) automationRunNeedsLoading(sum sessions.Summary) string {
+	aid, _ := sessions.AutomationRun(sum.Tags)
+	if aid == "" {
+		return ""
+	}
+	st := &a.automations
+	st.init()
+	list := st.listSig.Get()
+	if list == nil {
+		return ""
+	}
+	if automationRunStatusIn(list, st.runsSig.Get()[aid], aid, sum.SessionID, automationRunID(sum.Tags)) != "" {
+		return ""
+	}
+	for i := range list {
+		if list[i].ID == aid {
+			return aid
+		}
+	}
+	return ""
+}
+
+func automationRunSession(sum sessions.Summary) bool {
+	if sum.CallingSessionID != "" {
+		return false
+	}
+	id, _ := sessions.AutomationRun(sum.Tags)
+	return id != ""
+}
+
+// automationSidebarRuns are the Automation runs the sidebar's own section
+// shows: live runs first, then unread finished runs, newest first, deduped.
+func (a *App) automationSidebarRuns() (live, unread, all []sessions.Summary) {
+	live = a.liveAutomationRuns()
+	unread = a.unreadAutomationRuns()
+	seen := make(map[string]bool, len(live)+len(unread))
+	all = make([]sessions.Summary, 0, len(live)+len(unread))
+	for _, list := range [][]sessions.Summary{live, unread} {
+		for _, x := range list {
+			if seen[x.SessionID] {
+				continue
+			}
+			seen[x.SessionID] = true
+			all = append(all, x)
+		}
+	}
+	return live, unread, all
+}
+
 func (a *App) liftedActivity() map[string]activity.Activity {
 	base := a.currentActivity()
 	out := maps.Clone(base)
@@ -377,9 +495,9 @@ func (a *App) numberedSessions() []string {
 		out = append(out, id)
 		return len(out) >= 9
 	}
-	// 1. Running automations
-	if live := a.liveAutomationRuns(); len(live) > 0 && !a.foldedWorkspaces().Has(a.prefs, liveRunsSectionKey) {
-		for _, x := range live {
+	// 1. Automation runs: live runs, then unread finished runs
+	if _, _, runs := a.automationSidebarRuns(); len(runs) > 0 && !a.foldedWorkspaces().Has(a.prefs, liveRunsSectionKey) {
+		for _, x := range runs {
 			if add(x.SessionID) {
 				return out
 			}
@@ -503,6 +621,41 @@ func (a *App) sidebarView() {
 		a.noteFirstSeen(listed)
 	}, nil)
 
+	// The outermost sidebar reads the status of unread Automation runs even
+	// before the Automations page was opened; load what is missing from its
+	// Watch apply, never from a memo or during render.
+	a.automations.init()
+	ui.WatchFunc(func() []string {
+		unread := a.unreadAutomationRuns()
+		if len(unread) == 0 {
+			return nil
+		}
+		st := &a.automations
+		list := st.listSig.Get()
+		_ = st.runsSig.Get()
+		if list == nil {
+			return []string{""}
+		}
+		var need []string
+		seen := map[string]bool{}
+		for _, run := range unread {
+			if aid := a.automationRunNeedsLoading(run); aid != "" && !seen[aid] {
+				seen[aid] = true
+				need = append(need, aid)
+			}
+		}
+		slices.Sort(need)
+		return need
+	}, func(need, _ []string) {
+		for _, aid := range need {
+			if aid == "" {
+				a.loadAutomations(false)
+				continue
+			}
+			a.loadRuns(aid, false)
+		}
+	}, slices.Equal)
+
 	dayKeyMemo := ui.NewMemo(func() string {
 		return a.now().Format(time.DateOnly)
 	})
@@ -568,15 +721,20 @@ func (a *App) sidebarView() {
 			items = append(items, sidebarItem{key: "empty", kind: sbEmpty})
 		}
 
-		// Running automations
-		if live := a.liveAutomationRuns(); len(live) > 0 {
+		// Automation runs: live working or waiting runs, then unread
+		// finished runs that stay clickable until seen.
+		if _, unread, runs := a.automationSidebarRuns(); len(runs) > 0 {
 			open := !a.foldedWorkspaces().Has(a.prefs, liveRunsSectionKey)
+			label := L("Running automations")
+			if len(unread) > 0 {
+				label = L("Automation runs")
+			}
 			items = append(items, sidebarItem{
 				key: "hdr:" + liveRunsSectionKey, kind: sbSectionHeader,
-				label: L("Running automations"), foldKey: liveRunsSectionKey, open: open, busyList: live,
+				label: label, foldKey: liveRunsSectionKey, open: open, busyList: runs,
 			})
 			if open {
-				for _, x := range live {
+				for _, x := range runs {
 					items = append(items, sidebarItem{
 						key: "live:" + x.SessionID, kind: sbSession,
 						session: x, flat: true,
@@ -779,24 +937,16 @@ func (a *App) sidebarView() {
 				func() {
 					k := a.kit
 					ui.Row().Style(
-						s.Gap(k.Px(8)), s.MarginLeft(s.AutoMargin), s.Align(s.Center),
+						s.Gap(k.Px(6)), s.MarginLeft(s.AutoMargin), s.Align(s.Center),
 					).Children(func() {
-						a.automationUnreadMark(func() bool {
-							_, busy := automationBusy()
-							return !busy
-						})
+						a.automationUnreadMark()
 						a.busyMarkWith(automationBusy, false)
 					})
 				},
 				func() { a.Go(Route{Name: "automations"}) },
 			).Description(func() string {
-				if _, busy := automationBusy(); busy {
-					return ""
-				}
-				if n := len(a.unreadAutomationRuns()); n > 0 {
-					return automationUnreadTitle(n)
-				}
-				return ""
+				busy, isBusy := automationBusy()
+				return automationNavDescription(len(a.unreadAutomationRuns()), busy, isBusy)
 			})
 
 			a.sidebarRow("shield-check", L("Readiness"),
@@ -1275,7 +1425,7 @@ func (a *App) sessionRowElement(itemSig *ui.Signal[sidebarItem], selectedSel *ui
 				}
 			})
 			ui.Show(unread, func() {
-				kit.Dot(k.Px(6), t.Info).Role(ui.RoleImage).Label(L("Unread"))
+				kit.Dot(k.Px(6), t.Info).Role(ui.RoleImage).Label(L("Unread")).Style(s.NoShrink(true))
 			})
 			ui.Show(func() bool { return itemSig.Get().pinned }, func() {
 				k.Icon("pin", 12, t.Foreground).Label(L("Pinned")).Style(s.Opacity(0.7))
@@ -1322,6 +1472,17 @@ func (a *App) sessionRowElement(itemSig *ui.Signal[sidebarItem], selectedSel *ui
 					return statusDesc{kind: "spin", label: L("Working")}
 				case a.jobsRunning(id) > 0:
 					return statusDesc{kind: "spin", label: countL(a.jobsRunning(id), l10n.N("%d background task running"), l10n.N("%d background tasks running"))}
+				case automationRunSession(sum):
+					switch a.automationRunStatus(sum) {
+					case "Succeeded":
+						return statusDesc{kind: "ok", label: L("Succeeded")}
+					case "Failed":
+						return statusDesc{kind: "fail", label: L("Failed")}
+					case "Interrupted":
+						return statusDesc{kind: "interrupted", label: L("Interrupted")}
+					default:
+						return statusDesc{kind: "finished", label: L("Finished")}
+					}
 				case it.place != "":
 					return statusDesc{kind: "place", label: it.place}
 				case sum.Worktree != nil && sum.Worktree.Branch != "":
@@ -1361,6 +1522,20 @@ func (a *App) sessionRowElement(itemSig *ui.Signal[sidebarItem], selectedSel *ui
 					ui.Row().Style(s.Gap(k.Px(4)), s.Shrink(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
 						k.Icon("message-square", 12, t.MutedForeground)
 						k.Text(sd.label, k.Dense(10, 11), k.Dense(15, 16.5)).Style(s.TextColor(t.SidebarMutedForeground), s.SingleLine(true))
+					})
+				case "ok", "fail", "interrupted", "finished":
+					icon, color := "circle-check", t.Success
+					switch sd.kind {
+					case "fail":
+						icon, color = "circle-x", t.DestructiveForeground
+					case "interrupted":
+						icon, color = "circle-slash", t.MutedForeground
+					case "finished":
+						icon, color = "circle-check", t.MutedForeground
+					}
+					ui.Row().Role(ui.RoleStatus).Label(sd.label).Style(s.Gap(k.Px(4)), s.Shrink(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
+						k.Icon(icon, 12, color)
+						k.Text(sd.label, 11, 16.5).Style(s.TextColor(color), s.SingleLine(true))
 					})
 				}
 			})
@@ -1490,10 +1665,10 @@ func (a *App) sortMenu(workspaces func() []sessions.Group) {
 // automationUnreadMark is the Automations row's restrained count of
 // finished runs nobody has seen: a 6px info dot, with a tabular count when
 // more than one is unread.
-func (a *App) automationUnreadMark(show func() bool) {
+func (a *App) automationUnreadMark() {
 	k, t := a.kit, a.kit.T
 	unread := func() []sessions.Summary { return a.unreadAutomationRuns() }
-	ui.Show(func() bool { return show() && len(unread()) > 0 }, func() {
+	ui.Show(func() bool { return len(unread()) > 0 }, func() {
 		label := func() string { return automationUnreadTitle(len(unread())) }
 		ui.Row().Role(ui.RoleStatus).Label(label).Tooltip(label).Style(
 			s.Gap(k.Px(4)), s.Align(s.Center), s.NoShrink(true),
@@ -1517,6 +1692,24 @@ func automationUnreadTitle(n int) string {
 	return L("%d unread automation runs", n)
 }
 
+// automationNavDescription names the Automations row's unread runs and busy
+// runs together for assistive technology.
+func automationNavDescription(unread int, busy activity.Busy, isBusy bool) string {
+	var parts []string
+	if unread > 0 {
+		parts = append(parts, automationUnreadTitle(unread))
+	}
+	if isBusy {
+		if busy.Working > 0 {
+			parts = append(parts, L("%d working", busy.Working))
+		}
+		if busy.NeedsInput > 0 {
+			parts = append(parts, L("%d waiting for input", busy.NeedsInput))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
 // busyMark is a folded group's count of Sessions working or waiting.
 func (a *App) busyMark(get func() (activity.Busy, bool)) {
 	a.busyMarkWith(get, true)
@@ -1528,11 +1721,10 @@ func (a *App) busyMarkWith(get func() (activity.Busy, bool), autoMargin bool) {
 	ui.Show(func() bool { _, ok := get(); return ok }, func() {
 		attrs := []s.Attr{
 			s.Gap(k.Px(8)),
-			s.PaddingX(k.Px(4)),
 			s.Align(s.Center),
 		}
 		if autoMargin {
-			attrs = append(attrs, s.MarginLeft(s.AutoMargin))
+			attrs = append(attrs, s.PaddingX(k.Px(4)), s.MarginLeft(s.AutoMargin))
 		}
 		ui.Row().Role(ui.RoleStatus).Style(attrs...).Children(func() {
 			ui.Show(func() bool { n, ok := get(); return ok && n.NeedsInput > 0 }, func() {
