@@ -13,6 +13,7 @@ import (
 
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/internal/automationwork"
 	"github.com/kkkk2323/droi/apps/native/internal/hostsession"
 	"github.com/kkkk2323/droi/apps/native/internal/hosttools"
@@ -22,6 +23,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 	"github.com/kkkk2323/droi/apps/native/pkg/mcpserver"
+	"github.com/kkkk2323/droi/apps/native/pkg/sessiontimes"
 )
 
 // Services are the Host's own features beside Memory, which the app and
@@ -186,6 +188,7 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 		// differs from only until it restarts.
 		HiddenTools: func() []string { return runHiddenTools(h.DroidVersion()) },
 		Changed:     s.automationsChanged,
+		RunEnded:    func(run automations.Run) { markAutomationRunEnded(h.Times, run) },
 		Log:         logf,
 	})
 	starter.Attach(sched)
@@ -217,6 +220,24 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 	}, nil)
 	go sched.Run(ctx)
 	return true
+}
+
+// markAutomationRunEnded records a finished Automation run's Session in the
+// Host's Session Times. The run's Session is opened by the Host's own Runner,
+// not a Client's Gateway socket, so its turn end never reaches noteTimes;
+// marking it working and then ended makes it unread on every Client.
+// Historical runs interrupted at startup never reach this callback.
+func markAutomationRunEnded(times *sessiontimes.Store, run automations.Run) {
+	if times == nil || run.SessionID == "" {
+		return
+	}
+	switch run.Status {
+	case automations.RunSucceeded, automations.RunFailed, automations.RunInterrupted:
+	default:
+		return
+	}
+	times.Working(run.SessionID)
+	times.Ended(run.SessionID)
 }
 
 // Scheduler runs the Host's Automations (ADR 0035); nil while another Droi

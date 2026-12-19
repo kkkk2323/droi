@@ -177,7 +177,12 @@ type Config struct {
 	// Changed is called, outside the Scheduler's lock, when an Automation
 	// or a run changes.
 	Changed func()
-	Log     func(string)
+	// RunEnded, optional, is called outside the Scheduler's lock when a
+	// started run ends as succeeded, failed or interrupted, with the run's
+	// SessionID set. Runs interrupted at startup and starts without a
+	// Session are not reported.
+	RunEnded func(automations.Run)
+	Log      func(string)
 }
 
 // Item is an Automation as a list shows it; Invalid also says why a
@@ -696,11 +701,17 @@ func (s *Scheduler) start(ctx context.Context, a automations.Automation, act *ac
 	run := act.run
 	var releases []func()
 	var drained []queuedStart
+	var endedRun *automations.Run
 	if act.ended != nil {
-		releases = append(releases, s.end(act, *act.ended))
+		release, ended := s.end(act, *act.ended)
+		releases = append(releases, release)
+		endedRun = &ended
 		drained = s.drainPendingLocked(id)
 	}
 	s.unlock(true, releases...)
+	if endedRun != nil {
+		s.reportEnded(*endedRun)
+	}
 	s.launchQueued(drained)
 	return run, nil
 }
@@ -791,22 +802,34 @@ func (s *Scheduler) Finished(runID string, status automations.RunStatus, errText
 		s.unlock(false)
 		return
 	}
-	release := s.end(act, ended)
+	release, endedRun := s.end(act, ended)
 	drained := s.drainPendingLocked(id)
 	s.unlock(true, release)
+	s.reportEnded(endedRun)
 	s.launchQueued(drained)
+}
+
+// reportEnded tells Config.RunEnded about a run that ended with a Session.
+func (s *Scheduler) reportEnded(run automations.Run) {
+	if s.cfg.RunEnded == nil || run.SessionID == "" {
+		return
+	}
+	switch run.Status {
+	case automations.RunSucceeded, automations.RunFailed, automations.RunInterrupted:
+		s.cfg.RunEnded(run)
+	}
 }
 
 // end records a started run's end and forgets it; s.mu is held. The caller
 // calls the release it returns once s.mu is unlocked.
-func (s *Scheduler) end(act *active, ended automations.Run) func() {
+func (s *Scheduler) end(act *active, ended automations.Run) (func(), automations.Run) {
 	ended.SessionID = act.run.SessionID
 	act.run = ended
 	if !act.deleted {
 		s.record(ended)
 	}
 	s.drop(act)
-	return act.release
+	return act.release, ended
 }
 
 // Active are the runs whose Session is open and whose end has not come,

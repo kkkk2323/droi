@@ -170,6 +170,9 @@ func TestBackfillFindsTheLastTypedMessage(t *testing.T) {
 	if _, ok := got["s2"]; ok {
 		t.Fatal("a Session the user never typed in was dated")
 	}
+	if got["s1"].EndedAt != 0 || got["s1"].Unread() {
+		t.Fatalf("backfill marked a historical Session ended or unread: %+v", got["s1"])
+	}
 	s.Sent("s1")
 	if err := s.Backfill(dir); err != nil || s.Snapshot().Sessions["s1"].SentAt != want.UnixMilli() {
 		t.Fatal("a second backfill ran")
