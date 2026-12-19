@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 
+	"github.com/kkkk2323/droi/apps/native/pkg/icons"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/workstream"
@@ -303,7 +304,7 @@ func (m *Markdown) revealLocal(path string) {
 
 func (m *Markdown) ordinaryLinkIcon(k *kit.Kit, dest string) (markdown.InlineObject, bool) {
 	if isWebLink(dest) {
-		return arrowObject(k.Px(9), k.Px(3), k.T.Tint.Alpha(0.75)), true
+		return arrowObject(k.Px(10), k.Px(3), k.T.Tint.Alpha(0.75)), true
 	}
 	link, ok := m.resolveLocalLink(dest)
 	if !ok {
@@ -333,17 +334,15 @@ func folderObject(d, gap float32, c s.Color) markdown.InlineObject {
 	}
 }
 
+var arrowUpRightSVG = icons.Stroked("arrow-up-right", 2.5)
+
 func arrowObject(d, gap float32, c s.Color) markdown.InlineObject {
 	return markdown.InlineObject{
 		Width: d + gap, Height: d * 0.8, Depth: d * 0.2,
 		Draw: func(p *ui.Painter, r ui.Rect) {
 			side := min(d, r.H)
 			box := ui.Rect{X: r.X, Y: r.Y + (r.H-side)/2, W: side, H: side}
-			x0, y0 := box.X+side*0.2, box.Y+side*0.82
-			x1, y1 := box.X+side*0.82, box.Y+side*0.2
-			p.Line(x0, y0, x1, y1, 1.15, c)
-			p.Line(x1-side*0.42, y1, x1, y1, 1.15, c)
-			p.Line(x1, y1, x1, y1+side*0.42, 1.15, c)
+			p.Icon(arrowUpRightSVG, box, c)
 		},
 	}
 }
