@@ -1,3 +1,15 @@
+## 1.106.3 - 2026-12-19
+
+### Changed
+
+- The sidebar now keeps live and unread finished Automation runs together as clickable Sessions with Working, Needs input, Succeeded, Failed, Interrupted, and Finished states, unread and busy marks side by side on the Automations row, synchronized Cmd-number shortcuts, and statuses loaded even when Automations was never opened (#388).
+- Automations with an unread run now show unread marks in the Automations list and on individual run records, clearing when the run opens (#388).
+
+### Fixed
+
+- Fixed Automations that finish in the background leaving no trace in the outermost sidebar or completion alerts: Host-run Automation turns now record Session Times ends (#388).
+- Background Automation completions now notify once with the Automation's name, respect alert preferences, ignore historical runs from the first Session Times snapshot, and avoid duplicating loaded-Session completion alerts (#388).
+
 ## 1.106.2 - 2026-12-19
 
 ### Added
