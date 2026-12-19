@@ -96,8 +96,15 @@ type Env struct {
 	// list_agents row without the click.
 	OpenAgents func()
 	// OnLink handles clicks on Markdown links; returning false falls back to
-	// opening http/https/mailto URLs in the system browser.
+	// opening http/https/mailto URLs in the system browser, or local files
+	// and folders with the system's default application.
 	OnLink func(url string) bool
+	// OpenLocal, optional, opens a local path with the system's default
+	// application; nil uses the platform's opener. Tests inject it.
+	OpenLocal func(path string) error
+	// RevealLocal, optional, shows a local path in the file manager; nil uses
+	// the platform's revealer. Tests inject it.
+	RevealLocal func(path string) error
 	// CodeLink turns an inline-code span into a link destination when it
 	// returns ok == true (e.g. `TASK-1` -> task://TASK-1).
 	CodeLink func(code string) (dest string, ok bool)
@@ -348,15 +355,17 @@ func New(id string, env Env) *View {
 		return &subagents.Links{ByToolUse: by, RunOf: v.subagentRun, Latest: subagents.LatestCalls(entries, by)}
 	}, func(a, b *subagents.Links) bool { return a == b })
 	v.md.Load = v.loadImage
-	if env.OnLink != nil {
-		onLink := env.OnLink
-		v.md.OnLink = func(u string) {
-			if onLink(u) {
-				return
-			}
-			openExternalLink(u)
+	onLink := env.OnLink
+	v.md.OnLink = func(u string) {
+		if onLink != nil && onLink(u) {
+			return
 		}
+		v.md.openLink(u)
 	}
+	v.md.Local = env.Local
+	v.md.Cwd = v.sessionCwd
+	v.md.OpenLocal = env.OpenLocal
+	v.md.RevealLocal = env.RevealLocal
 	v.md.CodeLink = env.CodeLink
 	v.md.Agent = env.Agent
 	v.md.Task = env.Task
@@ -410,6 +419,21 @@ func sameSummarySlice(a, b []sessions.Summary) bool {
 
 // ID is the Session's id.
 func (v *View) ID() string { return v.id }
+
+// sessionCwd returns the Session's working directory for relative local links.
+func (v *View) sessionCwd() string {
+	if sess := v.sessionSig.Peek(); sess != nil {
+		if cwd := sess.Cwd(); cwd != "" {
+			return cwd
+		}
+	}
+	if ctl := v.env.Controller; ctl != nil {
+		if sess := ctl.Store().Session(v.id); sess != nil {
+			return sess.Cwd()
+		}
+	}
+	return ""
+}
 
 // Session returns the current *session.Session reactively (nil until the Store has it).
 func (v *View) Session() *session.Session { return v.sessionSig.Get() }

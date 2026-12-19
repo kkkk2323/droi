@@ -133,17 +133,25 @@ func TestLinkIconsLeaveBreathingGap(t *testing.T) {
 	}
 }
 
-func TestExternalLinksStayPlain(t *testing.T) {
+func TestExternalLinksUseInkBlueAndBadge(t *testing.T) {
 	k := kit.New(theme.Light, theme.FontChoice(""), theme.TextSize(""), 1)
 	m := &Markdown{}
 	if c, ok := m.linkColor(k, "https://example.com"); ok || c.IsSet() {
-		t.Errorf("external link colored: %+v, %v", c, ok)
+		t.Errorf("external link overrode Theme.Link: %+v, %v", c, ok)
 	}
-	if _, ok := m.linkIcon(k, "https://example.com", 13); ok {
-		t.Error("external link got an icon")
+	if _, ok := m.linkIcon(k, "https://example.com", 13); !ok {
+		t.Error("external link got no badge icon")
 	}
-	if fill := m.linkPreview(k, "https://example.com"); fill != nil {
-		t.Error("external link got a Preview fill")
+	if fill := m.linkPreview(k, "https://example.com"); fill == nil {
+		t.Error("external link got no Preview fill")
+	}
+	o := m.Options(k, MarkdownStyle{Size: 13})
+	want := k.T.Foreground.Mix(k.T.Tint, 0.55)
+	if o.Theme.Link != want {
+		t.Errorf("markdown Theme.Link = %+v, want ink blue %+v", o.Theme.Link, want)
+	}
+	if o.Theme.LinkWeight != s.Medium {
+		t.Errorf("markdown Theme.LinkWeight = %v, want Medium", o.Theme.LinkWeight)
 	}
 }
 
