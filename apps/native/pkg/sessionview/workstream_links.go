@@ -186,11 +186,11 @@ func (m *Markdown) linkIcon(k *kit.Kit, dest string, size float32) (markdown.Inl
 		case workstream.LinkAgent:
 			info, found := m.agentInfo(target)
 			look := agentLinkLook(k, info, found)
-			return dotObject(k.Px(6), k.Px(4), look.dot.color, look.dot.hollow), true
+			return dotObject(k.Px(6), size, look.dot.color, look.dot.hollow), true
 		case workstream.LinkTask:
 			info, found := m.taskInfo(target)
 			look := taskLinkLook(k, info, found)
-			return dotObject(k.Px(6), k.Px(4), look.dot.color, look.dot.hollow), true
+			return dotObject(k.Px(6), size, look.dot.color, look.dot.hollow), true
 		case workstream.LinkDocument:
 			return badgeIconObject(k, "file-text", size), true
 		}
@@ -198,18 +198,29 @@ func (m *Markdown) linkIcon(k *kit.Kit, dest string, size float32) (markdown.Inl
 	return m.ordinaryLinkIcon(k, dest, size)
 }
 
-// dotObject paints a dot of side d in the left of a box d + gap wide, so the
-// link text after it keeps breathing room.
-func dotObject(d, gap float32, c s.Color, hollow bool) markdown.InlineObject {
+// dotObject paints a 6px status dot of diameter d, centered in the same
+// side + gap slot as a V3-A badge so Workstream link text aligns with local
+// and web rows. Its Height puts the dot's center on inkCenterAboveBaseline of
+// the text size above the baseline.
+func dotObject(d, size float32, c s.Color, hollow bool) markdown.InlineObject {
+	slot, gap, _ := badgeMetrics(size)
+	center := float32(0)
+	if size > 0 {
+		center = size * inkCenterAboveBaseline
+	}
+	height := max(d, 2*center)
 	return markdown.InlineObject{
-		Width: d + gap, Height: d,
+		Width: slot + gap, Height: height,
 		Draw: func(p *ui.Painter, r ui.Rect) {
-			side := min(d, r.H)
-			box := ui.Rect{X: r.X, Y: r.Y + (r.H-side)/2, W: side, H: side}
+			box := ui.Rect{
+				X: r.X + (slot-d)/2,
+				Y: r.Y + (r.H-d)/2,
+				W: d, H: d,
+			}
 			if hollow {
-				p.Border(box, c, 1, side/2)
+				p.Border(box, c, 1, d/2)
 			} else {
-				p.Fill(box, c, side/2)
+				p.Fill(box, c, d/2)
 			}
 		},
 	}
