@@ -1,3 +1,14 @@
+## 1.106.2 - 2026-12-19
+
+### Added
+
+- Chat Markdown ordinary links now use V3-A styling: local file, folder, and web links render ink-blue Medium text with an optically centered Lucide micro badge (`file-text`, `folder`, or `globe`); Workstream status dots use the same slot and text column, and every link has a compact two-line hover tooltip (#387).
+- Local Markdown links now open in the system default app and offer Open, Show in Folder, and Copy path in their context menu: `file://`, `~/`, absolute paths, and existing relative paths under the Session working directory work on macOS, Windows, and Linux, while remote Sessions keep local paths copy-only (#387).
+
+### Fixed
+
+- Fixed dropping or pasting a folder into an existing or new-session composer reporting an error; the folder path is now inserted directly, quoted when it contains spaces (#387).
+
 ## 1.106.1 - 2026-12-18
 
 ### Fixed
