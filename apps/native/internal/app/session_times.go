@@ -52,6 +52,7 @@ func (a *App) followTimes() {
 	gw := a.cfg.Gateway
 	var rev uint64
 	var times map[string]sessions.Times
+	baseline := false
 	for !a.closed() {
 		snap, err := gw.SessionTimes(a.ctx, rev)
 		if errors.Is(err, gateway.ErrNotFound) {
@@ -65,8 +66,24 @@ func (a *App) followTimes() {
 			}
 			continue
 		}
+		type endedRun struct {
+			id                 string
+			endedAt, prevEnded int64
+		}
+		var ended []endedRun
+		if baseline && !snap.Full {
+			for id, t := range snap.Sessions {
+				old := times[id]
+				if t.EndedAt > old.EndedAt && t.Unread() {
+					ended = append(ended, endedRun{id, t.EndedAt, old.EndedAt})
+				}
+			}
+		}
 		changed := snap.Full || len(snap.Sessions) > 0
 		times, rev = snap.Apply(times), snap.Rev
+		if snap.Full {
+			baseline = true
+		}
 		a.mu.Lock()
 		first := !a.times.ok
 		a.times.ok = true
@@ -82,6 +99,10 @@ func (a *App) followTimes() {
 		a.mu.Unlock()
 		if changed || first {
 			a.scheduleSync()
+		}
+		for _, run := range ended {
+			run := run
+			a.post(func() { a.alertAutomationCompletion(run.id, run.endedAt, run.prevEnded) })
 		}
 	}
 }
@@ -186,4 +207,26 @@ func (a *App) computeUnreadSessions() map[string]bool {
 // Session Times before this window notes it seen. Callers must not change the map.
 func (a *App) unreadSessions() map[string]bool {
 	return a.unreadMemo.Get()
+}
+
+// sessionEndedAt is the Host's EndedAt for id as this window has it now.
+func (a *App) sessionEndedAt(id string) int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.times.times[id].EndedAt
+}
+
+// sessionUnreadNow reports id unread in the current Session Times, merging a
+// view this window just recorded that the Host may not have acknowledged yet.
+func (a *App) sessionUnreadNow(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.times.ok {
+		return true
+	}
+	t := a.times.times[id]
+	if v, ok := a.times.viewed[id]; ok && v.at > t.ViewedAt {
+		t.ViewedAt = v.at
+	}
+	return t.Unread()
 }

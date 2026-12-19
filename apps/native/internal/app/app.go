@@ -251,6 +251,13 @@ type App struct {
 	// them, a run of an Automation or a subagent, that readUntilListed reads
 	// the list for.
 	unlisted map[string]bool
+	// Automation completion alerts; main thread only. alertedEnded is the
+	// last Host EndedAt alerted per run Session; storeAlertPending is a
+	// watchAlerts completion whose EndedAt may not have reached times yet;
+	// pendingRunCompletions are runs waiting for their Session summary.
+	alertedEnded          map[string]int64
+	storeAlertPending     map[string]int64
+	pendingRunCompletions map[string]runCompletion
 
 	// Synced versions observed on the main thread by syncBackground.
 	syncedListVer   uint64
@@ -613,6 +620,7 @@ func (a *App) syncBackground() {
 	}
 	if listChanged {
 		a.listedSig.Set(listed)
+		a.flushPendingRunCompletions()
 	}
 	a.listErrSig.Set(listErr)
 	a.listDoneSig.Set(listDone)

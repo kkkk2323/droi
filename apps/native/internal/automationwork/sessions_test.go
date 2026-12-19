@@ -72,6 +72,11 @@ func hostHarness(t *testing.T, sessions Sessions) (*harness, *SessionStarter) {
 			}
 		},
 		Log: func(s string) { t.Log(s) },
+		RunEnded: func(run automations.Run) {
+			h.mu.Lock()
+			h.ended = append(h.ended, run)
+			h.mu.Unlock()
+		},
 	})
 	st.Attach(h.s)
 	return h, st

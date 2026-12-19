@@ -1206,7 +1206,14 @@ func (a *App) automationRow(id string, initial gateway.Automation) {
 		open.Children(func() {
 			a.automationMark(cur)
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(k.Px(2))).Children(func() {
-				kit.TextOf(k, name, 14, 20).Style(s.FontWeight(s.Medium), s.SingleLine(true))
+				ui.Row().Style(s.MinWidth(0), s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+					kit.TextOf(k, name, 14, 20).Style(
+						s.FontWeight(s.Medium), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+					)
+					ui.Show(func() bool { return a.automationHasUnreadRun(id) }, func() {
+						kit.Dot(k.Px(6), t.Info).Role(ui.RoleImage).Label(L("Unread")).Style(s.NoShrink(true))
+					})
+				})
 				kit.TextOf(k, func() string { return a.summary(cur()) }, 12, 16).Style(
 					s.TextColor(t.MutedForeground), s.SingleLine(true),
 				)
@@ -2218,6 +2225,14 @@ func (a *App) runRow(automationID, runID string, initial gateway.AutomationRun) 
 		}
 		return l10n.T(status())
 	}
+	unread := func() bool {
+		r := cur()
+		sid := r.SessionID
+		if sid == "" || a.runLive(sid) {
+			return false
+		}
+		return a.unreadSessions()[sid]
+	}
 	b := ui.ButtonBase().Key(runID).Group().Role(ui.RoleListItem).
 		Label(func() string { return L("Open run from %s", started()) }).
 		Disabled(func() bool { return cur().SessionID == "" }).
@@ -2258,7 +2273,12 @@ func (a *App) runRow(automationID, runID string, initial gateway.AutomationRun) 
 				}
 			})
 		})
-		kit.TextOf(k, label, 13, 20).Style(s.SingleLine(true), s.NoShrink(true))
+		kit.TextOf(k, label, 13, 20).Style(
+			s.SingleLine(true), s.NoShrink(true), s.When(unread, s.FontWeight(s.Medium)),
+		)
+		ui.Show(unread, func() {
+			kit.Dot(k.Px(6), t.Info).Role(ui.RoleImage).Label(L("Unread"))
+		})
 		ui.Show(func() bool { return cur().Trigger == "catch-up" }, func() {
 			k.Text(L("Catch-up"), 11, 16).Style(
 				s.TextColor(t.MutedForeground), s.SingleLine(true), s.NoShrink(true),

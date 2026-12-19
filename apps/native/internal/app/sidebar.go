@@ -235,6 +235,38 @@ func (a *App) liveAutomationRuns() []sessions.Summary {
 	return live
 }
 
+// unreadAutomationRuns are the Automation runs that finished with a result
+// nobody has seen: listed, not a subagent, not archived, not working, and
+// unread in the Session Times.
+func (a *App) unreadAutomationRuns() []sessions.Summary {
+	listed := a.allListed()
+	unread := a.unreadSessions()
+	busy := a.currentActivity()
+	var runs []sessions.Summary
+	for _, x := range listed {
+		if x.CallingSessionID != "" || x.ArchivedAt != "" || busy[x.SessionID] != "" || !unread[x.SessionID] {
+			continue
+		}
+		if id, _ := sessions.AutomationRun(x.Tags); id != "" {
+			runs = append(runs, x)
+		}
+	}
+	slices.SortStableFunc(runs, func(x, y sessions.Summary) int {
+		return cmp.Or(cmp.Compare(y.UpdatedAt, x.UpdatedAt), cmp.Compare(x.SessionID, y.SessionID))
+	})
+	return runs
+}
+
+// automationHasUnreadRun says whether the Automation id has an unread run.
+func (a *App) automationHasUnreadRun(id string) bool {
+	for _, run := range a.unreadAutomationRuns() {
+		if aid, _ := sessions.AutomationRun(run.Tags); aid == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) liftedActivity() map[string]activity.Activity {
 	base := a.currentActivity()
 	out := maps.Clone(base)
@@ -739,15 +771,33 @@ func (a *App) sidebarView() {
 				a.Run(CmdNewSession)
 			}).Tooltip(withShortcut(L("New session"), CmdNewSession))
 
+			automationBusy := func() (activity.Busy, bool) {
+				return activity.CountBusy(a.liveAutomationRuns(), liftedBusyMemo.Get(), a.subagentsRunning())
+			}
 			a.sidebarRow("clock", L("Automations"),
 				func() bool { return a.routeSig.Get().Name == "automations" },
 				func() {
-					a.busyMark(func() (activity.Busy, bool) {
-						return activity.CountBusy(a.liveAutomationRuns(), liftedBusyMemo.Get(), a.subagentsRunning())
+					k := a.kit
+					ui.Row().Style(
+						s.Gap(k.Px(8)), s.MarginLeft(s.AutoMargin), s.Align(s.Center),
+					).Children(func() {
+						a.automationUnreadMark(func() bool {
+							_, busy := automationBusy()
+							return !busy
+						})
+						a.busyMarkWith(automationBusy, false)
 					})
 				},
 				func() { a.Go(Route{Name: "automations"}) },
-			)
+			).Description(func() string {
+				if _, busy := automationBusy(); busy {
+					return ""
+				}
+				if n := len(a.unreadAutomationRuns()); n > 0 {
+					return automationUnreadTitle(n)
+				}
+				return ""
+			})
 
 			a.sidebarRow("shield-check", L("Readiness"),
 				func() bool { return a.routeSig.Get().Name == "readiness" },
@@ -1437,16 +1487,54 @@ func (a *App) sortMenu(workspaces func() []sessions.Group) {
 	})
 }
 
+// automationUnreadMark is the Automations row's restrained count of
+// finished runs nobody has seen: a 6px info dot, with a tabular count when
+// more than one is unread.
+func (a *App) automationUnreadMark(show func() bool) {
+	k, t := a.kit, a.kit.T
+	unread := func() []sessions.Summary { return a.unreadAutomationRuns() }
+	ui.Show(func() bool { return show() && len(unread()) > 0 }, func() {
+		label := func() string { return automationUnreadTitle(len(unread())) }
+		ui.Row().Role(ui.RoleStatus).Label(label).Tooltip(label).Style(
+			s.Gap(k.Px(4)), s.Align(s.Center), s.NoShrink(true),
+		).Children(func() {
+			kit.Dot(k.Px(6), t.Info)
+			ui.Show(func() bool { return len(unread()) > 1 }, func() {
+				kit.TextOf(k, func() string { return itoa(len(unread())) }, 11, 16.5).Style(
+					s.TextColor(t.Info), s.FontFeatures("tnum"), s.SingleLine(true),
+				)
+			})
+		})
+	})
+}
+
+// automationUnreadTitle names n unread automation runs for assistive
+// technology and tooltips.
+func automationUnreadTitle(n int) string {
+	if n == 1 {
+		return L("1 unread automation run")
+	}
+	return L("%d unread automation runs", n)
+}
+
 // busyMark is a folded group's count of Sessions working or waiting.
 func (a *App) busyMark(get func() (activity.Busy, bool)) {
+	a.busyMarkWith(get, true)
+}
+
+// busyMarkWith is busyMark, with AutoMargin when the caller does not group it.
+func (a *App) busyMarkWith(get func() (activity.Busy, bool), autoMargin bool) {
 	k, t := a.kit, a.kit.T
 	ui.Show(func() bool { _, ok := get(); return ok }, func() {
-		ui.Row().Role(ui.RoleStatus).Style(
+		attrs := []s.Attr{
 			s.Gap(k.Px(8)),
 			s.PaddingX(k.Px(4)),
-			s.MarginLeft(s.AutoMargin),
 			s.Align(s.Center),
-		).Children(func() {
+		}
+		if autoMargin {
+			attrs = append(attrs, s.MarginLeft(s.AutoMargin))
+		}
+		ui.Row().Role(ui.RoleStatus).Style(attrs...).Children(func() {
 			ui.Show(func() bool { n, ok := get(); return ok && n.NeedsInput > 0 }, func() {
 				ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
 					k.Icon("circle-alert", 12, t.Attention)

@@ -42,7 +42,7 @@ func (a *App) watchAlerts() (unsubscribe func()) {
 			}
 			if ev := tracker.Update(e.SessionID, string(a.attentionState(s))); ev != "" {
 				id, title := e.SessionID, s.Title()
-				a.post(func() { a.raise(id, title, ev) })
+				a.post(func() { a.raiseFromStore(id, title, ev) })
 			}
 		}
 	})

@@ -73,6 +73,8 @@ type harness struct {
 	hidden  func() []string
 	starter *fakeStarter
 	s       *Scheduler
+	// ended are the runs RunEnded reported.
+	ended []automations.Run
 }
 
 var shanghai = func() *time.Location {
@@ -129,7 +131,18 @@ func (h *harness) open() {
 			h.changed++
 			h.mu.Unlock()
 		},
+		RunEnded: func(run automations.Run) {
+			h.mu.Lock()
+			h.ended = append(h.ended, run)
+			h.mu.Unlock()
+		},
 	})
+}
+
+func (h *harness) endedRuns() []automations.Run {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.ended)
 }
 
 func (h *harness) set(when string) {
