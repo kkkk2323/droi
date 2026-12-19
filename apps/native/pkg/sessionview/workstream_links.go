@@ -192,10 +192,10 @@ func (m *Markdown) linkIcon(k *kit.Kit, dest string, size float32) (markdown.Inl
 			look := taskLinkLook(k, info, found)
 			return dotObject(k.Px(6), k.Px(4), look.dot.color, look.dot.hollow), true
 		case workstream.LinkDocument:
-			return badgeIconObject(k, "file-text", k.T.MutedForeground), true
+			return badgeIconObject(k, "file-text", size), true
 		}
 	}
-	return m.ordinaryLinkIcon(k, dest)
+	return m.ordinaryLinkIcon(k, dest, size)
 }
 
 // dotObject paints a dot of side d in the left of a box d + gap wide, so the

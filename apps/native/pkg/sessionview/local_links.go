@@ -1,13 +1,13 @@
 package sessionview
 
 import (
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 
@@ -302,47 +302,70 @@ func (m *Markdown) revealLocal(path string) {
 	_ = fn(path)
 }
 
-func (m *Markdown) ordinaryLinkIcon(k *kit.Kit, dest string) (markdown.InlineObject, bool) {
+func (m *Markdown) ordinaryLinkIcon(k *kit.Kit, dest string, size float32) (markdown.InlineObject, bool) {
 	if isWebLink(dest) {
-		return badgeIconObject(k, "globe", k.T.MutedForeground), true
+		return badgeIconObject(k, "globe", size), true
 	}
 	link, ok := m.resolveLocalLink(dest)
 	if !ok {
 		return markdown.InlineObject{}, false
 	}
-	color := k.T.MutedForeground
-	if !link.localMode || !link.exists {
-		color = color.Alpha(0.6)
-	}
 	iconName := "file-text"
 	if link.isDir {
 		iconName = "folder"
 	}
-	return badgeIconObject(k, iconName, color), true
+	return badgeIconObject(k, iconName, size), true
 }
 
-// badgeIconObject paints the V3-A micro badge: a 17/18px neutral rounded
-// square with a 11px Lucide role icon, followed by a 4/5px gap before the
-// link text.
-func badgeIconObject(k *kit.Kit, name string, iconColor s.Color) markdown.InlineObject {
+// inkCenterAboveBaseline is the measured center of link text ink above the
+// baseline, in ems. It places the badge on the visual middle of the adjacent
+// CJK or Latin glyphs instead of the baseline.
+const inkCenterAboveBaseline = 0.36
+
+// badgeMetrics returns the V3-A micro badge's side, trailing gap and Lucide
+// icon size in DIPs for text of size DIPs. The box follows the text size, so
+// Comfortable 15px gets an 18px box with a 12px icon and Compact 13px gets a
+// 16px box with an 11px icon.
+func badgeMetrics(size float32) (side, gap, icon float32) {
+	side = float32(math.Round(float64(size) * 1.2))
+	side = max(15, min(22, side))
+	gap = float32(math.Round(float64(size) / 3))
+	gap = max(3, min(8, gap))
+	icon = float32(math.Round(float64(side) * 2 / 3))
+	return side, gap, icon
+}
+
+// badgeIconObject paints the V3-A micro badge: a neutral rounded square
+// followed by breathing room before the link text. Its Height and Depth place
+// the square's middle at inkCenterAboveBaseline of the text size above the
+// baseline.
+func badgeIconObject(k *kit.Kit, name string, size float32) markdown.InlineObject {
 	t := k.T
-	side := k.Px(k.Dense(17, 18))
-	gap := k.Px(k.Dense(4, 5))
+	side, gap, iconSize := badgeMetrics(size)
 	radius := k.Px(4)
-	iconSize := k.Px(11)
-	svg := icons.Stroked(name, 1.75)
+	svg := icons.Stroked(name, 2)
+	center := float32(0) // above baseline
+	if size > 0 {
+		center = size * inkCenterAboveBaseline
+	}
+	height := center + side/2
+	depth := side - height
+	if depth < 0 {
+		depth = 0
+		height = side
+	}
 	return markdown.InlineObject{
-		Width: side + gap, Height: side * 16 / 20, Depth: side * 4 / 20,
+		Width: side + gap, Height: height, Depth: depth,
 		Draw: func(p *ui.Painter, r ui.Rect) {
 			box := ui.Rect{X: r.X, Y: r.Y + (r.H-side)/2, W: side, H: side}
-			p.Fill(box, t.Muted, radius)
-			p.Border(box, t.Border.Alpha(0.65), 1, radius)
+			p.Fill(box, t.Muted.Alpha(0.85), radius)
+			p.Border(box, t.Border.Alpha(0.55), 1, radius)
 			iconRect := ui.Rect{
 				X: box.X + (side-iconSize)/2,
 				Y: box.Y + (side-iconSize)/2,
 				W: iconSize, H: iconSize,
 			}
-			p.Icon(svg, iconRect, iconColor)
+			p.Icon(svg, iconRect, t.MutedForeground)
 		},
 	}
 }

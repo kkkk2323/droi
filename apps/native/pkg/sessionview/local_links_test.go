@@ -428,19 +428,39 @@ func TestOrdinaryIconExceptionsAndGaps(t *testing.T) {
 	if m.linkPreview(k, "#section") != nil || m.linkPreview(k, "mailto:a@example.com") != nil {
 		t.Error("anchor or mailto got a custom preview")
 	}
-	side := k.Px(k.Dense(17, 18))
-	gap := k.Px(k.Dense(4, 5))
-	for _, dest := range []string{"https://example.com", "file:///tmp/a.pdf", "file:///tmp/dir/"} {
-		obj, ok := m.linkIcon(k, dest, 13)
-		if !ok {
-			t.Fatalf("badge icon missing for %s", dest)
+	for _, size := range []float32{13, 15} {
+		side, gap, _ := badgeMetrics(size)
+		for _, dest := range []string{"https://example.com", "file:///tmp/a.pdf", "file:///tmp/dir/"} {
+			obj, ok := m.linkIcon(k, dest, size)
+			if !ok {
+				t.Fatalf("badge icon missing for %s at size %.0f", dest, size)
+			}
+			if obj.Width != side+gap || obj.Height+obj.Depth != side {
+				t.Errorf("%s@%.0f badge = %.1fx%.1f (height+depth %.1f), want %.1fx%.1f",
+					dest, size, obj.Width, obj.Height, obj.Height+obj.Depth, side+gap, side)
+			}
+			if got := obj.Width - (obj.Height + obj.Depth); got < gap-0.01 {
+				t.Errorf("%s@%.0f gap = %.1f, want %.1f", dest, size, got, gap)
+			}
 		}
-		if obj.Height != side*16/20 || obj.Depth != side*4/20 || obj.Width != side+gap {
-			t.Errorf("%s badge = %.1fx%.1f (height+depth %.1f), want %.1fx%.1f with %.1fpx gap",
-				dest, obj.Width, obj.Height, obj.Height+obj.Depth, side+gap, side, gap)
-		}
-		if got := obj.Width - (obj.Height + obj.Depth); got < k.Px(4)-0.01 {
-			t.Errorf("%s gap = %.1f, want >= %.1f", dest, got, k.Px(4))
+	}
+}
+
+func TestBadgeMetricsFollowTextSize(t *testing.T) {
+	cases := []struct {
+		size            float32
+		side, gap, icon float32
+	}{
+		{13, 16, 4, 11},
+		{15, 18, 5, 12},
+		{8, 15, 3, 10},
+		{30, 22, 8, 15},
+	}
+	for _, c := range cases {
+		side, gap, icon := badgeMetrics(c.size)
+		if side != c.side || gap != c.gap || icon != c.icon {
+			t.Errorf("badgeMetrics(%.0f) = (%.1f, %.1f, %.1f), want (%.1f, %.1f, %.1f)",
+				c.size, side, gap, icon, c.side, c.gap, c.icon)
 		}
 	}
 }
