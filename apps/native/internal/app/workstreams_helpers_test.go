@@ -32,6 +32,8 @@ type fakeWorkstreams struct {
 	kept           []string
 	edits          []gateway.WorkstreamEdit
 	setGate        chan struct{}
+	archiveGate    chan struct{}
+	archiveErr     error
 	interrupted    []string
 	interruptFail  map[string]error
 	renamed        []gateway.WorkstreamAgentAction
@@ -240,8 +242,17 @@ func (f *fakeWorkstreams) SetAgentSettings(_ context.Context, s gateway.Workstre
 
 func (f *fakeWorkstreams) Archive(_ context.Context, id string) ([]string, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.archived = append(f.archived, id)
+	gate, err := f.archiveGate, f.archiveErr
+	f.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	now := time.Now().UTC().Format(time.RFC3339)
 	for i := range f.list {
 		if f.list[i].ID != id {
