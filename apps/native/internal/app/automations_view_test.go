@@ -334,7 +334,7 @@ func followedAutomations(t *testing.T, fake *fakeAutomations) *harness {
 func (h *harness) openAutomations() {
 	h.t.Helper()
 	h.click("Automations")
-	h.until("the list", func() bool { return h.hasText("Daily review") })
+	h.until("the list", func() bool { return h.hasText("Daily review") && h.hasText("Every day at 09:00") })
 }
 
 func (h *harness) openDailyReview() {

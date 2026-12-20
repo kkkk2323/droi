@@ -1265,7 +1265,7 @@ func (a *App) readOlder(p olderPages, show bool) {
 	var list []sessions.Summary
 	kept := map[string]bool{}
 	for _, s := range a.listed {
-		if a.pageIDs[s.SessionID] || s.UpdatedAt >= p.edge {
+		if a.pageIDs[s.SessionID] || s.UpdatedAt > p.edge {
 			list = append(list, s)
 			kept[s.SessionID] = true
 		}
@@ -1643,6 +1643,7 @@ func (a *App) mountMainShell() {
 		})
 
 		a.cornerCards()
+		a.workstreamToast()
 
 		ui.Show(func() bool { return !a.narrowSig.Get() && open.Get() == 1 }, func() {
 			a.sidebarEdge()

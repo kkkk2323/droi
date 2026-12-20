@@ -65,13 +65,44 @@ func (a *App) workstreamsSection() {
 	})
 }
 
-// liveOrchestrators is the orchestrators of the Workstreams not archived.
+// liveOrchestrators is the orchestrators of the Workstreams not archived,
+// filtered by the Host's loaded list when it has one and by local
+// optimistically archiving Workstreams.
 func (a *App) liveOrchestrators(listed []sessions.Summary) []sessions.Summary {
+	ws := &a.workstreams
+	var archiving map[string]bool
+	if ws.archivingSig != nil {
+		archiving = ws.archivingSig.Get()
+	}
+	hostKnown := false
+	hostListLen := 0
+	active := map[string]bool{}
+	if ws.listSig != nil {
+		if list := ws.listSig.Get(); list != nil && !ws.olderSig.Get() {
+			hostKnown, hostListLen = true, len(list)
+			for _, w := range list {
+				if w.ArchivedAt == "" {
+					active[w.ID] = true
+				}
+			}
+		}
+	}
 	var leads []sessions.Summary
 	for _, sum := range sessions.FoldContinued(sessions.WithoutAutomationRuns(sessions.Orchestrators(sessions.MainSessions(listed)))) {
-		if sum.ArchivedAt == "" {
-			leads = append(leads, sum)
+		if sum.ArchivedAt != "" {
+			continue
 		}
+		id, _, _ := sessions.Workstream(sum.Tags)
+		if id != "" && archiving[id] {
+			continue
+		}
+		// A Host with no Workstream records at all keeps the Session view an
+		// older Client had; once the Host has listed any, or listed this one
+		// before, a missing or archived one leaves the sidebar.
+		if hostKnown && !active[id] && (hostListLen > 0 || ws.seenWorkstream(id)) {
+			continue
+		}
+		leads = append(leads, sum)
 	}
 	return leads
 }
