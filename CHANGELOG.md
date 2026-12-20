@@ -1,3 +1,10 @@
+## 1.106.4 - 2026-12-20
+
+### Fixed
+
+- Workstreams: archiving a Workstream now hides it from the sidebar at once, supports archiving several Workstreams at a time, leaves an archived Workstream's open page, and shows archive success or failure in a main-window toast; archived or dropped Workstreams disappear when the Host list changes, and archived Sessions at the page boundary are pruned (#390).
+- Chat pictures: after sending multiple pictures, the bitmap cache now checks the picture content and re-decodes changed blocks, fixing a repeated first picture or shifted pictures when the message is confirmed; pictures chosen on the New session page now each get a unique attachment ID, so choosing the same file twice keeps two attachments (#389).
+
 ## 1.106.3 - 2026-12-19
 
 ### Changed
