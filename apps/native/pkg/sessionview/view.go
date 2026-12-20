@@ -275,8 +275,9 @@ type View struct {
 	freshNested    map[string]struct{}
 	nestedAnimAt   map[string]time.Time
 	nestedHydrated bool
-	// images caches decoded bitmaps by block/call id until Release().
-	images map[string]*ui.Bitmap
+	// images caches decoded bitmaps by block/call id until Release(); an
+	// entry whose picture content changed is decoded again.
+	images map[string]cachedBitmap
 	// subagentSigs holds per-subagent reactive revision signals.
 	subagentMu   sync.Mutex
 	subagentSigs map[string]*ui.Signal[int64]
@@ -340,7 +341,7 @@ func New(id string, env Env) *View {
 		seenNested:      map[string]struct{}{},
 		freshNested:     map[string]struct{}{},
 		nestedAnimAt:    map[string]time.Time{},
-		images:          map[string]*ui.Bitmap{},
+		images:          map[string]cachedBitmap{},
 		subagentSigs:    map[string]*ui.Signal[int64]{},
 		plain:           plainComposer{text: ui.NewSignal("")},
 	}
@@ -1362,21 +1363,38 @@ func (v *View) scriptSummary(call *transcript.ToolCall) string {
 	return *cv.summary
 }
 
+type cachedBitmap struct {
+	img transcript.Image
+	bm  *ui.Bitmap
+}
+
 func (v *View) image(id string, img transcript.Image) *ui.Bitmap {
-	return CachedBitmap(v.images, id, img)
+	if c, ok := v.images[id]; ok && c.img == img {
+		return c.bm
+	}
+	bm := decodeBitmap(img)
+	v.images[id] = cachedBitmap{img: img, bm: bm}
+	return bm
 }
 
 // CachedBitmap decodes img once per id; a failed decode is cached as nil.
+// The id must name one picture for the life of cache; ids whose picture can
+// change, like a message's positional block ids, need content checks.
 func CachedBitmap(cache map[string]*ui.Bitmap, id string, img transcript.Image) *ui.Bitmap {
 	if b, ok := cache[id]; ok {
 		return b
 	}
-	data, err := base64.StdEncoding.DecodeString(img.Data)
-	var b *ui.Bitmap
-	if err == nil {
-		b, _ = ui.DecodeBitmap(data)
-	}
+	b := decodeBitmap(img)
 	cache[id] = b
+	return b
+}
+
+func decodeBitmap(img transcript.Image) *ui.Bitmap {
+	data, err := base64.StdEncoding.DecodeString(img.Data)
+	if err != nil {
+		return nil
+	}
+	b, _ := ui.DecodeBitmap(data)
 	return b
 }
 

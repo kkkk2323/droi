@@ -1074,7 +1074,7 @@ func (a *App) newSessionComposer(
 								}
 								imgs := slices.Clone(np.imagesSig.Peek())
 								for _, p := range paths {
-									if img, ok, _ := attachments.ReadFile(p, p); ok {
+									if img, ok, _ := attachments.ReadFile(p, uuid.NewString()); ok {
 										imgs = append(imgs, img)
 									}
 								}
