@@ -510,6 +510,7 @@ func (v *View) ensureMounted() {
 	c := ui.Current()
 	v.mountCount++
 	if v.mountCount == 1 {
+		v.CancelRelease()
 		var alive atomic.Bool
 		alive.Store(true)
 		post := func(fn func()) {
@@ -1326,6 +1327,15 @@ func (v *View) Release() {
 	v.jobs.reader, v.jobs.byID, v.jobs.list, v.jobs.syncedWithNotice = transcript.JobReader{}, nil, nil, false
 	v.jobsSig.Set(nil)
 	v.bgWorkSig.Set(bgWorkState{})
+}
+
+// CancelRelease drops a Release that was deferred while a load or top-up ran,
+// for a view that is shown again before it finishes. A hidden view keeps its
+// pending Release.
+func (v *View) CancelRelease() {
+	v.mu.Lock()
+	v.releasePending = false
+	v.mu.Unlock()
 }
 
 func (v *View) releaseIfPending() {

@@ -239,6 +239,69 @@ func longTranscriptHarness(t testing.TB, sc fakedaemon.Scenario) (*harness, stri
 	return h, sc.Sessions[0].Extra["sessionId"].(string)
 }
 
+// A view that is shown again before its load finishes keeps its pending
+// Release cancelled: the transcript must not clear when the load completes.
+func TestSwitchingBackDuringLoadKeepsTheTranscript(t *testing.T) {
+	sc := fakedaemon.Scenario{
+		Input: map[string]any{"loadDelayMs": 250},
+		Sessions: []fakedaemon.SessionSpec{
+			{Title: "Slow session", Cwd: "/repo", Messages: []fakedaemon.Message{{Role: "user", Text: "slow question"}}},
+			{Title: "Other session", Cwd: "/repo", Messages: []fakedaemon.Message{{Role: "user", Text: "other question"}}},
+		},
+	}
+	h := newHarness(t, sc, "")
+	h.until("the list", func() bool { return h.hasText("Slow session") && h.hasText("Other session") })
+	slow, other := h.d.Sessions[0].SessionID, h.d.Sessions[1].SessionID
+	h.a.Go(Route{Name: "session", SessionID: slow})
+	h.a.Go(Route{Name: "session", SessionID: other})
+	h.a.Go(Route{Name: "session", SessionID: slow})
+	h.until("the slow transcript", func() bool {
+		v := h.a.views[slow]
+		return v != nil && !v.Busy() && len(v.Entries()) > 0 && h.hasText("slow question")
+	})
+	for range 5 {
+		h.frame()
+		time.Sleep(20 * time.Millisecond)
+	}
+	v := h.a.views[slow]
+	if v == nil || len(v.Entries()) == 0 || !h.hasText("slow question") {
+		entries := 0
+		if v != nil {
+			entries = len(v.Entries())
+		}
+		t.Fatalf("switching back during load lost the transcript: entries=%d texts=%q", entries, h.tt.Texts())
+	}
+}
+
+// A hidden view keeps its deferred Release: after its load finishes its
+// entries are released as before.
+func TestHiddenViewReleasesAfterLoadFinishes(t *testing.T) {
+	sc := fakedaemon.Scenario{
+		Input: map[string]any{"loadDelayMs": 200},
+		Sessions: []fakedaemon.SessionSpec{
+			{Title: "Slow session", Cwd: "/repo", Messages: []fakedaemon.Message{{Role: "user", Text: "slow question"}}},
+			{Title: "Other session", Cwd: "/repo", Messages: []fakedaemon.Message{{Role: "user", Text: "other question"}}},
+		},
+	}
+	h := newHarness(t, sc, "")
+	h.until("the list", func() bool { return h.hasText("Slow session") && h.hasText("Other session") })
+	slow, other := h.d.Sessions[0].SessionID, h.d.Sessions[1].SessionID
+	h.a.Go(Route{Name: "session", SessionID: slow})
+	h.a.Go(Route{Name: "session", SessionID: other})
+	h.until("the hidden view to release", func() bool {
+		v := h.a.views[slow]
+		sess := h.ctl.Store().Session(slow)
+		return v != nil && sess != nil && sess.LoadState() == session.Loaded && !v.Busy() && len(v.Entries()) == 0
+	})
+	for range 3 {
+		h.frame()
+		time.Sleep(20 * time.Millisecond)
+	}
+	if v := h.a.views[slow]; v == nil || len(v.Entries()) != 0 {
+		t.Fatalf("the hidden view kept its transcript after a deferred Release")
+	}
+}
+
 // workingSession is a Session of n messages shaped as an agent's long run:
 // turns of a prompt, a few dozen tool calls each with thinking and a result
 // of a few KB, and a reply in Markdown.

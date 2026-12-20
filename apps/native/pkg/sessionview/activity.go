@@ -207,6 +207,15 @@ func countActivityTool(call *transcript.ToolCall, reads, edits, creates map[stri
 	}
 }
 
+func runningNestedCall(call *transcript.ToolCall) *transcript.ToolCall {
+	for i := len(call.Nested) - 1; i >= 0; i-- {
+		if transcript.StateOf(call.Nested[i]) == transcript.CallRunning {
+			return call.Nested[i]
+		}
+	}
+	return nil
+}
+
 func currentOfTool(call *transcript.ToolCall) activityCurrent {
 	name := call.Use.Name
 	c := activityCurrent{kind: curTool, tool: name}
@@ -489,6 +498,9 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				run := v.scriptRun(it.call)
 				if it.call.Result == nil || run.Status == "running" {
 					g.current = v.currentOfScript(it.call)
+					found = true
+				} else if inner := runningNestedCall(it.call); inner != nil {
+					g.current = currentOfTool(inner)
 					found = true
 				}
 			}

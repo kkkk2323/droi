@@ -233,6 +233,33 @@ func TestActivitySummaryScriptRunningShowsCommentAndCompletedCounts(t *testing.T
 	})
 }
 
+func TestActivitySummaryCompletedScriptWithRunningNestedCallShowsIt(t *testing.T) {
+	script := "// Read every theme surface\nfor (const f of files) await tools.Read({ file_path: f });"
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "check the theme"},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": script}},
+		}},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "n1", "name": "Read", "input": map[string]any{"file_path": "apps/native/pkg/theme/theme.go"},
+				"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+		}},
+		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "n1", "content": "package theme"}}},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "n2", "name": "Read", "input": map[string]any{"file_path": "apps/native/pkg/theme/contrast.go"},
+				"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+		}},
+		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
+			{"type": "text", "text": "[Script completed · 1 call]"},
+			{"type": "text", "text": `{"toolCallId":"s1","status":"completed"}`},
+		}}}},
+	}
+	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Running nested", Cwd: "/repo", Messages: msgs}}})
+	h.until("the running nested action", func() bool {
+		return h.hasText("Reading contrast.go") && h.hasText("Read 1 file")
+	})
+}
+
 func TestActivitySummaryScriptCompletedSectionsAndPagination(t *testing.T) {
 	script := "// Read the three configs\nawait tools.Read({ file_path: 'a' });\nawait tools.Read({ file_path: 'b' });\nawait tools.Read({ file_path: 'c' });\n" +
 		"// Read every theme surface\nfor (const f of files) await tools.Read({ file_path: f });"

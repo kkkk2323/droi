@@ -55,7 +55,12 @@ func TestIsUserTurnStartMergesConsecutiveQueuedRecords(t *testing.T) {
 	record := func(call string) protocol.FactoryDroidMessage {
 		return msg("user", `[{"type":"text","text":"Answered queued questions (AskUser call `+call+`):\nQ: \"Now?\"\nA: \"yes\""}]`, func(m *protocol.FactoryDroidMessage) { m.ID = "ask-user-answer:" + call })
 	}
-	msgs := []protocol.FactoryDroidMessage{record("q1"), record("q2")}
+	receipt := func(call string) protocol.FactoryDroidMessage {
+		m := msg("system", `[{"type":"text","text":"Answered queued questions (AskUser call `+call+`)"}]`, func(m *protocol.FactoryDroidMessage) { m.ID = "ask-user-receipt:" + call })
+		m.Visibility = protocol.MessageVisibilityUserOnly
+		return m
+	}
+	msgs := []protocol.FactoryDroidMessage{record("q1"), receipt("q1"), record("q2")}
 	var b Builder
 	entries := b.Build(msgs)
 	if len(entries) != 1 || len(entries[0].Blocks) != 1 || len(entries[0].Blocks[0].Records) != 2 {
@@ -64,8 +69,15 @@ func TestIsUserTurnStartMergesConsecutiveQueuedRecords(t *testing.T) {
 	if !IsUserTurnStartAt(msgs, 0) {
 		t.Fatal("the first queued record is a turn start")
 	}
-	if IsUserTurnStartAt(msgs, 1) || IsUserTurnStart(msgs[1], msgs[0]) {
-		t.Fatal("a consecutive queued record continues the merged entry, not a new turn")
+	if IsUserTurnStartAt(msgs, 1) {
+		t.Fatal("a queued receipt is not a turn start")
+	}
+	if IsUserTurnStartAt(msgs, 2) {
+		t.Fatal("a queued record after a receipt continues the merged entry, not a new turn")
+	}
+	afterReceipt := []protocol.FactoryDroidMessage{receipt("q0"), record("q3")}
+	if !IsUserTurnStartAt(afterReceipt, 1) {
+		t.Fatal("a queued record with no earlier record is a turn start")
 	}
 }
 

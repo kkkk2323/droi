@@ -62,13 +62,21 @@ func IsUserTurnStart(m protocol.FactoryDroidMessage, prev ...protocol.FactoryDro
 }
 
 // IsUserTurnStartAt reports whether msgs[i] opens a visible user turn, with
-// the message before it when there is one.
+// the message before it when there is one. A queued receipt between two
+// records is ignored: the Builder merges the records into one entry.
 func IsUserTurnStartAt(msgs []protocol.FactoryDroidMessage, i int) bool {
 	if i < 0 || i >= len(msgs) {
 		return false
 	}
-	if i == 0 {
-		return IsUserTurnStart(msgs[0])
+	j := i - 1
+	for j >= 0 {
+		if kind, _, _, _ := parseQueuedMessage(&msgs[j]); kind != queuedMsgReceipt {
+			break
+		}
+		j--
 	}
-	return IsUserTurnStart(msgs[i], msgs[i-1])
+	if j < 0 {
+		return IsUserTurnStart(msgs[i])
+	}
+	return IsUserTurnStart(msgs[i], msgs[j])
 }

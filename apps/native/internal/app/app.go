@@ -793,6 +793,11 @@ func (a *App) setShownSession(id string) {
 			v.Release()
 		}
 	}
+	if id != "" {
+		if v := a.views[id]; v != nil {
+			v.CancelRelease()
+		}
+	}
 	a.shownSessionSig.Set(id)
 }
 

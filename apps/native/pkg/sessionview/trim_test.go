@@ -531,6 +531,92 @@ func TestReleaseRequestedDuringTopUpRunsAfterItFinishes(t *testing.T) {
 	}
 }
 
+func TestCancelReleaseDuringTopUpKeepsShownTranscript(t *testing.T) {
+	limit := int64(600)
+	var mu sync.Mutex
+	var queue []func()
+	drain := func() {
+		for {
+			mu.Lock()
+			if len(queue) == 0 {
+				mu.Unlock()
+				return
+			}
+			fn := queue[0]
+			queue = queue[1:]
+			mu.Unlock()
+			fn()
+		}
+	}
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	v, _, _, _ := newTrimView(t, midTurnBoundaryScenario(), limit, func(env *Env) {
+		env.Update = func(fn func()) {
+			mu.Lock()
+			queue = append(queue, fn)
+			mu.Unlock()
+		}
+	}, func(v *View) {
+		v.entries = []*transcript.Entry{{ID: "held"}}
+		v.entriesSig.Set(v.entries)
+		v.fetchOlderPage = func(string) (*protocol.GetSessionMessagesResult, error) {
+			close(started)
+			<-unblock
+			return &protocol.GetSessionMessagesResult{}, nil
+		}
+	})
+	v.Open()
+	<-started
+	// Switching away while the top-up runs defers Release; switching back
+	// before it finishes cancels that deferred Release.
+	v.Release()
+	v.mu.Lock()
+	pending := v.releasePending
+	v.mu.Unlock()
+	if !pending {
+		t.Fatal("Release during the top-up was not deferred")
+	}
+	// A hidden view's Open (a reconnect) must not clear the pending Release.
+	v.Open()
+	v.mu.Lock()
+	pending = v.releasePending
+	v.mu.Unlock()
+	if !pending {
+		t.Fatal("Open on a hidden view cleared the pending Release")
+	}
+	v.CancelRelease()
+	v.Open()
+	v.mu.Lock()
+	pending = v.releasePending
+	v.mu.Unlock()
+	if pending {
+		t.Fatal("CancelRelease did not clear the pending Release")
+	}
+	close(unblock)
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		drain()
+		entries := v.Entries()
+		if len(entries) > 0 && entries[0].ID != "held" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the shown transcript was not rebuilt after top-up: %d entries", len(entries))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	drain()
+	if entries := v.Entries(); len(entries) == 0 {
+		t.Fatal("the shown transcript was cleared by a stale deferred Release")
+	}
+	v.mu.Lock()
+	pending = v.releasePending
+	v.mu.Unlock()
+	if pending {
+		t.Fatal("releasePending stayed set after the shown view kept its transcript")
+	}
+}
+
 func lastMsgID(msgs []protocol.FactoryDroidMessage) string {
 	if len(msgs) == 0 {
 		return ""

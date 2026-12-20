@@ -215,7 +215,9 @@ func (a *App) showAgent(agent string) {
 	id := a.resolve(agent)
 	a.clearUnread(id)
 	a.viewed(id)
-	a.view(id).Open()
+	v := a.view(id)
+	v.CancelRelease()
+	v.Open()
 	a.remember(id)
 }
 
