@@ -22,7 +22,7 @@ import (
 )
 
 // devVersion is the version of `go run`; a build takes mygo.json's.
-const devVersion = "1.106.5"
+const devVersion = "1.106.6"
 
 func main() {
 	userData, err := mygo.App.Path(mygo.PathUserData)

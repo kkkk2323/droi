@@ -1,3 +1,10 @@
+## 1.106.6 - 2026-12-20
+
+### Changed
+
+- Activity Summary now folds pure exploration Script runs that emit `text()` output, keeping the full source and output in the Script detail disclosure; `ToolSearch` and `TodoWrite` metadata fold quietly, read-only web search and fetch MCP tools count as exploration, and dotted MCP calls map accurately into commented Script sections (#393).
+- Switched the repository license to MIT + NO CLAUDE License (`MITNC-1.0`) (#392).
+
 ## 1.106.5 - 2026-12-20
 
 ### Changed
