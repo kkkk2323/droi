@@ -23,40 +23,39 @@ func doneCall(id, name string, input map[string]any, err bool) *transcript.ToolC
 	}
 }
 
-func TestRowsFoldLowNoiseIntoActivitySummaryAndKeepHighSignalRows(t *testing.T) {
+func TestRowsFoldExecutionIntoActivitySummaryAndKeepHighSignalRows(t *testing.T) {
 	read := doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
 	grep := doneCall("g1", "Grep", map[string]any{"pattern": "foo"}, false)
 	edit := doneCall("e1", "Edit", map[string]any{"file_path": "/repo/a.go"}, false)
 	exec := doneCall("x1", "Execute", map[string]any{"command": "go test"}, false)
+	task := doneCall("t1", "Task", map[string]any{"description": "delegate"}, false)
 	entries := []*transcript.Entry{
 		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
 		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{
 			{Kind: transcript.Thinking, ID: "a1:0", Text: "hmm"},
-			{Kind: transcript.Tools, ID: "a1:1", Calls: []*transcript.ToolCall{read, grep, edit, exec}},
+			{Kind: transcript.Tools, ID: "a1:1", Calls: []*transcript.ToolCall{read, grep, edit, exec, task}},
 			{Kind: transcript.Text, ID: "a1:2", Text: "Final answer"},
 		}},
 	}
 	v := &View{flags: map[string]*ui.Signal[bool]{}}
 	rows := v.cachedRows(entries, "", false)
-	// user, summary (thinking + read + grep), Edit, Execute, text, turn end
-	if len(rows) != 6 {
-		t.Fatalf("got %d rows, want 6: %+v", len(rows), rows)
+	// user, summary (thinking + read + grep + edit + execute), Task, text, turn end
+	if len(rows) != 5 {
+		t.Fatalf("got %d rows, want 5: %+v", len(rows), rows)
 	}
 	seg := rows[1]
 	if seg.kind != rowActivitySummary || seg.activity == nil {
 		t.Fatalf("summary row = %+v", seg)
 	}
-	if seg.activity.counts.reads != 1 || seg.activity.counts.searches != 1 || len(seg.activity.items) != 3 {
+	want := activityCounts{reads: 1, searches: 1, edits: 1, commands: 1}
+	if seg.activity.counts != want || len(seg.activity.items) != 5 {
 		t.Fatalf("summary = %+v", seg.activity)
 	}
-	if rows[2].kind != rowCall || rows[2].call != edit || !rows[2].standalone {
-		t.Fatalf("Edit row = %+v", rows[2])
+	if rows[2].kind != rowCall || rows[2].call != task || !rows[2].standalone {
+		t.Fatalf("Task row = %+v", rows[2])
 	}
-	if rows[3].kind != rowCall || rows[3].call != exec || !rows[3].standalone {
-		t.Fatalf("Execute row = %+v", rows[3])
-	}
-	if rows[4].kind != rowBlock || entries[1].Blocks[rows[4].block].Kind != transcript.Text {
-		t.Fatalf("reply row = %+v", rows[4])
+	if rows[3].kind != rowBlock || entries[1].Blocks[rows[3].block].Kind != transcript.Text {
+		t.Fatalf("reply row = %+v", rows[3])
 	}
 }
 
@@ -229,7 +228,7 @@ func TestFoldActivityCollapsesConsecutiveActivityAndLeavesBoundariesOutside(t *t
 	v := &View{env: Env{FoldActivity: true}, flags: map[string]*ui.Signal[bool]{}}
 	rows := v.cachedRows(entries, "", false)
 	// user, summary (thinking + Read, 1 failed), failed Grep row, lifted spawn,
-	// single thinking row, text, turn end.
+	// summary (single thinking), text, turn end.
 	if len(rows) != 7 {
 		t.Fatalf("got %d rows, want 7: %+v", len(rows), rows)
 	}
@@ -246,8 +245,8 @@ func TestFoldActivityCollapsesConsecutiveActivityAndLeavesBoundariesOutside(t *t
 	if rows[3].kind != rowCall || !rows[3].lifted {
 		t.Fatalf("lifted spawn = %+v", rows[3])
 	}
-	if rows[4].kind != rowBlock || entries[1].Blocks[rows[4].block].Kind != transcript.Thinking {
-		t.Fatalf("single thinking should not fold: %+v", rows[4])
+	if rows[4].kind != rowBlock || rows[4].block < 0 || entries[1].Blocks[rows[4].block].Kind != transcript.Thinking {
+		t.Fatalf("single thinking should stay a direct reasoning row: %+v", rows[4])
 	}
 }
 
@@ -380,13 +379,13 @@ func TestWakeAdjacentEntriesKeepTightSpacing(t *testing.T) {
 }
 
 func TestRowsMarkScriptNestedFirstLastAndHasNested(t *testing.T) {
-	edit := func(id string) *transcript.ToolCall {
-		return doneCall(id, "Edit", map[string]any{"file_path": "/repo/" + id + ".go"}, false)
+	high := func(id string) *transcript.ToolCall {
+		return doneCall(id, "Task", map[string]any{"description": "do " + id}, false)
 	}
-	// Scripts with an Edit stay high-signal rows with their nested calls.
-	sEmpty := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s0", Name: "Script"}, Nested: []*transcript.ToolCall{edit("e0")}}
-	sOne := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s1", Name: "Script"}, Nested: []*transcript.ToolCall{edit("n1")}}
-	sThree := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s3", Name: "Script"}, Nested: []*transcript.ToolCall{edit("a"), edit("b"), edit("c")}}
+	// Scripts with a high-signal nested Task stay standalone rows with their nested calls.
+	sEmpty := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s0", Name: "Script"}, Nested: []*transcript.ToolCall{high("e0")}}
+	sOne := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s1", Name: "Script"}, Nested: []*transcript.ToolCall{high("n1")}}
+	sThree := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s3", Name: "Script"}, Nested: []*transcript.ToolCall{high("a"), high("b"), high("c")}}
 	e := &transcript.Entry{ID: "e1", Blocks: []transcript.Block{
 		{Kind: transcript.Tools, ID: "c1", Calls: []*transcript.ToolCall{sEmpty, sOne, sThree}},
 	}}

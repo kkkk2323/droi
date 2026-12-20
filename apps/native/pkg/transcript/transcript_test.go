@@ -96,6 +96,27 @@ func TestAttachesResults(t *testing.T) {
 	eq(t, ResultText(es[1].Blocks[1].Calls[0].Result), "a\nb")
 }
 
+func TestBuilderRecordsBlockAndCallTimestamps(t *testing.T) {
+	t.Parallel()
+	es := Build([]protocol.FactoryDroidMessage{
+		msg("user", `[{"type":"text","text":"go"}]`, at(1000)),
+		msg("assistant", `[{"type":"thinking","thinking":"plan","signature":"","durationMs":500},{"type":"tool_use","id":"s1","name":"Script","input":{"script":"await tools.Read({});"}},{"type":"tool_use","id":"n1","name":"Read","input":{"file_path":"/a.go"},"scriptExecution":{"runId":"s1","outerToolUseId":"s1"}}]`, at(2000)),
+		msg("tool", `[{"type":"tool_result","toolUseId":"s1","content":[{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]}]`, at(4000)),
+		msg("tool", `[{"type":"tool_result","toolUseId":"n1","content":"ok"}]`, at(6000)),
+		msg("assistant", `[{"type":"text","text":"done"}]`, at(9000)),
+	})
+	eq(t, len(es), 2)
+	e := es[1]
+	eq(t, e.CreatedAt, 9000.0)
+	eq(t, e.Blocks[0].CreatedAt, 2000.0)
+	script := e.Blocks[1].Calls[0]
+	eq(t, []float64{script.StartedAt, script.EndedAt}, []float64{2000, 6000})
+	eq(t, len(script.Nested), 1)
+	nested := script.Nested[0]
+	eq(t, []float64{nested.StartedAt, nested.EndedAt}, []float64{2000, 6000})
+	eq(t, e.Blocks[2].CreatedAt, 9000.0)
+}
+
 func TestLeakedThinking(t *testing.T) {
 	t.Parallel()
 	text := func(s string, streaming bool) string {
@@ -333,7 +354,7 @@ func TestReuseUnchanged(t *testing.T) {
 func TestSameEntryIsDeepEqual(t *testing.T) {
 	t.Parallel()
 	eq(t, reflect.TypeFor[Entry]().NumField(), 5)
-	eq(t, reflect.TypeFor[Block]().NumField(), 10)
+	eq(t, reflect.TypeFor[Block]().NumField(), 11)
 	five, six := 5.0, 6.0
 	c := &ToolCall{Use: protocol.ToolUse{ID: "c", Name: "Read"}, Input: map[string]any{"file_path": "/a"}}
 	sameC := &ToolCall{Use: protocol.ToolUse{ID: "c", Name: "Read"}, Input: map[string]any{"file_path": "/a"}}
@@ -356,6 +377,7 @@ func TestSameEntryIsDeepEqual(t *testing.T) {
 		func(e *Entry) { e.Blocks = e.Blocks[:6] },
 		func(e *Entry) { e.Blocks[0].Text = "ho" },
 		func(e *Entry) { e.Blocks[0].Streaming = true },
+		func(e *Entry) { e.Blocks[0].CreatedAt = 2 },
 		func(e *Entry) { e.Blocks[0].Kind = Thinking },
 		func(e *Entry) { e.Blocks[0].ID = "x" },
 		func(e *Entry) { e.Blocks[1].DurationMs = &six },
@@ -524,10 +546,30 @@ func call(name, input string, result ...string) *ToolCall {
 
 func TestToolNameAndSummary(t *testing.T) {
 	t.Parallel()
-	s, n := ToolName("memory___memory_list")
-	eq(t, []string{s, n}, []string{"memory", "memory_list"})
-	for _, name := range []string{"Execute", "___odd", "odd___"} {
-		s, n = ToolName(name)
+	for _, tc := range []struct{ name, server, tool string }{
+		{"memory___memory_list", "memory", "memory_list"},
+		{"memory__memory_list", "memory", "memory_list"},
+		{"droi-workstream___update_task", "droi-workstream", "update_task"},
+		{"droi-workstream__update_task", "droi-workstream", "update_task"},
+		{"droi_workstream__update_task", "droi_workstream", "update_task"},
+		{"mcp__droi-workstream__update_task", "droi-workstream", "update_task"},
+		{"mcp__droi-workstream___update_task", "droi-workstream", "update_task"},
+		{"mcp___droi-workstream___update_task", "droi-workstream", "update_task"},
+		{"mcp__exa__web_search_exa", "exa", "web_search_exa"},
+		{"mcp___exa___web_search_exa", "exa", "web_search_exa"},
+		{"foo__bar", "foo", "bar"},
+		{"foo__ApplyPatch", "foo", "ApplyPatch"},
+		{"mcp__only", "", "mcp__only"},
+		{"__init__", "", "__init__"},
+		{"__init", "", "__init"},
+		{"init__", "", "init__"},
+		{"mcp__init__", "", "mcp__init__"},
+	} {
+		s, n := ToolName(tc.name)
+		eq(t, []string{s, n}, []string{tc.server, tc.tool})
+	}
+	for _, name := range []string{"Execute", "___odd", "odd___", "__", "a__", "mcp___", "mcp____init__"} {
+		s, n := ToolName(name)
 		eq(t, []string{s, n}, []string{"", name})
 	}
 	eq(t, SummaryParts(call("Execute", `{"command":"ls -la\npwd","summary":"List"}`)), []SummaryPart{{Value: "List"}})

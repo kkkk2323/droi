@@ -42,6 +42,10 @@ type ToolCall struct {
 	RawInput json.RawMessage
 	Keys     []string
 	Result   *protocol.ToolResult
+	// StartedAt is the tool use message's time; EndedAt is the result message's
+	// time (or the latest nested call's end for a Script run).
+	StartedAt float64
+	EndedAt   float64
 	// Set on a Script or WaitForScript call (Lifecycle): the calls its run made
 	// while this call was the latest one watching it.
 	Nested    []*ToolCall
@@ -78,6 +82,7 @@ type Block struct {
 	Image      Image
 	DurationMs *float64
 	Streaming  bool
+	CreatedAt  float64
 	Calls      []*ToolCall
 	Call       *ToolCall
 	Records    []QueuedRecord
@@ -223,6 +228,7 @@ func Build(messages []protocol.FactoryDroidMessage) []*Entry {
 // call is decoded.
 func LatestTool(messages []protocol.FactoryDroidMessage) (*ToolCall, int) {
 	var last protocol.ContentBlock
+	var lastAt float64
 	n := 0
 	for _, m := range messages {
 		if m.Role != protocol.MessageRoleAssistant {
@@ -232,6 +238,7 @@ func LatestTool(messages []protocol.FactoryDroidMessage) (*ToolCall, int) {
 			if b.Type == protocol.ContentBlockTypeToolUse {
 				n++
 				last = b
+				lastAt = m.CreatedAt
 			}
 		}
 	}
@@ -242,7 +249,9 @@ func LatestTool(messages []protocol.FactoryDroidMessage) (*ToolCall, int) {
 	if !ok {
 		return nil, n
 	}
-	return newCall(last, use, nil), n
+	c := newCall(last, use, nil)
+	c.StartedAt = lastAt
+	return c, n
 }
 
 // seenMessage is a message's blocks as the last Build decoded them.
@@ -381,7 +390,7 @@ func sameEntry(a, b *Entry) bool {
 }
 
 func sameBlock(a, b *Block) bool {
-	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Image != b.Image || a.Streaming != b.Streaming ||
+	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Image != b.Image || a.Streaming != b.Streaming || a.CreatedAt != b.CreatedAt ||
 		(a.DurationMs == nil) != (b.DurationMs == nil) || a.DurationMs != nil && *a.DurationMs != *b.DurationMs ||
 		!sameCall(a.Call, b.Call) || len(a.Calls) != len(b.Calls) || (a.Calls == nil) != (b.Calls == nil) ||
 		(a.Notices == nil) != (b.Notices == nil) || (len(a.Notices) > 0 || len(b.Notices) > 0) && !reflect.DeepEqual(a.Notices, b.Notices) {

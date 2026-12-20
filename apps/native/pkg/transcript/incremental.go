@@ -188,8 +188,9 @@ func sameNotice(a, b Notice) bool {
 }
 
 type resultRecord struct {
-	res *protocol.ToolResult
-	at  int
+	res       *protocol.ToolResult
+	at        int
+	createdAt float64
 }
 
 type callLoc struct {
@@ -925,8 +926,8 @@ func (bl *Builder) pushMessage(m *protocol.FactoryDroidMessage, i int) bool {
 				return false
 			}
 			up.resultUndos = append(up.resultUndos, resultUndo{id: id, hadPrev: hadPrev, prev: prev})
-			bl.results[id] = resultRecord{res: d.result, at: i}
-			bl.patchToolResultByID(id, d.result, up)
+			bl.results[id] = resultRecord{res: d.result, at: i, createdAt: m.CreatedAt}
+			bl.patchToolResultByID(id, d.result, m.CreatedAt, up)
 		}
 	}
 
@@ -1090,21 +1091,22 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 			text := d.text
 			if role == protocol.MessageRoleAssistant {
 				if d.leaked != "" {
-					newBlocks = append(newBlocks, Block{Kind: Thinking, ID: d.id + ":thinking", Text: d.leaked, Streaming: d.streaming && d.reply == ""})
+					newBlocks = append(newBlocks, Block{Kind: Thinking, ID: d.id + ":thinking", Text: d.leaked, Streaming: d.streaming && d.reply == "", CreatedAt: m.CreatedAt})
 				}
 				text = d.reply
 			}
 			if text != "" {
-				newBlocks = append(newBlocks, Block{Kind: Text, ID: d.id, Text: text, Streaming: d.streaming})
+				newBlocks = append(newBlocks, Block{Kind: Text, ID: d.id, Text: text, Streaming: d.streaming, CreatedAt: m.CreatedAt})
 			}
 		case protocol.ContentBlockTypeImage:
-			newBlocks = append(newBlocks, Block{Kind: Picture, ID: d.id, Image: d.image})
+			newBlocks = append(newBlocks, Block{Kind: Picture, ID: d.id, Image: d.image, CreatedAt: m.CreatedAt})
 		case protocol.ContentBlockTypeThinking:
-			newBlocks = append(newBlocks, Block{Kind: Thinking, ID: d.id, Text: d.text, DurationMs: d.durationMs, Streaming: d.streaming})
+			newBlocks = append(newBlocks, Block{Kind: Thinking, ID: d.id, Text: d.text, DurationMs: d.durationMs, Streaming: d.streaming, CreatedAt: m.CreatedAt})
 		case protocol.ContentBlockTypeToolUse:
 			use := d.use
-			res := bl.results[use.ID].res
-			call, run := bl.makeCall(d, res)
+			rr := bl.results[use.ID]
+			res := rr.res
+			call, run := bl.makeCall(d, res, m.CreatedAt, rr.createdAt)
 			if use.Name == ScriptTool && use.ScriptExecution == nil || call.Input["fireAndForget"] == true {
 				if u != nil {
 					prevStarter, hadPrev := bl.starters[use.ID]
@@ -1123,6 +1125,9 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 					}
 					nestedIdx := len(lw.call.Nested)
 					lw.call.Nested = append(lw.call.Nested, call)
+					if call.EndedAt > lw.call.EndedAt {
+						lw.call.EndedAt = call.EndedAt
+					}
 					localCalls = append(localCalls, localCallRec{
 						useID:          use.ID,
 						localBlockIdx:  lw.localBlockIdx,
@@ -1147,13 +1152,13 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 			}
 			if use.Name == TaskTool {
 				bIdx := len(newBlocks)
-				newBlocks = append(newBlocks, Block{Kind: Subagent, ID: d.id, Call: call})
+				newBlocks = append(newBlocks, Block{Kind: Subagent, ID: d.id, Call: call, CreatedAt: m.CreatedAt})
 				localCalls = append(localCalls, localCallRec{useID: use.ID, localBlockIdx: bIdx, localCallIdx: -1, localNestedIdx: -1, block: d})
 				continue
 			}
 			if use.Name == SpecTool {
 				bIdx := len(newBlocks)
-				newBlocks = append(newBlocks, Block{Kind: Spec, ID: d.id, Call: call})
+				newBlocks = append(newBlocks, Block{Kind: Spec, ID: d.id, Call: call, CreatedAt: m.CreatedAt})
 				localCalls = append(localCalls, localCallRec{useID: use.ID, localBlockIdx: bIdx, localCallIdx: -1, localNestedIdx: -1, block: d})
 				continue
 			}
@@ -1165,7 +1170,7 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 			} else {
 				bIdx = n
 				cIdx = 0
-				newBlocks = append(newBlocks, Block{Kind: Tools, ID: d.id, Calls: []*ToolCall{call}})
+				newBlocks = append(newBlocks, Block{Kind: Tools, ID: d.id, Calls: []*ToolCall{call}, CreatedAt: m.CreatedAt})
 			}
 			localCalls = append(localCalls, localCallRec{
 				useID:          use.ID,
@@ -1248,6 +1253,9 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 			if o.isLocal {
 				nestedIdx := len(o.local.call.Nested)
 				o.local.call.Nested = append(o.local.call.Nested, c)
+				if c.EndedAt > o.local.call.EndedAt {
+					o.local.call.EndedAt = c.EndedAt
+				}
 				localCalls = append(localCalls, localCallRec{
 					useID:          c.Use.ID,
 					localBlockIdx:  o.local.localBlockIdx,
@@ -1411,11 +1419,14 @@ func askPendingTarget(toolName string, res *protocol.ToolResult) string {
 	return pendingTargetOf(res)
 }
 
-func (bl *Builder) makeCall(d *decodedBlock, result *protocol.ToolResult) (*ToolCall, string) {
-	c := ToolCall{Use: d.use, Input: d.input, RawInput: d.rawInput, Keys: d.keys, Result: result}
+func (bl *Builder) makeCall(d *decodedBlock, result *protocol.ToolResult, startedAt, resultAt float64) (*ToolCall, string) {
+	c := ToolCall{Use: d.use, Input: d.input, RawInput: d.rawInput, Keys: d.keys, Result: result, StartedAt: startedAt}
+	if result != nil && resultAt > 0 {
+		c.EndedAt = resultAt
+	}
 	c.Queued = queuedStateOf(&c, bl.queuedResolved)
 	run := ScriptRunOf(d.use, c.Input)
-	if p := d.call; run == "" && p != nil && p.Result == c.Result && p.Queued == c.Queued && !p.Lifecycle && p.Nested == nil {
+	if p := d.call; run == "" && p != nil && p.Result == c.Result && p.Queued == c.Queued && !p.Lifecycle && p.Nested == nil && p.StartedAt == c.StartedAt && p.EndedAt == c.EndedAt {
 		return p, ""
 	}
 	c.Lifecycle = run != ""
@@ -1492,20 +1503,96 @@ func (bl *Builder) patchCall(loc callLoc, fn func(*ToolCall) *ToolCall, u *msgUn
 	bl.setEntry(loc.entryIdx, &e, u)
 }
 
-func (bl *Builder) patchToolResultLoc(loc callLoc, res *protocol.ToolResult, u *msgUndo) {
+func maxNestedEndedAt(nested []*ToolCall) float64 {
+	var end float64
+	for _, n := range nested {
+		if n != nil && n.EndedAt > end {
+			end = n.EndedAt
+		}
+	}
+	return end
+}
+
+func (bl *Builder) callAtLoc(loc callLoc) *ToolCall {
+	if loc.entryIdx < 0 || loc.entryIdx >= len(bl.entries) {
+		return nil
+	}
+	e := bl.entries[loc.entryIdx]
+	if loc.blockIdx < 0 || loc.blockIdx >= len(e.Blocks) {
+		return nil
+	}
+	b := &e.Blocks[loc.blockIdx]
+	if loc.callIdx < 0 {
+		return b.Call
+	}
+	if loc.callIdx >= len(b.Calls) {
+		return nil
+	}
+	c := b.Calls[loc.callIdx]
+	if loc.nestedIdx >= 0 {
+		if loc.nestedIdx >= len(c.Nested) {
+			return nil
+		}
+		return c.Nested[loc.nestedIdx]
+	}
+	return c
+}
+
+func (bl *Builder) callEndedAt(call *ToolCall, id string) float64 {
+	end := maxNestedEndedAt(call.Nested)
+	if call.Result != nil {
+		if rec, ok := bl.results[id]; ok && rec.createdAt > end {
+			end = rec.createdAt
+		}
+	}
+	return end
+}
+
+func (bl *Builder) patchToolResultLoc(loc callLoc, res *protocol.ToolResult, resultAt float64, u *msgUndo) {
 	bl.patchCall(loc, func(old *ToolCall) *ToolCall {
 		next := *old
 		next.Result = res
+		if resultAt > 0 {
+			next.EndedAt = resultAt
+		}
+		if end := maxNestedEndedAt(next.Nested); end > next.EndedAt {
+			next.EndedAt = end
+		}
 		if loc.isAskUser {
 			next.Queued = queuedStateOf(&next, bl.queuedResolved)
 		}
-		if next.Result == old.Result && next.Queued == old.Queued {
+		if next.Result == old.Result && next.Queued == old.Queued && next.EndedAt == old.EndedAt {
 			return old
 		}
 		c := new(ToolCall)
 		*c = next
 		return c
 	}, u)
+	if loc.nestedIdx >= 0 {
+		if child := bl.callAtLoc(loc); child != nil {
+			ownerID := ""
+			if e := bl.entries[loc.entryIdx]; loc.blockIdx >= 0 && loc.blockIdx < len(e.Blocks) {
+				b := &e.Blocks[loc.blockIdx]
+				if loc.callIdx >= 0 && loc.callIdx < len(b.Calls) {
+					ownerID = b.Calls[loc.callIdx].Use.ID
+				}
+			}
+			ownerLoc := callLoc{entryIdx: loc.entryIdx, blockIdx: loc.blockIdx, callIdx: loc.callIdx, nestedIdx: -1}
+			if ownerID != "" {
+				ownerLoc.block = bl.findOwnerBlock(ownerID, loc.entryIdx, loc.blockIdx, loc.callIdx)
+			}
+			bl.patchCall(ownerLoc, func(old *ToolCall) *ToolCall {
+				end := bl.callEndedAt(old, ownerID)
+				if end == old.EndedAt {
+					return old
+				}
+				c := new(ToolCall)
+				*c = *old
+				c.EndedAt = end
+				return c
+			}, u)
+		}
+	}
 	if loc.isAskUser {
 		if pt := pendingTargetOf(res); pt != "" {
 			bl.recordAskTarget(pt, loc, u)
@@ -1513,12 +1600,12 @@ func (bl *Builder) patchToolResultLoc(loc callLoc, res *protocol.ToolResult, u *
 	}
 }
 
-func (bl *Builder) patchToolResultByID(id string, res *protocol.ToolResult, u *msgUndo) {
+func (bl *Builder) patchToolResultByID(id string, res *protocol.ToolResult, resultAt float64, u *msgUndo) {
 	if loc, ok := bl.firstCallLoc[id]; ok {
-		bl.patchToolResultLoc(loc, res, u)
+		bl.patchToolResultLoc(loc, res, resultAt, u)
 	}
 	for _, loc := range bl.extraCallLocs[id] {
-		bl.patchToolResultLoc(loc, res, u)
+		bl.patchToolResultLoc(loc, res, resultAt, u)
 	}
 }
 
@@ -1546,6 +1633,9 @@ func (bl *Builder) appendNestedCommitted(owner watchLoc, call *ToolCall, d *deco
 		newOwner := new(ToolCall)
 		*newOwner = *oldOwner
 		newOwner.Nested = append(slices.Clone(oldOwner.Nested), call)
+		if call.EndedAt > newOwner.EndedAt {
+			newOwner.EndedAt = call.EndedAt
+		}
 		if ownerBlock := bl.findOwnerBlock(owner.useID, owner.entryIdx, owner.blockIdx, owner.callIdx); ownerBlock != nil {
 			bl.newCallSrc[newOwner] = ownerBlock
 		}
@@ -1557,6 +1647,9 @@ func (bl *Builder) appendNestedCommitted(owner watchLoc, call *ToolCall, d *deco
 		bl.setEntry(owner.entryIdx, &e, u)
 	} else {
 		oldOwner.Nested = append(oldOwner.Nested, call)
+		if call.EndedAt > oldOwner.EndedAt {
+			oldOwner.EndedAt = call.EndedAt
+		}
 	}
 
 	loc := callLoc{
@@ -1827,7 +1920,7 @@ func (bl *Builder) buildBatchAndCommit(messages []protocol.FactoryDroidMessage, 
 		}
 		for _, d := range blocks {
 			if d.typ == protocol.ContentBlockTypeToolResult && d.ok {
-				bl.results[d.result.ToolUseID] = resultRecord{res: d.result, at: i}
+				bl.results[d.result.ToolUseID] = resultRecord{res: d.result, at: i, createdAt: m.CreatedAt}
 			}
 		}
 	}
@@ -2018,7 +2111,7 @@ func (bl *Builder) canonical(c *ToolCall) *ToolCall {
 	if d == nil {
 		return c
 	}
-	if p := d.call; p != nil && p.Result == c.Result && p.Queued == c.Queued && p.Lifecycle == c.Lifecycle && slices.Equal(p.Nested, c.Nested) {
+	if p := d.call; p != nil && p.Result == c.Result && p.Queued == c.Queued && p.Lifecycle == c.Lifecycle && p.StartedAt == c.StartedAt && p.EndedAt == c.EndedAt && slices.Equal(p.Nested, c.Nested) {
 		return p
 	}
 	d.call = c

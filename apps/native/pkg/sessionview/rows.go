@@ -89,7 +89,7 @@ type transcriptRow struct {
 func entryIsError(e *transcript.Entry) bool { return e != nil && e.IsError }
 
 func sameBlockData(a, b transcript.Block) bool {
-	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Streaming != b.Streaming ||
+	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Streaming != b.Streaming || a.CreatedAt != b.CreatedAt ||
 		a.DurationMs != b.DurationMs || a.Call != b.Call || a.Image != b.Image {
 		return false
 	}
@@ -248,7 +248,7 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		}
 		if e.User {
 			if turnRowStart < len(rows) {
-				rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt)
+				rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, false, false)
 			}
 			rc.starts = append(rc.starts, len(rows))
 			rc.turns = append(rc.turns, st)
@@ -275,7 +275,7 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		rows = v.cutEntry(rows, prevRows, entries, i, st.first, streamingID, end, closes)
 	}
 	if turnRowStart < len(rows) {
-		rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt)
+		rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, running, true)
 	}
 	rc.rows, rc.entries, rc.streamingID, rc.running, rc.gen = rows, entries, streamingID, running, v.rowsGen
 	return rows, rowDirtyFrom, true
@@ -645,18 +645,33 @@ func (v *View) callSlotRow(slot *rowSlot) {
 	})
 }
 
-// foldActivityTurn folds the low-noise exploration and thinking of one turn
-// into Activity Summary rows: high-signal calls, text, Workstream rows and
-// turn ends end the current group and stay rows of their own.
-func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64) []transcriptRow {
+// foldActivityTurn folds the execution process of one turn into Activity
+// Summary rows: high-signal calls, text, Workstream write rows and turn ends
+// end the current group and stay rows of their own.
+func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64, running, lastTurn bool) []transcriptRow {
 	turn := slices.Clone(rows[start:])
 	out := rows[:start]
 	var items []activityItem
-	var waitRows []transcriptRow
+	var metadataRows []transcriptRow
 	var failedRows []transcriptRow
 	var groupTop, groupBottom float32
 	groupFailed := 0
 	hasGroup := false
+	doneRuns := map[string]bool{}
+	for _, r := range turn {
+		if (r.kind == rowCall || r.kind == rowNested) && r.call != nil && r.call.Use.Name == transcript.WaitForScriptTool && r.call.Result != nil {
+			if run := v.scriptRun(r.call); activityWaitTerminal(r.call, run) {
+				if id := activityRunID(r.call); id != "" {
+					doneRuns[id] = true
+				}
+			}
+		}
+	}
+	newItem := func(kind activityItemKind, r transcriptRow, call *transcript.ToolCall) activityItem {
+		it := activityItem{kind: kind, e: r.e, block: r.block, call: call, key: r.key}
+		it.startedAt, it.endedAt = activityItemSpan(&it)
+		return it
+	}
 
 	addItem := func(it activityItem, r transcriptRow) {
 		if !hasGroup {
@@ -686,26 +701,26 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		r.top, r.bottom = top, bottom
 		out = append(out, r)
 	}
-	flush := func() {
+	flush := func(activeTail bool) {
 		if !hasGroup {
 			return
 		}
-		nonWait := 0
+		nonMetadata := 0
 		for _, it := range items {
-			if it.kind != actWait {
-				nonWait++
+			if it.kind != actMetadata {
+				nonMetadata++
 			}
 		}
-		if nonWait == 0 {
+		if nonMetadata == 0 {
 			first := true
 			last := -1
-			for _, wr := range waitRows {
+			for _, mr := range metadataRows {
 				top := float32(2)
 				if first {
 					top = groupTop
 					first = false
 				}
-				emitStandalone(wr, top, 0)
+				emitStandalone(mr, top, 0)
 				last = len(out) - 1
 			}
 			for _, fr := range failedRows {
@@ -721,25 +736,24 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				out[last].bottom = groupBottom
 			}
 		} else {
-			if len(waitRows) > 0 {
+			if len(metadataRows) > 0 {
 				filtered := items[:0]
 				for _, it := range items {
-					if it.kind != actWait {
+					if it.kind != actMetadata {
 						filtered = append(filtered, it)
 					}
 				}
 				items = filtered
 			}
-			if len(items) == 1 && groupFailed == 0 && (items[0].kind == actThinking || items[0].kind == actTool) {
+			if len(items) == 1 && groupFailed == 0 && items[0].kind == actThinking {
 				it := items[0]
-				if it.kind == actThinking {
-					out = append(out, transcriptRow{kind: rowBlock, key: it.key, e: it.e, block: it.block, top: groupTop, bottom: groupBottom})
-				} else {
-					emitStandalone(transcriptRow{kind: rowCall, key: it.key, e: it.e, block: it.block, call: it.call, first: true, hasNested: len(it.call.Nested) > 0}, groupTop, groupBottom)
-				}
+				emitStandalone(transcriptRow{kind: rowBlock, key: it.key, e: it.e, block: it.block}, groupTop, groupBottom)
+			} else if len(items) == 1 && groupFailed == 0 && (items[0].kind == actTool || items[0].kind == actWait) {
+				it := items[0]
+				emitStandalone(transcriptRow{kind: rowCall, key: it.key, e: it.e, block: it.block, call: it.call, first: true, hasNested: len(it.call.Nested) > 0}, groupTop, groupBottom)
 			} else {
 				gkey := "actsum:" + items[0].key
-				g := v.buildActivityGroup(gkey, items, streamingID, groupFailed, turnStartedAt)
+				g := v.buildActivityGroup(gkey, items, streamingID, groupFailed, turnStartedAt, activityRunState{active: running, atTail: activeTail, doneRuns: doneRuns})
 				hdr := transcriptRow{kind: rowActivitySummary, key: gkey, e: items[0].e, top: groupTop, bottom: 0, activity: g}
 				out = append(out, hdr)
 				last := len(out) - 1
@@ -750,7 +764,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				out[last].bottom = groupBottom
 			}
 		}
-		items, waitRows, failedRows = nil, nil, nil
+		items, metadataRows, failedRows = nil, nil, nil
 		groupFailed = 0
 		hasGroup = false
 	}
@@ -759,7 +773,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		r := turn[i]
 		switch {
 		case r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Thinking:
-			addItem(activityItem{kind: actThinking, e: r.e, block: r.block, at: r.e.CreatedAt, key: r.key}, r)
+			addItem(newItem(actThinking, r, nil), r)
 			i++
 		case r.kind == rowCall && !r.lifted && r.call != nil:
 			j := i + 1
@@ -777,20 +791,19 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				if transcript.IsMetadataTool(r.call.Use.Name) {
 					// Quiet metadata joins the group silently; a group of only
 					// metadata keeps its standalone rows.
-					addItem(activityItem{kind: actWait, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
-					waitRows = append(waitRows, r)
+					addItem(newItem(actMetadata, r, r.call), r)
+					metadataRows = append(metadataRows, r)
 				} else {
-					addItem(activityItem{kind: actTool, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
+					addItem(newItem(actTool, r, r.call), r)
 				}
 				groupBottom = nestedBottom
 				i = j
 			case actClassScript:
-				addItem(activityItem{kind: actScript, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
+				addItem(newItem(actScript, r, r.call), r)
 				groupBottom = nestedBottom
 				i = j
 			case actClassWait:
-				addItem(activityItem{kind: actWait, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
-				waitRows = append(waitRows, r)
+				addItem(newItem(actWait, r, r.call), r)
 				groupBottom = nestedBottom
 				i = j
 			case actClassFailedLow:
@@ -798,7 +811,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				groupBottom = nestedBottom
 				i = j
 			default:
-				flush()
+				flush(false)
 				top := r.top
 				if top == 0 {
 					top = 2
@@ -817,15 +830,19 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				i = j
 			}
 		case r.kind == rowCall && r.lifted, r.kind == rowGroup:
-			flush()
+			flush(false)
 			out = append(out, r)
 			i++
 		case r.kind == rowNested:
-			flush()
+			flush(false)
 			out = append(out, r)
 			i++
 		default:
-			flush()
+			if r.kind == rowTurnEnd && lastTurn {
+				flush(true)
+			} else {
+				flush(false)
+			}
 			if r.top == 0 && r.bottom == 0 {
 				r.top = 2
 			}
@@ -833,7 +850,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 			i++
 		}
 	}
-	flush()
+	flush(lastTurn)
 	return out
 }
 
@@ -875,7 +892,7 @@ func (v *View) splitToolsBlock(b transcript.Block, scratch *[1]toolBlockPart) []
 			j++
 		}
 		calls := b.Calls[i:j]
-		sub := transcript.Block{Kind: transcript.Tools, ID: b.ID + "#" + calls[0].Use.ID, Calls: calls}
+		sub := transcript.Block{Kind: transcript.Tools, ID: b.ID + "#" + calls[0].Use.ID, Calls: calls, CreatedAt: b.CreatedAt}
 		parts = append(parts, toolBlockPart{block: sub, lifted: l, split: true})
 		i = j
 	}

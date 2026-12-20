@@ -30,6 +30,32 @@ func TestWorkstreamToolsAreOnlyThoseOfItsServer(t *testing.T) {
 	}
 }
 
+func TestWorkstreamToolAcceptsDoubleUnderscoreNames(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{
+		"droi-workstream___update_task",
+		"droi-workstream__update_task",
+		"droi_workstream___update_task",
+		"droi_workstream__update_task",
+		"mcp__droi-workstream__update_task",
+		"mcp__droi_workstream__update_task",
+		"mcp__droi-workstream___update_task",
+		"mcp___droi-workstream___update_task",
+		"mcp___droi_workstream___update_task",
+	} {
+		c := &ToolCall{Use: protocol.ToolUse{Name: name}}
+		if got, ok := WorkstreamTool(c); !ok || got != ToolUpdateTask {
+			t.Errorf("WorkstreamTool(%q) = %q, %v", name, got, ok)
+		}
+	}
+	for _, name := range []string{"__init__", "mcp__droi-workstream__unknown", "other__update_task"} {
+		c := &ToolCall{Use: protocol.ToolUse{Name: name}}
+		if got, ok := WorkstreamTool(c); ok {
+			t.Errorf("WorkstreamTool(%q) = %q, want not a Workstream tool", name, got)
+		}
+	}
+}
+
 func TestAWorkstreamLineFollowsTheCall(t *testing.T) {
 	t.Parallel()
 	spawn := wsCall("spawn_agent", map[string]any{"title": "Docs"}, "", false)

@@ -29,11 +29,15 @@ const (
 	ToolWriteSharedFile = "write_shared_file"
 )
 
+func isWorkstreamServer(server string) bool {
+	return server == WorkstreamServer || server == "droi_workstream"
+}
+
 // WorkstreamTool is the tool of the Workstream server that call is, ok false
 // for any other call.
 func WorkstreamTool(c *ToolCall) (tool string, ok bool) {
 	server, name := ToolName(c.Use.Name)
-	if server != WorkstreamServer {
+	if !isWorkstreamServer(server) {
 		return "", false
 	}
 	switch name {

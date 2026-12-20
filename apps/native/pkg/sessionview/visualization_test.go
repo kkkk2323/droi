@@ -140,6 +140,17 @@ func TestApplyPatchInScriptShowsFileAndDiff(t *testing.T) {
 		}},
 	}
 	h := newHarness(t, sc)
+	var summaryLabel string
+	h.until("the summary", func() bool {
+		for _, txt := range h.tt.Texts() {
+			if strings.HasPrefix(txt, "Edited 1 file") {
+				summaryLabel = txt
+				return true
+			}
+		}
+		return false
+	})
+	h.click(summaryLabel)
 	h.until("ApplyPatch row shows file and diff counts", func() bool {
 		return h.hasText("apps/native/pkg/foo.go") && h.hasText("+2 −1")
 	})

@@ -128,14 +128,28 @@ func CreatedFileDiff(c *ToolCall) *Diff {
 	return d
 }
 
-// ToolName splits `<server>___<tool>`, the Daemon's name for an MCP tool;
-// Server is empty for the Daemon's own tools.
+// ToolName splits an MCP tool name into its server and tool. It strips a
+// leading `mcp___` or `mcp__` prefix, then prefers the Daemon's
+// `<server>___<tool>` form and falls back to `<server>__<tool>`. Names with
+// leading or trailing double underscores are not split; Server is empty for
+// the Daemon's own tools.
 func ToolName(name string) (server, tool string) {
-	at := strings.Index(name, "___")
-	if at <= 0 || at+3 >= len(name) {
+	rest := name
+	if r, ok := strings.CutPrefix(rest, "mcp___"); ok {
+		rest = r
+	} else if r, ok := strings.CutPrefix(rest, "mcp__"); ok {
+		rest = r
+	}
+	if strings.HasPrefix(rest, "__") || strings.HasSuffix(rest, "__") {
 		return "", name
 	}
-	return name[:at], name[at+3:]
+	if at := strings.Index(rest, "___"); at > 0 && at+3 < len(rest) {
+		return rest[:at], rest[at+3:]
+	}
+	if at := strings.Index(rest, "__"); at > 0 && at+2 < len(rest) {
+		return rest[:at], rest[at+2:]
+	}
+	return "", name
 }
 
 // SummaryPart is a bare value for a well-known input, else `key: value`.
