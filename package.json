@@ -23,7 +23,7 @@
     "check": "pnpm format:check && pnpm lint && pnpm typecheck"
   },
   "author": "kkkk2323",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "devDependencies": {
     "@types/node": "^26.6.2",
     "lucide-static": "1.47.0",
