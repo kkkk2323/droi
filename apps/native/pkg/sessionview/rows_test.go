@@ -14,37 +14,87 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
-func TestRowsCutAClusterIntoItsCalls(t *testing.T) {
-	call := func(id string, nested ...*transcript.ToolCall) *transcript.ToolCall {
-		return &transcript.ToolCall{Use: protocol.ToolUse{ID: id, Name: "Read"}, Nested: nested}
+func doneCall(id, name string, input map[string]any, err bool) *transcript.ToolCall {
+	isErr := err
+	return &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: id, Name: name},
+		Input:  input,
+		Result: &protocol.ToolResult{IsError: &isErr},
 	}
-	script := call("s", call("n1"), call("n2"))
-	e := &transcript.Entry{ID: "e", Blocks: []transcript.Block{
-		{Kind: transcript.Tools, ID: "c", Calls: []*transcript.ToolCall{call("a"), script}},
-	}}
+}
+
+func TestRowsFoldLowNoiseIntoActivitySummaryAndKeepHighSignalRows(t *testing.T) {
+	read := doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+	grep := doneCall("g1", "Grep", map[string]any{"pattern": "foo"}, false)
+	edit := doneCall("e1", "Edit", map[string]any{"file_path": "/repo/a.go"}, false)
+	exec := doneCall("x1", "Execute", map[string]any{"command": "go test"}, false)
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{
+			{Kind: transcript.Thinking, ID: "a1:0", Text: "hmm"},
+			{Kind: transcript.Tools, ID: "a1:1", Calls: []*transcript.ToolCall{read, grep, edit, exec}},
+			{Kind: transcript.Text, ID: "a1:2", Text: "Final answer"},
+		}},
+	}
 	v := &View{flags: map[string]*ui.Signal[bool]{}}
+	rows := v.cachedRows(entries, "", false)
+	// user, summary (thinking + read + grep), Edit, Execute, text, turn end
+	if len(rows) != 6 {
+		t.Fatalf("got %d rows, want 6: %+v", len(rows), rows)
+	}
+	seg := rows[1]
+	if seg.kind != rowActivitySummary || seg.activity == nil {
+		t.Fatalf("summary row = %+v", seg)
+	}
+	if seg.activity.counts.reads != 1 || seg.activity.counts.searches != 1 || len(seg.activity.items) != 3 {
+		t.Fatalf("summary = %+v", seg.activity)
+	}
+	if rows[2].kind != rowCall || rows[2].call != edit || !rows[2].standalone {
+		t.Fatalf("Edit row = %+v", rows[2])
+	}
+	if rows[3].kind != rowCall || rows[3].call != exec || !rows[3].standalone {
+		t.Fatalf("Execute row = %+v", rows[3])
+	}
+	if rows[4].kind != rowBlock || entries[1].Blocks[rows[4].block].Kind != transcript.Text {
+		t.Fatalf("reply row = %+v", rows[4])
+	}
+}
 
-	kinds := func() []rowKind {
-		var out []rowKind
-		for _, r := range v.cutRows(&rowCache{}, []*transcript.Entry{e}, "", false) {
-			out = append(out, r.kind)
-		}
-		return out
+func TestSingleLowNoiseToolStaysANativeRow(t *testing.T) {
+	read := doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{
+			{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{read}},
+			{Kind: transcript.Text, ID: "a1:1", Text: "done"},
+		}},
 	}
-	got := kinds()
-	want := []rowKind{rowCluster, rowCall, rowCall, rowNested, rowNested}
-	if len(got) != len(want) {
-		t.Fatalf("rows %v, want %v", got, want)
+	v := &View{flags: map[string]*ui.Signal[bool]{}}
+	rows := v.cachedRows(entries, "", false)
+	if len(rows) != 4 || rows[1].kind != rowCall || rows[1].call != read || !rows[1].standalone {
+		t.Fatalf("rows = %+v", rows)
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("rows %v, want %v", got, want)
-		}
-	}
+}
 
-	v.flag("cluster:c", true).Set(false)
-	if got := kinds(); len(got) != 1 || got[0] != rowCluster {
-		t.Fatalf("a folded cluster shows %v", got)
+func TestSingleExplorationScriptGetsASummaryGroup(t *testing.T) {
+	nested := doneCall("n1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+	script := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "s1", Name: transcript.ScriptTool},
+		Input:  map[string]any{"script": "// Read it\nawait tools.Read({})"},
+		Nested: []*transcript.ToolCall{nested},
+		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]`)},
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{script}}}},
+	}
+	v := &View{flags: map[string]*ui.Signal[bool]{}}
+	rows := v.cachedRows(entries, "", false)
+	if len(rows) != 3 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+		t.Fatalf("rows = %+v", rows)
+	}
+	if rows[1].activity.counts.reads != 1 || len(rows[1].activity.items) != 1 || rows[1].activity.running {
+		t.Fatalf("summary = %+v", rows[1].activity)
 	}
 }
 
@@ -125,8 +175,8 @@ func cachedRowsAgainstFreshCuts(t *testing.T, seed uint64) {
 		for i := range want {
 			g, w := got[i], want[i]
 			if g.kind != w.kind || g.key != w.key || g.e != w.e || g.block != w.block || g.call != w.call || g.top != w.top || g.bottom != w.bottom ||
-				g.first != w.first || g.streaming != w.streaming || g.end != w.end || g.inSegment != w.inSegment ||
-				g.segEvents != w.segEvents || g.segFailed != w.segFailed || g.segWorking != w.segWorking || g.groupKey != w.groupKey ||
+				g.first != w.first || g.streaming != w.streaming || g.end != w.end || g.standalone != w.standalone ||
+				!sameActivityGroup(g.activity, w.activity) || g.groupKey != w.groupKey ||
 				len(g.turn) != len(w.turn) || len(g.turn) > 0 && g.turn[0] != w.turn[0] {
 				t.Fatalf("seed %d, step %d, row %d: %+v, a fresh cut has %+v", seed, step, i, g, w)
 			}
@@ -163,8 +213,8 @@ func TestWorkstreamGroupRowsFoldAndUnfold(t *testing.T) {
 func TestFoldActivityCollapsesConsecutiveActivityAndLeavesBoundariesOutside(t *testing.T) {
 	fail := true
 	ok := false
-	readOK := &transcript.ToolCall{Use: protocol.ToolUse{ID: "t1", Name: "Read"}, Result: &protocol.ToolResult{IsError: &ok}}
-	grepFail := &transcript.ToolCall{Use: protocol.ToolUse{ID: "t2", Name: "Grep"}, Result: &protocol.ToolResult{IsError: &fail}}
+	readOK := &transcript.ToolCall{Use: protocol.ToolUse{ID: "t1", Name: "Read"}, Input: map[string]any{"file_path": "/a.go"}, Result: &protocol.ToolResult{IsError: &ok}}
+	grepFail := &transcript.ToolCall{Use: protocol.ToolUse{ID: "t2", Name: "Grep"}, Input: map[string]any{"pattern": "foo"}, Result: &protocol.ToolResult{IsError: &fail}}
 	spawn := &transcript.ToolCall{Use: protocol.ToolUse{ID: "t3", Name: transcript.WorkstreamServer + "___spawn_agent"}, Input: map[string]any{"title": "Docs"}, Result: &protocol.ToolResult{IsError: &ok}}
 	entries := []*transcript.Entry{
 		{ID: "u1", User: true, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
@@ -178,25 +228,26 @@ func TestFoldActivityCollapsesConsecutiveActivityAndLeavesBoundariesOutside(t *t
 	}
 	v := &View{env: Env{FoldActivity: true}, flags: map[string]*ui.Signal[bool]{}}
 	rows := v.cachedRows(entries, "", false)
-	// Expected: rowUser, rowActivitySegment (3 events, 1 failed), rowCall (spawn lifted), rowBlock (single Thinking, not folded), rowBlock (Text), rowTurnEnd.
-	if len(rows) != 6 {
-		t.Fatalf("got %d rows, want 6: %+v", len(rows), rows)
+	// user, summary (thinking + Read, 1 failed), failed Grep row, lifted spawn,
+	// single thinking row, text, turn end.
+	if len(rows) != 7 {
+		t.Fatalf("got %d rows, want 7: %+v", len(rows), rows)
 	}
 	seg := rows[1]
-	if seg.kind != rowActivitySegment || seg.segEvents != 3 || seg.segFailed != 1 || seg.segWorking {
-		t.Fatalf("segment = %+v", seg)
+	if seg.kind != rowActivitySummary || seg.activity == nil || seg.activity.failed != 1 || seg.activity.running {
+		t.Fatalf("summary = %+v", seg)
 	}
-	if rows[2].kind != rowCall || !rows[2].lifted {
-		t.Fatalf("lifted spawn = %+v", rows[2])
+	if seg.activity.counts.reads != 1 || len(seg.activity.items) != 2 {
+		t.Fatalf("summary counts = %+v", seg.activity)
 	}
-	if rows[3].kind != rowBlock || entries[1].Blocks[rows[3].block].Kind != transcript.Thinking {
-		t.Fatalf("single thinking should not fold: %+v", rows[3])
+	if rows[2].kind != rowCall || rows[2].call != grepFail || !rows[2].standalone {
+		t.Fatalf("failed Grep row = %+v", rows[2])
 	}
-	v.flag(seg.key, false).Set(true)
-	v.rowsGen++
-	expanded := v.cachedRows(entries, "", false)
-	if len(expanded) <= len(rows) || expanded[1].kind != rowActivitySegment || !expanded[2].inSegment {
-		t.Fatalf("expanded rows = %+v", expanded)
+	if rows[3].kind != rowCall || !rows[3].lifted {
+		t.Fatalf("lifted spawn = %+v", rows[3])
+	}
+	if rows[4].kind != rowBlock || entries[1].Blocks[rows[4].block].Kind != transcript.Thinking {
+		t.Fatalf("single thinking should not fold: %+v", rows[4])
 	}
 }
 
@@ -283,8 +334,8 @@ func TestCachedRowsAreAFreshCutWhenFoldingActivity(t *testing.T) {
 			for i := range want {
 				g, w := got[i], want[i]
 				if g.kind != w.kind || g.key != w.key || g.e != w.e || g.block != w.block || g.call != w.call || g.top != w.top || g.bottom != w.bottom ||
-					g.first != w.first || g.streaming != w.streaming || g.end != w.end || g.inSegment != w.inSegment ||
-					g.segEvents != w.segEvents || g.segFailed != w.segFailed || g.segWorking != w.segWorking || g.groupKey != w.groupKey ||
+					g.first != w.first || g.streaming != w.streaming || g.end != w.end || g.standalone != w.standalone ||
+					!sameActivityGroup(g.activity, w.activity) || g.groupKey != w.groupKey ||
 					len(g.turn) != len(w.turn) || len(g.turn) > 0 && g.turn[0] != w.turn[0] {
 					t.Fatalf("seed %d, step %d, row %d: %+v, fresh cut has %+v", seed, step, i, g, w)
 				}
@@ -310,45 +361,46 @@ func TestWakeAdjacentEntriesKeepTightSpacing(t *testing.T) {
 	}
 	v := &View{flags: map[string]*ui.Signal[bool]{}}
 	rows := v.cachedRows(entries, "", false)
-	// rows: [0]=u1, [1]=a1 cluster, [2]=a1 call, [3]=w1, [4]=a2 thinking, [5]=a2 text, [6]=a2 turnEnd
-	if len(rows) != 7 {
-		t.Fatalf("got %d rows, want 7: %+v", len(rows), rows)
+	// rows: [0]=u1, [1]=a1 Execute, [2]=w1, [3]=a2 thinking, [4]=a2 text, [5]=a2 turnEnd
+	if len(rows) != 6 {
+		t.Fatalf("got %d rows, want 6: %+v", len(rows), rows)
 	}
 	if rows[1].top != 20 {
 		t.Fatalf("entry after normal user bubble top = %v, want 20", rows[1].top)
 	}
-	if rows[2].bottom != 2 {
-		t.Fatalf("entry before wake bottom = %v, want 2", rows[2].bottom)
+	if rows[1].bottom != 2 {
+		t.Fatalf("entry before wake bottom = %v, want 2", rows[1].bottom)
 	}
-	if rows[4].top != 2 {
-		t.Fatalf("entry after wake top = %v, want 2", rows[4].top)
+	if rows[3].top != 2 {
+		t.Fatalf("entry after wake top = %v, want 2", rows[3].top)
 	}
-	if rows[6].bottom != 12 {
-		t.Fatalf("closing entry bottom = %v, want 12", rows[6].bottom)
+	if rows[5].bottom != 12 {
+		t.Fatalf("closing entry bottom = %v, want 12", rows[5].bottom)
 	}
 }
 
 func TestRowsMarkScriptNestedFirstLastAndHasNested(t *testing.T) {
-	call := func(id string, nested ...*transcript.ToolCall) *transcript.ToolCall {
-		return &transcript.ToolCall{Use: protocol.ToolUse{ID: id, Name: "Read"}, Nested: nested}
+	edit := func(id string) *transcript.ToolCall {
+		return doneCall(id, "Edit", map[string]any{"file_path": "/repo/" + id + ".go"}, false)
 	}
-	sEmpty := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s0", Name: "Script"}, Nested: []*transcript.ToolCall{}}
-	sOne := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s1", Name: "Script"}, Nested: []*transcript.ToolCall{call("n1")}}
-	sThree := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s3", Name: "Script"}, Nested: []*transcript.ToolCall{call("a"), call("b"), call("c")}}
+	// Scripts with an Edit stay high-signal rows with their nested calls.
+	sEmpty := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s0", Name: "Script"}, Nested: []*transcript.ToolCall{edit("e0")}}
+	sOne := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s1", Name: "Script"}, Nested: []*transcript.ToolCall{edit("n1")}}
+	sThree := &transcript.ToolCall{Use: protocol.ToolUse{ID: "s3", Name: "Script"}, Nested: []*transcript.ToolCall{edit("a"), edit("b"), edit("c")}}
 	e := &transcript.Entry{ID: "e1", Blocks: []transcript.Block{
 		{Kind: transcript.Tools, ID: "c1", Calls: []*transcript.ToolCall{sEmpty, sOne, sThree}},
 	}}
 	v := &View{flags: map[string]*ui.Signal[bool]{}}
 	rows := v.cachedRows([]*transcript.Entry{e}, "", false)
-	// [0]=cluster, [1]=s0, [2]=s1, [3]=n1, [4]=s3, [5]=a, [6]=b, [7]=c
+	// [0]=s0, [1]=e0, [2]=s1, [3]=n1, [4]=s3, [5]=a, [6]=b, [7]=c
 	if len(rows) != 8 {
-		t.Fatalf("got %d rows, want 8", len(rows))
+		t.Fatalf("got %d rows, want 8: %+v", len(rows), rows)
 	}
-	if rows[1].hasNested {
-		t.Fatal("empty Script marked hasNested")
+	if rows[0].kind != rowCall || !rows[0].standalone || !rows[0].hasNested {
+		t.Fatalf("s0 = %+v", rows[0])
 	}
 	if !rows[2].hasNested || !rows[4].hasNested {
-		t.Fatalf("non-empty Scripts missing hasNested: s1=%v s3=%v", rows[2].hasNested, rows[4].hasNested)
+		t.Fatalf("Scripts missing hasNested: s1=%v s3=%v", rows[2].hasNested, rows[4].hasNested)
 	}
 	if !rows[3].first || !rows[3].last {
 		t.Fatalf("single nested call first=%v last=%v, want true/true", rows[3].first, rows[3].last)

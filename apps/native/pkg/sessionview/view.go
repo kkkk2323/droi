@@ -47,6 +47,14 @@ const (
 	releaseAbove    = 5 * LoadedMessageLimit
 )
 
+// recentTurns is how many visible user turns trimming always keeps: the
+// current or last turn and the two before it.
+const recentTurns = 3
+
+// autoTopUpMaxPages bounds how many older pages Open pulls to find the turn
+// boundaries of the loaded window.
+const autoTopUpMaxPages = 100
+
 // ColumnWidth is the reading column's max-w-3xl, which the transcript,
 // the Prompts and the composer share.
 const ColumnWidth = 768
@@ -118,9 +126,8 @@ type Env struct {
 	// Empty mounts what stands in for a Session with no messages yet, and
 	// reports whether it did; false keeps the prompt to start.
 	Empty func() bool
-	// FoldActivity collapses consecutive thinking and non-Workstream tool
-	// blocks into expandable Activity segments (used for Workstream
-	// orchestrator sessions).
+	// FoldActivity is kept for callers that set it. Activity Summary
+	// folding now applies to every Session, orchestrator or not.
 	FoldActivity bool
 	// NewWebView creates a sandboxed embedded web view in the host window
 	// for rendering <droid-visualization> blocks; nil falls back to a native
@@ -214,37 +221,46 @@ type View struct {
 	activitySlot *rowSlot
 
 	// Reactive signals driving the retained UI.
-	sessionSig      *ui.Signal[*session.Session]
-	loadedSig       *ui.Signal[bool]
-	hasLoadedSig    *ui.Signal[bool]
-	loadSig         *ui.Signal[loadStatus]
-	workingSig      *ui.Signal[string]
-	compactingSig   *ui.Signal[bool]
-	retryAttemptSig *ui.Signal[int]
-	hasOlderSig     *ui.Signal[bool]
-	msgCountSig     *ui.Signal[int]
-	hasEntriesSig   *ui.Signal[bool]
-	entriesSig      *ui.Signal[[]*transcript.Entry]
-	noticesSig      *ui.Signal[[]transcript.Notice]
-	listItems       *ui.Signal[[]*rowSlot]
-	listWidthSig    *ui.Signal[float32]
-	permsSig        *ui.Signal[[]controller.Permission]
-	asksSig         *ui.Signal[[]controller.AskUser]
-	errSig          *ui.Signal[string]
-	promptErrSig    *ui.Signal[string]
-	foldActivitySig *ui.Signal[bool]
-	pendingJumpSig  *ui.Signal[string]
-	zoomOpenSig     *ui.Signal[bool]
-	zoomImgSig      *ui.Signal[zoomState]
-	listedSig       *ui.Signal[[]sessions.Summary]
-	linksMemo       *ui.Memo[*subagents.Links]
-	jobsSig         *ui.Signal[[]transcript.Job]
-	jobsStopping    *ui.Set[string]
-	bgWorkSig       *ui.Signal[bgWorkState]
+	sessionSig         *ui.Signal[*session.Session]
+	loadedSig          *ui.Signal[bool]
+	hasLoadedSig       *ui.Signal[bool]
+	loadSig            *ui.Signal[loadStatus]
+	workingSig         *ui.Signal[string]
+	compactingSig      *ui.Signal[bool]
+	retryAttemptSig    *ui.Signal[int]
+	hasOlderSig        *ui.Signal[bool]
+	msgCountSig        *ui.Signal[int]
+	hasEntriesSig      *ui.Signal[bool]
+	entriesSig         *ui.Signal[[]*transcript.Entry]
+	noticesSig         *ui.Signal[[]transcript.Notice]
+	listItems          *ui.Signal[[]*rowSlot]
+	listWidthSig       *ui.Signal[float32]
+	permsSig           *ui.Signal[[]controller.Permission]
+	asksSig            *ui.Signal[[]controller.AskUser]
+	errSig             *ui.Signal[string]
+	promptErrSig       *ui.Signal[string]
+	foldActivitySig    *ui.Signal[bool]
+	pendingJumpSig     *ui.Signal[string]
+	zoomOpenSig        *ui.Signal[bool]
+	zoomImgSig         *ui.Signal[zoomState]
+	listedSig          *ui.Signal[[]sessions.Summary]
+	linksMemo          *ui.Memo[*subagents.Links]
+	jobsSig            *ui.Signal[[]transcript.Job]
+	jobsStopping       *ui.Set[string]
+	bgWorkSig          *ui.Signal[bgWorkState]
+	runningActivitySig *ui.Signal[bool]
 
 	// Currently mounted virtual list element (nil while unmounted).
 	listEl          *ui.ListElement[*rowSlot, string]
 	disableAutoTrim bool
+	// fetchOlderPage and topUpPages replace the controller's older-page fetch
+	// and page cap in tests; nil and 0 use the controller and autoTopUpMaxPages.
+	fetchOlderPage func(cursor string) (*protocol.GetSessionMessagesResult, error)
+	topUpPages     int
+	// trimAfter holds off trimAtEnd until the Session has this many messages,
+	// so a big active turn is not rescanned on every new message.
+	trimAfter       int
+	lastUserEntryID string
 
 	// Guarded by mu: written by background goroutines (Open, loadOlder, Fail,
 	// answerFailed, StopJob) and synced onto UI signals on the main thread.
@@ -255,6 +271,14 @@ type View struct {
 	olderErr     string
 	errMsg       string
 	promptErrMsg string
+	// contextChecked marks the current load cycle as checked for a turn
+	// boundary at the top of the loaded window; autoTopping holds transcript
+	// building while older pages are fetched to reach it.
+	contextChecked bool
+	autoTopping    bool
+	// releasePending asks a Release that arrived while a load or top-up was
+	// running to run again once it finishes.
+	releasePending bool
 
 	// Mount / subscription lifecycle (ref-counted on UI thread).
 	mountCount int
@@ -269,6 +293,11 @@ type View struct {
 	md Markdown
 	// calls memoizes decoded tool call views per immutable *transcript.ToolCall.
 	calls map[*transcript.ToolCall]*callView
+	// scriptSectionsCache and activityPages keep a Script's parsed sections
+	// and each expanded group's page counts for the life of the view.
+	scriptSectionsCache map[string][]transcript.ScriptSection
+	scriptActivityCache map[string]*scriptActivityState
+	activityPages       map[string]*ui.Signal[int]
 	// seenNested and nestedAnimAt track genuinely newly arrived nested Script
 	// calls so historical sessions never play enter animations on load/scroll.
 	seenNested     map[string]struct{}
@@ -303,47 +332,48 @@ func New(id string, env Env) *View {
 	activity := &rowSlot{key: "activity", kind: rowActivity}
 	initialSlots := []*rowSlot{lead, activity}
 	v := &View{
-		answering:       ui.NewSet[string](),
-		env:             env,
-		id:              id,
-		leadSlot:        lead,
-		activitySlot:    activity,
-		rowSlots:        initialSlots,
-		slotMap:         map[string]*rowSlot{},
-		sessionSig:      ui.NewSignalFunc[*session.Session](nil, sameSessionHandle),
-		loadedSig:       ui.NewSignal(false),
-		hasLoadedSig:    ui.NewSignal(false),
-		loadSig:         ui.NewSignal(loadStatus{}),
-		workingSig:      ui.NewSignal(string(protocol.DroidWorkingStateIdle)),
-		compactingSig:   ui.NewSignal(false),
-		retryAttemptSig: ui.NewSignal(0),
-		hasOlderSig:     ui.NewSignal(false),
-		msgCountSig:     ui.NewSignal(0),
-		hasEntriesSig:   ui.NewSignal(false),
-		entriesSig:      ui.NewSignalFunc[[]*transcript.Entry](nil, nil),
-		noticesSig:      ui.NewSignalFunc[[]transcript.Notice](nil, sameNoticesSlice),
-		listItems:       ui.NewSignalFunc[[]*rowSlot](initialSlots, nil),
-		listWidthSig:    ui.NewSignal[float32](0),
-		permsSig:        ui.NewSignalFunc[[]controller.Permission](nil, nil),
-		asksSig:         ui.NewSignalFunc[[]controller.AskUser](nil, nil),
-		errSig:          ui.NewSignal(""),
-		promptErrSig:    ui.NewSignal(""),
-		foldActivitySig: ui.NewSignal(env.FoldActivity),
-		pendingJumpSig:  ui.NewSignal(""),
-		zoomOpenSig:     ui.NewSignal(false),
-		zoomImgSig:      ui.NewSignal(zoomState{}),
-		listedSig:       ui.NewSignalFunc[[]sessions.Summary](nil, sameSummarySlice),
-		jobsSig:         ui.NewSignalFunc[[]transcript.Job](nil, nil),
-		jobsStopping:    ui.NewSet[string](),
-		bgWorkSig:       ui.NewSignal(bgWorkState{}),
-		flags:           map[string]*ui.Signal[bool]{},
-		calls:           map[*transcript.ToolCall]*callView{},
-		seenNested:      map[string]struct{}{},
-		freshNested:     map[string]struct{}{},
-		nestedAnimAt:    map[string]time.Time{},
-		images:          map[string]cachedBitmap{},
-		subagentSigs:    map[string]*ui.Signal[int64]{},
-		plain:           plainComposer{text: ui.NewSignal("")},
+		answering:          ui.NewSet[string](),
+		env:                env,
+		id:                 id,
+		leadSlot:           lead,
+		activitySlot:       activity,
+		rowSlots:           initialSlots,
+		slotMap:            map[string]*rowSlot{},
+		sessionSig:         ui.NewSignalFunc[*session.Session](nil, sameSessionHandle),
+		loadedSig:          ui.NewSignal(false),
+		hasLoadedSig:       ui.NewSignal(false),
+		loadSig:            ui.NewSignal(loadStatus{}),
+		workingSig:         ui.NewSignal(string(protocol.DroidWorkingStateIdle)),
+		compactingSig:      ui.NewSignal(false),
+		retryAttemptSig:    ui.NewSignal(0),
+		hasOlderSig:        ui.NewSignal(false),
+		msgCountSig:        ui.NewSignal(0),
+		hasEntriesSig:      ui.NewSignal(false),
+		entriesSig:         ui.NewSignalFunc[[]*transcript.Entry](nil, nil),
+		noticesSig:         ui.NewSignalFunc[[]transcript.Notice](nil, sameNoticesSlice),
+		listItems:          ui.NewSignalFunc[[]*rowSlot](initialSlots, nil),
+		listWidthSig:       ui.NewSignal[float32](0),
+		permsSig:           ui.NewSignalFunc[[]controller.Permission](nil, nil),
+		asksSig:            ui.NewSignalFunc[[]controller.AskUser](nil, nil),
+		errSig:             ui.NewSignal(""),
+		promptErrSig:       ui.NewSignal(""),
+		foldActivitySig:    ui.NewSignal(env.FoldActivity),
+		pendingJumpSig:     ui.NewSignal(""),
+		zoomOpenSig:        ui.NewSignal(false),
+		zoomImgSig:         ui.NewSignal(zoomState{}),
+		listedSig:          ui.NewSignalFunc[[]sessions.Summary](nil, sameSummarySlice),
+		jobsSig:            ui.NewSignalFunc[[]transcript.Job](nil, nil),
+		jobsStopping:       ui.NewSet[string](),
+		bgWorkSig:          ui.NewSignal(bgWorkState{}),
+		runningActivitySig: ui.NewSignal(false),
+		flags:              map[string]*ui.Signal[bool]{},
+		calls:              map[*transcript.ToolCall]*callView{},
+		seenNested:         map[string]struct{}{},
+		freshNested:        map[string]struct{}{},
+		nestedAnimAt:       map[string]time.Time{},
+		images:             map[string]cachedBitmap{},
+		subagentSigs:       map[string]*ui.Signal[int64]{},
+		plain:              plainComposer{text: ui.NewSignal("")},
 	}
 	emptyLinks := &subagents.Links{RunOf: v.subagentRun}
 	v.linksMemo = ui.NewMemoFunc(func() *subagents.Links {
@@ -480,6 +510,7 @@ func (v *View) ensureMounted() {
 	c := ui.Current()
 	v.mountCount++
 	if v.mountCount == 1 {
+		v.CancelRelease()
 		var alive atomic.Bool
 		alive.Store(true)
 		post := func(fn func()) {
@@ -700,7 +731,9 @@ func (v *View) syncSession(msgsChanged bool) {
 		sess = ctl.Store().Session(v.id)
 	}
 	v.sessionSig.Set(sess)
-	loaded := sess != nil && sess.LoadState() == session.Loaded
+	// While a load or its top-up runs, keep showing the loading state rather
+	// than an empty transcript or a half-loaded window of tool rows.
+	loaded := sess != nil && sess.LoadState() == session.Loaded && !v.isLoadingNow()
 	v.loadedSig.Set(loaded)
 	if loaded {
 		v.hasLoadedSig.Set(true)
@@ -728,9 +761,16 @@ func (v *View) syncSession(msgsChanged bool) {
 	v.hasOlderSig.Set(hasOlder)
 	v.msgCountSig.Set(msgCount)
 
+	// A window of recent messages can start in the middle of a turn, or hold
+	// fewer than recentTurns user turns: pull older pages before showing it.
+	if loaded && sess != nil && hasOlder && v.maybeStartTopUp(sess) {
+		v.syncRows(0, false)
+		return
+	}
+
 	dirtyFrom := len(v.entries)
 	entriesChanged := false
-	if msgsChanged && sess != nil {
+	if msgsChanged && sess != nil && !v.autoTopUpNow() {
 		var delta transcript.BuildDelta
 		js := &v.jobs
 		now := v.env.Now()
@@ -762,6 +802,10 @@ func (v *View) syncSession(msgsChanged bool) {
 			v.hasEntriesSig.Set(len(v.entries) > 0)
 			v.entriesSig.Set(v.entries)
 			v.noticesSig.Set(v.notices)
+			if uid := lastUserEntryID(v.entries); uid != "" && uid != v.lastUserEntryID {
+				v.trimAfter = 0
+				v.lastUserEntryID = uid
+			}
 		}
 	}
 	v.syncRows(dirtyFrom, entriesChanged)
@@ -785,6 +829,7 @@ func (v *View) syncRows(dirtyFrom int, entriesChanged bool) {
 	_, running, streamingID := v.effectiveWorking()
 	rows, rowDirtyFrom, changed := v.cutRowsIncremental(&v.rowCache, v.entries, dirtyFrom, entriesChanged, streamingID, running)
 	v.trackNestedArrivals(rows, running)
+	v.runningActivitySig.Set(hasRunningActivity(rows))
 	if !changed && len(v.rowSlots) == len(rows)+2 {
 		return
 	}
@@ -943,12 +988,23 @@ func (v *View) applyRowDelta(rows []transcriptRow, rowDirtyFrom int) {
 }
 
 // Open loads the Session from the Daemon unless it is loaded or loading.
+// Once loaded, it pulls older pages when the loaded window starts inside a
+// turn or holds fewer than recentTurns user turns.
 func (v *View) Open() {
 	ctl := v.env.Controller
 	if ctl == nil {
 		return
 	}
 	if sess := ctl.Store().Session(v.id); sess != nil && sess.LoadState() == session.Loaded {
+		v.mu.Lock()
+		check := !v.contextChecked
+		if check {
+			v.contextChecked = true
+		}
+		v.mu.Unlock()
+		if check {
+			v.startTopUpIfNeeded(ctl, sess)
+		}
 		return
 	}
 	v.mu.Lock()
@@ -957,6 +1013,7 @@ func (v *View) Open() {
 		return
 	}
 	v.loading, v.loadErr = true, ""
+	v.contextChecked = true
 	v.mu.Unlock()
 	v.postUI(func() { v.syncLoad() })
 	go func() {
@@ -976,6 +1033,32 @@ func (v *View) Open() {
 			})
 		}
 		err := loadRetryingClose(v.env.Ctx, load)
+		if err == nil {
+			sess := ctl.Store().Session(v.id)
+			if v.topUpNeeded(sess) {
+				v.mu.Lock()
+				v.loading = false
+				v.autoTopping = true
+				v.olderLoading = true
+				v.olderErr = ""
+				v.mu.Unlock()
+				v.postUI(func() {
+					v.syncLoad()
+					v.syncSession(false)
+				})
+				v.fetchOlderContext(ctl, sess)
+				v.mu.Lock()
+				v.autoTopping = false
+				v.olderLoading = false
+				v.mu.Unlock()
+				v.postUI(func() {
+					v.syncLoad()
+					v.syncSession(true)
+					v.releaseIfPending()
+				})
+				return
+			}
+		}
 		v.mu.Lock()
 		v.loading = false
 		if err != nil {
@@ -985,6 +1068,7 @@ func (v *View) Open() {
 		v.postUI(func() {
 			v.syncLoad()
 			v.syncSession(true)
+			v.releaseIfPending()
 		})
 	}()
 }
@@ -1110,7 +1194,10 @@ func (v *View) loadOlder() {
 		if err != nil && len(newest) == 0 {
 			v.olderErr = err.Error()
 			v.mu.Unlock()
-			v.postUI(func() { v.syncLoad() })
+			v.postUI(func() {
+				v.syncLoad()
+				v.releaseIfPending()
+			})
 			return
 		}
 		if err != nil {
@@ -1123,7 +1210,10 @@ func (v *View) loadOlder() {
 			page[len(page)-1-i] = m
 		}
 		ctl.Store().PrependOlderMessages(v.id, page, more)
-		v.postUI(func() { v.syncLoad() })
+		v.postUI(func() {
+			v.syncLoad()
+			v.releaseIfPending()
+		})
 	}()
 }
 
@@ -1176,30 +1266,46 @@ func (v *View) flagPeek(prefix, id string, def bool) bool {
 	return def
 }
 
-// SetFoldActivity switches activity segment folding for this View,
-// recutting rows when the setting changes.
+// SetFoldActivity keeps the old setting for callers that still set it;
+// Activity Summary folding is always on now.
 func (v *View) SetFoldActivity(on bool) {
 	if v.foldActivitySig.Peek() != on {
 		v.env.FoldActivity = on
 		v.foldActivitySig.Set(on)
-		v.rowsGen++
-		v.syncRows(0, true)
 	}
 }
 
 // Release lets go of what the view holds of its Session while it is not shown.
+// A release asked for while a load or top-up runs is done when it finishes.
 func (v *View) Release() {
 	if v.Busy() {
+		v.mu.Lock()
+		if v.loading || v.olderLoading {
+			v.releasePending = true
+		}
+		v.mu.Unlock()
 		return
 	}
+	v.mu.Lock()
+	v.releasePending = false
+	v.mu.Unlock()
 	atEnd := v.listEl == nil || !v.listEl.Valid() || ui.Untrack(func() bool { return v.listEl.AtEnd() })
 	if ctl := v.env.Controller; ctl != nil {
 		if sess := ctl.Store().Session(v.id); sess != nil {
 			if n := sess.MessageCount(); n > LoadedMessageLimit && (atEnd || n > releaseAbove) {
-				ctl.Store().TrimOlderMessages(v.id, LoadedMessageLimit)
+				keep := n
+				sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) { keep = safeTrimKeep(msgs) })
+				if keep < n {
+					ctl.Store().TrimOlderMessages(v.id, keep)
+				}
 			}
 		}
 	}
+	v.trimAfter = 0
+	v.lastUserEntryID = ""
+	v.mu.Lock()
+	v.contextChecked = false
+	v.mu.Unlock()
 	v.builder.Reset()
 	v.noticeReader, v.notices = transcript.NoticeReader{}, nil
 	v.entries, v.rowCache = nil, rowCache{}
@@ -1210,6 +1316,9 @@ func (v *View) Release() {
 	v.entriesSig.Set(nil)
 	v.noticesSig.Set(nil)
 	clear(v.calls)
+	clear(v.scriptSectionsCache)
+	clear(v.scriptActivityCache)
+	clear(v.activityPages)
 	clear(v.seenNested)
 	clear(v.freshNested)
 	clear(v.nestedAnimAt)
@@ -1218,6 +1327,25 @@ func (v *View) Release() {
 	v.jobs.reader, v.jobs.byID, v.jobs.list, v.jobs.syncedWithNotice = transcript.JobReader{}, nil, nil, false
 	v.jobsSig.Set(nil)
 	v.bgWorkSig.Set(bgWorkState{})
+}
+
+// CancelRelease drops a Release that was deferred while a load or top-up ran,
+// for a view that is shown again before it finishes. A hidden view keeps its
+// pending Release.
+func (v *View) CancelRelease() {
+	v.mu.Lock()
+	v.releasePending = false
+	v.mu.Unlock()
+}
+
+func (v *View) releaseIfPending() {
+	v.mu.Lock()
+	pending := v.releasePending
+	v.mu.Unlock()
+	if !pending || v.Busy() {
+		return
+	}
+	v.Release()
 }
 
 // trimAtEnd lets go of the older messages the user read back to once the
@@ -1229,10 +1357,23 @@ func (v *View) trimAtEnd() {
 		return
 	}
 	sess := ctl.Store().Session(v.id)
-	if sess == nil || sess.MessageCount() <= keepLoadedAtEnd {
+	if sess == nil {
 		return
 	}
-	ctl.Store().TrimOlderMessages(v.id, LoadedMessageLimit)
+	n := sess.MessageCount()
+	if n <= keepLoadedAtEnd || n < v.trimAfter {
+		return
+	}
+	keep := n
+	sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) { keep = safeTrimKeep(msgs) })
+	if keep >= n-olderPage {
+		// Not enough to let go of, or the active turn holds all of it: wait
+		// until a page more arrived before scanning again.
+		v.trimAfter = n + olderPage
+		return
+	}
+	ctl.Store().TrimOlderMessages(v.id, keep)
+	v.trimAfter = 0
 }
 
 // Busy: the view holds what would be lost with it, a load or a compaction
@@ -1328,6 +1469,9 @@ type callView struct {
 }
 
 func (v *View) callView(call *transcript.ToolCall) *callView {
+	if v.calls == nil {
+		v.calls = map[*transcript.ToolCall]*callView{}
+	}
 	cv := v.calls[call]
 	if cv == nil {
 		cv = &callView{}

@@ -483,7 +483,7 @@ func TestSessionView(t *testing.T) {
 			h := newHarness(t, sessionsScenario(), theme)
 			h.openSession("Fix the login race")
 			h.until("the reply", func() bool { return h.hasText("regression test") })
-			for _, want := range []string{"Login sometimes fails", "Copy", "Reasoned for"} {
+			for _, want := range []string{"Login sometimes fails", "Copy", "Read 1 file · Took"} {
 				if !h.hasText(want) {
 					t.Errorf("no %q in %q", want, h.tt.Texts())
 				}
@@ -497,12 +497,19 @@ func TestSessionExpanded(t *testing.T) {
 	h := newHarness(t, sessionsScenario(), "")
 	h.openSession("Fix the login race")
 	h.until("the reply", func() bool { return h.hasText("regression test") })
+	h.until("the activity summary", func() bool { _, ok := h.findPrefix("Read 1 file"); return ok })
+	name, _ := h.findPrefix("Read 1 file")
+	h.click(name)
+	h.until("the Read row", func() bool { _, ok := h.findPrefix("Read:"); return ok })
+	name, _ = h.findPrefix("Read:")
+	h.click(name)
+	h.until("the Read result", func() bool { return h.hasText("refreshToken(user)") })
+	name, _ = h.findPrefix("Thought")
+	h.click(name)
 	h.until("the reasoning row", func() bool { _, ok := h.findPrefix("Reasoned for"); return ok })
-	name, _ := h.findPrefix("Reasoned for")
+	name, _ = h.findPrefix("Reasoned for")
 	h.click(name)
-	h.until("the Read row", func() bool { _, ok := h.findPrefix("Read"); return ok })
-	name, _ = h.findPrefix("Read")
-	h.click(name)
+	h.until("the reasoning", func() bool { return h.hasText("The token refresh is not awaited") })
 	h.shoot("session-expanded")
 }
 

@@ -1,0 +1,473 @@
+package sessionview
+
+import (
+	"encoding/json"
+	"fmt"
+	"image/color"
+	"strings"
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
+	"github.com/kkkk2323/droid-sdk-go/protocol"
+
+	"github.com/kkkk2323/droi/apps/native/pkg/kit"
+	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
+	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
+)
+
+func TestActivityCurrentText(t *testing.T) {
+	cases := []struct {
+		cur  activityCurrent
+		main string
+		mono string
+	}{
+		{activityCurrent{kind: curTool, tool: "Read", arg: "theme.go"}, "Reading theme.go", ""},
+		{activityCurrent{kind: curTool, tool: "Grep", arg: "\"TrimOlderMessages\""}, "Searching for \"TrimOlderMessages\"", ""},
+		{activityCurrent{kind: curTool, tool: "Glob", arg: "apps/native/pkg"}, "Listing apps/native/pkg", ""},
+		{activityCurrent{kind: curTool, tool: "LS", arg: "."}, "Listing .", ""},
+		{activityCurrent{kind: curTool, tool: "WebFetch", arg: "example.com"}, "Reading webpage example.com", ""},
+		{activityCurrent{kind: curTool, tool: "WebSearch", arg: "\"golang\""}, "Searching the web for \"golang\"", ""},
+		{activityCurrent{kind: curScript, comment: "// Read every theme surface"}, "Running Script", "// Read every theme surface"},
+		{activityCurrent{kind: curScript, summary: "Read · Grep"}, "Running Script", "· Read · Grep"},
+		{activityCurrent{kind: curThinking}, "Thinking…", ""},
+	}
+	for _, c := range cases {
+		main, mono := activityCurrentText(c.cur)
+		if main != l10n.L(c.main) || mono != c.mono {
+			t.Errorf("%+v: got (%q, %q), want (%q, %q)", c.cur, main, mono, l10n.L(c.main), c.mono)
+		}
+	}
+}
+
+func TestCurrentOfToolUsesShortPathsAndHosts(t *testing.T) {
+	if c := currentOfTool(doneCall("r", "Read", map[string]any{"file_path": "/repo/pkg/theme/theme.go"}, false)); c.arg != "theme.go" {
+		t.Errorf("Read arg = %q", c.arg)
+	}
+	if c := currentOfTool(doneCall("w", "WebFetch", map[string]any{"url": "https://docs.example.com/a/b?q=1"}, false)); c.arg != "docs.example.com" {
+		t.Errorf("WebFetch arg = %q", c.arg)
+	}
+	if c := currentOfTool(doneCall("g", "Grep", map[string]any{"pattern": "x"}, false)); c.arg != "\"x\"" {
+		t.Errorf("Grep arg = %q", c.arg)
+	}
+}
+
+func TestActivityCountsDedupeReadPathsAndOnlyCompleted(t *testing.T) {
+	read := func(id, path string, pending, failed bool) *transcript.ToolCall {
+		c := &transcript.ToolCall{Use: protocol.ToolUse{ID: id, Name: "Read"}, Input: map[string]any{"file_path": path}}
+		if !pending {
+			isErr := failed
+			c.Result = &protocol.ToolResult{IsError: &isErr}
+		}
+		return c
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{
+			read("r1", "/repo/a.go", false, false),
+			read("r2", "/repo/a.go", false, false),
+			read("r3", "/repo/b.go", false, false),
+			read("r4", "/repo/c.go", true, false),
+		}}}},
+	}
+	rows := newViewForRows().cachedRows(entries, "", true)
+	if len(rows) != 2 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+		t.Fatalf("rows = %+v", rows)
+	}
+	g := rows[1].activity
+	if g.counts.reads != 2 || !g.running || g.current.kind != curTool || g.current.arg != "c.go" {
+		t.Fatalf("group = %+v", g)
+	}
+	if got := activityPlainSummary(g); got != "Read 2 files" {
+		t.Fatalf("running summary = %q, want Read 2 files", got)
+	}
+}
+
+func newViewForRows() *View {
+	return &View{flags: map[string]*ui.Signal[bool]{}, calls: map[*transcript.ToolCall]*callView{}}
+}
+
+func TestHighSignalCallsStayStandalone(t *testing.T) {
+	ok := false
+	call := func(id, name string, input map[string]any) *transcript.ToolCall {
+		return &transcript.ToolCall{Use: protocol.ToolUse{ID: id, Name: name}, Input: input, Result: &protocol.ToolResult{IsError: &ok}}
+	}
+	high := []*transcript.ToolCall{
+		call("e", "Edit", map[string]any{"file_path": "/a.go"}),
+		call("w", "Write", map[string]any{"file_path": "/b.go"}),
+		call("d", "Delete", map[string]any{"file_path": "/c.go"}),
+		call("p", "ApplyPatch", nil),
+		call("x", "Execute", map[string]any{"command": "go test"}),
+		call("t", "Task", map[string]any{"description": "do"}),
+		call("q", "AskUser", map[string]any{"question": "ok?"}),
+		call("m", "memory___memory_search", map[string]any{"query": "x"}),
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: high}}},
+	}
+	v := newViewForRows()
+	rows := v.cachedRows(entries, "", false)
+	if len(rows) != len(high)+2 {
+		t.Fatalf("got %d rows, want %d: %+v", len(rows), len(high)+2, rows)
+	}
+	for i, c := range high {
+		r := rows[i+1]
+		if r.kind != rowCall || r.call != c || !r.standalone {
+			t.Fatalf("row %d = %+v, want standalone %s", i+1, r, c.Use.Name)
+		}
+	}
+}
+
+func TestPureWaitForScriptIsTransparentBesideAScript(t *testing.T) {
+	nested := doneCall("n1", "Read", map[string]any{"file_path": "/a.go"}, false)
+	script := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "s1", Name: transcript.ScriptTool},
+		Input:  map[string]any{"script": "// Read\nawait tools.Read({})"},
+		Nested: []*transcript.ToolCall{nested},
+		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]`)},
+	}
+	wait := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "w1", Name: transcript.WaitForScriptTool},
+		Input:  map[string]any{"toolCallId": "s1", "action": "status"},
+		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]`)},
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{script, wait}}}},
+	}
+	rows := newViewForRows().cachedRows(entries, "", false)
+	if len(rows) != 3 || rows[1].kind != rowActivitySummary {
+		t.Fatalf("rows = %+v", rows)
+	}
+	if len(rows[1].activity.items) != 1 || rows[1].activity.items[0].kind != actScript {
+		t.Fatalf("items = %+v", rows[1].activity.items)
+	}
+}
+
+func (h *harness) click(name string) {
+	h.t.Helper()
+	if err := h.tt.Click(name); err != nil {
+		h.t.Fatalf("click %q: %v; texts %q", name, err, h.tt.Texts())
+	}
+	h.frame()
+}
+
+func TestActivitySummaryCompletedRowAndExpandedReads(t *testing.T) {
+	var msgs []fakedaemon.Message
+	msgs = append(msgs, fakedaemon.Message{Role: "user", Text: "fix the timeout"})
+	var calls []map[string]any
+	var results []fakedaemon.Message
+	for i := range 5 {
+		id := fmt.Sprintf("r%d", i)
+		calls = append(calls, map[string]any{"type": "tool_use", "id": id, "name": "Read", "input": map[string]any{"file_path": fmt.Sprintf("apps/native/pkg/auth/file%d.go", i)}})
+		results = append(results, fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": id, "content": "package auth"}}})
+	}
+	calls = append(calls,
+		map[string]any{"type": "tool_use", "id": "g1", "name": "Grep", "input": map[string]any{"pattern": "timeout"}},
+		map[string]any{"type": "tool_use", "id": "e1", "name": "Edit", "input": map[string]any{"file_path": "apps/native/pkg/auth/session.go", "old_string": "a", "new_string": "b"}},
+		map[string]any{"type": "tool_use", "id": "x1", "name": "Execute", "input": map[string]any{"command": "go test ./apps/native/pkg/auth"}},
+	)
+	msgs = append(msgs, fakedaemon.Message{Role: "assistant", Content: calls})
+	results = append(results,
+		fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "g1", "content": "a.go:1: timeout"}}},
+		fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "e1", "content": `{"diffLines":[]}`}}},
+		fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "x1", "content": "ok"}}},
+	)
+	msgs = append(msgs, results...)
+	msgs = append(msgs, fakedaemon.Message{Role: "assistant", Text: "Fixed the timeout."})
+	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Ordinary", Cwd: "/repo", Messages: msgs}}})
+	var summaryLabel string
+	h.until("the summary", func() bool {
+		for _, txt := range h.tt.Texts() {
+			if strings.HasPrefix(txt, "Read 5 files") {
+				summaryLabel = txt
+				return true
+			}
+		}
+		return false
+	})
+	if !strings.Contains(summaryLabel, "Searched 1 time") {
+		t.Fatalf("summary = %q", summaryLabel)
+	}
+	if !h.hasText("Edit: apps/native/pkg/auth/session.go") || !h.hasText("Execute: go test ./apps/native/pkg/auth") {
+		t.Fatalf("high-signal rows missing: %q", h.tt.Texts())
+	}
+	if h.hasText("Read: apps/native/pkg/auth/file0.go") || h.hasText("Grep: timeout") {
+		t.Fatalf("low-noise rows visible before expanding: %q", h.tt.Texts())
+	}
+	h.click(summaryLabel)
+	h.until("expanded reads and searches", func() bool {
+		return h.hasText("Read: apps/native/pkg/auth/file0.go") && h.hasText("Grep: timeout") && h.hasText("Read files · 5") && h.hasText("Search · 1")
+	})
+}
+
+func TestActivitySummaryScriptRunningShowsCommentAndCompletedCounts(t *testing.T) {
+	script := "// Read every theme surface\nfor (const f of files) await tools.Read({ file_path: f });"
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "check the theme"},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": script}},
+		}},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "n1", "name": "Read", "input": map[string]any{"file_path": "apps/native/pkg/theme/theme.go"},
+				"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+		}},
+		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "n1", "content": "package theme"}}},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "n2", "name": "Read", "input": map[string]any{"file_path": "apps/native/pkg/theme/contrast.go"},
+				"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+		}},
+	}
+	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Running script", Cwd: "/repo", Messages: msgs}}})
+	h.until("the running summary", func() bool {
+		return h.hasText("Running Script") && h.hasText("// Read every theme surface") && h.hasText("Read 1 file")
+	})
+	if h.hasText("活动") || h.hasText("events") {
+		t.Fatalf("old event count shown: %q", h.tt.Texts())
+	}
+	h.click("Running Script // Read every theme surface, Read 1 file")
+	h.until("the expanded script", func() bool {
+		return h.hasText("2 files") && h.hasText("Read: apps/native/pkg/theme/theme.go") && h.hasText("Read: apps/native/pkg/theme/contrast.go")
+	})
+}
+
+func TestActivitySummaryCompletedScriptWithRunningNestedCallShowsIt(t *testing.T) {
+	script := "// Read every theme surface\nfor (const f of files) await tools.Read({ file_path: f });"
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "check the theme"},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": script}},
+		}},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "n1", "name": "Read", "input": map[string]any{"file_path": "apps/native/pkg/theme/theme.go"},
+				"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+		}},
+		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "n1", "content": "package theme"}}},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "n2", "name": "Read", "input": map[string]any{"file_path": "apps/native/pkg/theme/contrast.go"},
+				"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+		}},
+		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
+			{"type": "text", "text": "[Script completed · 1 call]"},
+			{"type": "text", "text": `{"toolCallId":"s1","status":"completed"}`},
+		}}}},
+	}
+	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Running nested", Cwd: "/repo", Messages: msgs}}})
+	h.until("the running nested action", func() bool {
+		return h.hasText("Reading contrast.go") && h.hasText("Read 1 file")
+	})
+}
+
+func TestActivitySummaryScriptCompletedSectionsAndPagination(t *testing.T) {
+	script := "// Read the three configs\nawait tools.Read({ file_path: 'a' });\nawait tools.Read({ file_path: 'b' });\nawait tools.Read({ file_path: 'c' });\n" +
+		"// Read every theme surface\nfor (const f of files) await tools.Read({ file_path: f });"
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "audit the theme"},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": script}},
+		}},
+	}
+	const reads = 60
+	for i := range reads {
+		use := fmt.Sprintf("n%d", i)
+		msgs = append(msgs,
+			fakedaemon.Message{Role: "assistant", Content: []map[string]any{
+				{"type": "tool_use", "id": use, "name": "Read", "input": map[string]any{"file_path": fmt.Sprintf("apps/native/pkg/theme/file%02d.go", i)},
+					"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+			}},
+			fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": use, "content": "package theme"}}},
+		)
+	}
+	msgs = append(msgs, fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
+		{"type": "text", "text": "[Script completed · 60 calls · log: /tmp/script.log]"},
+		{"type": "text", "text": "{\"toolCallId\":\"s1\",\"status\":\"completed\"}"},
+	}}}})
+	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Script", Cwd: "/repo", Messages: msgs}}})
+	var summaryLabel string
+	h.until("the summary", func() bool {
+		for _, txt := range h.tt.Texts() {
+			if strings.HasPrefix(txt, "Read 60 files") {
+				summaryLabel = txt
+				return true
+			}
+		}
+		return false
+	})
+	h.click(summaryLabel)
+	h.until("the first section open", func() bool {
+		return h.hasText("// Read the three configs") && h.hasText("Read: apps/native/pkg/theme/file00.go")
+	})
+	if h.hasText("Read: apps/native/pkg/theme/file03.go") {
+		t.Fatalf("the 57-file section is open before its head is clicked: %q", h.tt.Texts())
+	}
+	h.click("// Read every theme surface 57 files")
+	h.until("the first 50 files", func() bool {
+		return h.hasText("Read: apps/native/pkg/theme/file52.go") && h.hasText("Show the other 7 files")
+	})
+	if h.hasText("Read: apps/native/pkg/theme/file53.go") {
+		t.Fatalf("more than 50 files rendered before show more: %q", h.tt.Texts())
+	}
+	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 1200)
+	h.frame()
+	h.click("Show the other 7 files")
+	h.until("all 57 files", func() bool {
+		return h.hasText("Read: apps/native/pkg/theme/file59.go") && !h.hasText("Show the other")
+	})
+
+	// The Script header opens the Script detail: source, stats and log path.
+	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, -100000)
+	h.frame()
+	h.click("Script: Read")
+	h.until("the script detail", func() bool {
+		_, copyOK := h.tt.Find("Copy log path")
+		return h.hasText("SOURCE") && h.hasText("60 calls") && h.hasText("/tmp/script.log") && copyOK
+	})
+}
+
+func TestActivityOnlyThinkingDoesNotRepeatDuration(t *testing.T) {
+	g := &activityGroup{counts: activityCounts{}, thoughts: 1, thinkingMs: 5000, startedAt: 1000, endedAt: 6000}
+	if got := activityCompletedLabel(g); got != "Thought for 5s" {
+		t.Fatalf("completed label = %q, want Thought for 5s", got)
+	}
+	k := kit.New(theme.Parse("light"), theme.FontChoice(""), theme.TextSize(""), 1)
+	var parts []string
+	for _, span := range activityCompletedSpans(k, k.T, g) {
+		parts = append(parts, span.Text)
+	}
+	if got := strings.Join(parts, ""); got != "Thought for 5s" {
+		t.Fatalf("completed spans = %q, want Thought for 5s", got)
+	}
+}
+
+func TestImageOnlyScriptStaysStandaloneAndShowsPicture(t *testing.T) {
+	photo := solidPhoto(t, color.RGBA{R: 200, G: 30, B: 30, A: 255})
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "show the picture"},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": "// Read and show\nawait tools.Read({ file_path: 'a.go' });"}},
+			{"type": "tool_use", "id": "n1", "name": "Read", "input": map[string]any{"file_path": "a.go"},
+				"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+		}},
+		{Role: "tool", Content: []map[string]any{
+			{"type": "tool_result", "toolUseId": "n1", "content": "package a"},
+			{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
+				{"type": "image", "source": map[string]any{"type": "base64", "mediaType": "image/png", "data": photo}},
+			}},
+		}},
+	}
+	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Picture script", Cwd: "/repo", Messages: msgs}}})
+	h.until("the standalone Script row", func() bool {
+		_, ok := h.tt.Find("Script: Read")
+		return ok
+	})
+	if h.hasText("Read 1 file") {
+		t.Fatalf("image-only Script was folded into an Activity Summary: %q", h.tt.Texts())
+	}
+	h.click("Script: Read")
+	h.until("the picture from the Script", func() bool {
+		_, ok := h.tt.Find("Picture from Script")
+		return ok && h.hasText("OUTPUT")
+	})
+}
+
+func TestActivitySummaryCountsUseSingularForOne(t *testing.T) {
+	cases := []struct {
+		counts activityCounts
+		want   string
+	}{
+		{activityCounts{edits: 1}, "Changed 1 file"},
+		{activityCounts{edits: 2}, "Changed 2 files"},
+		{activityCounts{creates: 1}, "Created 1 file"},
+		{activityCounts{creates: 2}, "Created 2 files"},
+		{activityCounts{commands: 1}, "Ran 1 command"},
+		{activityCounts{commands: 2}, "Ran 2 commands"},
+		{activityCounts{reads: 1}, "Read 1 file"},
+		{activityCounts{reads: 2}, "Read 2 files"},
+		{activityCounts{searches: 1}, "Searched 1 time"},
+		{activityCounts{searches: 2}, "Searched 2 times"},
+		{activityCounts{other: 1}, "Other 1 action"},
+		{activityCounts{other: 2}, "Other 2 actions"},
+	}
+	for _, c := range cases {
+		g := &activityGroup{counts: c.counts}
+		if got := activityCompletedLabel(g); got != c.want {
+			t.Errorf("%+v: got %q, want %q", c.counts, got, c.want)
+		}
+	}
+	ok := false
+	call := func(id, name string) *transcript.ToolCall {
+		return &transcript.ToolCall{Use: protocol.ToolUse{ID: id, Name: name}, Result: &protocol.ToolResult{IsError: &ok}}
+	}
+	sectionCases := []struct {
+		calls []*transcript.ToolCall
+		want  string
+	}{
+		{[]*transcript.ToolCall{call("r1", "Read")}, "1 file"},
+		{[]*transcript.ToolCall{call("r1", "Read"), call("r2", "Read")}, "2 files"},
+		{[]*transcript.ToolCall{call("g1", "Grep")}, "Searched 1 time"},
+		{[]*transcript.ToolCall{call("g1", "Grep"), call("g2", "Grep")}, "Searched 2 times"},
+		{[]*transcript.ToolCall{call("l1", "Task")}, "1 call"},
+	}
+	for _, c := range sectionCases {
+		if got := activitySectionCallsLabel(c.calls); got != c.want {
+			t.Errorf("section %d calls: got %q, want %q", len(c.calls), got, c.want)
+		}
+	}
+}
+
+func TestActivitySummaryMoreButtonUsesSingularForOne(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tool   string
+		script string
+		header string
+		want   string
+	}{
+		{"files", "Read", "// Read every theme surface\nfor (const f of files) await tools.Read({ file_path: f });", "// Read every theme surface 51 files", "Show the other 1 file"},
+		{"items", "Grep", "// Search for colors\nfor (const f of files) await tools.Grep({ pattern: f });", "// Search for colors Searched 51 times", "Show the other 1 item"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs := []fakedaemon.Message{
+				{Role: "user", Text: "go"},
+				{Role: "assistant", Content: []map[string]any{
+					{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": tc.script}},
+				}},
+			}
+			for i := range 51 {
+				id := fmt.Sprintf("n%d", i)
+				input := map[string]any{"file_path": fmt.Sprintf("file%02d.go", i)}
+				if tc.tool == "Grep" {
+					input = map[string]any{"pattern": fmt.Sprintf("p%d", i)}
+				}
+				msgs = append(msgs,
+					fakedaemon.Message{Role: "assistant", Content: []map[string]any{
+						{"type": "tool_use", "id": id, "name": tc.tool, "input": input,
+							"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+					}},
+					fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": id, "content": "ok"}}},
+				)
+			}
+			msgs = append(msgs, fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
+				{"type": "text", "text": "[Script completed · 51 calls]"},
+				{"type": "text", "text": "{\"toolCallId\":\"s1\",\"status\":\"completed\"}"},
+			}}}})
+			h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Script", Cwd: "/repo", Messages: msgs}}})
+			var summary string
+			h.until("the summary", func() bool {
+				for _, txt := range h.tt.Texts() {
+					if strings.HasPrefix(txt, "Read 51 files") || strings.HasPrefix(txt, "Searched 51 times") {
+						summary = txt
+						return true
+					}
+				}
+				return false
+			})
+			h.click(summary)
+			h.until("the section", func() bool { _, ok := h.tt.Find(tc.header); return ok })
+			h.click(tc.header)
+			h.until("the singular more button", func() bool { return h.hasText(tc.want) })
+		})
+	}
+}
