@@ -197,6 +197,33 @@ await tools.Grep({ pattern: 'contrast' });
 	}
 }
 
+func TestMapScriptCallsMapsWorkstreamDoubleUnderscoreNames(t *testing.T) {
+	script := "// Inspect\n" +
+		"await tools.droi_workstream.list_agents({});\n" +
+		"await tools.droi_workstream.update_task({ task_id: 'TASK-1' });\n" +
+		"// Write\n" +
+		"await tools.droi_workstream.write_shared_file({ path: 'plan.md' });\n"
+	calls := []*ToolCall{
+		nestedCall("n1", "droi-workstream__list_agents"),
+		nestedCall("n2", "droi-workstream___update_task"),
+		nestedCall("n3", "mcp__droi-workstream__write_shared_file"),
+	}
+	mapped, unknown := MapScriptCalls(scriptCall(script, calls...))
+	if len(unknown) != 0 || len(mapped) != 2 {
+		t.Fatalf("mapped = %#v, unknown = %v", mapped, unknown)
+	}
+	if mapped[0].Comment != "// Inspect" || len(mapped[0].Calls) != 2 || mapped[0].Calls[0] != calls[0] || mapped[0].Calls[1] != calls[1] {
+		t.Fatalf("inspect section = %#v", mapped[0])
+	}
+	if mapped[1].Comment != "// Write" || len(mapped[1].Calls) != 1 || mapped[1].Calls[0] != calls[2] {
+		t.Fatalf("write section = %#v", mapped[1])
+	}
+	_, unknown = MapScriptCalls(scriptCall("// Agents\nawait tools.droi_workstream.list_agents({});\n", nestedCall("x", "other__list_agents")))
+	if len(unknown) != 1 {
+		t.Fatalf("cross-server Workstream call mapped: unknown = %v", unknown)
+	}
+}
+
 func TestScriptSectionsLexesJSRegexQuotesAndTemplates(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -500,22 +527,29 @@ func TestIsExplorationTool(t *testing.T) {
 		"web_search", "web_fetch", "web_reader", "web_search_advanced_exa", "web-search-exa",
 		"exa__web_search_exa", "exa__web_fetch_exa", "exa___web_search_exa",
 		"metaso__web_search", "metaso__metaso_web_search", "metaso__web_reader",
+		"droi-workstream__list_agents", "droi-workstream___list_tasks", "droi_workstream__read_task",
+		"droi_workstream___list_agents", "mcp__droi-workstream__list_agents", "mcp__droi_workstream__read_task",
 	} {
 		if !IsExplorationTool(name) {
 			t.Errorf("%s is not an exploration tool", name)
 		}
-		if !IsSearchTool(name) && name != "Read" {
+		if !IsSearchTool(name) && name != "Read" && !IsReadOnlyWorkstreamTool(name) {
 			t.Errorf("%s is not a search tool", name)
 		}
 	}
 	for _, name := range []string{
 		"Edit", "Create", "Execute", "Task", "AskUser", "Script", "memory___search", "memory___memory_search",
 		"exa__web_search_write", "metaso__web_send", "mcp__web_search_execute", "web_search_and_write", "write_web_search",
-		"droi-workstream___create_task", "ToolSearch", "TodoWrite",
+		"droi-workstream___create_task", "droi-workstream__update_task", "droi-workstream___spawn_agent",
+		"droi-workstream__write_shared_file", "mcp__droi-workstream__create_task", "droi_workstream__send_message",
+		"ToolSearch", "TodoWrite",
 	} {
 		if IsExplorationTool(name) {
 			t.Errorf("%s is an exploration tool", name)
 		}
+	}
+	if IsSearchTool("droi-workstream__list_agents") || IsSearchTool("droi_workstream___read_task") {
+		t.Error("read-only Workstream queries are lookups, not searches")
 	}
 	for _, name := range []string{"ToolSearch", "TodoWrite"} {
 		if !IsMetadataTool(name) || !IsLowNoiseTool(name) {

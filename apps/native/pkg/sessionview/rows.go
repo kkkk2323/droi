@@ -645,14 +645,14 @@ func (v *View) callSlotRow(slot *rowSlot) {
 	})
 }
 
-// foldActivityTurn folds the low-noise exploration and thinking of one turn
-// into Activity Summary rows: high-signal calls, text, Workstream rows and
-// turn ends end the current group and stay rows of their own.
+// foldActivityTurn folds the execution process of one turn into Activity
+// Summary rows: high-signal calls, text, Workstream write rows and turn ends
+// end the current group and stay rows of their own.
 func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64) []transcriptRow {
 	turn := slices.Clone(rows[start:])
 	out := rows[:start]
 	var items []activityItem
-	var waitRows []transcriptRow
+	var metadataRows []transcriptRow
 	var failedRows []transcriptRow
 	var groupTop, groupBottom float32
 	groupFailed := 0
@@ -690,22 +690,22 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		if !hasGroup {
 			return
 		}
-		nonWait := 0
+		nonMetadata := 0
 		for _, it := range items {
-			if it.kind != actWait {
-				nonWait++
+			if it.kind != actMetadata {
+				nonMetadata++
 			}
 		}
-		if nonWait == 0 {
+		if nonMetadata == 0 {
 			first := true
 			last := -1
-			for _, wr := range waitRows {
+			for _, mr := range metadataRows {
 				top := float32(2)
 				if first {
 					top = groupTop
 					first = false
 				}
-				emitStandalone(wr, top, 0)
+				emitStandalone(mr, top, 0)
 				last = len(out) - 1
 			}
 			for _, fr := range failedRows {
@@ -721,22 +721,18 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				out[last].bottom = groupBottom
 			}
 		} else {
-			if len(waitRows) > 0 {
+			if len(metadataRows) > 0 {
 				filtered := items[:0]
 				for _, it := range items {
-					if it.kind != actWait {
+					if it.kind != actMetadata {
 						filtered = append(filtered, it)
 					}
 				}
 				items = filtered
 			}
-			if len(items) == 1 && groupFailed == 0 && (items[0].kind == actThinking || items[0].kind == actTool) {
+			if len(items) == 1 && groupFailed == 0 && (items[0].kind == actTool || items[0].kind == actWait) {
 				it := items[0]
-				if it.kind == actThinking {
-					out = append(out, transcriptRow{kind: rowBlock, key: it.key, e: it.e, block: it.block, top: groupTop, bottom: groupBottom})
-				} else {
-					emitStandalone(transcriptRow{kind: rowCall, key: it.key, e: it.e, block: it.block, call: it.call, first: true, hasNested: len(it.call.Nested) > 0}, groupTop, groupBottom)
-				}
+				emitStandalone(transcriptRow{kind: rowCall, key: it.key, e: it.e, block: it.block, call: it.call, first: true, hasNested: len(it.call.Nested) > 0}, groupTop, groupBottom)
 			} else {
 				gkey := "actsum:" + items[0].key
 				g := v.buildActivityGroup(gkey, items, streamingID, groupFailed, turnStartedAt)
@@ -750,7 +746,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				out[last].bottom = groupBottom
 			}
 		}
-		items, waitRows, failedRows = nil, nil, nil
+		items, metadataRows, failedRows = nil, nil, nil
 		groupFailed = 0
 		hasGroup = false
 	}
@@ -777,8 +773,8 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				if transcript.IsMetadataTool(r.call.Use.Name) {
 					// Quiet metadata joins the group silently; a group of only
 					// metadata keeps its standalone rows.
-					addItem(activityItem{kind: actWait, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
-					waitRows = append(waitRows, r)
+					addItem(activityItem{kind: actMetadata, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
+					metadataRows = append(metadataRows, r)
 				} else {
 					addItem(activityItem{kind: actTool, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
 				}
@@ -790,7 +786,6 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				i = j
 			case actClassWait:
 				addItem(activityItem{kind: actWait, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
-				waitRows = append(waitRows, r)
 				groupBottom = nestedBottom
 				i = j
 			case actClassFailedLow:

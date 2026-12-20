@@ -28,21 +28,31 @@ func TestAFoldOpenedAtTheEndKeepsItsPlace(t *testing.T) {
 	for range 5 {
 		h.frame()
 	}
-	before, ok := h.tt.Find("Reasoned for 3s")
+	before, ok := h.tt.Find("Thought for 3s")
 	if !ok {
 		t.Fatalf("no fold in %q", h.tt.Texts())
 	}
-	if err := h.tt.Click("Reasoned for 3s"); err != nil {
+	if err := h.tt.Click("Thought for 3s"); err != nil {
 		t.Fatal(err)
 	}
-	h.until("the reasoning", func() bool { return h.hasText("A line of reasoning") })
+	h.until("the thought section", func() bool {
+		_, ok := h.tt.Find("Thought · 1 · 3s")
+		return ok
+	})
 	for range 10 {
 		h.frame()
 	}
-	after, _ := h.tt.Find("Reasoned for 3s")
+	after, _ := h.tt.Find("Thought for 3s")
 	if d := after.Y - before.Y; d > 1 || d < -1 {
 		t.Fatalf("the fold moved from %v to %v as it opened", before.Y, after.Y)
 	}
+	h.click("Thought · 1 · 3s")
+	h.until("the reasoning row", func() bool {
+		_, ok := h.tt.Find("Reasoned for 3s")
+		return ok
+	})
+	h.click("Reasoned for 3s")
+	h.until("the reasoning", func() bool { return h.hasText("A line of reasoning") })
 
 	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 100000)
 	h.until("the end", func() bool {

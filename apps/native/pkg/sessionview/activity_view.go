@@ -360,7 +360,7 @@ func activitySectionCallsLabel(calls []*transcript.ToolCall) string {
 	if len(calls) == 0 {
 		return ""
 	}
-	allRead, allSearch := true, true
+	allRead, allSearch, allLookup := true, true, true
 	for _, c := range calls {
 		if c.Use.Name != "Read" {
 			allRead = false
@@ -368,12 +368,17 @@ func activitySectionCallsLabel(calls []*transcript.ToolCall) string {
 		if !isSearchToolName(c.Use.Name) {
 			allSearch = false
 		}
+		if !transcript.IsReadOnlyWorkstreamTool(c.Use.Name) {
+			allLookup = false
+		}
 	}
 	switch {
 	case allRead:
 		return countL(len(activityPathSet(calls)), l10n.N("%d file"), l10n.N("%d files"))
 	case allSearch:
 		return countL(len(calls), l10n.N("Searched %d time"), l10n.N("Searched %d times"))
+	case allLookup:
+		return countL(len(calls), l10n.N("Looked up %d item"), l10n.N("Looked up %d items"))
 	}
 	return countCallsLabel(len(calls))
 }
@@ -407,11 +412,46 @@ func (v *View) activityExpanded(g *activityGroup) {
 	k, _ := v.look()
 	ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
 		for _, it := range g.items {
-			if it.kind == actScript {
+			switch it.kind {
+			case actScript:
 				v.activityScriptBlock(g, it)
+			case actWait:
+				v.activityWaitBlock(it)
 			}
 		}
 		v.activityNonScriptSections(g)
+	})
+}
+
+func (v *View) activityWaitBlock(item activityItem) {
+	k, t := v.look()
+	call := item.call
+	run := v.scriptRun(call)
+	summary := transcript.Summary(call)
+	if summary == "" {
+		summary = transcript.ScriptSummary(call)
+	}
+	open := v.flag("wait:"+call.Use.ID, false)
+	ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
+		p := v.rowTrigger(open, call.Use.Name+": "+summary)
+		p.Trigger.Children(func() {
+			k.Icon("clock", 14, t.MutedForeground)
+			k.Text(call.Use.Name, 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.NoShrink(true))
+			k.Text(summary, 11.5, 17.25).Style(
+				s.Font(k.Mono), s.TextColor(t.MutedForeground),
+				s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+			)
+			switch {
+			case call.Result == nil || run.Status == "running":
+				k.Spinner(13, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
+			case callIsFailedResult(call) || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled":
+				k.Icon("circle-x", 13, t.DestructiveForeground).Label(l10n.L("Failed"))
+			default:
+				k.Icon("check", 13, t.Success).Label(l10n.L("Succeeded"))
+			}
+			v.quietChevron(open, 12)
+		})
+		p.Panel(func(ui.Element) { v.scriptDetail(call, run) })
 	})
 }
 
@@ -556,26 +596,45 @@ func (v *View) activityMoreButton(pageSig *ui.Signal[int], remaining int, files 
 
 func (v *View) activityNonScriptSections(g *activityGroup) {
 	var thoughts []activityItem
-	var reads, searches, others []*transcript.ToolCall
+	var edits, creates, commands, reads, searches, lookups, others []*transcript.ToolCall
 	for _, it := range g.items {
 		switch it.kind {
 		case actThinking:
 			thoughts = append(thoughts, it)
 		case actTool:
-			switch it.call.Use.Name {
-			case "Read":
+			name := it.call.Use.Name
+			switch {
+			case transcript.IsEditTool(name):
+				edits = append(edits, it.call)
+			case transcript.IsCreateTool(name):
+				creates = append(creates, it.call)
+			case transcript.IsCommandTool(name):
+				commands = append(commands, it.call)
+			case name == "Read":
 				reads = append(reads, it.call)
+			case transcript.IsReadOnlyWorkstreamTool(name):
+				lookups = append(lookups, it.call)
+			case isSearchToolName(name):
+				searches = append(searches, it.call)
 			default:
-				if isSearchToolName(it.call.Use.Name) {
-					searches = append(searches, it.call)
-				} else {
-					others = append(others, it.call)
-				}
+				others = append(others, it.call)
 			}
 		}
 	}
 	if len(thoughts) > 0 {
 		v.activityThoughtSection(g, thoughts)
+	}
+	if len(edits) > 0 {
+		label := countL(len(activityUniquePaths(edits)), l10n.N("Edited file · %d"), l10n.N("Edited files · %d"))
+		v.activityCallSection(g, "edits", label, edits, len(edits) <= 8)
+	}
+	if len(creates) > 0 {
+		label := countL(len(activityUniquePaths(creates)), l10n.N("Created file · %d"), l10n.N("Created files · %d"))
+		v.activityCallSection(g, "creates", label, creates, len(creates) <= 8)
+	}
+	if len(commands) > 0 {
+		label := countL(len(commands), l10n.N("Command · %d"), l10n.N("Commands · %d"))
+		v.activityCallSection(g, "commands", label, commands, len(commands) <= 8)
 	}
 	if len(reads) > 0 {
 		label := countL(len(activityPathSet(reads)), l10n.N("Read file · %d"), l10n.N("Read files · %d"))
@@ -585,8 +644,12 @@ func (v *View) activityNonScriptSections(g *activityGroup) {
 		label := countL(len(searches), l10n.N("Search · %d"), l10n.N("Searches · %d"))
 		v.activityCallSection(g, "searches", label, searches, len(searches) <= 8)
 	}
+	if len(lookups) > 0 {
+		label := countL(len(lookups), l10n.N("Lookup · %d"), l10n.N("Lookups · %d"))
+		v.activityCallSection(g, "lookups", label, lookups, len(lookups) <= 8)
+	}
 	if len(others) > 0 {
-		label := countL(len(others), l10n.N("Other action · %d"), l10n.N("Other actions · %d"))
+		label := countL(len(others), l10n.N("Tool · %d"), l10n.N("Tools · %d"))
 		v.activityCallSection(g, "others", label, others, len(others) <= 8)
 	}
 }

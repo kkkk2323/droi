@@ -30,6 +30,17 @@ func TestActivityCurrentText(t *testing.T) {
 		{activityCurrent{kind: curTool, tool: "LS", arg: "."}, "Listing .", ""},
 		{activityCurrent{kind: curTool, tool: "WebFetch", arg: "example.com"}, "Reading webpage example.com", ""},
 		{activityCurrent{kind: curTool, tool: "WebSearch", arg: "\"golang\""}, "Searching the web for \"golang\"", ""},
+		{activityCurrent{kind: curTool, tool: "list_agents"}, "Listing available agents", ""},
+		{activityCurrent{kind: curTool, tool: "list_tasks"}, "Listing tasks", ""},
+		{activityCurrent{kind: curTool, tool: "read_task"}, "Reading task", ""},
+		{activityCurrent{kind: curTool, tool: "Execute", arg: "go test ./..."}, "Running go test ./...", ""},
+		{activityCurrent{kind: curTool, tool: "Execute"}, "Running a command", ""},
+		{activityCurrent{kind: curTool, tool: "Edit", arg: "a.go"}, "Editing a.go", ""},
+		{activityCurrent{kind: curTool, tool: "ApplyPatch", arg: "a.go"}, "Editing a.go", ""},
+		{activityCurrent{kind: curTool, tool: "Edit"}, "Editing a file", ""},
+		{activityCurrent{kind: curTool, tool: "Create", arg: "b.go"}, "Creating b.go", ""},
+		{activityCurrent{kind: curTool, tool: "Create"}, "Creating a file", ""},
+		{activityCurrent{kind: curTool, tool: "memory_search"}, "Running memory_search", ""},
 		{activityCurrent{kind: curScript, comment: "// Read every theme surface"}, "Running Script", "// Read every theme surface"},
 		{activityCurrent{kind: curScript, summary: "Read · Grep"}, "Running Script", "· Read · Grep"},
 		{activityCurrent{kind: curThinking}, "Thinking…", ""},
@@ -51,6 +62,21 @@ func TestCurrentOfToolUsesShortPathsAndHosts(t *testing.T) {
 	}
 	if c := currentOfTool(doneCall("g", "Grep", map[string]any{"pattern": "x"}, false)); c.arg != "\"x\"" {
 		t.Errorf("Grep arg = %q", c.arg)
+	}
+	if c := currentOfTool(doneCall("x", "Execute", map[string]any{"command": "go test ./...", "summary": "Run tests"}, false)); c.arg != "Run tests" {
+		t.Errorf("Execute summary arg = %q", c.arg)
+	}
+	if c := currentOfTool(doneCall("x2", "Execute", map[string]any{"command": "go test ./..."}, false)); c.arg != "go test ./..." {
+		t.Errorf("Execute command arg = %q", c.arg)
+	}
+	if c := currentOfTool(doneCall("e", "Edit", map[string]any{"file_path": "/repo/pkg/a.go"}, false)); c.arg != "a.go" {
+		t.Errorf("Edit arg = %q", c.arg)
+	}
+	if c := currentOfTool(doneCall("c", "Create", map[string]any{"file_path": "/repo/pkg/b.go"}, false)); c.arg != "b.go" {
+		t.Errorf("Create arg = %q", c.arg)
+	}
+	if c := currentOfTool(doneCall("m", "memory___memory_search", map[string]any{"query": "x"}, false)); c.tool != "memory_search" {
+		t.Errorf("MCP tool = %q", c.tool)
 	}
 }
 
@@ -89,35 +115,130 @@ func newViewForRows() *View {
 	return &View{flags: map[string]*ui.Signal[bool]{}, calls: map[*transcript.ToolCall]*callView{}}
 }
 
+func imageResultCall(id, name string) *transcript.ToolCall {
+	c := doneCall(id, name, map[string]any{"file_path": "/repo/picture.png"}, false)
+	c.Result.Content = json.RawMessage(`[{"type":"image","source":{"type":"base64","mediaType":"image/png","data":"AA=="}}]`)
+	return c
+}
+
 func TestHighSignalCallsStayStandalone(t *testing.T) {
-	ok := false
-	call := func(id, name string, input map[string]any) *transcript.ToolCall {
-		return &transcript.ToolCall{Use: protocol.ToolUse{ID: id, Name: name}, Input: input, Result: &protocol.ToolResult{IsError: &ok}}
-	}
 	high := []*transcript.ToolCall{
-		call("e", "Edit", map[string]any{"file_path": "/a.go"}),
-		call("w", "Write", map[string]any{"file_path": "/b.go"}),
-		call("d", "Delete", map[string]any{"file_path": "/c.go"}),
-		call("p", "ApplyPatch", nil),
-		call("x", "Execute", map[string]any{"command": "go test"}),
-		call("t", "Task", map[string]any{"description": "do"}),
-		call("q", "AskUser", map[string]any{"question": "ok?"}),
-		call("m", "memory___memory_search", map[string]any{"query": "x"}),
+		doneCall("t", "Task", map[string]any{"description": "do"}, false),
+		doneCall("q", "AskUser", map[string]any{"question": "ok?"}, false),
+		doneCall("s", "ExitSpecMode", map[string]any{"plan": "1. Ship"}, false),
+		doneCall("f", "Execute", map[string]any{"command": "go test"}, true),
+		imageResultCall("i", "Read"),
 	}
 	entries := []*transcript.Entry{
 		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
 		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: high}}},
 	}
-	v := newViewForRows()
-	rows := v.cachedRows(entries, "", false)
-	if len(rows) != len(high)+2 {
-		t.Fatalf("got %d rows, want %d: %+v", len(rows), len(high)+2, rows)
-	}
-	for i, c := range high {
-		r := rows[i+1]
-		if r.kind != rowCall || r.call != c || !r.standalone {
-			t.Fatalf("row %d = %+v, want standalone %s", i+1, r, c.Use.Name)
+	rows := newViewForRows().cachedRows(entries, "", false)
+	for _, r := range rows {
+		if r.kind == rowActivitySummary {
+			t.Fatalf("high-signal calls folded into a summary: %+v", r.activity)
 		}
+	}
+	found := map[*transcript.ToolCall]bool{}
+	for _, r := range rows {
+		if r.kind == rowCall && r.call != nil && r.standalone {
+			found[r.call] = true
+		}
+	}
+	for _, c := range high {
+		if !found[c] {
+			t.Errorf("%s is not a standalone row: %+v", c.Use.Name, rows)
+		}
+	}
+}
+
+func TestCustomToolViewStaysStandalone(t *testing.T) {
+	name := "custom___tool"
+	RegisterToolView(name, ToolView{Icon: "list-filter", Open: true, Detail: func(ToolContext) {}})
+	t.Cleanup(func() { delete(toolViews, name) })
+	call := doneCall("c", name, map[string]any{}, false)
+	v := newViewForRows()
+	if got := v.classifyActivityCall(call); got != actClassHigh {
+		t.Fatalf("custom ToolView class = %v, want standalone", got)
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{call}}}},
+	}
+	rows := v.cachedRows(entries, "", false)
+	if len(rows) != 3 || rows[1].kind != rowCall || rows[1].call != call || !rows[1].standalone {
+		t.Fatalf("custom ToolView rows = %+v", rows)
+	}
+}
+
+func TestExecutionProcessFoldsIntoActivitySummary(t *testing.T) {
+	calls := []*transcript.ToolCall{
+		doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false),
+		doneCall("g1", "Grep", map[string]any{"pattern": "foo"}, false),
+		doneCall("e1", "Edit", map[string]any{"file_path": "/repo/a.go"}, false),
+		doneCall("e2", "Write", map[string]any{"file_path": "/repo/a.go"}, false),
+		doneCall("c1", "Create", map[string]any{"file_path": "/repo/new.go"}, false),
+		doneCall("x1", "Execute", map[string]any{"command": "go test ./..."}, false),
+		doneCall("x2", "Execute", map[string]any{"command": "go vet ./..."}, false),
+		doneCall("m1", "memory___memory_search", map[string]any{"query": "x"}, false),
+		doneCall("s1", "Skill", map[string]any{"skill": "code-review"}, false),
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{
+			{Kind: transcript.Thinking, ID: "a1:0", Text: "plan"},
+			{Kind: transcript.Tools, ID: "a1:1", Calls: calls},
+			{Kind: transcript.Text, ID: "a1:2", Text: "done"},
+		}},
+	}
+	rows := newViewForRows().cachedRows(entries, "", false)
+	if len(rows) != 4 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+		t.Fatalf("rows = %+v", rows)
+	}
+	g := rows[1].activity
+	want := activityCounts{reads: 1, searches: 1, edits: 1, creates: 1, commands: 2, other: 2}
+	if g.counts != want {
+		t.Fatalf("counts = %+v, want %+v", g.counts, want)
+	}
+	if len(g.items) != len(calls)+1 {
+		t.Fatalf("items = %d, want %d", len(g.items), len(calls)+1)
+	}
+	if got := activityPlainSummary(g); got != "Edited 1 file · Created 1 file · Ran 2 commands" {
+		t.Fatalf("summary = %q", got)
+	}
+}
+
+func TestScriptWithExecuteEditAndCreateFoldsIntoSummary(t *testing.T) {
+	script := scriptTestCall("s1", "// Run and edit\nawait tools.Execute({}); await tools.Edit({}); await tools.Create({}); await tools.Read({}); await tools.memory.memory_search({});", []*transcript.ToolCall{
+		doneCall("n1", "Execute", map[string]any{"command": "go test"}, false),
+		doneCall("n2", "Edit", map[string]any{"file_path": "/repo/a.go"}, false),
+		doneCall("n3", "Create", map[string]any{"file_path": "/repo/new.go"}, false),
+		doneCall("n4", "Read", map[string]any{"file_path": "/repo/a.go"}, false),
+		doneCall("n5", "memory__memory_search", map[string]any{"query": "x"}, false),
+	}, scriptCompletedContent("s1", "completed", "output"))
+	script.Lifecycle = true
+	v := newViewForRows()
+	if got := v.classifyActivityCall(script); got != actClassScript {
+		t.Fatalf("Script with Execute/Edit/Create class = %v, want actClassScript", got)
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{script}}}},
+	}
+	rows := v.cachedRows(entries, "", false)
+	if len(rows) != 3 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+		t.Fatalf("rows = %+v", rows)
+	}
+	g := rows[1].activity
+	want := activityCounts{reads: 1, edits: 1, creates: 1, commands: 1, other: 1}
+	if g.counts != want {
+		t.Fatalf("counts = %+v, want %+v", g.counts, want)
+	}
+	if got := activityPlainSummary(g); got != "Edited 1 file · Created 1 file · Ran 1 command" {
+		t.Fatalf("summary = %q", got)
+	}
+	if run := v.scriptRun(script); run.Output != "output" {
+		t.Fatalf("script output lost: %q", run.Output)
 	}
 }
 
@@ -142,7 +263,7 @@ func TestPureWaitForScriptIsTransparentBesideAScript(t *testing.T) {
 	if len(rows) != 3 || rows[1].kind != rowActivitySummary {
 		t.Fatalf("rows = %+v", rows)
 	}
-	if len(rows[1].activity.items) != 1 || rows[1].activity.items[0].kind != actScript {
+	if len(rows[1].activity.items) != 2 || rows[1].activity.items[0].kind != actScript || rows[1].activity.items[1].kind != actWait {
 		t.Fatalf("items = %+v", rows[1].activity.items)
 	}
 }
@@ -237,17 +358,38 @@ func TestScriptNeedsStandaloneOnlyForFailureErrorImagesOrHighSignalNested(t *tes
 	if got := v.classifyActivityCall(withImage); got != actClassHigh {
 		t.Fatalf("image Script class = %v", got)
 	}
-	withEdit := scriptTestCall("s5", "await tools.Read({}); await tools.Edit({})", []*transcript.ToolCall{read, doneCall("n2", "Edit", map[string]any{"file_path": "/repo/a.go"}, false)}, scriptCompletedContent("s5", "completed", "printed output"))
-	if got := v.classifyActivityCall(withEdit); got != actClassHigh {
-		t.Fatalf("Script with Edit class = %v", got)
+	withEdit := scriptTestCall("s5", "await tools.Read({}); await tools.Edit({}); await tools.Execute({}); await tools.Create({})", []*transcript.ToolCall{
+		read,
+		doneCall("n2", "Edit", map[string]any{"file_path": "/repo/a.go"}, false),
+		doneCall("n3", "Execute", map[string]any{"command": "go test"}, false),
+		doneCall("n4", "Create", map[string]any{"file_path": "/repo/new.go"}, false),
+	}, scriptCompletedContent("s5", "completed", "printed output"))
+	if got := v.classifyActivityCall(withEdit); got != actClassScript {
+		t.Fatalf("Script with Edit/Execute/Create class = %v, want actClassScript", got)
+	}
+	for _, tc := range []struct {
+		name   string
+		nested *transcript.ToolCall
+	}{
+		{"write Workstream", doneCall("nw", "droi-workstream__update_task", map[string]any{"task_id": "TASK-1"}, false)},
+		{"AskUser", doneCall("na", "AskUser", map[string]any{"question": "ok?"}, false)},
+		{"Task", doneCall("nt", "Task", map[string]any{"description": "do"}, false)},
+		{"ExitSpecMode", doneCall("ns", "ExitSpecMode", map[string]any{"plan": "1. Ship"}, false)},
+		{"nested image", imageResultCall("ni", "Read")},
+		{"nested failure", doneCall("nf", "Read", map[string]any{"file_path": "/repo/a.go"}, true)},
+	} {
+		s := scriptTestCall("sx", "await tools.Read({})", []*transcript.ToolCall{read, tc.nested}, scriptCompletedContent("sx", "completed", "printed output"))
+		if got := v.classifyActivityCall(s); got != actClassHigh {
+			t.Errorf("Script with %s class = %v, want standalone", tc.name, got)
+		}
 	}
 	waitOutput := &transcript.ToolCall{
 		Use:    protocol.ToolUse{ID: "w1", Name: transcript.WaitForScriptTool},
 		Input:  map[string]any{"toolCallId": "s1"},
 		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"printed output"},{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]`)},
 	}
-	if got := v.classifyActivityCall(waitOutput); got != actClassHigh {
-		t.Fatalf("WaitForScript with output class = %v, want standalone", got)
+	if got := v.classifyActivityCall(waitOutput); got != actClassWait {
+		t.Fatalf("WaitForScript with output class = %v, want actClassWait", got)
 	}
 	waitError := &transcript.ToolCall{
 		Use:    protocol.ToolUse{ID: "w2", Name: transcript.WaitForScriptTool},
@@ -257,9 +399,17 @@ func TestScriptNeedsStandaloneOnlyForFailureErrorImagesOrHighSignalNested(t *tes
 	if got := v.classifyActivityCall(waitError); got != actClassHigh {
 		t.Fatalf("WaitForScript with error class = %v", got)
 	}
+	waitImage := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "w3", Name: transcript.WaitForScriptTool},
+		Input:  map[string]any{"toolCallId": "s1"},
+		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"image","source":{"type":"base64","mediaType":"image/png","data":"AA=="}},{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]`)},
+	}
+	if got := v.classifyActivityCall(waitImage); got != actClassHigh {
+		t.Fatalf("WaitForScript with image class = %v, want standalone", got)
+	}
 }
 
-func TestWaitForScriptWithOutputAndReadKeepsRowAndOutput(t *testing.T) {
+func TestWaitForScriptWithOutputFoldsBesideReadAndKeepsOutput(t *testing.T) {
 	wait := &transcript.ToolCall{
 		Use:    protocol.ToolUse{ID: "w1", Name: transcript.WaitForScriptTool},
 		Input:  map[string]any{"toolCallId": "s1"},
@@ -272,20 +422,33 @@ func TestWaitForScriptWithOutputAndReadKeepsRowAndOutput(t *testing.T) {
 	}
 	v := newViewForRows()
 	rows := v.cachedRows(entries, "", false)
-	found := false
-	for _, r := range rows {
-		if r.kind == rowActivitySummary {
-			t.Fatalf("WaitForScript with output was folded away: %+v", rows)
-		}
-		if r.kind == rowCall && r.call == wait && r.standalone {
-			found = true
-		}
+	if len(rows) != 3 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+		t.Fatalf("rows = %+v", rows)
 	}
-	if !found {
-		t.Fatalf("WaitForScript row missing or not standalone: %+v", rows)
+	if len(rows[1].activity.items) != 2 || rows[1].activity.items[0].kind != actWait || rows[1].activity.items[1].kind != actTool {
+		t.Fatalf("items = %+v", rows[1].activity.items)
 	}
 	if got := v.result(wait).Text; !strings.Contains(got, "printed output") {
 		t.Fatalf("WaitForScript result lost its output: %q", got)
+	}
+	if got := v.scriptRun(wait).Output; got != "printed output" {
+		t.Fatalf("WaitForScript run output = %q", got)
+	}
+}
+
+func TestSingleWaitForScriptWithTextOutputStaysStandalone(t *testing.T) {
+	wait := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "w1", Name: transcript.WaitForScriptTool},
+		Input:  map[string]any{"toolCallId": "s1"},
+		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"printed output"},{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]`)},
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{wait}}}},
+	}
+	rows := newViewForRows().cachedRows(entries, "", false)
+	if len(rows) != 3 || rows[1].kind != rowCall || rows[1].call != wait || !rows[1].standalone {
+		t.Fatalf("single WaitForScript rows = %+v", rows)
 	}
 }
 
@@ -359,7 +522,85 @@ func TestMetadataToolsFoldQuietlyAndStayAloneWhenOnlyMetadata(t *testing.T) {
 	}
 }
 
-func TestReadOnlyWebMCPCountsAsSearchAndWriteMCPStaysStandalone(t *testing.T) {
+func TestReadOnlyWorkstreamQueriesFoldAndWritesStayHighSignal(t *testing.T) {
+	v := newViewForRows()
+	readOnly := []*transcript.ToolCall{
+		doneCall("l1", "droi-workstream__list_agents", map[string]any{}, false),
+		doneCall("l2", "droi-workstream___list_tasks", map[string]any{}, false),
+		doneCall("l3", "mcp__droi-workstream__read_task", map[string]any{"task_id": "TASK-1"}, false),
+	}
+	writes := []*transcript.ToolCall{
+		doneCall("w1", "droi-workstream__update_task", map[string]any{"task_id": "TASK-1"}, false),
+		doneCall("w2", "droi-workstream__write_shared_file", map[string]any{"path": "plan.md"}, false),
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: append(append([]*transcript.ToolCall{}, readOnly...), writes...)}}},
+	}
+	rows := v.cachedRows(entries, "", false)
+	var summary *activityGroup
+	lifted := map[string]bool{}
+	for _, r := range rows {
+		switch r.kind {
+		case rowActivitySummary:
+			summary = r.activity
+		case rowCall:
+			if r.call != nil {
+				lifted[r.call.Use.ID] = r.lifted
+			}
+		}
+	}
+	if summary == nil || summary.counts.lookups != 3 || summary.counts.reads != 0 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	if got := activityCompletedLabel(summary); !strings.HasPrefix(got, "Looked up 3 items") || strings.Contains(got, "Read") {
+		t.Fatalf("completed label = %q", got)
+	}
+	if got := v.activityAccessibleLabel(summary, time.UnixMilli(2000)); got == "" {
+		t.Fatal("accessible label is empty")
+	}
+	for _, c := range readOnly {
+		if _, ok := lifted[c.Use.ID]; ok {
+			t.Errorf("read-only query %s rendered as a lifted row", c.Use.Name)
+		}
+	}
+	for _, c := range writes {
+		if !lifted[c.Use.ID] {
+			t.Errorf("write call %s did not lift", c.Use.Name)
+		}
+	}
+	block := func(calls ...*transcript.ToolCall) transcript.Block {
+		return transcript.Block{Kind: transcript.Tools, ID: "b", Calls: calls}
+	}
+	if v.lifted(block(readOnly...)) {
+		t.Fatal("read-only Workstream queries lifted")
+	}
+	if !v.lifted(block(writes...)) {
+		t.Fatal("write Workstream calls did not lift")
+	}
+	readScript := scriptTestCall("s1", "// List agents\nawait tools.droi_workstream.list_agents({});", []*transcript.ToolCall{
+		doneCall("n1", "droi-workstream__list_agents", map[string]any{}, false),
+	}, scriptCompletedContent("s1", "completed", "listed agents"))
+	readScript.Lifecycle = true
+	if got := v.classifyActivityCall(readScript); got != actClassScript {
+		t.Fatalf("read-only Workstream Script class = %v, want actClassScript", got)
+	}
+	if v.lifted(block(readScript)) {
+		t.Fatal("Script with a read-only Workstream query lifted")
+	}
+	writeScript := scriptTestCall("s2", "// Update task\nawait tools.droi_workstream.update_task({});", []*transcript.ToolCall{
+		doneCall("n2", "droi-workstream__update_task", map[string]any{"task_id": "TASK-1"}, false),
+	}, scriptCompletedContent("s2", "completed"))
+	writeScript.Lifecycle = true
+	if !v.lifted(block(writeScript)) {
+		t.Fatal("Script with only write Workstream calls did not lift")
+	}
+	if cur := currentOfTool(doneCall("l4", "droi-workstream__list_agents", map[string]any{}, false)); cur.tool != transcript.ToolListAgents {
+		t.Fatalf("currentOfTool(list_agents) = %+v", cur)
+	}
+}
+
+func TestReadOnlyWebMCPAndRegularMCPFoldIntoSummary(t *testing.T) {
 	calls := []*transcript.ToolCall{
 		doneCall("s1", "exa__web_search_exa", map[string]any{"query": "go"}, false),
 		doneCall("s2", "metaso__web_reader", map[string]any{"url": "https://example.com"}, false),
@@ -371,16 +612,15 @@ func TestReadOnlyWebMCPCountsAsSearchAndWriteMCPStaysStandalone(t *testing.T) {
 		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: calls}}},
 	}
 	rows := newViewForRows().cachedRows(entries, "", false)
-	if len(rows) != 5 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+	if len(rows) != 3 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
 		t.Fatalf("rows = %+v", rows)
 	}
-	if got := activityPlainSummary(rows[1].activity); got != "Searched 2 times" {
-		t.Fatalf("summary = %q", got)
+	g := rows[1].activity
+	if g.counts.searches != 2 || g.counts.other != 2 || len(g.items) != 4 {
+		t.Fatalf("summary = %+v", g)
 	}
-	for _, r := range rows[2:4] {
-		if r.kind != rowCall || !r.standalone {
-			t.Fatalf("write/unknown MCP row = %+v", r)
-		}
+	if got := activityPlainSummary(g); got != "Searched 2 times · Ran 2 tools" {
+		t.Fatalf("summary = %q", got)
 	}
 }
 
@@ -402,8 +642,8 @@ func TestActivitySummaryCompletedRowAndExpandedReads(t *testing.T) {
 	msgs = append(msgs, fakedaemon.Message{Role: "assistant", Content: calls})
 	results = append(results,
 		fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "g1", "content": "a.go:1: timeout"}}},
-		fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "e1", "content": `{"diffLines":[]}`}}},
-		fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "x1", "content": "ok"}}},
+		fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "e1", "content": `{"success":true,"file_path":"apps/native/pkg/auth/session.go","diffLines":[{"type":"removed","content":"timeout := 1s","lineNumber":{"old":10}},{"type":"added","content":"timeout := 5s","lineNumber":{"new":10}}]}`}}},
+		fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "x1", "content": "ok\nPASS"}}},
 	)
 	msgs = append(msgs, results...)
 	msgs = append(msgs, fakedaemon.Message{Role: "assistant", Text: "Fixed the timeout."})
@@ -411,26 +651,70 @@ func TestActivitySummaryCompletedRowAndExpandedReads(t *testing.T) {
 	var summaryLabel string
 	h.until("the summary", func() bool {
 		for _, txt := range h.tt.Texts() {
-			if strings.HasPrefix(txt, "Read 5 files") {
+			if strings.HasPrefix(txt, "Edited 1 file") {
 				summaryLabel = txt
 				return true
 			}
 		}
 		return false
 	})
-	if !strings.Contains(summaryLabel, "Searched 1 time") {
+	if !strings.Contains(summaryLabel, "Ran 1 command") || !strings.Contains(summaryLabel, "Read 5 files") {
 		t.Fatalf("summary = %q", summaryLabel)
 	}
-	if !h.hasText("Edit: apps/native/pkg/auth/session.go") || !h.hasText("Execute: go test ./apps/native/pkg/auth") {
-		t.Fatalf("high-signal rows missing: %q", h.tt.Texts())
+	if h.hasText("Edit: apps/native/pkg/auth/session.go") || h.hasText("Execute: go test ./apps/native/pkg/auth") {
+		t.Fatalf("folded Edit/Execute rows visible before expanding: %q", h.tt.Texts())
 	}
 	if h.hasText("Read: apps/native/pkg/auth/file0.go") || h.hasText("Grep: timeout") {
 		t.Fatalf("low-noise rows visible before expanding: %q", h.tt.Texts())
 	}
 	h.click(summaryLabel)
 	h.until("expanded reads and searches", func() bool {
-		return h.hasText("Read: apps/native/pkg/auth/file0.go") && h.hasText("Grep: timeout") && h.hasText("Read files · 5") && h.hasText("Search · 1")
+		return h.hasText("Read: apps/native/pkg/auth/file0.go") && h.hasText("Grep: timeout") &&
+			h.hasText("Read files · 5") && h.hasText("Search · 1") &&
+			h.hasText("Edit: apps/native/pkg/auth/session.go") && h.hasText("Execute: go test ./apps/native/pkg/auth") &&
+			h.hasText("Edited file · 1") && h.hasText("Command · 1")
 	})
+	h.click("Edit: apps/native/pkg/auth/session.go")
+	h.until("the Edit diff", func() bool { return h.hasText("timeout := 1s") && h.hasText("timeout := 5s") })
+	h.click("Execute: go test ./apps/native/pkg/auth")
+	h.until("the Execute output", func() bool { return h.hasText("PASS") })
+}
+
+func TestActivitySummaryExpandedShowsCreateAndOtherMCP(t *testing.T) {
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "create a file and search memory"},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "c1", "name": "Create", "input": map[string]any{"file_path": "apps/native/pkg/auth/new.go", "content": "package auth\n\nfunc newThing() {}\n"}},
+			{"type": "tool_use", "id": "m1", "name": "memory___memory_search", "input": map[string]any{"query": "timeout"}},
+		}},
+		{Role: "tool", Content: []map[string]any{
+			{"type": "tool_result", "toolUseId": "c1", "content": `{"success":true}`},
+			{"type": "tool_result", "toolUseId": "m1", "content": "memory hit: timeout"},
+		}},
+		{Role: "assistant", Text: "Created it."},
+	}
+	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Create and MCP", Cwd: "/repo", Messages: msgs}}})
+	var summaryLabel string
+	h.until("the summary", func() bool {
+		for _, txt := range h.tt.Texts() {
+			if strings.HasPrefix(txt, "Created 1 file") {
+				summaryLabel = txt
+				return true
+			}
+		}
+		return false
+	})
+	if !strings.Contains(summaryLabel, "Ran 1 tool") {
+		t.Fatalf("summary = %q", summaryLabel)
+	}
+	h.click(summaryLabel)
+	h.until("the expanded Create and MCP rows", func() bool {
+		return h.hasText("Create: apps/native/pkg/auth/new.go") && h.hasText("memory___memory_search: timeout")
+	})
+	h.click("Create: apps/native/pkg/auth/new.go")
+	h.until("the Create diff", func() bool { return h.hasText("package auth") && h.hasText("func newThing() {}") })
+	h.click("memory___memory_search: timeout")
+	h.until("the MCP result", func() bool { return h.hasText("memory hit: timeout") })
 }
 
 func TestActivitySummaryScriptRunningShowsCommentAndCompletedCounts(t *testing.T) {
@@ -607,8 +891,8 @@ func TestActivitySummaryCountsUseSingularForOne(t *testing.T) {
 		counts activityCounts
 		want   string
 	}{
-		{activityCounts{edits: 1}, "Changed 1 file"},
-		{activityCounts{edits: 2}, "Changed 2 files"},
+		{activityCounts{edits: 1}, "Edited 1 file"},
+		{activityCounts{edits: 2}, "Edited 2 files"},
 		{activityCounts{creates: 1}, "Created 1 file"},
 		{activityCounts{creates: 2}, "Created 2 files"},
 		{activityCounts{commands: 1}, "Ran 1 command"},
@@ -617,8 +901,10 @@ func TestActivitySummaryCountsUseSingularForOne(t *testing.T) {
 		{activityCounts{reads: 2}, "Read 2 files"},
 		{activityCounts{searches: 1}, "Searched 1 time"},
 		{activityCounts{searches: 2}, "Searched 2 times"},
-		{activityCounts{other: 1}, "Other 1 action"},
-		{activityCounts{other: 2}, "Other 2 actions"},
+		{activityCounts{lookups: 1}, "Looked up 1 item"},
+		{activityCounts{lookups: 2}, "Looked up 2 items"},
+		{activityCounts{other: 1}, "Ran 1 tool"},
+		{activityCounts{other: 2}, "Ran 2 tools"},
 	}
 	for _, c := range cases {
 		g := &activityGroup{counts: c.counts}
@@ -638,12 +924,36 @@ func TestActivitySummaryCountsUseSingularForOne(t *testing.T) {
 		{[]*transcript.ToolCall{call("r1", "Read"), call("r2", "Read")}, "2 files"},
 		{[]*transcript.ToolCall{call("g1", "Grep")}, "Searched 1 time"},
 		{[]*transcript.ToolCall{call("g1", "Grep"), call("g2", "Grep")}, "Searched 2 times"},
+		{[]*transcript.ToolCall{call("l1", "droi-workstream__list_agents")}, "Looked up 1 item"},
+		{[]*transcript.ToolCall{call("l1", "droi-workstream__list_agents"), call("l2", "droi-workstream___read_task")}, "Looked up 2 items"},
 		{[]*transcript.ToolCall{call("l1", "Task")}, "1 call"},
+		{[]*transcript.ToolCall{call("e1", "Edit")}, "1 call"},
 	}
 	for _, c := range sectionCases {
 		if got := activitySectionCallsLabel(c.calls); got != c.want {
 			t.Errorf("section %d calls: got %q, want %q", len(c.calls), got, c.want)
 		}
+	}
+}
+
+func TestActivityGroupDurationUsesFirstItemTimeNotTurnStart(t *testing.T) {
+	v := newViewForRows()
+	grep := doneCall("g1", "Grep", map[string]any{"pattern": "x"}, false)
+	entry := &transcript.Entry{ID: "a1", CreatedAt: 602000}
+	items := []activityItem{{kind: actTool, e: entry, call: grep, at: 600000, key: "a1/0/g1"}}
+	g := v.buildActivityGroup("actsum:g1", items, "", 0, 0)
+	if g.startedAt != 600000 {
+		t.Fatalf("startedAt = %v, want first item time 600000", g.startedAt)
+	}
+	if got := activityDurationMs(g); got != 2000 {
+		t.Fatalf("duration = %v, want 2000ms (not the turn start)", got)
+	}
+	if label := activityCompletedLabel(g); !strings.Contains(label, "Took 2s") || strings.Contains(label, "10m") {
+		t.Fatalf("completed label = %q", label)
+	}
+	sameEntry := &activityGroup{startedAt: 600000, endedAt: 600000, thinkingMs: 2000, counts: activityCounts{searches: 1}}
+	if got := activityDurationMs(sameEntry); got != 2000 {
+		t.Fatalf("single-entry duration with thinkingMs = %v, want 2000ms", got)
 	}
 }
 

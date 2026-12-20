@@ -2,17 +2,32 @@ package transcript
 
 import "strings"
 
+// readOnlyWorkstreamTools are the Workstream server's query tools that only
+// read state and may fold into an Activity Summary.
+var readOnlyWorkstreamTools = map[string]bool{
+	ToolListAgents: true,
+	ToolListTasks:  true,
+	ToolReadTask:   true,
+}
+
+// IsReadOnlyWorkstreamTool reports whether name is one of the Workstream
+// server's read-only query tools (list_agents, list_tasks, read_task).
+func IsReadOnlyWorkstreamTool(name string) bool {
+	server, tool := ToolName(name)
+	return isWorkstreamServer(server) && readOnlyWorkstreamTools[tool]
+}
+
 // IsExplorationTool reports whether name is a low-noise read-only tool whose
 // calls may be folded into an Activity Summary: reading files, searching,
-// listing directories, reading the web, and read-only search or web-fetch MCP
-// tools. Unknown and write MCP tools are never exploration tools, so they
-// stay on rows of their own.
+// listing directories, reading the web, read-only search or web-fetch MCP
+// tools, and the Workstream server's read-only queries. Unknown and write MCP
+// tools are never exploration tools, so they stay on rows of their own.
 func IsExplorationTool(name string) bool {
 	switch name {
 	case "Read", "Grep", "Glob", "LS", "WebSearch", "FetchUrl", "WebFetch":
 		return true
 	}
-	return IsReadOnlyWebTool(name)
+	return IsReadOnlyWebTool(name) || IsReadOnlyWorkstreamTool(name)
 }
 
 // IsMetadataTool reports whether name is a quiet metadata call that may sit
@@ -560,7 +575,9 @@ func uniqueToolNames(tools []string) []string {
 }
 
 func normalizeScriptCallName(name string) string {
-	return strings.ReplaceAll(name, "___", "__")
+	name = strings.ReplaceAll(name, "___", "__")
+	name = strings.ReplaceAll(name, "-", "_")
+	return strings.TrimPrefix(name, "mcp__")
 }
 
 func sectionToolAt(s ScriptSection, i int) (tool, path string) {

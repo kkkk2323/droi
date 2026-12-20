@@ -24,7 +24,7 @@ func realScriptResult(id, output, logPath string) fakedaemon.Message {
 }
 
 // realScriptScenario is the real Droid chain: two exploration Scripts that
-// print text() output, separated by reasoning, with a high-signal Edit after.
+// print text() output, separated by reasoning, with an Edit after.
 func realScriptScenario() fakedaemon.Scenario {
 	script1 := `// Search and read theme files
 await tools.exa.web_search_exa({ query: 'Droi theme tokens' });
@@ -132,7 +132,7 @@ func TestZeroNestedScriptWithOutputStaysStandaloneAndShowsOutput(t *testing.T) {
 	h.until("the Script output", func() bool { return h.hasText("printed output") })
 }
 
-func TestWaitForScriptWithOutputBesideReadKeepsRowAndOutput(t *testing.T) {
+func TestWaitForScriptWithOutputFoldsBesideReadAndShowsOutput(t *testing.T) {
 	msgs := []fakedaemon.Message{
 		{Role: "user", Text: "wait script"},
 		{Role: "assistant", Content: []map[string]any{
@@ -148,6 +148,20 @@ func TestWaitForScriptWithOutputBesideReadKeepsRowAndOutput(t *testing.T) {
 	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Wait output", Cwd: "/repo", Messages: msgs}}}, "")
 	h.until("the list", func() bool { return h.hasText("Wait output") })
 	h.a.Go(Route{Name: "session", SessionID: h.d.Sessions[0].SessionID})
+	var summaryLabel string
+	h.until("the folded summary", func() bool {
+		for _, txt := range h.tt.Texts() {
+			if strings.HasPrefix(txt, "Read 1 file") {
+				summaryLabel = txt
+				return true
+			}
+		}
+		return false
+	})
+	if h.hasText("WaitForScript: toolCallId: s1") || h.hasText("Read: /repo/a.go") {
+		t.Fatalf("WaitForScript/Read rows visible before expanding: %q", h.tt.Texts())
+	}
+	h.click(summaryLabel)
 	h.until("the WaitForScript and Read rows", func() bool {
 		return h.hasText("WaitForScript: toolCallId: s1") && h.hasText("Read: /repo/a.go")
 	})
@@ -160,17 +174,20 @@ func TestRealScriptsWithTextOutputFoldIntoOneActivitySummary(t *testing.T) {
 	h := newHarness(t, sc, "")
 	h.until("the list", func() bool { return h.hasText("Real script audit") })
 	h.a.Go(Route{Name: "session", SessionID: h.d.Sessions[0].SessionID})
-	h.until("the summary", func() bool { return h.hasText("Read 7 files") })
 	var summaryLabel string
-	for _, txt := range h.tt.Texts() {
-		if strings.HasPrefix(txt, "Read 7 files") {
-			summaryLabel = txt
+	h.until("the summary", func() bool {
+		for _, txt := range h.tt.Texts() {
+			if strings.HasPrefix(txt, "Edited 1 file") {
+				summaryLabel = txt
+				return true
+			}
 		}
+		return false
+	})
+	if summaryLabel == "" || !strings.Contains(summaryLabel, "Read 7 files") || !strings.Contains(summaryLabel, "Searched 5 times") {
+		t.Fatalf("summary = %q, want Edited 1 file · Read 7 files · Searched 5 times", summaryLabel)
 	}
-	if summaryLabel == "" || !strings.Contains(summaryLabel, "Searched 5 times") {
-		t.Fatalf("summary = %q, want Read 7 files · Searched 5 times", summaryLabel)
-	}
-	if strings.Contains(summaryLabel, "Other") {
+	if strings.Contains(summaryLabel, "Ran 1 tool") || strings.Contains(summaryLabel, "Other") {
 		t.Fatalf("metadata leaked into the summary: %q", summaryLabel)
 	}
 	if n := h.textCount(summaryLabel); n != 1 {
@@ -179,12 +196,13 @@ func TestRealScriptsWithTextOutputFoldIntoOneActivitySummary(t *testing.T) {
 	if h.hasText("Search found 2 theme references.") {
 		t.Fatal("the Script output is shown before expanding the summary")
 	}
-	if !h.hasText("Edit: apps/native/pkg/theme/tokens.go") {
-		t.Fatalf("the high-signal Edit row is missing: %q", h.tt.Texts())
+	if h.hasText("Edit: apps/native/pkg/theme/tokens.go") {
+		t.Fatalf("the folded Edit row is visible before expanding: %q", h.tt.Texts())
 	}
 	h.click(summaryLabel)
-	h.until("the script blocks and thoughts", func() bool {
-		return h.hasText("// Search and read theme files") && h.hasText("// Fetch docs and read files") && h.hasText("Thoughts · 2")
+	h.until("the script blocks, thoughts and Edit", func() bool {
+		return h.hasText("// Search and read theme files") && h.hasText("// Fetch docs and read files") &&
+			h.hasText("Thoughts · 2") && h.hasText("Edit: apps/native/pkg/theme/tokens.go")
 	})
 	if !h.finds("// Search and read theme files 6 calls") || !h.finds("// Fetch docs and read files 6 calls") {
 		t.Fatalf("MCP calls did not map into their Script sections: %q", h.tt.Texts())

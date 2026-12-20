@@ -324,6 +324,8 @@ func (v *View) wsRow(key string, r wsRow) {
 
 // liftedCall reports whether one call is eligible for workstream lifting (ok)
 // and whether it contributes at least one leaf workstream call (hasLeaf).
+// Read-only Workstream queries are exploration tools that fold into an
+// Activity Summary instead of lifting.
 func (v *View) liftedCall(call *transcript.ToolCall) (ok bool, hasLeaf bool) {
 	if call.Lifecycle {
 		run := v.scriptRun(call)
@@ -335,7 +337,7 @@ func (v *View) liftedCall(call *transcript.ToolCall) (ok bool, hasLeaf bool) {
 			return false, false
 		}
 		for _, inner := range call.Nested {
-			if _, ws := transcript.WorkstreamTool(inner); !ws {
+			if _, ws := transcript.WorkstreamTool(inner); !ws || transcript.IsReadOnlyWorkstreamTool(inner.Use.Name) {
 				return false, false
 			}
 			hasLeaf = true
@@ -343,13 +345,16 @@ func (v *View) liftedCall(call *transcript.ToolCall) (ok bool, hasLeaf bool) {
 		return true, hasLeaf
 	}
 	_, ws := transcript.WorkstreamTool(call)
+	if ws && transcript.IsReadOnlyWorkstreamTool(call.Use.Name) {
+		return false, false
+	}
 	return ws, ws
 }
 
-// lifted is whether a cluster holds only calls of the Workstream's tools, made
-// directly or by Scripts that ran well and said nothing, which then show as
-// rows of their own with no cluster or Script row over them: a Script that
-// failed, or was cancelled, or has output, keeps its row.
+// lifted is whether a cluster holds only calls of the Workstream's state-
+// changing tools, made directly or by Scripts that ran well and said nothing,
+// which then show as rows of their own with no cluster or Script row over
+// them: a Script that failed, or was cancelled, or has output, keeps its row.
 func (v *View) lifted(b transcript.Block) bool {
 	hasLeaf := false
 	for _, call := range b.Calls {

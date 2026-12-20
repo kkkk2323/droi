@@ -484,6 +484,10 @@ type toolRowOptions struct {
 }
 
 func (v *View) renderToolRowWith(call *transcript.ToolCall, opts toolRowOptions) {
+	if tool, ok := transcript.WorkstreamTool(call); ok {
+		v.workstreamRow(call, tool)
+		return
+	}
 	k, t := v.look()
 	server, name := transcript.ToolName(call.Use.Name)
 	custom, hasCustom := toolViewOf(call.Use.Name)

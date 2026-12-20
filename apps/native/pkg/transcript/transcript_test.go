@@ -524,10 +524,24 @@ func call(name, input string, result ...string) *ToolCall {
 
 func TestToolNameAndSummary(t *testing.T) {
 	t.Parallel()
-	s, n := ToolName("memory___memory_list")
-	eq(t, []string{s, n}, []string{"memory", "memory_list"})
-	for _, name := range []string{"Execute", "___odd", "odd___"} {
-		s, n = ToolName(name)
+	for _, tc := range []struct{ name, server, tool string }{
+		{"memory___memory_list", "memory", "memory_list"},
+		{"memory__memory_list", "memory", "memory_list"},
+		{"droi-workstream___update_task", "droi-workstream", "update_task"},
+		{"droi-workstream__update_task", "droi-workstream", "update_task"},
+		{"droi_workstream__update_task", "droi_workstream", "update_task"},
+		{"mcp__droi-workstream__update_task", "droi-workstream", "update_task"},
+		{"mcp__exa__web_search_exa", "exa", "web_search_exa"},
+		{"mcp__only", "", "mcp__only"},
+		{"__init__", "", "__init__"},
+		{"__init", "", "__init"},
+		{"init__", "", "init__"},
+	} {
+		s, n := ToolName(tc.name)
+		eq(t, []string{s, n}, []string{tc.server, tc.tool})
+	}
+	for _, name := range []string{"Execute", "___odd", "odd___", "__", "a__"} {
+		s, n := ToolName(name)
 		eq(t, []string{s, n}, []string{"", name})
 	}
 	eq(t, SummaryParts(call("Execute", `{"command":"ls -la\npwd","summary":"List"}`)), []SummaryPart{{Value: "List"}})
