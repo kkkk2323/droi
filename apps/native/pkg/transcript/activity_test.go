@@ -59,6 +59,103 @@ func TestScriptSectionsWithoutComments(t *testing.T) {
 	}
 }
 
+func TestScriptSectionsParsesMultiSegmentMCPPaths(t *testing.T) {
+	script := `// Search and read theme files
+await tools.exa.web_search_exa({ query: 'x' });
+await tools.mcp.exa.web_search_exa({ query: 'y' });
+await tools.Read({ file_path: 'a' });
+await tools.memory.memory_search({ query: 'z' });
+`
+	sections := ScriptSections(scriptCall(script))
+	if len(sections) != 1 || sections[0].Comment != "// Search and read theme files" {
+		t.Fatalf("sections = %#v", sections)
+	}
+	if got, want := sections[0].Tools, []string{"web_search_exa", "web_search_exa", "Read", "memory_search"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("tools = %v, want %v", got, want)
+	}
+	if got, want := sections[0].ToolPaths, []string{"exa__web_search_exa", "mcp__exa__web_search_exa", "Read", "memory__memory_search"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("tool paths = %v, want %v", got, want)
+	}
+	if got, want := ScriptToolNames(script), []string{"web_search_exa", "Read", "memory_search"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("ScriptToolNames = %v, want %v", got, want)
+	}
+}
+
+func TestScriptSectionsIgnoresCommentMarkersInStrings(t *testing.T) {
+	script := `// Search and read
+await tools.Glob({ pattern: 'apps/native/pkg/theme/*.go' });
+await tools.Grep({ pattern: 'https://example.com' });
+await tools.Read({ file_path: 'apps/native/pkg/theme/theme.go' });
+`
+	got := ScriptSections(scriptCall(script))
+	if len(got) != 1 || got[0].Comment != "// Search and read" {
+		t.Fatalf("sections = %#v", got)
+	}
+	if want := []string{"Glob", "Grep", "Read"}; !reflect.DeepEqual(got[0].Tools, want) {
+		t.Fatalf("tools = %v, want %v", got[0].Tools, want)
+	}
+}
+
+func TestMapScriptCallsMapsMultiSegmentMCPPaths(t *testing.T) {
+	script1 := `// Search and read theme files
+await tools.exa.web_search_exa({ query: 'x' });
+await tools.Read({ file_path: 'a' });
+await tools.Read({ file_path: 'b' });
+await tools.Read({ file_path: 'c' });
+await tools.Glob({ pattern: 'apps/native/pkg/theme/*.go' });
+await tools.Grep({ pattern: 'hard-coded' });
+`
+	calls1 := []*ToolCall{
+		nestedCall("n1", "exa__web_search_exa"),
+		nestedCall("n2", "Read"), nestedCall("n3", "Read"), nestedCall("n4", "Read"),
+		nestedCall("n5", "Glob"), nestedCall("n6", "Grep"),
+	}
+	call1 := scriptCall(script1, calls1...)
+	mapped, unknown := MapScriptCalls(call1)
+	if len(unknown) != 0 || len(mapped) != 1 || mapped[0].Comment != "// Search and read theme files" || len(mapped[0].Calls) != 6 {
+		t.Fatalf("mapped = %#v, unknown = %v", mapped, unknown)
+	}
+	for i, c := range mapped[0].Calls {
+		if c != calls1[i] {
+			t.Fatalf("call %d = %s, want %s", i, c.Use.ID, calls1[i].Use.ID)
+		}
+	}
+	if got := ScriptSectionComment(call1, ScriptSections(call1)); got != "// Search and read theme files" {
+		t.Errorf("last call comment = %q", got)
+	}
+
+	script2 := `// Fetch docs and read files
+await tools.exa.web_fetch_exa({ url: 'https://example.com' });
+await tools.Read({ file_path: 'd' });
+await tools.Read({ file_path: 'e' });
+await tools.Read({ file_path: 'f' });
+await tools.Read({ file_path: 'g' });
+await tools.Grep({ pattern: 'contrast' });
+`
+	calls2 := []*ToolCall{
+		nestedCall("m1", "exa__web_fetch_exa"),
+		nestedCall("m2", "Read"), nestedCall("m3", "Read"), nestedCall("m4", "Read"), nestedCall("m5", "Read"),
+		nestedCall("m6", "Grep"),
+	}
+	mapped, unknown = MapScriptCalls(scriptCall(script2, calls2...))
+	if len(unknown) != 0 || len(mapped) != 1 || mapped[0].Comment != "// Fetch docs and read files" || len(mapped[0].Calls) != 6 {
+		t.Fatalf("second mapped = %#v, unknown = %v", mapped, unknown)
+	}
+
+	script3 := "// MCP search\nawait tools.mcp.exa.web_search_exa({});\n"
+	for _, name := range []string{"mcp__exa__web_search_exa", "mcp___exa___web_search_exa"} {
+		nested := nestedCall("mcp1", name)
+		mapped, unknown = MapScriptCalls(scriptCall(script3, nested))
+		if len(unknown) != 0 || len(mapped) != 1 || len(mapped[0].Calls) != 1 || mapped[0].Calls[0] != nested {
+			t.Errorf("%s: mapped = %#v, unknown = %v", name, mapped, unknown)
+		}
+	}
+	_, unknown = MapScriptCalls(scriptCall(script3, nestedCall("other", "metaso__web_search_exa")))
+	if len(unknown) != 1 {
+		t.Fatalf("a different server's tool mapped: unknown = %v", unknown)
+	}
+}
+
 func TestMapScriptCallsFollowsSectionsAndLoops(t *testing.T) {
 	script := "// Read the three configs\n" +
 		"await tools.Read({ file_path: 'a' });\nawait tools.Read({ file_path: 'b' });\nawait tools.Read({ file_path: 'c' });\n" +

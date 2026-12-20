@@ -138,6 +138,12 @@ func TestRealScriptsWithTextOutputFoldIntoOneActivitySummary(t *testing.T) {
 	h.until("the script blocks and thoughts", func() bool {
 		return h.hasText("// Search and read theme files") && h.hasText("// Fetch docs and read files") && h.hasText("Thoughts · 2")
 	})
+	if !h.finds("// Search and read theme files 6 calls") || !h.finds("// Fetch docs and read files 6 calls") {
+		t.Fatalf("MCP calls did not map into their Script sections: %q", h.tt.Texts())
+	}
+	if h.hasText("exa__web_search_exa · Grep") {
+		t.Fatalf("an extra unmapped MCP section appeared: %q", h.tt.Texts())
+	}
 	h.click("Script: web_search_exa · Read · Glob · Grep")
 	h.until("the first Script output", func() bool {
 		return h.hasText("Search found 2 theme references.") && h.hasText("SOURCE") && h.hasText("INPUTS.NOTES") &&

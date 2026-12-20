@@ -86,6 +86,10 @@ func IsCommandTool(name string) bool { return name == "Execute" }
 type ScriptSection struct {
 	Comment string
 	Tools   []string
+	// ToolPaths aligns with Tools when any call uses a multi-segment path:
+	// its normalized nested call name (`exa__web_search_exa`,
+	// `mcp__exa__web_search_exa`).
+	ToolPaths []string
 	// Repeat reports that a call in this section sits inside a loop.
 	Repeat bool
 }
@@ -101,8 +105,10 @@ type ScriptCallSection struct {
 // ScriptSections reads the commented phases of a Script program: a comment
 // (line comments or a block comment, consecutive comments joined into one
 // line) opens a section, and the tools.<Name>( calls after it belong to that
-// section. Calls before any comment belong to a section with no comment.
-// Nothing is executed and no assumption is made about loops or branches.
+// section, including multi-segment paths such as tools.exa.web_search_exa(
+// and tools.mcp.exa.web_search_exa(. Calls before any comment belong to a
+// section with no comment. Nothing is executed and no assumption is made
+// about loops or branches.
 func ScriptSections(call *ToolCall) []ScriptSection {
 	script, _, ok := ScriptSource(call)
 	if !ok {
@@ -124,6 +130,17 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 		}
 		return &sections[len(sections)-1]
 	}
+	addCall := func(sec *ScriptSection, path string) {
+		short, full := scriptToolShortName(path), scriptToolPathName(path)
+		sec.Tools = append(sec.Tools, short)
+		if sec.ToolPaths != nil {
+			sec.ToolPaths = append(sec.ToolPaths, full)
+		} else if strings.Contains(full, "__") {
+			sec.ToolPaths = make([]string, len(sec.Tools)-1, len(sec.Tools))
+			copy(sec.ToolPaths, sec.Tools[:len(sec.Tools)-1])
+			sec.ToolPaths = append(sec.ToolPaths, full)
+		}
+	}
 	addCalls := func(line string, repeat bool) {
 		matches := toolCallPattern.FindAllStringSubmatch(line, -1)
 		if len(matches) == 0 {
@@ -134,11 +151,7 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 			sec.Repeat = true
 		}
 		for _, m := range matches {
-			name := m[1]
-			if m[2] != "" {
-				name = m[2]
-			}
-			sec.Tools = append(sec.Tools, name)
+			addCall(sec, m[1])
 		}
 	}
 	lineStartsLoop := func(line string) bool {
@@ -147,6 +160,7 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 			strings.Contains(line, ".forEach(") || strings.Contains(line, ".map(") ||
 			strings.Contains(line, "do {")
 	}
+	var quote byte
 	for _, raw := range strings.Split(script, "\n") {
 		line := strings.TrimSpace(raw)
 		if inBlock {
@@ -160,6 +174,7 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 				}
 				block = nil
 				line = strings.TrimSpace(line[end+2:])
+				quote = 0
 			} else {
 				if line != "" {
 					block = append(block, line)
@@ -168,12 +183,7 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 			}
 		}
 		for {
-			if strings.HasPrefix(line, "//") {
-				pending = append(pending, collapseSpace(line))
-				line = ""
-				break
-			}
-			start := strings.Index(line, "/*")
+			start, lineComment := findScriptComment(line, &quote)
 			if start < 0 {
 				break
 			}
@@ -181,12 +191,18 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 			if before != "" {
 				addCalls(before, len(loopDepths) > 0 || lineStartsLoop(before))
 			}
+			if lineComment {
+				pending = append(pending, collapseSpace(strings.TrimSpace(line[start:])))
+				line = ""
+				break
+			}
 			rest := line[start+2:]
 			if end := strings.Index(rest, "*/"); end >= 0 {
 				if text := strings.TrimSpace(rest[:end]); text != "" {
 					pending = append(pending, "/* "+collapseSpace(text)+" */")
 				}
 				line = strings.TrimSpace(rest[end+2:])
+				quote = 0
 				continue
 			}
 			if text := strings.TrimSpace(rest); text != "" {
@@ -211,6 +227,39 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 		}
 	}
 	return sections
+}
+
+// findScriptComment finds the next // or /* outside a quoted string in line,
+// keeping quote state across lines for template literals. It reports -1 when
+// the line has no comment start.
+func findScriptComment(line string, quote *byte) (start int, lineComment bool) {
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if *quote != 0 {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == *quote {
+				*quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			*quote = c
+		case '/':
+			if i+1 < len(line) {
+				switch line[i+1] {
+				case '/':
+					return i, true
+				case '*':
+					return i, false
+				}
+			}
+		}
+	}
+	return -1, false
 }
 
 func collapseSpace(s string) string {
@@ -252,21 +301,47 @@ func uniqueToolNames(tools []string) []string {
 	return out
 }
 
-func toolMatchesName(sectionTool, callName string) bool {
+func normalizeScriptCallName(name string) string {
+	return strings.ReplaceAll(name, "___", "__")
+}
+
+func sectionToolAt(s ScriptSection, i int) (tool, path string) {
+	tool = s.Tools[i]
+	if i < len(s.ToolPaths) {
+		path = s.ToolPaths[i]
+	} else {
+		path = tool
+	}
+	return tool, path
+}
+
+func toolMatchesName(sectionTool, sectionPath, callName string) bool {
 	if sectionTool == callName {
+		return true
+	}
+	if normalizeScriptCallName(sectionPath) == normalizeScriptCallName(callName) {
 		return true
 	}
 	_, tool := ToolName(callName)
 	return tool == sectionTool
 }
 
-func sectionHasTool(tools []string, callName string) bool {
-	for _, t := range tools {
-		if toolMatchesName(t, callName) {
+func sectionHasTool(s ScriptSection, callName string) bool {
+	for i := range s.Tools {
+		tool, path := sectionToolAt(s, i)
+		if toolMatchesName(tool, path, callName) {
 			return true
 		}
 	}
 	return false
+}
+
+func sectionNextMatches(s ScriptSection, next int, callName string) bool {
+	if next >= len(s.Tools) {
+		return false
+	}
+	tool, path := sectionToolAt(s, next)
+	return toolMatchesName(tool, path, callName)
 }
 
 // walkScriptCalls maps a Script's nested calls, in arrival order, onto the
@@ -290,8 +365,9 @@ func walkScriptCalls(call *ToolCall, sections []ScriptSection, each func(section
 	laterExpects := func(after int, name string) int {
 		n := 0
 		for j := after + 1; j < len(sections); j++ {
-			for _, t := range sections[j].Tools {
-				if toolMatchesName(t, name) {
+			for i := range sections[j].Tools {
+				tool, path := sectionToolAt(sections[j], i)
+				if toolMatchesName(tool, path, name) {
 					n++
 				}
 			}
@@ -302,10 +378,10 @@ func walkScriptCalls(call *ToolCall, sections []ScriptSection, each func(section
 	for _, nested := range call.Nested {
 		name := nested.Use.Name
 		picked := -1
-		if cur >= 0 && next[cur] < len(sections[cur].Tools) && toolMatchesName(sections[cur].Tools[next[cur]], name) {
+		if cur >= 0 && sectionNextMatches(sections[cur], next[cur], name) {
 			picked = cur
 		}
-		if picked < 0 && cur >= 0 && sections[cur].Repeat && next[cur] >= len(sections[cur].Tools) && sectionHasTool(sections[cur].Tools, name) {
+		if picked < 0 && cur >= 0 && sections[cur].Repeat && next[cur] >= len(sections[cur].Tools) && sectionHasTool(sections[cur], name) {
 			// A loop repeats the same tool; stay in it unless the remaining
 			// calls are only what later sections still expect for this tool.
 			if need := laterExpects(cur, name); need == 0 || remaining[name] > need {
@@ -314,7 +390,7 @@ func walkScriptCalls(call *ToolCall, sections []ScriptSection, each func(section
 		}
 		if picked < 0 {
 			for j := cur + 1; j < len(sections); j++ {
-				if next[j] < len(sections[j].Tools) && toolMatchesName(sections[j].Tools[next[j]], name) {
+				if sectionNextMatches(sections[j], next[j], name) {
 					picked = j
 					break
 				}
@@ -322,18 +398,18 @@ func walkScriptCalls(call *ToolCall, sections []ScriptSection, each func(section
 		}
 		if picked < 0 {
 			for j := cur + 1; j < len(sections); j++ {
-				if sectionHasTool(sections[j].Tools, name) {
+				if sectionHasTool(sections[j], name) {
 					picked = j
 					break
 				}
 			}
 		}
-		if picked < 0 && cur >= 0 && sectionHasTool(sections[cur].Tools, name) {
+		if picked < 0 && cur >= 0 && sectionHasTool(sections[cur], name) {
 			picked = cur
 		}
 		if picked < 0 {
 			for j := 0; j <= cur && j < len(sections); j++ {
-				if sectionHasTool(sections[j].Tools, name) {
+				if sectionHasTool(sections[j], name) {
 					picked = j
 					break
 				}
