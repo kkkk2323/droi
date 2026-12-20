@@ -162,6 +162,104 @@ func TestActivitySummaryBackgroundScriptDoesNotStayRunningAfterTerminalWait(t *t
 	}
 }
 
+func TestActivitySummaryEndedLastDanglingCallsStayCompleted(t *testing.T) {
+	t.Parallel()
+	t.Run("dangling wait", func(t *testing.T) {
+		msgs := []protocol.FactoryDroidMessage{
+			activityRegressionMsg(t, "u1", protocol.MessageRoleUser, 1000,
+				map[string]any{"type": "text", "text": "go"}),
+			activityRegressionMsg(t, "a1", protocol.MessageRoleAssistant, 2000,
+				map[string]any{"type": "tool_use", "id": "r1", "name": "Read", "input": map[string]any{"file_path": "/repo/a.go"}},
+				map[string]any{"type": "tool_use", "id": "w1", "name": "WaitForScript", "input": map[string]any{"toolCallId": "s1", "action": "wait"}}),
+			activityRegressionMsg(t, "t1", protocol.MessageRoleTool, 3000,
+				map[string]any{"type": "tool_result", "toolUseId": "r1", "content": "package a"}),
+		}
+		entries := transcript.Build(msgs)
+		rows := newViewForRows().cachedRows(entries, "", false)
+		groups := activitySummaryRows(rows)
+		if len(groups) != 1 || groups[0].running {
+			t.Fatalf("ended dangling Wait summary = %+v", groups)
+		}
+		if hasRunningActivity(rows) {
+			t.Fatal("ended dangling Wait still has a running activity row")
+		}
+		for _, it := range groups[0].items {
+			if it.running {
+				t.Fatalf("ended dangling Wait item still running: %+v", it)
+			}
+		}
+	})
+	t.Run("dangling script", func(t *testing.T) {
+		msgs := []protocol.FactoryDroidMessage{
+			activityRegressionMsg(t, "u1", protocol.MessageRoleUser, 1000,
+				map[string]any{"type": "text", "text": "go"}),
+			activityRegressionMsg(t, "a1", protocol.MessageRoleAssistant, 2000,
+				map[string]any{"type": "tool_use", "id": "r1", "name": "Read", "input": map[string]any{"file_path": "/repo/a.go"}},
+				map[string]any{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": "// Read\nawait tools.Read({});"}},
+				map[string]any{"type": "tool_use", "id": "n1", "name": "Read", "input": map[string]any{"file_path": "/repo/b.go"},
+					"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}}),
+			activityRegressionMsg(t, "t1", protocol.MessageRoleTool, 3000,
+				map[string]any{"type": "tool_result", "toolUseId": "r1", "content": "package a"}),
+			activityRegressionMsg(t, "t2", protocol.MessageRoleTool, 4000,
+				map[string]any{"type": "tool_result", "toolUseId": "n1", "content": "package b"}),
+		}
+		entries := transcript.Build(msgs)
+		rows := newViewForRows().cachedRows(entries, "", false)
+		groups := activitySummaryRows(rows)
+		if len(groups) != 1 || groups[0].running {
+			t.Fatalf("ended dangling Script summary = %+v", groups)
+		}
+		if hasRunningActivity(rows) {
+			t.Fatal("ended dangling Script still has a running activity row")
+		}
+		for _, it := range groups[0].items {
+			if it.running {
+				t.Fatalf("ended dangling Script item still running: %+v", it)
+			}
+		}
+	})
+}
+
+func TestActivitySummaryScriptWithoutResultDoesNotStayRunningAfterTerminalWait(t *testing.T) {
+	t.Parallel()
+	msgs := []protocol.FactoryDroidMessage{
+		activityRegressionMsg(t, "u1", protocol.MessageRoleUser, 1000,
+			map[string]any{"type": "text", "text": "go"}),
+		activityRegressionMsg(t, "a1", protocol.MessageRoleAssistant, 2000,
+			map[string]any{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": "// Read\nawait tools.Read({});"}},
+			map[string]any{"type": "tool_use", "id": "n1", "name": "Read", "input": map[string]any{"file_path": "/repo/a.go"},
+				"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}}),
+		activityRegressionMsg(t, "t1", protocol.MessageRoleTool, 3000,
+			map[string]any{"type": "tool_result", "toolUseId": "n1", "content": "package a"}),
+		activityRegressionMsg(t, "a2", protocol.MessageRoleAssistant, 4000,
+			map[string]any{"type": "tool_use", "id": "w1", "name": "WaitForScript", "input": map[string]any{"toolCallId": "s1", "action": "wait"}}),
+		activityRegressionMsg(t, "t2", protocol.MessageRoleTool, 5000,
+			map[string]any{"type": "tool_result", "toolUseId": "w1", "content": []any{
+				map[string]any{"type": "text", "text": `{"toolCallId":"s1","status":"completed"}`},
+			}}),
+	}
+	liveEntries := transcript.Build(msgs[:3])
+	liveGroups := activitySummaryRows(newViewForRows().cachedRows(liveEntries, "", true))
+	if len(liveGroups) != 1 || !liveGroups[0].running || liveGroups[0].current.kind != curScript {
+		t.Fatalf("live Script without result before terminal Wait = %+v", liveGroups)
+	}
+
+	entries := transcript.Build(msgs)
+	rows := newViewForRows().cachedRows(entries, "", true)
+	groups := activitySummaryRows(rows)
+	if len(groups) != 1 || groups[0].running {
+		t.Fatalf("live Script without result after terminal Wait = %+v", groups)
+	}
+	if hasRunningActivity(rows) {
+		t.Fatal("live Script without result still has a running activity row after terminal Wait")
+	}
+	for _, it := range groups[0].items {
+		if it.running {
+			t.Fatalf("item still running after terminal Wait: %+v", it)
+		}
+	}
+}
+
 func TestActivityWaitHasDetail(t *testing.T) {
 	t.Parallel()
 	if activityWaitHasDetail(transcript.ScriptRun{}) {

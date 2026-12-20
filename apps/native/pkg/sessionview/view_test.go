@@ -95,6 +95,16 @@ func assertCleanReactive(t *testing.T, tt *ui.Tester) {
 	}
 }
 
+func (h *harness) markWorking(state protocol.DroidWorkingState) {
+	h.t.Helper()
+	if err := h.d.Notify(h.v.ID(), map[string]any{"type": "droid_working_state_changed", "newState": string(state)}); err != nil {
+		h.t.Fatal(err)
+	}
+	h.until("working state "+string(state), func() bool {
+		return h.ctl.Store().Session(h.v.ID()).WorkingState() == state
+	})
+}
+
 func (h *harness) frame() {
 	if d := time.Since(h.clock); d > 0 {
 		h.clock = h.clock.Add(d)

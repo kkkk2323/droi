@@ -735,6 +735,7 @@ func TestActivitySummaryScriptRunningShowsCommentAndCompletedCounts(t *testing.T
 		}},
 	}
 	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Running script", Cwd: "/repo", Messages: msgs}}})
+	h.markWorking(protocol.DroidWorkingStateExecutingTool)
 	h.until("the running summary", func() bool {
 		return h.hasText("Running Script") && h.hasText("// Read every theme surface") && h.hasText("Read 1 file")
 	})
@@ -769,6 +770,7 @@ func TestActivitySummaryCompletedScriptWithRunningNestedCallShowsIt(t *testing.T
 		}}}},
 	}
 	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Running nested", Cwd: "/repo", Messages: msgs}}})
+	h.markWorking(protocol.DroidWorkingStateExecutingTool)
 	h.until("the running nested action", func() bool {
 		return h.hasText("Reading contrast.go") && h.hasText("Read 1 file")
 	})

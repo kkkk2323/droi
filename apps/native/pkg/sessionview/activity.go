@@ -661,7 +661,7 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				if b.DurationMs != nil && *b.DurationMs > 0 {
 					g.thinkingMs += *b.DurationMs
 				}
-				if b.Streaming && it.e.ID == streamingID && it.block == len(it.e.Blocks)-1 {
+				if liveTail && b.Streaming && it.e.ID == streamingID && it.block == len(it.e.Blocks)-1 {
 					it.running = true
 					running = true
 				}
@@ -669,8 +669,10 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 		case actTool:
 			switch transcript.StateOf(it.call) {
 			case transcript.CallRunning:
-				it.running = true
-				running = true
+				if liveTail {
+					it.running = true
+					running = true
+				}
 			case transcript.CallFailed:
 				g.failed++
 			default:
@@ -679,13 +681,14 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 		case actScript:
 			run := v.scriptRun(it.call)
 			st := v.scriptActivity(it.call)
+			runID := activityRunID(it.call)
 			scriptRunning := false
-			if it.call.Result == nil {
-				scriptRunning = state.atTail
-			} else if run.Status == "running" {
-				scriptRunning = liveTail && !state.doneRuns[activityRunID(it.call)]
+			if liveTail && !state.doneRuns[runID] {
+				if it.call.Result == nil || run.Status == "running" {
+					scriptRunning = true
+				}
 			}
-			it.running = scriptRunning || (state.atTail && st.running > 0)
+			it.running = scriptRunning || (liveTail && !state.doneRuns[runID] && st.running > 0)
 			if it.running {
 				running = true
 			}
@@ -708,7 +711,7 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				g.counts.other += st.counts.other
 			}
 		case actWait:
-			it.running = state.atTail && it.call.Result == nil
+			it.running = liveTail && it.call.Result == nil && !state.doneRuns[activityRunID(it.call)]
 			if it.running {
 				running = true
 			}
@@ -739,7 +742,8 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				found = true
 			case actScript:
 				run := v.scriptRun(it.call)
-				if it.call.Result == nil || (run.Status == "running" && !state.doneRuns[activityRunID(it.call)]) {
+				runID := activityRunID(it.call)
+				if !state.doneRuns[runID] && (it.call.Result == nil || run.Status == "running") {
 					g.current = v.currentOfScript(it.call)
 					found = true
 				} else if inner := runningNestedCall(it.call); inner != nil {
