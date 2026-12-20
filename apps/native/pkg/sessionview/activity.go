@@ -103,9 +103,15 @@ func callIsError(call *transcript.ToolCall) bool {
 	return call != nil && call.Result != nil && call.Result.IsError != nil && *call.Result.IsError
 }
 
-func scriptRunHasOutput(run transcript.ScriptRun) bool {
-	return strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" ||
-		strings.TrimSpace(run.Error) != "" || len(run.Images) > 0
+// scriptRunNeedsStandalone reports whether a Script run must keep its own
+// row: an error, or pictures the model or user must see. Ordinary text() and
+// returned output stay readable in the Script detail and do not stop folding.
+func scriptRunNeedsStandalone(run transcript.ScriptRun) bool {
+	return strings.TrimSpace(run.Error) != "" || len(run.Images) > 0
+}
+
+func scriptRunHasText(run transcript.ScriptRun) bool {
+	return strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != ""
 }
 
 func (v *View) classifyActivityCall(call *transcript.ToolCall) activityClass {
@@ -116,7 +122,7 @@ func (v *View) classifyActivityCall(call *transcript.ToolCall) activityClass {
 	if name == transcript.WaitForScriptTool {
 		run := v.scriptRun(call)
 		failed := run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" || callIsError(call)
-		if failed || scriptRunHasOutput(run) {
+		if failed || scriptRunNeedsStandalone(run) || scriptRunHasText(run) {
 			return actClassHigh
 		}
 		return actClassWait
@@ -124,13 +130,13 @@ func (v *View) classifyActivityCall(call *transcript.ToolCall) activityClass {
 	if name == transcript.ScriptTool || call.Lifecycle {
 		run := v.scriptRun(call)
 		failed := run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" || callIsError(call)
-		hasOutput := scriptRunHasOutput(run)
-		if failed || hasOutput || v.scriptActivity(call).nonExploration > 0 {
+		st := v.scriptActivity(call)
+		if failed || scriptRunNeedsStandalone(run) || st.nonExploration > 0 || st.exploration == 0 {
 			return actClassHigh
 		}
 		return actClassScript
 	}
-	if !transcript.IsExplorationTool(name) {
+	if !transcript.IsLowNoiseTool(name) {
 		return actClassHigh
 	}
 	if callIsError(call) {
@@ -192,7 +198,7 @@ func countActivityTool(call *transcript.ToolCall, reads, edits, creates map[stri
 	case name == "Read":
 		reads[activityCallPath(call)] = struct{}{}
 		counts.reads = len(reads)
-	case name == "Grep" || name == "Glob" || name == "LS" || name == "WebSearch" || name == "FetchUrl" || name == "WebFetch":
+	case transcript.IsSearchTool(name):
 		counts.searches++
 	case transcript.IsEditTool(name):
 		edits[activityCallPath(call)] = struct{}{}
@@ -202,6 +208,8 @@ func countActivityTool(call *transcript.ToolCall, reads, edits, creates map[stri
 		counts.creates = len(creates)
 	case transcript.IsCommandTool(name):
 		counts.commands++
+	case transcript.IsMetadataTool(name):
+		// Quiet metadata calls add no count to the summary.
 	default:
 		counts.other++
 	}
@@ -214,6 +222,15 @@ func runningNestedCall(call *transcript.ToolCall) *transcript.ToolCall {
 		}
 	}
 	return nil
+}
+
+func firstActivityInput(call *transcript.ToolCall, keys ...string) string {
+	for _, key := range keys {
+		if v := activityStringInput(call, key); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func currentOfTool(call *transcript.ToolCall) activityCurrent {
@@ -233,6 +250,14 @@ func currentOfTool(call *transcript.ToolCall) activityCurrent {
 		c.arg = activityURLHost(activityStringInput(call, "url"))
 	case "WebSearch":
 		c.arg = activityQuote(activityStringInput(call, "query"))
+	default:
+		if transcript.IsReadOnlyWebTool(name) {
+			if q := firstActivityInput(call, "query", "q", "search_query"); q != "" {
+				c.tool, c.arg = "WebSearch", activityQuote(q)
+			} else if u := firstActivityInput(call, "url", "uri"); u != "" {
+				c.tool, c.arg = "WebFetch", activityURLHost(u)
+			}
+		}
 	}
 	return c
 }
@@ -296,6 +321,7 @@ type scriptActivityState struct {
 	counts         activityCounts
 	failed         int
 	running        int
+	exploration    int
 	nonExploration int
 }
 
@@ -341,8 +367,11 @@ func (s *scriptActivityState) sync(nested []*transcript.ToolCall) {
 }
 
 func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
-	if !transcript.IsExplorationTool(call.Use.Name) {
+	switch {
+	case !transcript.IsLowNoiseTool(call.Use.Name):
 		s.nonExploration++
+	case transcript.IsExplorationTool(call.Use.Name):
+		s.exploration++
 	}
 	switch transcript.StateOf(call) {
 	case transcript.CallRunning:
@@ -356,7 +385,7 @@ func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
 	case name == "Read":
 		s.reads[activityCallPath(call)]++
 		s.counts.reads = len(s.reads)
-	case name == "Grep" || name == "Glob" || name == "LS" || name == "WebSearch" || name == "FetchUrl" || name == "WebFetch":
+	case transcript.IsSearchTool(name):
 		s.counts.searches++
 	case transcript.IsEditTool(name):
 		s.edits[activityCallPath(call)]++
@@ -366,6 +395,8 @@ func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
 		s.counts.creates = len(s.creates)
 	case transcript.IsCommandTool(name):
 		s.counts.commands++
+	case transcript.IsMetadataTool(name):
+		// Quiet metadata calls add no count to the summary.
 	default:
 		s.counts.other++
 	}
@@ -374,8 +405,11 @@ func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
 
 func (s *scriptActivityState) remove(i int) {
 	call, kind := s.calls[i], s.kinds[i]
-	if !transcript.IsExplorationTool(call.Use.Name) {
+	switch {
+	case !transcript.IsLowNoiseTool(call.Use.Name):
 		s.nonExploration--
+	case transcript.IsExplorationTool(call.Use.Name):
+		s.exploration--
 	}
 	switch kind {
 	case scriptNestedRunning:
@@ -387,7 +421,7 @@ func (s *scriptActivityState) remove(i int) {
 		case name == "Read":
 			s.drop(s.reads, activityCallPath(call))
 			s.counts.reads = len(s.reads)
-		case name == "Grep" || name == "Glob" || name == "LS" || name == "WebSearch" || name == "FetchUrl" || name == "WebFetch":
+		case transcript.IsSearchTool(name):
 			s.counts.searches--
 		case transcript.IsEditTool(name):
 			s.drop(s.edits, activityCallPath(call))
@@ -397,6 +431,7 @@ func (s *scriptActivityState) remove(i int) {
 			s.counts.creates = len(s.creates)
 		case transcript.IsCommandTool(name):
 			s.counts.commands--
+		case transcript.IsMetadataTool(name):
 		default:
 			s.counts.other--
 		}
@@ -601,6 +636,9 @@ func activityOnlyThinking(g *activityGroup) bool {
 // when at least a second passed, and the failure suffix.
 func activityCompletedLabel(g *activityGroup) string {
 	parts := activityPhrases(g)
+	if len(parts) == 0 && g.failed == 0 {
+		parts = append(parts, l10n.L("Script"))
+	}
 	if len(parts) > 0 && !activityOnlyThinking(g) {
 		if d := activityDurationMs(g); d >= 1000 {
 			parts = append(parts, l10n.L("Took %s", transcript.FormatDuration(d)))

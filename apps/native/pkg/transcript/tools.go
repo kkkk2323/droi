@@ -537,24 +537,35 @@ func ScriptSource(c *ToolCall) (script string, inputs []ScriptInput, ok bool) {
 	return script, inputs, true
 }
 
-var toolCallPattern = regexp.MustCompile(`\btools\.([A-Za-z_$][\w$]*)(?:\.([A-Za-z_$][\w$]*))?\s*\(`)
+var toolCallPattern = regexp.MustCompile(`\btools((?:\.[A-Za-z_$][\w$]*)+)\s*\(`)
 
 // ScriptToolNames are the tools a program calls, in the order they first
-// appear; an MCP tool (`tools.memory.memory_search`) by its own name.
+// appear; a multi-segment MCP path (`tools.memory.memory_search`) by its
+// last segment, its own tool name.
 func ScriptToolNames(script string) []string {
 	names := []string{}
 	seen := map[string]bool{}
 	for _, m := range toolCallPattern.FindAllStringSubmatch(script, -1) {
-		name := m[1]
-		if m[2] != "" {
-			name = m[2]
-		}
+		name := scriptToolShortName(m[1])
 		if !seen[name] {
 			seen[name] = true
 			names = append(names, name)
 		}
 	}
 	return names
+}
+
+// scriptToolPathName turns a captured tools path such as
+// `.exa.web_search_exa` or `.mcp.exa.web_search_exa` into the normalized
+// nested call name `exa__web_search_exa` / `mcp__exa__web_search_exa`.
+func scriptToolPathName(path string) string {
+	return strings.Join(strings.Split(strings.TrimPrefix(path, "."), "."), "__")
+}
+
+// scriptToolShortName is the last segment of a captured tools path.
+func scriptToolShortName(path string) string {
+	segments := strings.Split(strings.TrimPrefix(path, "."), ".")
+	return segments[len(segments)-1]
 }
 
 // ScriptSummary is what a Script or WaitForScript row says after its name.

@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
@@ -152,6 +153,235 @@ func (h *harness) click(name string) {
 		h.t.Fatalf("click %q: %v; texts %q", name, err, h.tt.Texts())
 	}
 	h.frame()
+}
+
+func scriptTestCall(id, script string, nested []*transcript.ToolCall, content []map[string]any) *transcript.ToolCall {
+	raw, _ := json.Marshal(content)
+	ok := false
+	return &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: id, Name: transcript.ScriptTool},
+		Input:  map[string]any{"script": script},
+		Nested: nested,
+		Result: &protocol.ToolResult{IsError: &ok, Content: raw},
+	}
+}
+
+func scriptCompletedContent(id, status string, output ...string) []map[string]any {
+	content := make([]map[string]any, 0, len(output)+2)
+	for _, text := range output {
+		content = append(content, map[string]any{"type": "text", "text": text})
+	}
+	content = append(content,
+		map[string]any{"type": "text", "text": "[Script completed · 4 calls · log: /tmp/script.log]"},
+		map[string]any{"type": "text", "text": fmt.Sprintf(`{"toolCallId":%q,"status":%q}`, id, status)},
+	)
+	return content
+}
+
+func TestScriptWithTextOutputStillFoldsAndKeepsDetailData(t *testing.T) {
+	script := "// Search and read\nawait tools.exa.web_search_exa({ query: 'theme' });\nawait tools.Read({ file_path: 'theme.go' });\nawait tools.Grep({ pattern: 'color' });\nawait tools.TodoWrite({ todos: [] });"
+	call := scriptTestCall("s1", script, []*transcript.ToolCall{
+		doneCall("n1", "exa__web_search_exa", map[string]any{"query": "theme"}, false),
+		doneCall("n2", "Read", map[string]any{"file_path": "/repo/theme.go"}, false),
+		doneCall("n3", "Grep", map[string]any{"pattern": "color"}, false),
+		doneCall("n4", "TodoWrite", map[string]any{"todos": []any{}}, false),
+	}, scriptCompletedContent("s1", "completed", "web search hits"))
+	v := newViewForRows()
+	if got := v.classifyActivityCall(call); got != actClassScript {
+		t.Fatalf("Script with text output class = %v, want actClassScript", got)
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{call}}}},
+	}
+	rows := v.cachedRows(entries, "", false)
+	if len(rows) != 3 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+		t.Fatalf("rows = %+v", rows)
+	}
+	g := rows[1].activity
+	if g.counts.reads != 1 || g.counts.searches != 2 || g.counts.other != 0 {
+		t.Fatalf("counts = %+v, want 1 read, 2 searches, 0 other", g.counts)
+	}
+	if got := activityPlainSummary(g); got != "Read 1 file · Searched 2 times" {
+		t.Fatalf("summary = %q", got)
+	}
+	run := v.scriptRun(call)
+	if run.Output != "web search hits" || run.LogPath != "/tmp/script.log" || !strings.Contains(run.Stats, "4 calls") {
+		t.Fatalf("detail data = %+v", run)
+	}
+}
+
+func TestScriptNeedsStandaloneOnlyForFailureErrorImagesOrHighSignalNested(t *testing.T) {
+	read := doneCall("n1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+	okScript := func(id string) *transcript.ToolCall {
+		return scriptTestCall(id, "await tools.Read({})", []*transcript.ToolCall{read}, scriptCompletedContent(id, "completed", "printed output"))
+	}
+	v := newViewForRows()
+	if got := v.classifyActivityCall(okScript("s1")); got != actClassScript {
+		t.Fatalf("output-only Script class = %v", got)
+	}
+	failed := scriptTestCall("s2", "await tools.Read({})", []*transcript.ToolCall{read}, scriptCompletedContent("s2", "failed", "printed output"))
+	if got := v.classifyActivityCall(failed); got != actClassHigh {
+		t.Fatalf("failed Script class = %v", got)
+	}
+	errored := scriptTestCall("s3", "await tools.Read({})", []*transcript.ToolCall{read}, []map[string]any{
+		{"type": "text", "text": `{"toolCallId":"s3","status":"failed","error":"boom"}`},
+	})
+	if got := v.classifyActivityCall(errored); got != actClassHigh {
+		t.Fatalf("errored Script class = %v", got)
+	}
+	withImage := scriptTestCall("s4", "await tools.Read({})", []*transcript.ToolCall{read}, []map[string]any{
+		{"type": "image", "source": map[string]any{"type": "base64", "mediaType": "image/png", "data": "AA=="}},
+		{"type": "text", "text": `{"toolCallId":"s4","status":"completed"}`},
+	})
+	if got := v.classifyActivityCall(withImage); got != actClassHigh {
+		t.Fatalf("image Script class = %v", got)
+	}
+	withEdit := scriptTestCall("s5", "await tools.Read({}); await tools.Edit({})", []*transcript.ToolCall{read, doneCall("n2", "Edit", map[string]any{"file_path": "/repo/a.go"}, false)}, scriptCompletedContent("s5", "completed", "printed output"))
+	if got := v.classifyActivityCall(withEdit); got != actClassHigh {
+		t.Fatalf("Script with Edit class = %v", got)
+	}
+	waitOutput := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "w1", Name: transcript.WaitForScriptTool},
+		Input:  map[string]any{"toolCallId": "s1"},
+		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"printed output"},{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]`)},
+	}
+	if got := v.classifyActivityCall(waitOutput); got != actClassHigh {
+		t.Fatalf("WaitForScript with output class = %v, want standalone", got)
+	}
+	waitError := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "w2", Name: transcript.WaitForScriptTool},
+		Input:  map[string]any{"toolCallId": "s1"},
+		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"failed\",\"error\":\"boom\"}"}]`)},
+	}
+	if got := v.classifyActivityCall(waitError); got != actClassHigh {
+		t.Fatalf("WaitForScript with error class = %v", got)
+	}
+}
+
+func TestWaitForScriptWithOutputAndReadKeepsRowAndOutput(t *testing.T) {
+	wait := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "w1", Name: transcript.WaitForScriptTool},
+		Input:  map[string]any{"toolCallId": "s1"},
+		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"printed output"},{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]`)},
+	}
+	read := doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{wait, read}}}},
+	}
+	v := newViewForRows()
+	rows := v.cachedRows(entries, "", false)
+	found := false
+	for _, r := range rows {
+		if r.kind == rowActivitySummary {
+			t.Fatalf("WaitForScript with output was folded away: %+v", rows)
+		}
+		if r.kind == rowCall && r.call == wait && r.standalone {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("WaitForScript row missing or not standalone: %+v", rows)
+	}
+	if got := v.result(wait).Text; !strings.Contains(got, "printed output") {
+		t.Fatalf("WaitForScript result lost its output: %q", got)
+	}
+}
+
+func TestZeroNestedScriptWithOutputStaysStandaloneAndLabelsNeverBlank(t *testing.T) {
+	v := newViewForRows()
+	script := scriptTestCall("s1", "await text('hello');", nil, scriptCompletedContent("s1", "completed", "printed output"))
+	if got := v.classifyActivityCall(script); got != actClassHigh {
+		t.Fatalf("zero-nested Script class = %v, want standalone", got)
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{script}}}},
+	}
+	rows := v.cachedRows(entries, "", false)
+	if len(rows) != 3 || rows[1].kind != rowCall || rows[1].call != script || !rows[1].standalone {
+		t.Fatalf("zero-nested rows = %+v", rows)
+	}
+	if run := v.scriptRun(script); run.Output != "printed output" {
+		t.Fatalf("zero-nested Script output = %q", run.Output)
+	}
+	g := &activityGroup{startedAt: 1000, endedAt: 2000}
+	if got := activityCompletedLabel(g); got == "" {
+		t.Fatal("completed label is empty for an empty group")
+	}
+	if got := v.activityAccessibleLabel(g, time.UnixMilli(2000)); got == "" {
+		t.Fatal("accessible label is empty for an empty group")
+	}
+	if got := v.activityAccessibleLabel(&activityGroup{running: true}, time.UnixMilli(2000)); got == "" {
+		t.Fatal("accessible label is empty for a running group with no current action")
+	}
+	k := kit.New(theme.Parse("light"), theme.FontChoice(""), theme.TextSize(""), 1)
+	if spans := activityCompletedSpans(k, k.T, g); len(spans) == 0 {
+		t.Fatal("completed spans are empty for an empty group")
+	}
+}
+
+func TestMetadataToolsFoldQuietlyAndStayAloneWhenOnlyMetadata(t *testing.T) {
+	v := newViewForRows()
+	mixed := []*transcript.ToolCall{
+		doneCall("t1", "ToolSearch", map[string]any{"query": "web"}, false),
+		doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false),
+		doneCall("g1", "Grep", map[string]any{"pattern": "x"}, false),
+		doneCall("d1", "TodoWrite", map[string]any{"todos": []any{}}, false),
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: mixed}}},
+	}
+	rows := v.cachedRows(entries, "", false)
+	if len(rows) != 3 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+		t.Fatalf("mixed rows = %+v", rows)
+	}
+	if got := activityPlainSummary(rows[1].activity); got != "Read 1 file · Searched 1 time" {
+		t.Fatalf("mixed summary = %q, metadata leaked a count", got)
+	}
+	onlyTodo := []*transcript.ToolCall{
+		doneCall("d1", "TodoWrite", map[string]any{"todos": []any{}}, false),
+		doneCall("d2", "TodoWrite", map[string]any{"todos": []any{}}, false),
+	}
+	onlyEntries := []*transcript.Entry{
+		{ID: "u2", User: true, CreatedAt: 3000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u2:0", Text: "go"}}},
+		{ID: "a2", CreatedAt: 4000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a2:0", Calls: onlyTodo}}},
+	}
+	onlyRows := newViewForRows().cachedRows(onlyEntries, "", false)
+	if len(onlyRows) != 4 || onlyRows[1].kind != rowCall || onlyRows[2].kind != rowCall || onlyRows[3].kind != rowTurnEnd {
+		t.Fatalf("metadata-only rows = %+v", onlyRows)
+	}
+	onlyScript := scriptTestCall("s9", "await tools.TodoWrite({})", []*transcript.ToolCall{doneCall("d9", "TodoWrite", map[string]any{"todos": []any{}}, false)}, scriptCompletedContent("s9", "completed"))
+	if got := v.classifyActivityCall(onlyScript); got != actClassHigh {
+		t.Fatalf("metadata-only Script class = %v, want standalone", got)
+	}
+}
+
+func TestReadOnlyWebMCPCountsAsSearchAndWriteMCPStaysStandalone(t *testing.T) {
+	calls := []*transcript.ToolCall{
+		doneCall("s1", "exa__web_search_exa", map[string]any{"query": "go"}, false),
+		doneCall("s2", "metaso__web_reader", map[string]any{"url": "https://example.com"}, false),
+		doneCall("w1", "exa__web_search_write", map[string]any{"query": "go"}, false),
+		doneCall("m1", "memory___memory_search", map[string]any{"query": "go"}, false),
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: calls}}},
+	}
+	rows := newViewForRows().cachedRows(entries, "", false)
+	if len(rows) != 5 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+		t.Fatalf("rows = %+v", rows)
+	}
+	if got := activityPlainSummary(rows[1].activity); got != "Searched 2 times" {
+		t.Fatalf("summary = %q", got)
+	}
+	for _, r := range rows[2:4] {
+		if r.kind != rowCall || !r.standalone {
+			t.Fatalf("write/unknown MCP row = %+v", r)
+		}
+	}
 }
 
 func TestActivitySummaryCompletedRowAndExpandedReads(t *testing.T) {

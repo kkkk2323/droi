@@ -186,6 +186,50 @@ func TestAScriptWithOtherCallsOrAFailureKeepsItsShell(t *testing.T) {
 	printed.until("the shell", func() bool { return printed.hasText("Alpha") && printed.hasText("Script") })
 }
 
+// A Script that creates a task, starts an agent, writes todos and prints
+// text() output keeps its shell with clean Workstream rows beneath and its
+// output in the Script detail.
+func TestWorkstreamScriptWithTodoWriteAndOutputKeepsCleanRows(t *testing.T) {
+	sc := workstreamsScenario()
+	nested := func(id, name string, input map[string]any) map[string]any {
+		use := wsUse(id, name, input)
+		use["scriptExecution"] = map[string]any{"runId": "s1", "outerToolUseId": "s1"}
+		return use
+	}
+	todo := map[string]any{"type": "tool_use", "id": "n3", "name": "TodoWrite", "input": map[string]any{"todos": []any{}}, "scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}}
+	script := "// Plan and delegate\nawait tools.droi_workstream.create_task({ title: 'Audit theme' });\nawait tools.droi_workstream.spawn_agent({ title: 'Theme worker', prompt: 'Audit' });\nawait tools.TodoWrite({ todos: [] });"
+	sc.Sessions[1].Messages = []fakedaemon.Message{
+		{Role: "user", Text: "Go on"},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": script}},
+			nested("n1", "create_task", map[string]any{"title": "Audit theme"}),
+			nested("n2", "spawn_agent", map[string]any{"title": "Theme worker", "prompt": "Audit"}),
+			todo,
+		}},
+		wsResult("n1", "Created task TASK-1", false),
+		wsResult("n2", `Started agent "Theme worker" (agent-7). It works in /Users/dev/pay.`, false),
+		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "n3", "content": "ok"}}},
+		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
+			{"type": "text", "text": "Created task and started the worker."},
+			{"type": "text", "text": "[Script completed · 3 calls]"},
+			{"type": "text", "text": `{"toolCallId":"s1","status":"completed"}`},
+		}}}},
+		{Role: "assistant", Text: "Done."},
+	}
+	h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
+	h.openOrchestrator()
+	h.until("the clean Workstream rows", func() bool {
+		return h.hasText("Audit theme: Created task") && h.hasText("Theme worker: Started") && h.hasText("TodoWrite") && h.hasText("Script")
+	})
+	if h.hasText("droi-workstream") {
+		t.Fatalf("a raw Workstream MCP row leaked: %q", h.tt.Texts())
+	}
+	h.click("Script: create_task · spawn_agent · TodoWrite")
+	h.until("the Script detail", func() bool {
+		return h.hasText("SOURCE") && h.hasText("Created task and started the worker.")
+	})
+}
+
 // rename_agent shows its dedicated row and group header, and group headers
 // fold and unfold their calls when clicked.
 func TestRenameAgentRowAndGroupFold(t *testing.T) {

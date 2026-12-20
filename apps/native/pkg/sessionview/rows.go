@@ -774,7 +774,14 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 			cls := v.classifyActivityCall(r.call)
 			switch cls {
 			case actClassLow:
-				addItem(activityItem{kind: actTool, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
+				if transcript.IsMetadataTool(r.call.Use.Name) {
+					// Quiet metadata joins the group silently; a group of only
+					// metadata keeps its standalone rows.
+					addItem(activityItem{kind: actWait, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
+					waitRows = append(waitRows, r)
+				} else {
+					addItem(activityItem{kind: actTool, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
+				}
 				groupBottom = nestedBottom
 				i = j
 			case actClassScript:

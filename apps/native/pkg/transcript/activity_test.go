@@ -20,6 +20,29 @@ func nestedCall(id, name string) *ToolCall {
 	return &ToolCall{Use: protocol.ToolUse{ID: id, Name: name}}
 }
 
+func TestIsReadOnlyWebToolRejectsUnknownSuffixesAndVerbs(t *testing.T) {
+	allowed := []string{
+		"web_search", "web_search_exa", "web_search_advanced_exa", "web_fetch", "web_fetch_exa",
+		"web_reader", "metaso_web_search", "metaso_web_reader", "fetch_url",
+		"exa__web_search_exa", "exa___web_fetch_exa", "metaso__metaso_web_search", "metaso__web_reader",
+	}
+	for _, name := range allowed {
+		if !IsReadOnlyWebTool(name) || !IsExplorationTool(name) || !IsSearchTool(name) || !IsLowNoiseTool(name) {
+			t.Errorf("%s should be a read-only web tool", name)
+		}
+	}
+	for _, name := range []string{
+		"web_search_export", "web_fetch_download", "web_search_notify", "web_fetch_to_file",
+		"web_search_sync", "web_fetch_and_index", "web_search_apply", "web_fetch_replace",
+		"web_search_store", "web_fetch_to_disk", "web_search_writer", "web_fetch_uploader",
+		"web_search_alert",
+	} {
+		if IsReadOnlyWebTool(name) || IsExplorationTool(name) || IsSearchTool(name) || IsLowNoiseTool(name) {
+			t.Errorf("%s must not be a read-only web tool", name)
+		}
+	}
+}
+
 func TestScriptSections(t *testing.T) {
 	script := `// Read the three configs
 const a = await tools.Read({ file_path: 'pnpm-workspace.yaml' });
@@ -56,6 +79,343 @@ func TestScriptSectionsWithoutComments(t *testing.T) {
 	}
 	if got := ScriptSections(&ToolCall{Use: protocol.ToolUse{ID: "x", Name: "Read"}}); got != nil {
 		t.Fatalf("non-Script sections = %#v", got)
+	}
+}
+
+func TestScriptSectionsParsesMultiSegmentMCPPaths(t *testing.T) {
+	script := `// Search and read theme files
+await tools.exa.web_search_exa({ query: 'x' });
+await tools.mcp.exa.web_search_exa({ query: 'y' });
+await tools.Read({ file_path: 'a' });
+await tools.memory.memory_search({ query: 'z' });
+`
+	sections := ScriptSections(scriptCall(script))
+	if len(sections) != 1 || sections[0].Comment != "// Search and read theme files" {
+		t.Fatalf("sections = %#v", sections)
+	}
+	if got, want := sections[0].Tools, []string{"web_search_exa", "web_search_exa", "Read", "memory_search"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("tools = %v, want %v", got, want)
+	}
+	if got, want := sections[0].ToolPaths, []string{"exa__web_search_exa", "mcp__exa__web_search_exa", "Read", "memory__memory_search"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("tool paths = %v, want %v", got, want)
+	}
+	if got, want := ScriptToolNames(script), []string{"web_search_exa", "Read", "memory_search"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("ScriptToolNames = %v, want %v", got, want)
+	}
+}
+
+func TestScriptSectionsIgnoresCommentMarkersInStrings(t *testing.T) {
+	script := `// Search and read
+await tools.Glob({ pattern: 'apps/native/pkg/theme/*.go' });
+await tools.Grep({ pattern: 'https://example.com' });
+await tools.Read({ file_path: 'apps/native/pkg/theme/theme.go' });
+`
+	got := ScriptSections(scriptCall(script))
+	if len(got) != 1 || got[0].Comment != "// Search and read" {
+		t.Fatalf("sections = %#v", got)
+	}
+	if want := []string{"Glob", "Grep", "Read"}; !reflect.DeepEqual(got[0].Tools, want) {
+		t.Fatalf("tools = %v, want %v", got[0].Tools, want)
+	}
+}
+
+func TestMapScriptCallsMapsMultiSegmentMCPPaths(t *testing.T) {
+	script1 := `// Search and read theme files
+await tools.exa.web_search_exa({ query: 'x' });
+await tools.Read({ file_path: 'a' });
+await tools.Read({ file_path: 'b' });
+await tools.Read({ file_path: 'c' });
+await tools.Glob({ pattern: 'apps/native/pkg/theme/*.go' });
+await tools.Grep({ pattern: 'hard-coded' });
+`
+	calls1 := []*ToolCall{
+		nestedCall("n1", "exa__web_search_exa"),
+		nestedCall("n2", "Read"), nestedCall("n3", "Read"), nestedCall("n4", "Read"),
+		nestedCall("n5", "Glob"), nestedCall("n6", "Grep"),
+	}
+	call1 := scriptCall(script1, calls1...)
+	mapped, unknown := MapScriptCalls(call1)
+	if len(unknown) != 0 || len(mapped) != 1 || mapped[0].Comment != "// Search and read theme files" || len(mapped[0].Calls) != 6 {
+		t.Fatalf("mapped = %#v, unknown = %v", mapped, unknown)
+	}
+	for i, c := range mapped[0].Calls {
+		if c != calls1[i] {
+			t.Fatalf("call %d = %s, want %s", i, c.Use.ID, calls1[i].Use.ID)
+		}
+	}
+	if got := ScriptSectionComment(call1, ScriptSections(call1)); got != "// Search and read theme files" {
+		t.Errorf("last call comment = %q", got)
+	}
+
+	script2 := `// Fetch docs and read files
+await tools.exa.web_fetch_exa({ url: 'https://example.com' });
+await tools.Read({ file_path: 'd' });
+await tools.Read({ file_path: 'e' });
+await tools.Read({ file_path: 'f' });
+await tools.Read({ file_path: 'g' });
+await tools.Grep({ pattern: 'contrast' });
+`
+	calls2 := []*ToolCall{
+		nestedCall("m1", "exa__web_fetch_exa"),
+		nestedCall("m2", "Read"), nestedCall("m3", "Read"), nestedCall("m4", "Read"), nestedCall("m5", "Read"),
+		nestedCall("m6", "Grep"),
+	}
+	mapped, unknown = MapScriptCalls(scriptCall(script2, calls2...))
+	if len(unknown) != 0 || len(mapped) != 1 || mapped[0].Comment != "// Fetch docs and read files" || len(mapped[0].Calls) != 6 {
+		t.Fatalf("second mapped = %#v, unknown = %v", mapped, unknown)
+	}
+
+	script3 := "// MCP search\nawait tools.mcp.exa.web_search_exa({});\n"
+	for _, name := range []string{"mcp__exa__web_search_exa", "mcp___exa___web_search_exa"} {
+		nested := nestedCall("mcp1", name)
+		mapped, unknown = MapScriptCalls(scriptCall(script3, nested))
+		if len(unknown) != 0 || len(mapped) != 1 || len(mapped[0].Calls) != 1 || mapped[0].Calls[0] != nested {
+			t.Errorf("%s: mapped = %#v, unknown = %v", name, mapped, unknown)
+		}
+	}
+	_, unknown = MapScriptCalls(scriptCall(script3, nestedCall("other", "metaso__web_search_exa")))
+	if len(unknown) != 1 {
+		t.Fatalf("a different server's tool mapped: unknown = %v", unknown)
+	}
+
+	// A real Daemon MCP name uses triple underscores; another server's same
+	// short tool name must not fall back into exa's section.
+	script4 := "// Exa search\nawait tools.exa.web_search_exa({});\n// Metaso fetch\nawait tools.metaso.web_fetch_exa({});\n"
+	exa := nestedCall("e1", "exa___web_search_exa")
+	metaso := nestedCall("m1", "metaso___web_search_exa")
+	mapped, unknown = MapScriptCalls(scriptCall(script4, exa, metaso))
+	if len(mapped) != 1 || mapped[0].Comment != "// Exa search" || len(mapped[0].Calls) != 1 || mapped[0].Calls[0] != exa {
+		t.Fatalf("cross-server mapped = %#v", mapped)
+	}
+	if len(unknown) != 1 || unknown[0] != metaso {
+		t.Fatalf("cross-server unknown = %v, want metaso", unknown)
+	}
+	metasoSection := nestedCall("m2", "metaso___web_search_exa")
+	mapped, unknown = MapScriptCalls(scriptCall("// Metaso search\nawait tools.metaso.web_search_exa({});\n", metasoSection))
+	if len(unknown) != 0 || len(mapped) != 1 || len(mapped[0].Calls) != 1 || mapped[0].Calls[0] != metasoSection {
+		t.Fatalf("metaso triple-underscore mapped = %#v, unknown = %v", mapped, unknown)
+	}
+}
+
+func TestScriptSectionsLexesJSRegexQuotesAndTemplates(t *testing.T) {
+	cases := []struct {
+		name     string
+		script   string
+		comments []string
+		tools    [][]string
+	}{
+		{
+			name: "regex ending with // then a tool call",
+			script: "// Read configs\n" +
+				"const re = /https?:\\/\\//; await tools.Read({ file_path: 'a' });\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs"},
+			tools:    [][]string{{"Read", "Grep"}},
+		},
+		{
+			name: "regex on its own line does not leak into comments",
+			script: "// Read configs\n" +
+				"const re = /https?:\\/\\//;\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Search"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "regex with a quote does not open a string",
+			script: "const re = /'/;\n" +
+				"// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Search"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "regex with escaped slash and star does not start a block comment",
+			script: "const re = /\\/*/;\n" +
+				"// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n",
+			comments: []string{"// Read configs"},
+			tools:    [][]string{{"Read"}},
+		},
+		{
+			name: "regex character class with slash",
+			script: "const re = /[/]/;\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Search"},
+			tools:    [][]string{{"Grep"}},
+		},
+		{
+			name: "fake tool call inside a multiline template is ignored",
+			script: "const t = `line one\n" +
+				"await tools.Read({ file_path: 'fake' });\n" +
+				"line three`;\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Search"},
+			tools:    [][]string{{"Grep"}},
+		},
+		{
+			name: "fake tool call inside a string is ignored",
+			script: "const s = \"await tools.Read({ file_path: 'fake' })\";\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Search"},
+			tools:    [][]string{{"Grep"}},
+		},
+		{
+			name: "unclosed single quote resets at the newline",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const s = 'oops;\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Search"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "strings with escaped quotes and template URLs keep comments",
+			script: "// Strings\n" +
+				"const a = \"a \\\" // b\";\n" +
+				"const u = `https://example.com/a//b`;\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Strings", "// Search"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "postfix increment followed by division keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const ratio = a++ / b; // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "postfix decrement followed by division keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const ratio = a-- / b; // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "string literal followed by division keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const ratio = \"8\" / 2; // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "template literal followed by division keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const ratio = `8` / 2; // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "regex literal followed by division keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const ratio = /a/ / 2; // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "template interpolation exposes real tool calls",
+			script: "// Read configs\n" +
+				"const x = `value: ${await tools.Read({ file_path: 'a' })}`;\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Search"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "if condition followed by regex keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"if (ok) /https?:\\/\\//.test(url); // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "else followed by regex with a quote keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"if (ok) x(); else /'/g.test(url); // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "nested template backticks do not leak comments",
+			script: "// Read configs\n" +
+				"const t = `${x ? `b // c` : ''}`;\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Search"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "nested template interpolation exposes real tool calls",
+			script: "// Read configs\n" +
+				"const t = `${x ? `${await tools.Read({ file_path: 'a' })}` : ''}`;\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Search"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := ScriptSections(scriptCall(c.script))
+			if len(got) != len(c.comments) {
+				t.Fatalf("sections = %#v", got)
+			}
+			for i, s := range got {
+				if s.Comment != c.comments[i] {
+					t.Errorf("section %d comment = %q, want %q", i, s.Comment, c.comments[i])
+				}
+				if !reflect.DeepEqual(s.Tools, c.tools[i]) {
+					t.Errorf("section %d tools = %v, want %v", i, s.Tools, c.tools[i])
+				}
+			}
+		})
+	}
+}
+
+func TestMapScriptCallsTemplateInterpolationMapsReadToFirstSection(t *testing.T) {
+	script := "// Read configs\n" +
+		"const x = `value: ${await tools.Read({ file_path: 'a' })}`;\n" +
+		"// Search\n" +
+		"await tools.Grep({ pattern: 'x' });\n"
+	read := nestedCall("n1", "Read")
+	grep := nestedCall("n2", "Grep")
+	mapped, unknown := MapScriptCalls(scriptCall(script, read, grep))
+	if len(unknown) != 0 {
+		t.Fatalf("unknown = %v", unknown)
+	}
+	if len(mapped) != 2 {
+		t.Fatalf("mapped = %#v", mapped)
+	}
+	if mapped[0].Comment != "// Read configs" || len(mapped[0].Calls) != 1 || mapped[0].Calls[0] != read {
+		t.Fatalf("first section = %#v", mapped[0])
+	}
+	if mapped[1].Comment != "// Search" || len(mapped[1].Calls) != 1 || mapped[1].Calls[0] != grep {
+		t.Fatalf("second section = %#v", mapped[1])
 	}
 }
 
@@ -135,14 +495,37 @@ func TestMapScriptCallsStaysInLoopSectionBeforeLaterSameTool(t *testing.T) {
 }
 
 func TestIsExplorationTool(t *testing.T) {
-	for _, name := range []string{"Read", "Grep", "Glob", "LS", "WebSearch", "FetchUrl", "WebFetch"} {
+	for _, name := range []string{
+		"Read", "Grep", "Glob", "LS", "WebSearch", "FetchUrl", "WebFetch",
+		"web_search", "web_fetch", "web_reader", "web_search_advanced_exa", "web-search-exa",
+		"exa__web_search_exa", "exa__web_fetch_exa", "exa___web_search_exa",
+		"metaso__web_search", "metaso__metaso_web_search", "metaso__web_reader",
+	} {
 		if !IsExplorationTool(name) {
 			t.Errorf("%s is not an exploration tool", name)
 		}
+		if !IsSearchTool(name) && name != "Read" {
+			t.Errorf("%s is not a search tool", name)
+		}
 	}
-	for _, name := range []string{"Edit", "Create", "Execute", "Task", "AskUser", "Script", "memory___search"} {
+	for _, name := range []string{
+		"Edit", "Create", "Execute", "Task", "AskUser", "Script", "memory___search", "memory___memory_search",
+		"exa__web_search_write", "metaso__web_send", "mcp__web_search_execute", "web_search_and_write", "write_web_search",
+		"droi-workstream___create_task", "ToolSearch", "TodoWrite",
+	} {
 		if IsExplorationTool(name) {
 			t.Errorf("%s is an exploration tool", name)
 		}
+	}
+	for _, name := range []string{"ToolSearch", "TodoWrite"} {
+		if !IsMetadataTool(name) || !IsLowNoiseTool(name) {
+			t.Errorf("%s is not quiet metadata", name)
+		}
+	}
+	if IsMetadataTool("Read") || IsMetadataTool("memory___memory_search") {
+		t.Error("exploration or unknown tools are metadata")
+	}
+	if IsLowNoiseTool("memory___memory_search") || IsLowNoiseTool("exa__web_search_write") {
+		t.Error("unknown or write MCP tools are low-noise")
 	}
 }

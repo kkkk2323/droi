@@ -4,12 +4,69 @@ import "strings"
 
 // IsExplorationTool reports whether name is a low-noise read-only tool whose
 // calls may be folded into an Activity Summary: reading files, searching,
-// listing directories and reading the web. Unknown and MCP tools are never
-// exploration tools, so they stay on rows of their own.
+// listing directories, reading the web, and read-only search or web-fetch MCP
+// tools. Unknown and write MCP tools are never exploration tools, so they
+// stay on rows of their own.
 func IsExplorationTool(name string) bool {
 	switch name {
 	case "Read", "Grep", "Glob", "LS", "WebSearch", "FetchUrl", "WebFetch":
 		return true
+	}
+	return IsReadOnlyWebTool(name)
+}
+
+// IsMetadataTool reports whether name is a quiet metadata call that may sit
+// inside an exploration Script without making it standalone and without
+// adding a count to the Activity Summary.
+func IsMetadataTool(name string) bool {
+	switch name {
+	case "ToolSearch", "TodoWrite":
+		return true
+	}
+	return false
+}
+
+// IsLowNoiseTool reports whether name may fold into an Activity Summary:
+// read-only exploration plus quiet metadata calls.
+func IsLowNoiseTool(name string) bool {
+	return IsExplorationTool(name) || IsMetadataTool(name)
+}
+
+// IsSearchTool reports whether name is a search or web-read call counted as a
+// search in an Activity Summary.
+func IsSearchTool(name string) bool {
+	switch name {
+	case "Grep", "Glob", "LS", "WebSearch", "FetchUrl", "WebFetch":
+		return true
+	}
+	return IsReadOnlyWebTool(name)
+}
+
+// readOnlyWebTools are the exact tool names accepted as read-only web
+// search, fetch and reader tools. Unknown suffixes or extra verbs are never
+// accepted, so mutating or exporting tools cannot be folded by mistake.
+var readOnlyWebTools = map[string]bool{
+	"web_search":              true,
+	"web_search_exa":          true,
+	"web_search_advanced_exa": true,
+	"web_fetch":               true,
+	"web_fetch_exa":           true,
+	"web_reader":              true,
+	"metaso_web_search":       true,
+	"metaso_web_reader":       true,
+	"fetch_url":               true,
+}
+
+// IsReadOnlyWebTool reports whether name is a known read-only web search,
+// fetch or reader MCP tool. A server prefix (server__tool, server___tool or
+// mcp__server__tool) is stripped before matching the exact tool name.
+func IsReadOnlyWebTool(name string) bool {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(name), "___", "__"), "-", "_")
+	parts := strings.Split(normalized, "__")
+	for i := range parts {
+		if readOnlyWebTools[strings.Join(parts[i:], "__")] {
+			return true
+		}
 	}
 	return false
 }
@@ -35,6 +92,10 @@ func IsCommandTool(name string) bool { return name == "Execute" }
 type ScriptSection struct {
 	Comment string
 	Tools   []string
+	// ToolPaths aligns with Tools when any call uses a multi-segment path:
+	// its normalized nested call name (`exa__web_search_exa`,
+	// `mcp__exa__web_search_exa`).
+	ToolPaths []string
 	// Repeat reports that a call in this section sits inside a loop.
 	Repeat bool
 }
@@ -50,8 +111,10 @@ type ScriptCallSection struct {
 // ScriptSections reads the commented phases of a Script program: a comment
 // (line comments or a block comment, consecutive comments joined into one
 // line) opens a section, and the tools.<Name>( calls after it belong to that
-// section. Calls before any comment belong to a section with no comment.
-// Nothing is executed and no assumption is made about loops or branches.
+// section, including multi-segment paths such as tools.exa.web_search_exa(
+// and tools.mcp.exa.web_search_exa(. Calls before any comment belong to a
+// section with no comment. Nothing is executed and no assumption is made
+// about loops or branches.
 func ScriptSections(call *ToolCall) []ScriptSection {
 	script, _, ok := ScriptSource(call)
 	if !ok {
@@ -59,8 +122,6 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 	}
 	var sections []ScriptSection
 	var pending []string
-	var block []string
-	inBlock := false
 	depth := 0
 	var loopDepths []int
 	openSection := func() *ScriptSection {
@@ -73,6 +134,17 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 		}
 		return &sections[len(sections)-1]
 	}
+	addCall := func(sec *ScriptSection, path string) {
+		short, full := scriptToolShortName(path), scriptToolPathName(path)
+		sec.Tools = append(sec.Tools, short)
+		if sec.ToolPaths != nil {
+			sec.ToolPaths = append(sec.ToolPaths, full)
+		} else if strings.Contains(full, "__") {
+			sec.ToolPaths = make([]string, len(sec.Tools)-1, len(sec.Tools))
+			copy(sec.ToolPaths, sec.Tools[:len(sec.Tools)-1])
+			sec.ToolPaths = append(sec.ToolPaths, full)
+		}
+	}
 	addCalls := func(line string, repeat bool) {
 		matches := toolCallPattern.FindAllStringSubmatch(line, -1)
 		if len(matches) == 0 {
@@ -83,11 +155,7 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 			sec.Repeat = true
 		}
 		for _, m := range matches {
-			name := m[1]
-			if m[2] != "" {
-				name = m[2]
-			}
-			sec.Tools = append(sec.Tools, name)
+			addCall(sec, m[1])
 		}
 	}
 	lineStartsLoop := func(line string) bool {
@@ -96,70 +164,360 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 			strings.Contains(line, ".forEach(") || strings.Contains(line, ".map(") ||
 			strings.Contains(line, "do {")
 	}
+	lex := scriptLexState{}
 	for _, raw := range strings.Split(script, "\n") {
 		line := strings.TrimSpace(raw)
-		if inBlock {
-			if end := strings.Index(line, "*/"); end >= 0 {
-				if text := strings.TrimSpace(line[:end]); text != "" {
-					block = append(block, text)
-				}
-				inBlock = false
-				if len(block) > 0 {
-					pending = append(pending, "/* "+collapseSpace(strings.Join(block, " "))+" */")
-				}
-				block = nil
-				line = strings.TrimSpace(line[end+2:])
-			} else {
-				if line != "" {
-					block = append(block, line)
-				}
-				continue
-			}
+		code := scanScriptLine(line, &lex, &pending)
+		if strings.TrimSpace(code) == "" {
+			continue
 		}
-		for {
-			if strings.HasPrefix(line, "//") {
-				pending = append(pending, collapseSpace(line))
-				line = ""
-				break
-			}
-			start := strings.Index(line, "/*")
-			if start < 0 {
-				break
-			}
-			before := strings.TrimSpace(line[:start])
-			if before != "" {
-				addCalls(before, len(loopDepths) > 0 || lineStartsLoop(before))
-			}
-			rest := line[start+2:]
-			if end := strings.Index(rest, "*/"); end >= 0 {
-				if text := strings.TrimSpace(rest[:end]); text != "" {
-					pending = append(pending, "/* "+collapseSpace(text)+" */")
-				}
-				line = strings.TrimSpace(rest[end+2:])
-				continue
-			}
-			if text := strings.TrimSpace(rest); text != "" {
-				block = append(block, text)
-			}
-			inBlock = true
-			line = ""
-			break
+		loopLine := lineStartsLoop(code)
+		addCalls(code, len(loopDepths) > 0 || loopLine)
+		opens := strings.Count(code, "{")
+		closes := strings.Count(code, "}")
+		depth += opens - closes
+		if opens > closes && loopLine {
+			loopDepths = append(loopDepths, depth)
 		}
-		if line != "" {
-			loopLine := lineStartsLoop(line)
-			addCalls(line, len(loopDepths) > 0 || loopLine)
-			opens := strings.Count(line, "{")
-			closes := strings.Count(line, "}")
-			depth += opens - closes
-			if opens > closes && loopLine {
-				loopDepths = append(loopDepths, depth)
-			}
-			for len(loopDepths) > 0 && depth < loopDepths[len(loopDepths)-1] {
-				loopDepths = loopDepths[:len(loopDepths)-1]
-			}
+		for len(loopDepths) > 0 && depth < loopDepths[len(loopDepths)-1] {
+			loopDepths = loopDepths[:len(loopDepths)-1]
 		}
 	}
 	return sections
+}
+
+type scriptPrevToken uint8
+
+const (
+	scriptExpectExpr scriptPrevToken = iota
+	scriptOperand
+)
+
+type scriptTemplateFrame struct {
+	inExpr     bool
+	braceDepth int
+}
+
+type scriptLexState struct {
+	quote        byte
+	inBlock      bool
+	block        []string
+	prev         scriptPrevToken
+	templates    []scriptTemplateFrame
+	parens       []bool
+	controlParen bool
+	afterDot     bool
+}
+
+func (st *scriptLexState) inTemplateText() bool {
+	return len(st.templates) > 0 && !st.templates[len(st.templates)-1].inExpr
+}
+
+func (st *scriptLexState) clearControlParen() {
+	st.controlParen = false
+}
+
+func scriptPrefixKeyword(id string) bool {
+	switch id {
+	case "return", "else", "case", "throw", "do", "in", "of", "typeof", "void",
+		"delete", "await", "yield", "new", "instanceof":
+		return true
+	}
+	return false
+}
+
+func scriptControlKeyword(id string) bool {
+	switch id {
+	case "if", "while", "for", "with":
+		return true
+	}
+	return false
+}
+
+func isScriptIdentStart(c byte) bool {
+	return c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
+}
+
+func isScriptIdentPart(c byte) bool {
+	return isScriptIdentStart(c) || c >= '0' && c <= '9'
+}
+
+func isScriptNumberPart(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '.'
+}
+
+// scanScriptLine removes comments and masks string, template and regex
+// literal contents with spaces, so comment markers inside them are ignored
+// and fake tool calls inside strings are not extracted. It tracks the
+// previous token to tell division from a regex literal, and keeps template
+// interpolation expressions unmasked so real calls inside them are found.
+// Single and double quotes end at the newline; template literals keep their
+// state across lines.
+func scanScriptLine(line string, st *scriptLexState, pending *[]string) string {
+	var out strings.Builder
+	i := 0
+	if st.inBlock {
+		if end := strings.Index(line, "*/"); end >= 0 {
+			if text := strings.TrimSpace(line[:end]); text != "" {
+				st.block = append(st.block, text)
+			}
+			if len(st.block) > 0 {
+				*pending = append(*pending, "/* "+collapseSpace(strings.Join(st.block, " "))+" */")
+			}
+			st.inBlock, st.block = false, nil
+			i = end + 2
+		} else {
+			if text := strings.TrimSpace(line); text != "" {
+				st.block = append(st.block, text)
+			}
+			return ""
+		}
+	}
+	st.prev = scriptExpectExpr
+	for i < len(line) {
+		c := line[i]
+		if st.inTemplateText() {
+			switch {
+			case c == '\\':
+				out.WriteString("  ")
+				i += 2
+			case c == '`':
+				st.templates = st.templates[:len(st.templates)-1]
+				out.WriteByte(' ')
+				i++
+				st.prev = scriptOperand
+				st.afterDot = false
+			case c == '$' && i+1 < len(line) && line[i+1] == '{':
+				frame := &st.templates[len(st.templates)-1]
+				frame.inExpr = true
+				frame.braceDepth = 0
+				out.WriteString("  ")
+				i += 2
+				st.prev = scriptExpectExpr
+				st.afterDot = false
+			default:
+				out.WriteByte(' ')
+				i++
+			}
+			continue
+		}
+		if st.quote != 0 {
+			if c == '\\' {
+				out.WriteString("  ")
+				i += 2
+				continue
+			}
+			if c == st.quote {
+				st.quote = 0
+				st.prev = scriptOperand
+			}
+			out.WriteByte(' ')
+			i++
+			continue
+		}
+		switch {
+		case c == ' ' || c == '\t' || c == '\r':
+			out.WriteByte(c)
+			i++
+		case c == '\'' || c == '"':
+			st.quote = c
+			st.clearControlParen()
+			st.afterDot = false
+			out.WriteByte(' ')
+			i++
+		case c == '`':
+			st.templates = append(st.templates, scriptTemplateFrame{})
+			st.clearControlParen()
+			st.afterDot = false
+			out.WriteByte(' ')
+			i++
+		case c == '/' && i+1 < len(line) && line[i+1] == '/':
+			*pending = append(*pending, collapseSpace(strings.TrimSpace(line[i:])))
+			i = len(line)
+		case c == '/' && i+1 < len(line) && line[i+1] == '*':
+			rest := line[i+2:]
+			if end := strings.Index(rest, "*/"); end >= 0 {
+				if text := strings.TrimSpace(rest[:end]); text != "" {
+					*pending = append(*pending, "/* "+collapseSpace(text)+" */")
+				}
+				i += 2 + end + 2
+			} else {
+				st.inBlock = true
+				if text := strings.TrimSpace(rest); text != "" {
+					st.block = append(st.block, text)
+				}
+				i = len(line)
+			}
+		case c == '/':
+			st.clearControlParen()
+			st.afterDot = false
+			if st.prev == scriptExpectExpr {
+				if end, ok := scanRegexLiteral(line, i); ok {
+					for k := i; k < end; k++ {
+						out.WriteByte(' ')
+					}
+					i = end
+					st.prev = scriptOperand
+					continue
+				}
+			}
+			out.WriteByte(c)
+			i++
+			st.prev = scriptExpectExpr
+		case isScriptIdentStart(c):
+			j := i + 1
+			for j < len(line) && isScriptIdentPart(line[j]) {
+				j++
+			}
+			id := line[i:j]
+			out.WriteString(id)
+			i = j
+			isProperty := st.afterDot
+			st.afterDot = false
+			if isProperty {
+				st.clearControlParen()
+				st.prev = scriptOperand
+				continue
+			}
+			if scriptControlKeyword(id) {
+				st.controlParen = true
+				st.prev = scriptExpectExpr
+				continue
+			}
+			if !(st.controlParen && id == "await") {
+				st.clearControlParen()
+			}
+			if scriptPrefixKeyword(id) {
+				st.prev = scriptExpectExpr
+			} else {
+				st.prev = scriptOperand
+			}
+		case c >= '0' && c <= '9':
+			j := i + 1
+			for j < len(line) && isScriptNumberPart(line[j]) {
+				j++
+			}
+			out.WriteString(line[i:j])
+			i = j
+			st.clearControlParen()
+			st.afterDot = false
+			st.prev = scriptOperand
+		case c == '(':
+			isControl := st.controlParen
+			st.controlParen = false
+			st.afterDot = false
+			st.parens = append(st.parens, isControl)
+			out.WriteByte(c)
+			i++
+			st.prev = scriptExpectExpr
+		case c == ')':
+			isControl := false
+			if n := len(st.parens); n > 0 {
+				isControl = st.parens[n-1]
+				st.parens = st.parens[:n-1]
+			}
+			out.WriteByte(c)
+			i++
+			st.clearControlParen()
+			st.afterDot = false
+			if isControl {
+				st.prev = scriptExpectExpr
+			} else {
+				st.prev = scriptOperand
+			}
+		case c == '[':
+			out.WriteByte(c)
+			i++
+			st.clearControlParen()
+			st.afterDot = false
+			st.prev = scriptExpectExpr
+		case c == ']':
+			out.WriteByte(c)
+			i++
+			st.clearControlParen()
+			st.afterDot = false
+			st.prev = scriptOperand
+		case c == '{':
+			if len(st.templates) > 0 && st.templates[len(st.templates)-1].inExpr {
+				st.templates[len(st.templates)-1].braceDepth++
+			}
+			out.WriteByte(c)
+			i++
+			st.clearControlParen()
+			st.afterDot = false
+			st.prev = scriptExpectExpr
+		case c == '}':
+			if len(st.templates) > 0 && st.templates[len(st.templates)-1].inExpr {
+				frame := &st.templates[len(st.templates)-1]
+				if frame.braceDepth > 0 {
+					frame.braceDepth--
+					out.WriteByte(c)
+					i++
+					st.prev = scriptOperand
+				} else {
+					frame.inExpr = false
+					out.WriteByte(' ')
+					i++
+				}
+			} else {
+				out.WriteByte(c)
+				i++
+				st.prev = scriptOperand
+			}
+			st.clearControlParen()
+			st.afterDot = false
+		case (c == '+' || c == '-') && i+1 < len(line) && line[i+1] == c:
+			out.WriteString(line[i : i+2])
+			i += 2
+			st.clearControlParen()
+			st.afterDot = false
+			if st.prev != scriptOperand {
+				st.prev = scriptExpectExpr
+			}
+		default:
+			out.WriteByte(c)
+			i++
+			st.clearControlParen()
+			st.afterDot = c == '.'
+			st.prev = scriptExpectExpr
+		}
+	}
+	if st.quote == '\'' || st.quote == '"' {
+		st.quote = 0
+	}
+	return out.String()
+}
+
+func scanRegexLiteral(line string, start int) (end int, ok bool) {
+	inClass := false
+	for i := start + 1; i < len(line); i++ {
+		c := line[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if c == '[' {
+			inClass = true
+			continue
+		}
+		if c == ']' {
+			inClass = false
+			continue
+		}
+		if c == '/' && !inClass {
+			end = i + 1
+			for end < len(line) {
+				f := line[end]
+				if f >= 'a' && f <= 'z' || f >= 'A' && f <= 'Z' {
+					end++
+					continue
+				}
+				break
+			}
+			return end, true
+		}
+	}
+	return 0, false
 }
 
 func collapseSpace(s string) string {
@@ -201,21 +559,52 @@ func uniqueToolNames(tools []string) []string {
 	return out
 }
 
-func toolMatchesName(sectionTool, callName string) bool {
+func normalizeScriptCallName(name string) string {
+	return strings.ReplaceAll(name, "___", "__")
+}
+
+func sectionToolAt(s ScriptSection, i int) (tool, path string) {
+	tool = s.Tools[i]
+	if i < len(s.ToolPaths) {
+		path = s.ToolPaths[i]
+	} else {
+		path = tool
+	}
+	return tool, path
+}
+
+func toolMatchesName(sectionTool, sectionPath, callName string) bool {
 	if sectionTool == callName {
 		return true
+	}
+	if normalizeScriptCallName(sectionPath) == normalizeScriptCallName(callName) {
+		return true
+	}
+	// A multi-segment path names one server's tool; never fall back to its
+	// bare short name, or another server's same-named tool would match.
+	if sectionPath != sectionTool {
+		return false
 	}
 	_, tool := ToolName(callName)
 	return tool == sectionTool
 }
 
-func sectionHasTool(tools []string, callName string) bool {
-	for _, t := range tools {
-		if toolMatchesName(t, callName) {
+func sectionHasTool(s ScriptSection, callName string) bool {
+	for i := range s.Tools {
+		tool, path := sectionToolAt(s, i)
+		if toolMatchesName(tool, path, callName) {
 			return true
 		}
 	}
 	return false
+}
+
+func sectionNextMatches(s ScriptSection, next int, callName string) bool {
+	if next >= len(s.Tools) {
+		return false
+	}
+	tool, path := sectionToolAt(s, next)
+	return toolMatchesName(tool, path, callName)
 }
 
 // walkScriptCalls maps a Script's nested calls, in arrival order, onto the
@@ -239,8 +628,9 @@ func walkScriptCalls(call *ToolCall, sections []ScriptSection, each func(section
 	laterExpects := func(after int, name string) int {
 		n := 0
 		for j := after + 1; j < len(sections); j++ {
-			for _, t := range sections[j].Tools {
-				if toolMatchesName(t, name) {
+			for i := range sections[j].Tools {
+				tool, path := sectionToolAt(sections[j], i)
+				if toolMatchesName(tool, path, name) {
 					n++
 				}
 			}
@@ -251,10 +641,10 @@ func walkScriptCalls(call *ToolCall, sections []ScriptSection, each func(section
 	for _, nested := range call.Nested {
 		name := nested.Use.Name
 		picked := -1
-		if cur >= 0 && next[cur] < len(sections[cur].Tools) && toolMatchesName(sections[cur].Tools[next[cur]], name) {
+		if cur >= 0 && sectionNextMatches(sections[cur], next[cur], name) {
 			picked = cur
 		}
-		if picked < 0 && cur >= 0 && sections[cur].Repeat && next[cur] >= len(sections[cur].Tools) && sectionHasTool(sections[cur].Tools, name) {
+		if picked < 0 && cur >= 0 && sections[cur].Repeat && next[cur] >= len(sections[cur].Tools) && sectionHasTool(sections[cur], name) {
 			// A loop repeats the same tool; stay in it unless the remaining
 			// calls are only what later sections still expect for this tool.
 			if need := laterExpects(cur, name); need == 0 || remaining[name] > need {
@@ -263,7 +653,7 @@ func walkScriptCalls(call *ToolCall, sections []ScriptSection, each func(section
 		}
 		if picked < 0 {
 			for j := cur + 1; j < len(sections); j++ {
-				if next[j] < len(sections[j].Tools) && toolMatchesName(sections[j].Tools[next[j]], name) {
+				if sectionNextMatches(sections[j], next[j], name) {
 					picked = j
 					break
 				}
@@ -271,18 +661,18 @@ func walkScriptCalls(call *ToolCall, sections []ScriptSection, each func(section
 		}
 		if picked < 0 {
 			for j := cur + 1; j < len(sections); j++ {
-				if sectionHasTool(sections[j].Tools, name) {
+				if sectionHasTool(sections[j], name) {
 					picked = j
 					break
 				}
 			}
 		}
-		if picked < 0 && cur >= 0 && sectionHasTool(sections[cur].Tools, name) {
+		if picked < 0 && cur >= 0 && sectionHasTool(sections[cur], name) {
 			picked = cur
 		}
 		if picked < 0 {
 			for j := 0; j <= cur && j < len(sections); j++ {
-				if sectionHasTool(sections[j].Tools, name) {
+				if sectionHasTool(sections[j], name) {
 					picked = j
 					break
 				}
