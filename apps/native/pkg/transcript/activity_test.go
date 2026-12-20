@@ -287,6 +287,97 @@ func TestScriptSectionsLexesJSRegexQuotesAndTemplates(t *testing.T) {
 			comments: []string{"// Strings", "// Search"},
 			tools:    [][]string{{"Read"}, {"Grep"}},
 		},
+		{
+			name: "postfix increment followed by division keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const ratio = a++ / b; // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "postfix decrement followed by division keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const ratio = a-- / b; // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "string literal followed by division keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const ratio = \"8\" / 2; // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "template literal followed by division keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const ratio = `8` / 2; // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "regex literal followed by division keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"const ratio = /a/ / 2; // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "template interpolation exposes real tool calls",
+			script: "// Read configs\n" +
+				"const x = `value: ${await tools.Read({ file_path: 'a' })}`;\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Search"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "if condition followed by regex keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"if (ok) /https?:\\/\\//.test(url); // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "else followed by regex with a quote keeps the tail note",
+			script: "// Read configs\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"if (ok) x(); else /'/g.test(url); // Tail note\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Tail note"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "nested template backticks do not leak comments",
+			script: "// Read configs\n" +
+				"const t = `${x ? `b // c` : ''}`;\n" +
+				"await tools.Read({ file_path: 'a' });\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Search"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
+		{
+			name: "nested template interpolation exposes real tool calls",
+			script: "// Read configs\n" +
+				"const t = `${x ? `${await tools.Read({ file_path: 'a' })}` : ''}`;\n" +
+				"// Search\n" +
+				"await tools.Grep({ pattern: 'x' });\n",
+			comments: []string{"// Read configs", "// Search"},
+			tools:    [][]string{{"Read"}, {"Grep"}},
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -303,6 +394,28 @@ func TestScriptSectionsLexesJSRegexQuotesAndTemplates(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMapScriptCallsTemplateInterpolationMapsReadToFirstSection(t *testing.T) {
+	script := "// Read configs\n" +
+		"const x = `value: ${await tools.Read({ file_path: 'a' })}`;\n" +
+		"// Search\n" +
+		"await tools.Grep({ pattern: 'x' });\n"
+	read := nestedCall("n1", "Read")
+	grep := nestedCall("n2", "Grep")
+	mapped, unknown := MapScriptCalls(scriptCall(script, read, grep))
+	if len(unknown) != 0 {
+		t.Fatalf("unknown = %v", unknown)
+	}
+	if len(mapped) != 2 {
+		t.Fatalf("mapped = %#v", mapped)
+	}
+	if mapped[0].Comment != "// Read configs" || len(mapped[0].Calls) != 1 || mapped[0].Calls[0] != read {
+		t.Fatalf("first section = %#v", mapped[0])
+	}
+	if mapped[1].Comment != "// Search" || len(mapped[1].Calls) != 1 || mapped[1].Calls[0] != grep {
+		t.Fatalf("second section = %#v", mapped[1])
 	}
 }
 

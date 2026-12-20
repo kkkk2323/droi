@@ -186,16 +186,73 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 	return sections
 }
 
+type scriptPrevToken uint8
+
+const (
+	scriptExpectExpr scriptPrevToken = iota
+	scriptOperand
+)
+
+type scriptTemplateFrame struct {
+	inExpr     bool
+	braceDepth int
+}
+
 type scriptLexState struct {
-	quote   byte
-	inBlock bool
-	block   []string
+	quote        byte
+	inBlock      bool
+	block        []string
+	prev         scriptPrevToken
+	templates    []scriptTemplateFrame
+	parens       []bool
+	controlParen bool
+	afterDot     bool
+}
+
+func (st *scriptLexState) inTemplateText() bool {
+	return len(st.templates) > 0 && !st.templates[len(st.templates)-1].inExpr
+}
+
+func (st *scriptLexState) clearControlParen() {
+	st.controlParen = false
+}
+
+func scriptPrefixKeyword(id string) bool {
+	switch id {
+	case "return", "else", "case", "throw", "do", "in", "of", "typeof", "void",
+		"delete", "await", "yield", "new", "instanceof":
+		return true
+	}
+	return false
+}
+
+func scriptControlKeyword(id string) bool {
+	switch id {
+	case "if", "while", "for", "with":
+		return true
+	}
+	return false
+}
+
+func isScriptIdentStart(c byte) bool {
+	return c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
+}
+
+func isScriptIdentPart(c byte) bool {
+	return isScriptIdentStart(c) || c >= '0' && c <= '9'
+}
+
+func isScriptNumberPart(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '.'
 }
 
 // scanScriptLine removes comments and masks string, template and regex
 // literal contents with spaces, so comment markers inside them are ignored
-// and fake tool calls inside strings are not extracted. Single and double
-// quotes end at the newline; template literals keep their state across lines.
+// and fake tool calls inside strings are not extracted. It tracks the
+// previous token to tell division from a regex literal, and keeps template
+// interpolation expressions unmasked so real calls inside them are found.
+// Single and double quotes end at the newline; template literals keep their
+// state across lines.
 func scanScriptLine(line string, st *scriptLexState, pending *[]string) string {
 	var out strings.Builder
 	i := 0
@@ -216,8 +273,34 @@ func scanScriptLine(line string, st *scriptLexState, pending *[]string) string {
 			return ""
 		}
 	}
+	st.prev = scriptExpectExpr
 	for i < len(line) {
 		c := line[i]
+		if st.inTemplateText() {
+			switch {
+			case c == '\\':
+				out.WriteString("  ")
+				i += 2
+			case c == '`':
+				st.templates = st.templates[:len(st.templates)-1]
+				out.WriteByte(' ')
+				i++
+				st.prev = scriptOperand
+				st.afterDot = false
+			case c == '$' && i+1 < len(line) && line[i+1] == '{':
+				frame := &st.templates[len(st.templates)-1]
+				frame.inExpr = true
+				frame.braceDepth = 0
+				out.WriteString("  ")
+				i += 2
+				st.prev = scriptExpectExpr
+				st.afterDot = false
+			default:
+				out.WriteByte(' ')
+				i++
+			}
+			continue
+		}
 		if st.quote != 0 {
 			if c == '\\' {
 				out.WriteString("  ")
@@ -226,14 +309,26 @@ func scanScriptLine(line string, st *scriptLexState, pending *[]string) string {
 			}
 			if c == st.quote {
 				st.quote = 0
+				st.prev = scriptOperand
 			}
 			out.WriteByte(' ')
 			i++
 			continue
 		}
 		switch {
-		case c == '\'' || c == '"' || c == '`':
+		case c == ' ' || c == '\t' || c == '\r':
+			out.WriteByte(c)
+			i++
+		case c == '\'' || c == '"':
 			st.quote = c
+			st.clearControlParen()
+			st.afterDot = false
+			out.WriteByte(' ')
+			i++
+		case c == '`':
+			st.templates = append(st.templates, scriptTemplateFrame{})
+			st.clearControlParen()
+			st.afterDot = false
 			out.WriteByte(' ')
 			i++
 		case c == '/' && i+1 < len(line) && line[i+1] == '/':
@@ -253,52 +348,144 @@ func scanScriptLine(line string, st *scriptLexState, pending *[]string) string {
 				}
 				i = len(line)
 			}
-		case c == '/' && regexAllowedAfter(out.String()):
-			if end, ok := scanRegexLiteral(line, i); ok {
-				for k := i; k < end; k++ {
-					out.WriteByte(' ')
+		case c == '/':
+			st.clearControlParen()
+			st.afterDot = false
+			if st.prev == scriptExpectExpr {
+				if end, ok := scanRegexLiteral(line, i); ok {
+					for k := i; k < end; k++ {
+						out.WriteByte(' ')
+					}
+					i = end
+					st.prev = scriptOperand
+					continue
 				}
-				i = end
+			}
+			out.WriteByte(c)
+			i++
+			st.prev = scriptExpectExpr
+		case isScriptIdentStart(c):
+			j := i + 1
+			for j < len(line) && isScriptIdentPart(line[j]) {
+				j++
+			}
+			id := line[i:j]
+			out.WriteString(id)
+			i = j
+			isProperty := st.afterDot
+			st.afterDot = false
+			if isProperty {
+				st.clearControlParen()
+				st.prev = scriptOperand
+				continue
+			}
+			if scriptControlKeyword(id) {
+				st.controlParen = true
+				st.prev = scriptExpectExpr
+				continue
+			}
+			if !(st.controlParen && id == "await") {
+				st.clearControlParen()
+			}
+			if scriptPrefixKeyword(id) {
+				st.prev = scriptExpectExpr
+			} else {
+				st.prev = scriptOperand
+			}
+		case c >= '0' && c <= '9':
+			j := i + 1
+			for j < len(line) && isScriptNumberPart(line[j]) {
+				j++
+			}
+			out.WriteString(line[i:j])
+			i = j
+			st.clearControlParen()
+			st.afterDot = false
+			st.prev = scriptOperand
+		case c == '(':
+			isControl := st.controlParen
+			st.controlParen = false
+			st.afterDot = false
+			st.parens = append(st.parens, isControl)
+			out.WriteByte(c)
+			i++
+			st.prev = scriptExpectExpr
+		case c == ')':
+			isControl := false
+			if n := len(st.parens); n > 0 {
+				isControl = st.parens[n-1]
+				st.parens = st.parens[:n-1]
+			}
+			out.WriteByte(c)
+			i++
+			st.clearControlParen()
+			st.afterDot = false
+			if isControl {
+				st.prev = scriptExpectExpr
+			} else {
+				st.prev = scriptOperand
+			}
+		case c == '[':
+			out.WriteByte(c)
+			i++
+			st.clearControlParen()
+			st.afterDot = false
+			st.prev = scriptExpectExpr
+		case c == ']':
+			out.WriteByte(c)
+			i++
+			st.clearControlParen()
+			st.afterDot = false
+			st.prev = scriptOperand
+		case c == '{':
+			if len(st.templates) > 0 && st.templates[len(st.templates)-1].inExpr {
+				st.templates[len(st.templates)-1].braceDepth++
+			}
+			out.WriteByte(c)
+			i++
+			st.clearControlParen()
+			st.afterDot = false
+			st.prev = scriptExpectExpr
+		case c == '}':
+			if len(st.templates) > 0 && st.templates[len(st.templates)-1].inExpr {
+				frame := &st.templates[len(st.templates)-1]
+				if frame.braceDepth > 0 {
+					frame.braceDepth--
+					out.WriteByte(c)
+					i++
+					st.prev = scriptOperand
+				} else {
+					frame.inExpr = false
+					out.WriteByte(' ')
+					i++
+				}
 			} else {
 				out.WriteByte(c)
 				i++
+				st.prev = scriptOperand
+			}
+			st.clearControlParen()
+			st.afterDot = false
+		case (c == '+' || c == '-') && i+1 < len(line) && line[i+1] == c:
+			out.WriteString(line[i : i+2])
+			i += 2
+			st.clearControlParen()
+			st.afterDot = false
+			if st.prev != scriptOperand {
+				st.prev = scriptExpectExpr
 			}
 		default:
 			out.WriteByte(c)
 			i++
+			st.clearControlParen()
+			st.afterDot = c == '.'
+			st.prev = scriptExpectExpr
 		}
 	}
 	if st.quote == '\'' || st.quote == '"' {
 		st.quote = 0
 	}
 	return out.String()
-}
-
-func regexAllowedAfter(code string) bool {
-	trimmed := strings.TrimRight(code, " \t")
-	if trimmed == "" {
-		return true
-	}
-	last := trimmed[len(trimmed)-1]
-	if strings.ContainsRune("=(:,[!&|?{};+-*%^~<>", rune(last)) {
-		return true
-	}
-	j := len(trimmed)
-	for j > 0 {
-		c := trimmed[j-1]
-		if c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
-			j--
-			continue
-		}
-		break
-	}
-	if j < len(trimmed) {
-		switch trimmed[j:] {
-		case "return", "case", "throw", "typeof", "void", "delete", "in", "of", "yield", "await":
-			return true
-		}
-	}
-	return false
 }
 
 func scanRegexLiteral(line string, start int) (end int, ok bool) {
