@@ -4,14 +4,65 @@ import "strings"
 
 // IsExplorationTool reports whether name is a low-noise read-only tool whose
 // calls may be folded into an Activity Summary: reading files, searching,
-// listing directories and reading the web. Unknown and MCP tools are never
-// exploration tools, so they stay on rows of their own.
+// listing directories, reading the web, and read-only search or web-fetch MCP
+// tools. Unknown and write MCP tools are never exploration tools, so they
+// stay on rows of their own.
 func IsExplorationTool(name string) bool {
 	switch name {
 	case "Read", "Grep", "Glob", "LS", "WebSearch", "FetchUrl", "WebFetch":
 		return true
 	}
+	return IsReadOnlyWebTool(name)
+}
+
+// IsMetadataTool reports whether name is a quiet metadata call that may sit
+// inside an exploration Script without making it standalone and without
+// adding a count to the Activity Summary.
+func IsMetadataTool(name string) bool {
+	switch name {
+	case "ToolSearch", "TodoWrite":
+		return true
+	}
 	return false
+}
+
+// IsLowNoiseTool reports whether name may fold into an Activity Summary:
+// read-only exploration plus quiet metadata calls.
+func IsLowNoiseTool(name string) bool {
+	return IsExplorationTool(name) || IsMetadataTool(name)
+}
+
+// IsSearchTool reports whether name is a search or web-read call counted as a
+// search in an Activity Summary.
+func IsSearchTool(name string) bool {
+	switch name {
+	case "Grep", "Glob", "LS", "WebSearch", "FetchUrl", "WebFetch":
+		return true
+	}
+	return IsReadOnlyWebTool(name)
+}
+
+// IsReadOnlyWebTool reports whether name is a read-only web search, fetch or
+// reader MCP tool, matched by its web/search/fetch/reader words and never by
+// names that also carry a write, send, execute or other mutating verb.
+func IsReadOnlyWebTool(name string) bool {
+	tokens := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+		return r == '_' || r == '-' || r == '.' || r == '/' || r == ' '
+	})
+	web, action := false, false
+	for _, token := range tokens {
+		switch token {
+		case "write", "send", "execute", "exec", "delete", "remove", "create", "update", "insert", "put", "post",
+			"patch", "edit", "append", "upload", "submit", "save", "publish", "comment", "reply", "message",
+			"add", "set", "modify", "install", "shell", "command", "run", "kill", "stop", "start", "launch":
+			return false
+		case "web":
+			web = true
+		case "search", "fetch", "reader":
+			action = true
+		}
+	}
+	return web && action
 }
 
 // IsEditTool reports whether name changes an existing file or removes one.

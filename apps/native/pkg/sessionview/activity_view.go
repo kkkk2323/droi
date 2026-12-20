@@ -332,11 +332,7 @@ func filterFailedCalls(calls []*transcript.ToolCall) []*transcript.ToolCall {
 }
 
 func isSearchToolName(name string) bool {
-	switch name {
-	case "Grep", "Glob", "LS", "WebSearch", "FetchUrl", "WebFetch":
-		return true
-	}
-	return false
+	return transcript.IsSearchTool(name)
 }
 
 func activityAllReads(calls []*transcript.ToolCall) bool {
