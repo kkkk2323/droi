@@ -19,7 +19,7 @@ func safeTrimKeep(msgs []protocol.FactoryDroidMessage) int {
 	n := len(msgs)
 	var starts []int
 	for i := range msgs {
-		if transcript.IsUserTurnStart(msgs[i]) {
+		if transcript.IsUserTurnStartAt(msgs, i) {
 			starts = append(starts, i)
 		}
 	}
@@ -42,7 +42,7 @@ func safeTrimKeep(msgs []protocol.FactoryDroidMessage) int {
 func countUserTurns(msgs []protocol.FactoryDroidMessage) int {
 	n := 0
 	for i := range msgs {
-		if transcript.IsUserTurnStart(msgs[i]) {
+		if transcript.IsUserTurnStartAt(msgs, i) {
 			n++
 		}
 	}
@@ -55,7 +55,23 @@ func transcriptContextReady(msgs []protocol.FactoryDroidMessage) bool {
 	if len(msgs) == 0 {
 		return true
 	}
-	return transcript.IsUserTurnStart(msgs[0]) && countUserTurns(msgs) >= recentTurns
+	return transcript.IsUserTurnStartAt(msgs, 0) && countUserTurns(msgs) >= recentTurns
+}
+
+// trimWindowReady reports whether the window safeTrimKeep would keep from
+// msgs starts at a real user turn, holds at least recentTurns turns and
+// LoadedMessageLimit messages. Auto top-up stops on this retained window, not
+// on the length of everything fetched so far.
+func trimWindowReady(msgs []protocol.FactoryDroidMessage) bool {
+	if len(msgs) == 0 {
+		return true
+	}
+	keep := safeTrimKeep(msgs)
+	keepFrom := len(msgs) - keep
+	if keepFrom < 0 || keepFrom >= len(msgs) || keep < LoadedMessageLimit || !transcript.IsUserTurnStartAt(msgs, keepFrom) {
+		return false
+	}
+	return countUserTurns(msgs[keepFrom:]) >= recentTurns
 }
 
 // lastUserEntryID is the id of the last visible user entry, for noticing a
@@ -157,18 +173,47 @@ func (v *View) topUpContext(ctl *controller.Controller, sess *session.Session) {
 	v.postUI(func() {
 		v.syncLoad()
 		v.syncSession(true)
+		v.releaseIfPending()
 	})
 }
 
-// fetchOlderContext pulls older pages until the window starts at a user turn
-// with at least recentTurns turns and LoadedMessageLimit messages (or no
-// older messages remain, or the page cap is reached), then prepends them in
-// one Store update, trimmed to the safe turn boundary.
+type fetchOlderPage func(cursor string) (*protocol.GetSessionMessagesResult, error)
+
+// fetchOlderContext pulls older pages until the retained window starts at a
+// user turn with at least recentTurns turns and LoadedMessageLimit messages
+// (or no older messages remain, or the page cap is reached), then prepends
+// them in one Store update, trimmed to the safe turn boundary.
 func (v *View) fetchOlderContext(ctl *controller.Controller, sess *session.Session) {
+	if v.fetchOlderPage != nil {
+		v.fetchOlderContextWith(ctl.Store(), sess, v.topUpPages, v.fetchOlderPage)
+		return
+	}
 	cl, err := ctl.Client()
 	if err != nil {
 		v.setOlderErr(err)
 		return
+	}
+	fetch := func(cursor string) (*protocol.GetSessionMessagesResult, error) {
+		limit := float64(olderPage)
+		return cl.GetSessionMessages(v.env.Ctx, protocol.GetSessionMessagesParams{SessionID: v.id, Cursor: cursor, Limit: &limit})
+	}
+	v.fetchOlderContextWith(ctl.Store(), sess, v.topUpPages, fetch)
+}
+
+func olderFirst(newest, initial []protocol.FactoryDroidMessage) []protocol.FactoryDroidMessage {
+	combined := make([]protocol.FactoryDroidMessage, 0, len(newest)+len(initial))
+	for i := len(newest) - 1; i >= 0; i-- {
+		combined = append(combined, newest[i])
+	}
+	return append(combined, initial...)
+}
+
+func (v *View) fetchOlderContextWith(store *session.Store, sess *session.Session, maxPages int, fetch fetchOlderPage) {
+	if store == nil || sess == nil || fetch == nil {
+		return
+	}
+	if maxPages <= 0 {
+		maxPages = autoTopUpMaxPages
 	}
 	cursor, ok := sess.OlderMessagesCursor()
 	if !ok {
@@ -178,16 +223,15 @@ func (v *View) fetchOlderContext(ctl *controller.Controller, sess *session.Sessi
 	sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) {
 		initial = slices.Clone(msgs)
 	})
-	turns := countUserTurns(initial)
-	total := len(initial)
 	var newest []protocol.FactoryDroidMessage // newest first, as the Daemon pages
 	more := true
 	pages := 0
-	for pages < autoTopUpMaxPages && more && err == nil {
+	var combined []protocol.FactoryDroidMessage
+	var err error
+	for pages < maxPages && more {
 		pages++
-		limit := float64(olderPage)
 		var res *protocol.GetSessionMessagesResult
-		res, err = cl.GetSessionMessages(v.env.Ctx, protocol.GetSessionMessagesParams{SessionID: v.id, Cursor: cursor, Limit: &limit})
+		res, err = fetch(cursor)
 		if err != nil {
 			break
 		}
@@ -196,12 +240,6 @@ func (v *View) fetchOlderContext(ctl *controller.Controller, sess *session.Sessi
 			break
 		}
 		newest = append(newest, res.Messages...)
-		for i := range res.Messages {
-			if transcript.IsUserTurnStart(res.Messages[i]) {
-				turns++
-			}
-		}
-		total += len(res.Messages)
 		more = res.HasMore
 		cursor = res.NextCursor
 		if cursor == "" {
@@ -210,9 +248,13 @@ func (v *View) fetchOlderContext(ctl *controller.Controller, sess *session.Sessi
 		if cursor == "" {
 			more = false
 		}
-		if turns >= recentTurns && total >= LoadedMessageLimit {
+		combined = olderFirst(newest, initial)
+		if trimWindowReady(combined) {
 			break
 		}
+	}
+	if combined == nil {
+		combined = olderFirst(newest, initial)
 	}
 	if err != nil && len(newest) == 0 {
 		v.setOlderErr(err)
@@ -222,21 +264,50 @@ func (v *View) fetchOlderContext(ctl *controller.Controller, sess *session.Sessi
 		// What came is kept, and the next load asks again from there.
 		more = true
 	}
-	combined := make([]protocol.FactoryDroidMessage, 0, total)
-	for i := len(newest) - 1; i >= 0; i-- {
-		combined = append(combined, newest[i])
+	ready := trimWindowReady(combined)
+	if !ready && more {
+		if err != nil {
+			// Keep the partial pages without trimming below the boundary;
+			// the next load continues from them.
+			page := combined[:len(newest)]
+			if len(page) > 0 {
+				store.PrependOlderMessages(v.id, page, true)
+			}
+			return
+		}
+		// Reached the page cap without finding a turn boundary: leave the
+		// current window alone so older messages and the Load previous
+		// messages entry stay available instead of loading 10,000 rows.
+		return
 	}
-	combined = append(combined, initial...)
 	keep := safeTrimKeep(combined)
 	keepFrom := len(combined) - keep
-	switch {
-	case keepFrom < len(newest):
+	if keepFrom < len(newest) {
 		page := combined[keepFrom:len(newest)]
 		hasOlder := keepFrom > 0 || more
-		ctl.Store().PrependOlderMessages(v.id, page, hasOlder)
-	case keepFrom > len(newest):
-		keepCount := len(combined) - keepFrom
-		ctl.Store().TrimOlderMessages(v.id, keepCount)
+		store.PrependOlderMessages(v.id, page, hasOlder)
+	}
+	// The Store may have gained streamed messages while the pages were in
+	// flight: trim only against the Store's current snapshot, never against
+	// the pre-fetch window's count.
+	v.trimTopUpStore(store)
+}
+
+func (v *View) trimTopUpStore(store *session.Store) {
+	sess := store.Session(v.id)
+	if sess == nil {
+		return
+	}
+	var current []protocol.FactoryDroidMessage
+	sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) {
+		current = slices.Clone(msgs)
+	})
+	if len(current) == 0 {
+		return
+	}
+	keep := safeTrimKeep(current)
+	if keep < len(current) {
+		store.TrimOlderMessages(v.id, keep)
 	}
 }
 

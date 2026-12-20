@@ -35,6 +35,8 @@ func IsCommandTool(name string) bool { return name == "Execute" }
 type ScriptSection struct {
 	Comment string
 	Tools   []string
+	// Repeat reports that a call in this section sits inside a loop.
+	Repeat bool
 }
 
 // ScriptCallSection is a ScriptSection with the nested calls mapped to it.
@@ -59,6 +61,8 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 	var pending []string
 	var block []string
 	inBlock := false
+	depth := 0
+	var loopDepths []int
 	openSection := func() *ScriptSection {
 		if len(pending) > 0 {
 			sections = append(sections, ScriptSection{Comment: joinScriptComments(pending)})
@@ -69,12 +73,15 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 		}
 		return &sections[len(sections)-1]
 	}
-	addCalls := func(line string) {
+	addCalls := func(line string, repeat bool) {
 		matches := toolCallPattern.FindAllStringSubmatch(line, -1)
 		if len(matches) == 0 {
 			return
 		}
 		sec := openSection()
+		if repeat {
+			sec.Repeat = true
+		}
 		for _, m := range matches {
 			name := m[1]
 			if m[2] != "" {
@@ -82,6 +89,12 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 			}
 			sec.Tools = append(sec.Tools, name)
 		}
+	}
+	lineStartsLoop := func(line string) bool {
+		return strings.Contains(line, "for (") || strings.Contains(line, "for(") ||
+			strings.Contains(line, "while (") || strings.Contains(line, "while(") ||
+			strings.Contains(line, ".forEach(") || strings.Contains(line, ".map(") ||
+			strings.Contains(line, "do {")
 	}
 	for _, raw := range strings.Split(script, "\n") {
 		line := strings.TrimSpace(raw)
@@ -115,7 +128,7 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 			}
 			before := strings.TrimSpace(line[:start])
 			if before != "" {
-				addCalls(before)
+				addCalls(before, len(loopDepths) > 0 || lineStartsLoop(before))
 			}
 			rest := line[start+2:]
 			if end := strings.Index(rest, "*/"); end >= 0 {
@@ -133,7 +146,17 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 			break
 		}
 		if line != "" {
-			addCalls(line)
+			loopLine := lineStartsLoop(line)
+			addCalls(line, len(loopDepths) > 0 || loopLine)
+			opens := strings.Count(line, "{")
+			closes := strings.Count(line, "}")
+			depth += opens - closes
+			if opens > closes && loopLine {
+				loopDepths = append(loopDepths, depth)
+			}
+			for len(loopDepths) > 0 && depth < loopDepths[len(loopDepths)-1] {
+				loopDepths = loopDepths[:len(loopDepths)-1]
+			}
 		}
 	}
 	return sections
@@ -195,17 +218,34 @@ func sectionHasTool(tools []string, callName string) bool {
 	return false
 }
 
-// MapScriptCalls maps a Script's nested calls, in arrival order, onto the
-// sections of sections. It prefers the next section whose next expected call
-// matches, stays in the current section for loops that repeat a tool, and
-// falls back to any section containing the tool. Calls it cannot map are
-// returned in unknown, for the caller to show under the tool's own name.
-func MapScriptSections(call *ToolCall, sections []ScriptSection) (mapped []ScriptCallSection, unknown []*ToolCall) {
-	views := make([]ScriptCallSection, len(sections))
+// walkScriptCalls maps a Script's nested calls, in arrival order, onto the
+// sections of sections, calling each for every mapped call. It prefers the
+// next section whose next expected call matches, stays in the current section
+// for loops that repeat a tool, and falls back to any section containing the
+// tool. Calls it cannot map are returned in unknown, for the caller to show
+// under the tool's own name.
+func walkScriptCalls(call *ToolCall, sections []ScriptSection, each func(section int, nested *ToolCall)) (unknown []*ToolCall) {
 	next := make([]int, len(sections))
-	for i, s := range sections {
-		views[i].Comment = s.Comment
-		views[i].Tools = uniqueToolNames(s.Tools)
+	var remaining map[string]int
+	for _, s := range sections {
+		if s.Repeat {
+			remaining = make(map[string]int, min(len(sections)+1, 8))
+			for _, nested := range call.Nested {
+				remaining[nested.Use.Name]++
+			}
+			break
+		}
+	}
+	laterExpects := func(after int, name string) int {
+		n := 0
+		for j := after + 1; j < len(sections); j++ {
+			for _, t := range sections[j].Tools {
+				if toolMatchesName(t, name) {
+					n++
+				}
+			}
+		}
+		return n
 	}
 	cur := -1
 	for _, nested := range call.Nested {
@@ -213,6 +253,13 @@ func MapScriptSections(call *ToolCall, sections []ScriptSection) (mapped []Scrip
 		picked := -1
 		if cur >= 0 && next[cur] < len(sections[cur].Tools) && toolMatchesName(sections[cur].Tools[next[cur]], name) {
 			picked = cur
+		}
+		if picked < 0 && cur >= 0 && sections[cur].Repeat && next[cur] >= len(sections[cur].Tools) && sectionHasTool(sections[cur].Tools, name) {
+			// A loop repeats the same tool; stay in it unless the remaining
+			// calls are only what later sections still expect for this tool.
+			if need := laterExpects(cur, name); need == 0 || remaining[name] > need {
+				picked = cur
+			}
 		}
 		if picked < 0 {
 			for j := cur + 1; j < len(sections); j++ {
@@ -243,14 +290,36 @@ func MapScriptSections(call *ToolCall, sections []ScriptSection) (mapped []Scrip
 		}
 		if picked < 0 {
 			unknown = append(unknown, nested)
+			if remaining != nil {
+				remaining[name]--
+			}
 			continue
 		}
-		views[picked].Calls = append(views[picked].Calls, nested)
+		if each != nil {
+			each(picked, nested)
+		}
 		if next[picked] < len(sections[picked].Tools) {
 			next[picked]++
 		}
 		cur = picked
+		if remaining != nil {
+			remaining[name]--
+		}
 	}
+	return unknown
+}
+
+// MapScriptSections maps a Script's nested calls, in arrival order, onto the
+// sections of sections.
+func MapScriptSections(call *ToolCall, sections []ScriptSection) (mapped []ScriptCallSection, unknown []*ToolCall) {
+	views := make([]ScriptCallSection, len(sections))
+	for i, s := range sections {
+		views[i].Comment = s.Comment
+		views[i].Tools = uniqueToolNames(s.Tools)
+	}
+	unknown = walkScriptCalls(call, sections, func(section int, nested *ToolCall) {
+		views[section].Calls = append(views[section].Calls, nested)
+	})
 	out := make([]ScriptCallSection, 0, len(views))
 	for _, v := range views {
 		if len(v.Calls) > 0 {
@@ -258,6 +327,25 @@ func MapScriptSections(call *ToolCall, sections []ScriptSection) (mapped []Scrip
 		}
 	}
 	return out, unknown
+}
+
+// ScriptSectionComment returns the comment of the section the Script's latest
+// nested call maps to, without building the mapped call lists.
+func ScriptSectionComment(call *ToolCall, sections []ScriptSection) string {
+	if len(sections) == 0 {
+		return ""
+	}
+	if len(call.Nested) == 0 {
+		return sections[0].Comment
+	}
+	last := call.Nested[len(call.Nested)-1]
+	comment := ""
+	walkScriptCalls(call, sections, func(section int, nested *ToolCall) {
+		if nested == last {
+			comment = sections[section].Comment
+		}
+	})
+	return comment
 }
 
 // MapScriptCalls is MapScriptSections with the sections read from call.

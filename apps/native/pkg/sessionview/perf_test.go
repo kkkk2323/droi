@@ -3,6 +3,7 @@ package sessionview
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -270,6 +271,80 @@ func runIncrementalSession(t *testing.T, turns int) incrementalResult {
 		}
 	}
 	return res
+}
+
+// TestBigScriptStreamingStaysCheap streams 993 nested Read calls into a
+// running exploration Script. The folded Script renders from the call itself,
+// so each new call must cost O(1) rather than recutting every nested row.
+func TestBigScriptStreamingStaysCheap(t *testing.T) {
+	theme.RegisterFonts()
+	const sessionID = "sess-big-script-stream"
+	script := "// Read every theme surface\nfor (const f of files) await tools.Read({ file_path: f });"
+	userBlock, _ := protocol.NewContentBlock(map[string]any{"type": "text", "text": "audit the theme"})
+	scriptBlock, _ := protocol.NewContentBlock(map[string]any{
+		"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": script},
+	})
+	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	ts := float64(start.UnixMilli())
+	msgs := []protocol.FactoryDroidMessage{
+		{ID: "u1", Role: protocol.MessageRoleUser, Visibility: protocol.MessageVisibilityBoth, Content: []protocol.ContentBlock{userBlock}, CreatedAt: ts, UpdatedAt: ts},
+		{ID: "a1", ParentID: "u1", Role: protocol.MessageRoleAssistant, Visibility: protocol.MessageVisibilityBoth, Content: []protocol.ContentBlock{scriptBlock}, CreatedAt: ts + 1, UpdatedAt: ts + 1},
+	}
+	ctl := controller.New(controller.Config{})
+	defer ctl.Close()
+	store := ctl.Store()
+	store.LoadSession(sessionID, msgs, session.LoadOptions{WorkingState: protocol.DroidWorkingStateExecutingTool})
+	k := kit.New(theme.Parse("light"), theme.FontChoice(""), theme.TextSize(""), 1)
+	v := New(sessionID, Env{Controller: ctl, Ctx: context.Background(), Kit: func() *kit.Kit { return k }})
+	v.disableAutoTrim = true
+	tt := ui.NewTesterWith(func() {
+		k.BindTheme()
+		v.Build(nil)
+	}, 900, 640, ui.TesterOptions{Now: start})
+	defer assertCleanReactive(t, tt)
+	for range 3 {
+		tt.Frame()
+	}
+
+	const calls = 993
+	lastID := "a1"
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	started := time.Now()
+	for i := range calls {
+		id := fmt.Sprintf("n%d", i)
+		useBlock, _ := protocol.NewContentBlock(map[string]any{
+			"type": "tool_use", "id": id, "name": "Read",
+			"input":           map[string]any{"file_path": fmt.Sprintf("apps/native/pkg/theme/file%03d.go", i)},
+			"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"},
+		})
+		use := protocol.FactoryDroidMessage{
+			ID: fmt.Sprintf("a-%d", i), ParentID: lastID, Role: protocol.MessageRoleAssistant,
+			Visibility: protocol.MessageVisibilityBoth, Content: []protocol.ContentBlock{useBlock},
+			CreatedAt: ts + float64(2*i+2), UpdatedAt: ts + float64(2*i+2),
+		}
+		notifyStore(t, store, sessionID, protocol.CreateMessageNotification{Type: "create_message", Message: use})
+		lastID = use.ID
+		resBlock, _ := protocol.NewContentBlock(map[string]any{"type": "tool_result", "toolUseId": id, "content": "package theme"})
+		res := protocol.FactoryDroidMessage{
+			ID: fmt.Sprintf("r-%d", i), ParentID: lastID, Role: protocol.MessageRoleTool,
+			Visibility: protocol.MessageVisibilityBoth, Content: []protocol.ContentBlock{resBlock},
+			CreatedAt: ts + float64(2*i+3), UpdatedAt: ts + float64(2*i+3),
+		}
+		notifyStore(t, store, sessionID, protocol.CreateMessageNotification{Type: "create_message", Message: res})
+		lastID = res.ID
+		tt.Frame()
+	}
+	runtime.ReadMemStats(&after)
+	totalKB := (after.TotalAlloc - before.TotalAlloc) >> 10
+	t.Logf("%d streamed nested calls: %v, %d KB allocated total, %d KB per call", calls, time.Since(started), totalKB, totalKB/calls)
+	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "Read 993 files") {
+		t.Fatalf("summary does not show the 993 files: %q", tt.Texts())
+	}
+	if totalKB > 256*1024 {
+		t.Errorf("streaming %d nested calls allocated %d KB, more than 256 MB", calls, totalKB)
+	}
 }
 
 // TestIncrementalBudget8000Messages proves that on an 8,000-message session

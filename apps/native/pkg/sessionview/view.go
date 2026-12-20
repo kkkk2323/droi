@@ -253,6 +253,10 @@ type View struct {
 	// Currently mounted virtual list element (nil while unmounted).
 	listEl          *ui.ListElement[*rowSlot, string]
 	disableAutoTrim bool
+	// fetchOlderPage and topUpPages replace the controller's older-page fetch
+	// and page cap in tests; nil and 0 use the controller and autoTopUpMaxPages.
+	fetchOlderPage func(cursor string) (*protocol.GetSessionMessagesResult, error)
+	topUpPages     int
 	// trimAfter holds off trimAtEnd until the Session has this many messages,
 	// so a big active turn is not rescanned on every new message.
 	trimAfter       int
@@ -272,6 +276,9 @@ type View struct {
 	// building while older pages are fetched to reach it.
 	contextChecked bool
 	autoTopping    bool
+	// releasePending asks a Release that arrived while a load or top-up was
+	// running to run again once it finishes.
+	releasePending bool
 
 	// Mount / subscription lifecycle (ref-counted on UI thread).
 	mountCount int
@@ -289,6 +296,7 @@ type View struct {
 	// scriptSectionsCache and activityPages keep a Script's parsed sections
 	// and each expanded group's page counts for the life of the view.
 	scriptSectionsCache map[string][]transcript.ScriptSection
+	scriptActivityCache map[string]*scriptActivityState
 	activityPages       map[string]*ui.Signal[int]
 	// seenNested and nestedAnimAt track genuinely newly arrived nested Script
 	// calls so historical sessions never play enter animations on load/scroll.
@@ -794,9 +802,7 @@ func (v *View) syncSession(msgsChanged bool) {
 			v.entriesSig.Set(v.entries)
 			v.noticesSig.Set(v.notices)
 			if uid := lastUserEntryID(v.entries); uid != "" && uid != v.lastUserEntryID {
-				if v.lastUserEntryID != "" {
-					v.trimAfter = 0
-				}
+				v.trimAfter = 0
 				v.lastUserEntryID = uid
 			}
 		}
@@ -1047,6 +1053,7 @@ func (v *View) Open() {
 				v.postUI(func() {
 					v.syncLoad()
 					v.syncSession(true)
+					v.releaseIfPending()
 				})
 				return
 			}
@@ -1060,6 +1067,7 @@ func (v *View) Open() {
 		v.postUI(func() {
 			v.syncLoad()
 			v.syncSession(true)
+			v.releaseIfPending()
 		})
 	}()
 }
@@ -1185,7 +1193,10 @@ func (v *View) loadOlder() {
 		if err != nil && len(newest) == 0 {
 			v.olderErr = err.Error()
 			v.mu.Unlock()
-			v.postUI(func() { v.syncLoad() })
+			v.postUI(func() {
+				v.syncLoad()
+				v.releaseIfPending()
+			})
 			return
 		}
 		if err != nil {
@@ -1198,7 +1209,10 @@ func (v *View) loadOlder() {
 			page[len(page)-1-i] = m
 		}
 		ctl.Store().PrependOlderMessages(v.id, page, more)
-		v.postUI(func() { v.syncLoad() })
+		v.postUI(func() {
+			v.syncLoad()
+			v.releaseIfPending()
+		})
 	}()
 }
 
@@ -1261,10 +1275,19 @@ func (v *View) SetFoldActivity(on bool) {
 }
 
 // Release lets go of what the view holds of its Session while it is not shown.
+// A release asked for while a load or top-up runs is done when it finishes.
 func (v *View) Release() {
 	if v.Busy() {
+		v.mu.Lock()
+		if v.loading || v.olderLoading {
+			v.releasePending = true
+		}
+		v.mu.Unlock()
 		return
 	}
+	v.mu.Lock()
+	v.releasePending = false
+	v.mu.Unlock()
 	atEnd := v.listEl == nil || !v.listEl.Valid() || ui.Untrack(func() bool { return v.listEl.AtEnd() })
 	if ctl := v.env.Controller; ctl != nil {
 		if sess := ctl.Store().Session(v.id); sess != nil {
@@ -1293,6 +1316,7 @@ func (v *View) Release() {
 	v.noticesSig.Set(nil)
 	clear(v.calls)
 	clear(v.scriptSectionsCache)
+	clear(v.scriptActivityCache)
 	clear(v.activityPages)
 	clear(v.seenNested)
 	clear(v.freshNested)
@@ -1302,6 +1326,16 @@ func (v *View) Release() {
 	v.jobs.reader, v.jobs.byID, v.jobs.list, v.jobs.syncedWithNotice = transcript.JobReader{}, nil, nil, false
 	v.jobsSig.Set(nil)
 	v.bgWorkSig.Set(bgWorkState{})
+}
+
+func (v *View) releaseIfPending() {
+	v.mu.Lock()
+	pending := v.releasePending
+	v.mu.Unlock()
+	if !pending || v.Busy() {
+		return
+	}
+	v.Release()
 }
 
 // trimAtEnd lets go of the older messages the user read back to once the

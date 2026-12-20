@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/kkkk2323/droid-sdk-go/protocol"
@@ -35,10 +36,36 @@ func TestIsUserTurnStart(t *testing.T) {
 		{"queued record", msg("user", `[{"type":"text","text":"Answered queued questions (AskUser call q1):\nQ: \"Now?\"\nA: \"yes\""}]`, func(m *protocol.FactoryDroidMessage) { m.ID = "ask-user-answer:q1" }), true},
 		{"queued receipt", msg("user", `[{"type":"text","text":"Answered queued questions (AskUser call q1)"}]`, userOnly, func(m *protocol.FactoryDroidMessage) { m.ID = "ask-user-receipt:q1" }), false},
 	}
+	malformed := msg("user", `[{"type":"text","text":"x"}]`)
+	malformed.Content = []protocol.ContentBlock{{Type: protocol.ContentBlockTypeToolUse, Raw: json.RawMessage(`{"type":"tool_use","id":123}`)}}
+	cases = append(cases, struct {
+		name string
+		m    protocol.FactoryDroidMessage
+		want bool
+	}{"malformed tool use", malformed, false})
 	for _, c := range cases {
 		if got := IsUserTurnStart(c.m); got != c.want {
 			t.Errorf("%s: IsUserTurnStart = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestIsUserTurnStartMergesConsecutiveQueuedRecords(t *testing.T) {
+	t.Parallel()
+	record := func(call string) protocol.FactoryDroidMessage {
+		return msg("user", `[{"type":"text","text":"Answered queued questions (AskUser call `+call+`):\nQ: \"Now?\"\nA: \"yes\""}]`, func(m *protocol.FactoryDroidMessage) { m.ID = "ask-user-answer:" + call })
+	}
+	msgs := []protocol.FactoryDroidMessage{record("q1"), record("q2")}
+	var b Builder
+	entries := b.Build(msgs)
+	if len(entries) != 1 || len(entries[0].Blocks) != 1 || len(entries[0].Blocks[0].Records) != 2 {
+		t.Fatalf("builder entries = %#v", entries)
+	}
+	if !IsUserTurnStartAt(msgs, 0) {
+		t.Fatal("the first queued record is a turn start")
+	}
+	if IsUserTurnStartAt(msgs, 1) || IsUserTurnStart(msgs[1], msgs[0]) {
+		t.Fatal("a consecutive queued record continues the merged entry, not a new turn")
 	}
 }
 

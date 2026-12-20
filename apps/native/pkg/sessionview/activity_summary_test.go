@@ -3,6 +3,7 @@ package sessionview
 import (
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"strings"
 	"testing"
 
@@ -10,7 +11,9 @@ import (
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
@@ -251,7 +254,7 @@ func TestActivitySummaryScriptCompletedSectionsAndPagination(t *testing.T) {
 		)
 	}
 	msgs = append(msgs, fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
-		{"type": "text", "text": "[Script completed · 60 calls]"},
+		{"type": "text", "text": "[Script completed · 60 calls · log: /tmp/script.log]"},
 		{"type": "text", "text": "{\"toolCallId\":\"s1\",\"status\":\"completed\"}"},
 	}}}})
 	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Script", Cwd: "/repo", Messages: msgs}}})
@@ -284,6 +287,61 @@ func TestActivitySummaryScriptCompletedSectionsAndPagination(t *testing.T) {
 	h.click("Show the other 7 files")
 	h.until("all 57 files", func() bool {
 		return h.hasText("Read: apps/native/pkg/theme/file59.go") && !h.hasText("Show the other")
+	})
+
+	// The Script header opens the Script detail: source, stats and log path.
+	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, -100000)
+	h.frame()
+	h.click("Script: Read")
+	h.until("the script detail", func() bool {
+		_, copyOK := h.tt.Find("Copy log path")
+		return h.hasText("SOURCE") && h.hasText("60 calls") && h.hasText("/tmp/script.log") && copyOK
+	})
+}
+
+func TestActivityOnlyThinkingDoesNotRepeatDuration(t *testing.T) {
+	g := &activityGroup{counts: activityCounts{}, thoughts: 1, thinkingMs: 5000, startedAt: 1000, endedAt: 6000}
+	if got := activityCompletedLabel(g); got != "Thought for 5s" {
+		t.Fatalf("completed label = %q, want Thought for 5s", got)
+	}
+	k := kit.New(theme.Parse("light"), theme.FontChoice(""), theme.TextSize(""), 1)
+	var parts []string
+	for _, span := range activityCompletedSpans(k, k.T, g) {
+		parts = append(parts, span.Text)
+	}
+	if got := strings.Join(parts, ""); got != "Thought for 5s" {
+		t.Fatalf("completed spans = %q, want Thought for 5s", got)
+	}
+}
+
+func TestImageOnlyScriptStaysStandaloneAndShowsPicture(t *testing.T) {
+	photo := solidPhoto(t, color.RGBA{R: 200, G: 30, B: 30, A: 255})
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "show the picture"},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": "// Read and show\nawait tools.Read({ file_path: 'a.go' });"}},
+			{"type": "tool_use", "id": "n1", "name": "Read", "input": map[string]any{"file_path": "a.go"},
+				"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+		}},
+		{Role: "tool", Content: []map[string]any{
+			{"type": "tool_result", "toolUseId": "n1", "content": "package a"},
+			{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
+				{"type": "image", "source": map[string]any{"type": "base64", "mediaType": "image/png", "data": photo}},
+			}},
+		}},
+	}
+	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Picture script", Cwd: "/repo", Messages: msgs}}})
+	h.until("the standalone Script row", func() bool {
+		_, ok := h.tt.Find("Script: Read")
+		return ok
+	})
+	if h.hasText("Read 1 file") {
+		t.Fatalf("image-only Script was folded into an Activity Summary: %q", h.tt.Texts())
+	}
+	h.click("Script: Read")
+	h.until("the picture from the Script", func() bool {
+		_, ok := h.tt.Find("Picture from Script")
+		return ok && h.hasText("OUTPUT")
 	})
 }
 

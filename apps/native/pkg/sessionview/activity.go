@@ -103,6 +103,11 @@ func callIsError(call *transcript.ToolCall) bool {
 	return call != nil && call.Result != nil && call.Result.IsError != nil && *call.Result.IsError
 }
 
+func scriptRunHasOutput(run transcript.ScriptRun) bool {
+	return strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" ||
+		strings.TrimSpace(run.Error) != "" || len(run.Images) > 0
+}
+
 func (v *View) classifyActivityCall(call *transcript.ToolCall) activityClass {
 	if call == nil {
 		return actClassHigh
@@ -111,8 +116,7 @@ func (v *View) classifyActivityCall(call *transcript.ToolCall) activityClass {
 	if name == transcript.WaitForScriptTool {
 		run := v.scriptRun(call)
 		failed := run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" || callIsError(call)
-		hasOutput := strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" || strings.TrimSpace(run.Error) != ""
-		if failed || hasOutput {
+		if failed || scriptRunHasOutput(run) {
 			return actClassHigh
 		}
 		return actClassWait
@@ -120,15 +124,8 @@ func (v *View) classifyActivityCall(call *transcript.ToolCall) activityClass {
 	if name == transcript.ScriptTool || call.Lifecycle {
 		run := v.scriptRun(call)
 		failed := run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" || callIsError(call)
-		hasOutput := strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" || strings.TrimSpace(run.Error) != ""
-		pure := true
-		for _, inner := range call.Nested {
-			if !transcript.IsExplorationTool(inner.Use.Name) {
-				pure = false
-				break
-			}
-		}
-		if failed || hasOutput || !pure {
+		hasOutput := scriptRunHasOutput(run)
+		if failed || hasOutput || v.scriptActivity(call).nonExploration > 0 {
 			return actClassHigh
 		}
 		return actClassScript
@@ -233,20 +230,7 @@ func currentOfTool(call *transcript.ToolCall) activityCurrent {
 
 func (v *View) currentOfScript(call *transcript.ToolCall) activityCurrent {
 	c := activityCurrent{kind: curScript}
-	sections, unknown := transcript.MapScriptSections(call, v.scriptSections(call))
-	_ = unknown
-	if n := len(call.Nested); n > 0 {
-		last := call.Nested[n-1]
-		for _, sec := range sections {
-			for _, x := range sec.Calls {
-				if x == last {
-					c.comment = sec.Comment
-				}
-			}
-		}
-	} else if len(sections) > 0 {
-		c.comment = sections[0].Comment
-	}
+	c.comment = transcript.ScriptSectionComment(call, v.scriptSections(call))
 	if c.comment == "" {
 		c.summary = transcript.ScriptSummary(call)
 	}
@@ -283,6 +267,141 @@ func activityCurrentText(c activityCurrent) (main, mono string) {
 	return "", ""
 }
 
+type scriptNestedKind uint8
+
+const (
+	scriptNestedCounted scriptNestedKind = iota
+	scriptNestedRunning
+	scriptNestedFailed
+)
+
+// scriptActivityState caches a Script's nested call counts between streamed
+// calls, updating only the calls whose pointers changed instead of rescanning
+// and rebuilding every path set on each frame.
+type scriptActivityState struct {
+	calls          []*transcript.ToolCall
+	kinds          []scriptNestedKind
+	reads          map[string]int
+	edits          map[string]int
+	creates        map[string]int
+	counts         activityCounts
+	failed         int
+	running        int
+	nonExploration int
+}
+
+func (v *View) scriptActivity(call *transcript.ToolCall) *scriptActivityState {
+	if v.scriptActivityCache == nil {
+		v.scriptActivityCache = map[string]*scriptActivityState{}
+	}
+	st := v.scriptActivityCache[call.Use.ID]
+	if st == nil {
+		st = &scriptActivityState{
+			reads:   map[string]int{},
+			edits:   map[string]int{},
+			creates: map[string]int{},
+		}
+		v.scriptActivityCache[call.Use.ID] = st
+	}
+	st.sync(call.Nested)
+	return st
+}
+
+func (s *scriptActivityState) sync(nested []*transcript.ToolCall) {
+	n := len(s.calls)
+	if len(nested) < n {
+		for i := len(nested); i < n; i++ {
+			s.remove(i)
+		}
+		s.calls = s.calls[:len(nested)]
+		s.kinds = s.kinds[:len(nested)]
+		n = len(nested)
+	}
+	for i := 0; i < n; i++ {
+		if s.calls[i] == nested[i] {
+			continue
+		}
+		s.remove(i)
+		s.calls[i] = nested[i]
+		s.kinds[i] = s.add(nested[i])
+	}
+	for i := n; i < len(nested); i++ {
+		s.calls = append(s.calls, nested[i])
+		s.kinds = append(s.kinds, s.add(nested[i]))
+	}
+}
+
+func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
+	if !transcript.IsExplorationTool(call.Use.Name) {
+		s.nonExploration++
+	}
+	switch transcript.StateOf(call) {
+	case transcript.CallRunning:
+		s.running++
+		return scriptNestedRunning
+	case transcript.CallFailed:
+		s.failed++
+		return scriptNestedFailed
+	}
+	switch name := call.Use.Name; {
+	case name == "Read":
+		s.reads[activityCallPath(call)]++
+		s.counts.reads = len(s.reads)
+	case name == "Grep" || name == "Glob" || name == "LS" || name == "WebSearch" || name == "FetchUrl" || name == "WebFetch":
+		s.counts.searches++
+	case transcript.IsEditTool(name):
+		s.edits[activityCallPath(call)]++
+		s.counts.edits = len(s.edits)
+	case transcript.IsCreateTool(name):
+		s.creates[activityCallPath(call)]++
+		s.counts.creates = len(s.creates)
+	case transcript.IsCommandTool(name):
+		s.counts.commands++
+	default:
+		s.counts.other++
+	}
+	return scriptNestedCounted
+}
+
+func (s *scriptActivityState) remove(i int) {
+	call, kind := s.calls[i], s.kinds[i]
+	if !transcript.IsExplorationTool(call.Use.Name) {
+		s.nonExploration--
+	}
+	switch kind {
+	case scriptNestedRunning:
+		s.running--
+	case scriptNestedFailed:
+		s.failed--
+	default:
+		switch name := call.Use.Name; {
+		case name == "Read":
+			s.drop(s.reads, activityCallPath(call))
+			s.counts.reads = len(s.reads)
+		case name == "Grep" || name == "Glob" || name == "LS" || name == "WebSearch" || name == "FetchUrl" || name == "WebFetch":
+			s.counts.searches--
+		case transcript.IsEditTool(name):
+			s.drop(s.edits, activityCallPath(call))
+			s.counts.edits = len(s.edits)
+		case transcript.IsCreateTool(name):
+			s.drop(s.creates, activityCallPath(call))
+			s.counts.creates = len(s.creates)
+		case transcript.IsCommandTool(name):
+			s.counts.commands--
+		default:
+			s.counts.other--
+		}
+	}
+}
+
+func (s *scriptActivityState) drop(paths map[string]int, path string) {
+	if paths[path] <= 1 {
+		delete(paths, path)
+		return
+	}
+	paths[path]--
+}
+
 // buildActivityGroup computes the summary data of a folded run of items.
 func (v *View) buildActivityGroup(key string, items []activityItem, streamingID string, failedExtra int, turnStartedAt float64) *activityGroup {
 	g := &activityGroup{key: key, items: items, failed: failedExtra}
@@ -293,7 +412,11 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 	if g.startedAt <= 0 {
 		g.startedAt = items[0].at
 	}
-	reads, edits, creates := map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{}
+	singleScript := len(items) == 1 && items[0].kind == actScript
+	var reads, edits, creates map[string]struct{}
+	if !singleScript {
+		reads, edits, creates = map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{}
+	}
 	running := false
 	for i := range items {
 		it := &items[i]
@@ -323,24 +446,34 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 			}
 		case actScript:
 			run := v.scriptRun(it.call)
-			if it.call.Result == nil || run.Status == "running" {
+			st := v.scriptActivity(it.call)
+			if it.call.Result == nil || run.Status == "running" || st.running > 0 {
 				running = true
 			}
-			for _, inner := range it.call.Nested {
-				switch transcript.StateOf(inner) {
-				case transcript.CallRunning:
-					running = true
-				case transcript.CallFailed:
-					g.failed++
-				default:
-					countActivityTool(inner, reads, edits, creates, &g.counts)
+			g.failed += st.failed
+			if singleScript {
+				g.counts = st.counts
+			} else {
+				for p := range st.reads {
+					reads[p] = struct{}{}
 				}
+				for p := range st.edits {
+					edits[p] = struct{}{}
+				}
+				for p := range st.creates {
+					creates[p] = struct{}{}
+				}
+				g.counts.searches += st.counts.searches
+				g.counts.commands += st.counts.commands
+				g.counts.other += st.counts.other
 			}
 		}
 	}
-	g.counts.reads = len(reads)
-	g.counts.edits = len(edits)
-	g.counts.creates = len(creates)
+	if !singleScript {
+		g.counts.reads = len(reads)
+		g.counts.edits = len(edits)
+		g.counts.creates = len(creates)
+	}
 	g.running = running
 	if running {
 		found := false
@@ -445,11 +578,18 @@ func activityPlainSummary(g *activityGroup) string {
 	return joinSpansText(parts)
 }
 
+// activityOnlyThinking reports whether a group's only phrase is how long it
+// thought; that phrase already carries the duration, so Took is not added.
+func activityOnlyThinking(g *activityGroup) bool {
+	c := g.counts
+	return c.edits == 0 && c.creates == 0 && c.commands == 0 && c.reads == 0 && c.searches == 0 && c.other == 0 && g.thoughts > 0
+}
+
 // activityCompletedLabel is the completed summary as text: phrases, time
 // when at least a second passed, and the failure suffix.
 func activityCompletedLabel(g *activityGroup) string {
 	parts := activityPhrases(g)
-	if len(parts) > 0 {
+	if len(parts) > 0 && !activityOnlyThinking(g) {
 		if d := activityDurationMs(g); d >= 1000 {
 			parts = append(parts, l10n.L("Took %s", transcript.FormatDuration(d)))
 		}

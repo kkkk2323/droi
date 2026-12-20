@@ -382,13 +382,21 @@ func (v *View) cutEntry(rows, prevRows []transcriptRow, entries []*transcript.En
 					if callKey == "" {
 						callKey = blockKey() + "/" + call.Use.ID
 					}
-					r := transcriptRow{kind: rowCall, key: callKey, e: e, block: bi, call: call, first: j == 0, hasNested: len(call.Nested) > 0}
+					// A pure exploration Script folds into its Activity Summary,
+					// which renders its calls from the Script itself: nested
+					// rows for it would only be built and thrown away on every
+					// streamed call.
+					foldedScript := v.classifyActivityCall(call) == actClassScript
+					r := transcriptRow{kind: rowCall, key: callKey, e: e, block: bi, call: call, first: j == 0, hasNested: len(call.Nested) > 0 && !foldedScript}
 					if j == 0 {
 						add(r, 8, 8)
 					} else {
 						rows = append(rows, r)
 					}
 					j++
+					if foldedScript {
+						continue
+					}
 					for ci, inner := range call.Nested {
 						nestedKey := ""
 						if pos := len(rows); pos < len(prevRows) {

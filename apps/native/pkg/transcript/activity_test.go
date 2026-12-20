@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -40,7 +41,7 @@ await tools.Execute({ command: 'go test' });
 	want := []ScriptSection{
 		{Comment: "// Read the three configs", Tools: []string{"Read", "Read", "Read"}},
 		{Comment: "// Search for hard-coded colors", Tools: []string{"Grep"}},
-		{Comment: "/* Read every theme surface and contrast test */", Tools: []string{"Read"}},
+		{Comment: "/* Read every theme surface and contrast test */", Tools: []string{"Read"}, Repeat: true},
 		{Comment: "// Check existing tests", Tools: []string{"Execute"}},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -91,6 +92,45 @@ func TestMapScriptCallsFollowsSectionsAndLoops(t *testing.T) {
 	}
 	if got := ids(unknown); !reflect.DeepEqual(got, []string{"n7"}) {
 		t.Errorf("unknown calls = %v", got)
+	}
+	sections := ScriptSections(call)
+	known := scriptCall(script, nestedCall("n1", "Read"), nestedCall("n6", "Grep"))
+	if got := ScriptSectionComment(known, sections); got != "// Search for hard-coded colors" {
+		t.Errorf("last call comment = %q", got)
+	}
+	if got := ScriptSectionComment(scriptCall(script), sections); got != "// Read the three configs" {
+		t.Errorf("empty script comment = %q", got)
+	}
+	if got := ScriptSectionComment(call, sections); got != "" {
+		t.Errorf("unknown last call comment = %q", got)
+	}
+}
+
+func TestMapScriptCallsStaysInLoopSectionBeforeLaterSameTool(t *testing.T) {
+	script := "// Read configs\n" +
+		"for (const f of configs) {\n" +
+		"  await tools.Read({ file_path: f });\n" +
+		"  await tools.Read({ file_path: f });\n" +
+		"}\n" +
+		"// Read themes\n" +
+		"await tools.Read({ file_path: 'theme.go' });\n"
+	var nested []*ToolCall
+	for i := range 10 {
+		nested = append(nested, nestedCall(fmt.Sprintf("a%d", i), "Read"))
+	}
+	nested = append(nested, nestedCall("b0", "Read"))
+	mapped, unknown := MapScriptCalls(scriptCall(script, nested...))
+	if len(unknown) != 0 {
+		t.Fatalf("unknown = %v", unknown)
+	}
+	if len(mapped) != 2 {
+		t.Fatalf("mapped = %#v", mapped)
+	}
+	if len(mapped[0].Calls) != 10 || len(mapped[1].Calls) != 1 || mapped[1].Calls[0].Use.ID != "b0" {
+		t.Fatalf("loop section got %d calls, later section got %d", len(mapped[0].Calls), len(mapped[1].Calls))
+	}
+	if got := ScriptSectionComment(scriptCall(script, nested...), ScriptSections(scriptCall(script))); got != "// Read themes" {
+		t.Errorf("last call comment = %q", got)
 	}
 }
 

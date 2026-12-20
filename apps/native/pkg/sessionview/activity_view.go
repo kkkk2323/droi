@@ -219,7 +219,7 @@ func activityCompletedSpans(k *kit.Kit, t *theme.Tokens, g *activityGroup) []ui.
 		addSep()
 		spans = append(spans, ui.Span{Text: p, Style: summary})
 	}
-	if len(phrases) > 0 {
+	if len(phrases) > 0 && !activityOnlyThinking(g) {
 		if d := activityDurationMs(g); d >= 1000 {
 			addSep()
 			spans = append(spans, ui.Span{Text: l10n.L("Took %s", transcript.FormatDuration(d)), Style: timeStyle})
@@ -415,8 +415,10 @@ func (v *View) activityScriptBlock(g *activityGroup, item activityItem) {
 	call := item.call
 	run := v.scriptRun(call)
 	summary := v.scriptSummary(call)
+	open := v.flag("script:"+call.Use.ID, false)
 	ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
-		ui.Row().Style(s.Height(k.Px(28)), s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+		p := v.rowTrigger(open, call.Use.Name+": "+summary)
+		p.Trigger.Children(func() {
 			k.Icon("braces", 14, t.MutedForeground)
 			k.Text(l10n.L("Script"), 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.NoShrink(true))
 			k.Text(summary, 11.5, 17.25).Style(
@@ -436,7 +438,9 @@ func (v *View) activityScriptBlock(g *activityGroup, item activityItem) {
 			default:
 				k.Icon("check", 13, t.Success).Label(l10n.L("Succeeded"))
 			}
+			v.quietChevron(open, 12)
 		})
+		p.Panel(func(ui.Element) { v.scriptDetail(call, run) })
 		var failed []*transcript.ToolCall
 		for _, inner := range call.Nested {
 			if callIsFailedResult(inner) {

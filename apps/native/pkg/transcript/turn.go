@@ -10,8 +10,17 @@ import (
 // user messages the Builder turns into a visible user Entry. User messages
 // that carry only tool results, hidden or model-only messages, system
 // notices, and the like do not open a turn.
-func IsUserTurnStart(m protocol.FactoryDroidMessage) bool {
+//
+// An optional previous message tells whether a queued record continues the
+// record before it: the Builder merges consecutive records into one entry, so
+// only the first record opens the turn.
+func IsUserTurnStart(m protocol.FactoryDroidMessage, prev ...protocol.FactoryDroidMessage) bool {
 	if kind, _, recs, _ := parseQueuedMessage(&m); kind == queuedMsgRecord && len(recs) > 0 {
+		if len(prev) > 0 {
+			if pk, _, precs, _ := parseQueuedMessage(&prev[0]); pk == queuedMsgRecord && len(precs) > 0 {
+				return false
+			}
+		}
 		return true
 	}
 	filtered := session.FilterMessagesForUI([]protocol.FactoryDroidMessage{m})
@@ -44,8 +53,22 @@ func IsUserTurnStart(m protocol.FactoryDroidMessage) bool {
 				return true
 			}
 		case protocol.ContentBlockTypeToolUse:
-			return true
+			if _, ok := decode[protocol.ToolUse](b); ok {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// IsUserTurnStartAt reports whether msgs[i] opens a visible user turn, with
+// the message before it when there is one.
+func IsUserTurnStartAt(msgs []protocol.FactoryDroidMessage, i int) bool {
+	if i < 0 || i >= len(msgs) {
+		return false
+	}
+	if i == 0 {
+		return IsUserTurnStart(msgs[0])
+	}
+	return IsUserTurnStart(msgs[i], msgs[i-1])
 }

@@ -155,7 +155,7 @@ func entryHasText(entries []*transcript.Entry, sub string) bool {
 func countVisibleTurns(msgs []protocol.FactoryDroidMessage) int {
 	n := 0
 	for i := range msgs {
-		if transcript.IsUserTurnStart(msgs[i]) {
+		if transcript.IsUserTurnStartAt(msgs, i) {
 			n++
 		}
 	}
