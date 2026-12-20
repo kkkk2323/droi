@@ -16,6 +16,8 @@ import (
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
+
+	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
 // transcriptFrameBudget is the most a frame of a Session with its whole long
@@ -85,15 +87,29 @@ func TestALongTranscriptStaysCheap(t *testing.T) {
 }
 
 // A long Session read back to its start lets go of what was read once its
-// transcript follows its end again, and when another Session is opened.
+// transcript follows its end again, and when another Session is opened. It
+// trims only before a visible user turn, keeping at least recentTurns turns
+// and LoadedMessageLimit messages.
 func TestALongSessionLetsGoOfWhatItRead(t *testing.T) {
 	const messages = 3000
+	// workingSession's turns hold at most 37 calls: 1 user + 2*37 + 1 reply.
+	const maxTurnMessages = 80
 	h, id := longTranscriptHarness(t, workingSession(messages))
 	s := h.openLoaded(id, messages)
 	h.a.views[id].ScrollToLatest()
-	h.until("the older messages let go of", func() bool { return s.MessageCount() == LoadedMessageLimit })
+	h.until("the older messages let go of", func() bool { return s.MessageCount() <= LoadedMessageLimit+maxTurnMessages })
+	if n := s.MessageCount(); n < LoadedMessageLimit || n > LoadedMessageLimit+maxTurnMessages {
+		t.Fatalf("the Session holds %d messages, want %d..%d", n, LoadedMessageLimit, LoadedMessageLimit+maxTurnMessages)
+	}
 	if !s.HasOlderMessages() {
 		t.Fatal("the transcript does not offer the older messages again")
+	}
+	msgs := s.Messages()
+	if !transcript.IsUserTurnStart(msgs[0]) {
+		t.Fatal("the kept window does not start at a user turn")
+	}
+	if turns := countVisibleTurns(msgs); turns < 3 {
+		t.Fatalf("the kept window holds %d user turns, want at least 3", turns)
 	}
 
 	s = h.openLoaded(id, messages)
@@ -103,8 +119,15 @@ func TestALongSessionLetsGoOfWhatItRead(t *testing.T) {
 	for range 5 {
 		h.frame()
 	}
-	if n := s.MessageCount(); n != LoadedMessageLimit {
-		t.Fatalf("the Session left holds %d messages", n)
+	if n := s.MessageCount(); n < LoadedMessageLimit || n > LoadedMessageLimit+maxTurnMessages {
+		t.Fatalf("the Session left holds %d messages, want %d..%d", n, LoadedMessageLimit, LoadedMessageLimit+maxTurnMessages)
+	}
+	msgs = s.Messages()
+	if !transcript.IsUserTurnStart(msgs[0]) || countVisibleTurns(msgs) < 3 {
+		t.Fatalf("the Session left does not start at a user turn with 3 turns: first %v, turns %d", transcript.IsUserTurnStart(msgs[0]), countVisibleTurns(msgs))
+	}
+	if !s.HasOlderMessages() {
+		t.Fatal("the Session left does not offer the older messages again")
 	}
 	if v := h.a.views[id]; v == nil || len(v.Entries()) != 0 {
 		t.Fatal("the view left keeps its transcript")
@@ -116,6 +139,27 @@ func TestALongSessionLetsGoOfWhatItRead(t *testing.T) {
 	}
 	h.a.Go(Route{Name: "session", SessionID: id})
 	h.until("the transcript again", func() bool { return len(h.a.views[id].Entries()) > 0 && h.hasText("Long session") })
+}
+
+func entryHasText(entries []*transcript.Entry, sub string) bool {
+	for _, e := range entries {
+		for _, b := range e.Blocks {
+			if b.Kind == transcript.Text && b.Text == sub {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func countVisibleTurns(msgs []protocol.FactoryDroidMessage) int {
+	n := 0
+	for i := range msgs {
+		if transcript.IsUserTurnStart(msgs[i]) {
+			n++
+		}
+	}
+	return n
 }
 
 // A Session read back to the middle keeps what it read when it is left,
@@ -225,4 +269,95 @@ func workingSession(n int) fakedaemon.Scenario {
 		{Title: "Long session", Cwd: "/Users/dev/long", Messages: msgs[:n], Extra: map[string]any{"sessionId": id, "updatedAt": time.Now().Unix()}},
 		{Title: "Short session", Cwd: "/Users/dev/short", Messages: []fakedaemon.Message{{Role: "user", Text: "hi"}}, Extra: map[string]any{"updatedAt": time.Now().Unix() - 60}},
 	}}
+}
+
+const bigScriptQuestion = "核对一下主题里所有写死的颜色，把该收进 token 的地方整理出来。"
+
+// bigScriptSession is five short turns, then an active turn holding a Script
+// with 993 nested Reads: about 2,000 messages in the one turn, so the last
+// 400 messages the Daemon loads are all nested tool messages.
+func bigScriptSession() fakedaemon.Scenario {
+	const id = "bigscript-0000-4000-8000-000000000000"
+	script := "// Read every theme surface\nfor (const f of files) {\n  await tools.Read({ file_path: f })\n}\n" +
+		"// Search for hard-coded colors\nawait tools.Grep({ pattern: '#[0-9a-f]{6}', path: 'apps/native/pkg/theme' })"
+	var msgs []fakedaemon.Message
+	for turn := 1; turn <= 5; turn++ {
+		msgs = append(msgs,
+			fakedaemon.Message{Role: "user", Text: fmt.Sprintf("Earlier turn %d", turn)},
+			fakedaemon.Message{Role: "assistant", Text: fmt.Sprintf("Done %d.", turn)},
+		)
+	}
+	msgs = append(msgs, fakedaemon.Message{Role: "user", Text: bigScriptQuestion})
+	msgs = append(msgs, fakedaemon.Message{Role: "assistant", Content: []map[string]any{
+		{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": script}},
+	}})
+	for i := range 993 {
+		use := fmt.Sprintf("nested-%04d", i)
+		msgs = append(msgs,
+			fakedaemon.Message{Role: "assistant", Content: []map[string]any{
+				{"type": "tool_use", "id": use, "name": "Read", "input": map[string]any{"file_path": fmt.Sprintf("apps/native/pkg/theme/file%03d.go", i%200)},
+					"scriptExecution": map[string]any{"runId": "s1", "outerToolUseId": "s1"}},
+			}},
+			fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": use, "content": "package theme"}}},
+		)
+	}
+	msgs = append(msgs, fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
+		{"type": "text", "text": "[Script completed · 993 calls]"},
+		{"type": "text", "text": "{\"toolCallId\":\"s1\",\"status\":\"completed\"}"},
+	}}}})
+	return fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{
+		{Title: "Big script", Cwd: "/Users/dev/theme", Messages: msgs, Extra: map[string]any{"sessionId": id, "updatedAt": time.Now().Unix()}},
+		{Title: "Short session", Cwd: "/Users/dev/short", Messages: []fakedaemon.Message{{Role: "user", Text: "hi"}}, Extra: map[string]any{"updatedAt": time.Now().Unix() - 60}},
+	}}
+}
+
+// A turn holding a 993-Read Script is never trimmed: the question that
+// opened it stays on screen while it runs, and reopening the Session pulls
+// older pages until the window starts at a user turn again.
+func TestABigScriptTurnIsNeverTrimmedAndReopensAtATurnBoundary(t *testing.T) {
+	h, id := longTranscriptHarness(t, bigScriptSession())
+	h.until("the list", func() bool { return h.hasText("Big script") })
+	h.a.Go(Route{Name: "session", SessionID: id})
+	var s *session.Session
+	h.until("the top-up to a turn boundary", func() bool {
+		s = h.a.ctl.Store().Session(id)
+		if s == nil {
+			return false
+		}
+		msgs := s.Messages()
+		return len(msgs) > 0 && transcript.IsUserTurnStart(msgs[0]) && countVisibleTurns(msgs) >= 3 && entryHasText(h.a.views[id].Entries(), bigScriptQuestion)
+	})
+	for range 10 {
+		h.frame()
+	}
+	if n := s.MessageCount(); n < 1989 {
+		t.Fatalf("the Session holds %d messages, the active turn needs at least 1989", n)
+	}
+	if !entryHasText(h.a.views[id].Entries(), bigScriptQuestion) {
+		t.Fatal("the active turn's question is gone from the transcript")
+	}
+	if !s.HasOlderMessages() {
+		t.Fatal("the trimmed Session does not offer the older messages again")
+	}
+	msgs := s.Messages()
+	if !transcript.IsUserTurnStart(msgs[0]) || countVisibleTurns(msgs) < 3 {
+		t.Fatalf("first message is a turn start: %v, visible turns: %d", transcript.IsUserTurnStart(msgs[0]), countVisibleTurns(msgs))
+	}
+
+	// Leave and reopen: the question and a user turn boundary are still there.
+	h.a.Go(Route{Name: "session", SessionID: h.d.Sessions[1].SessionID})
+	h.until("the other Session", func() bool { return h.hasText("hi") })
+	h.a.Go(Route{Name: "session", SessionID: id})
+	h.until("the question again", func() bool {
+		v := h.a.views[id]
+		return v != nil && entryHasText(v.Entries(), bigScriptQuestion)
+	})
+	s = h.a.ctl.Store().Session(id)
+	msgs = s.Messages()
+	if len(msgs) == 0 || !transcript.IsUserTurnStart(msgs[0]) || countVisibleTurns(msgs) < 3 {
+		t.Fatalf("reopened window: first turn start %v, visible turns %d", len(msgs) > 0 && transcript.IsUserTurnStart(msgs[0]), countVisibleTurns(msgs))
+	}
+	if !s.HasOlderMessages() {
+		t.Fatal("the reopened Session does not offer the older messages again")
+	}
 }

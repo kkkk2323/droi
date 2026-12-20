@@ -47,6 +47,14 @@ const (
 	releaseAbove    = 5 * LoadedMessageLimit
 )
 
+// recentTurns is how many visible user turns trimming always keeps: the
+// current or last turn and the two before it.
+const recentTurns = 3
+
+// autoTopUpMaxPages bounds how many older pages Open pulls to find the turn
+// boundaries of the loaded window.
+const autoTopUpMaxPages = 100
+
 // ColumnWidth is the reading column's max-w-3xl, which the transcript,
 // the Prompts and the composer share.
 const ColumnWidth = 768
@@ -245,6 +253,10 @@ type View struct {
 	// Currently mounted virtual list element (nil while unmounted).
 	listEl          *ui.ListElement[*rowSlot, string]
 	disableAutoTrim bool
+	// trimAfter holds off trimAtEnd until the Session has this many messages,
+	// so a big active turn is not rescanned on every new message.
+	trimAfter       int
+	lastUserEntryID string
 
 	// Guarded by mu: written by background goroutines (Open, loadOlder, Fail,
 	// answerFailed, StopJob) and synced onto UI signals on the main thread.
@@ -255,6 +267,11 @@ type View struct {
 	olderErr     string
 	errMsg       string
 	promptErrMsg string
+	// contextChecked marks the current load cycle as checked for a turn
+	// boundary at the top of the loaded window; autoTopping holds transcript
+	// building while older pages are fetched to reach it.
+	contextChecked bool
+	autoTopping    bool
 
 	// Mount / subscription lifecycle (ref-counted on UI thread).
 	mountCount int
@@ -700,7 +717,9 @@ func (v *View) syncSession(msgsChanged bool) {
 		sess = ctl.Store().Session(v.id)
 	}
 	v.sessionSig.Set(sess)
-	loaded := sess != nil && sess.LoadState() == session.Loaded
+	// While a load or its top-up runs, keep showing the loading state rather
+	// than an empty transcript or a half-loaded window of tool rows.
+	loaded := sess != nil && sess.LoadState() == session.Loaded && !v.isLoadingNow()
 	v.loadedSig.Set(loaded)
 	if loaded {
 		v.hasLoadedSig.Set(true)
@@ -728,9 +747,16 @@ func (v *View) syncSession(msgsChanged bool) {
 	v.hasOlderSig.Set(hasOlder)
 	v.msgCountSig.Set(msgCount)
 
+	// A window of recent messages can start in the middle of a turn, or hold
+	// fewer than recentTurns user turns: pull older pages before showing it.
+	if loaded && sess != nil && hasOlder && v.maybeStartTopUp(sess) {
+		v.syncRows(0, false)
+		return
+	}
+
 	dirtyFrom := len(v.entries)
 	entriesChanged := false
-	if msgsChanged && sess != nil {
+	if msgsChanged && sess != nil && !v.autoTopUpNow() {
 		var delta transcript.BuildDelta
 		js := &v.jobs
 		now := v.env.Now()
@@ -762,6 +788,12 @@ func (v *View) syncSession(msgsChanged bool) {
 			v.hasEntriesSig.Set(len(v.entries) > 0)
 			v.entriesSig.Set(v.entries)
 			v.noticesSig.Set(v.notices)
+			if uid := lastUserEntryID(v.entries); uid != "" && uid != v.lastUserEntryID {
+				if v.lastUserEntryID != "" {
+					v.trimAfter = 0
+				}
+				v.lastUserEntryID = uid
+			}
 		}
 	}
 	v.syncRows(dirtyFrom, entriesChanged)
@@ -943,12 +975,23 @@ func (v *View) applyRowDelta(rows []transcriptRow, rowDirtyFrom int) {
 }
 
 // Open loads the Session from the Daemon unless it is loaded or loading.
+// Once loaded, it pulls older pages when the loaded window starts inside a
+// turn or holds fewer than recentTurns user turns.
 func (v *View) Open() {
 	ctl := v.env.Controller
 	if ctl == nil {
 		return
 	}
 	if sess := ctl.Store().Session(v.id); sess != nil && sess.LoadState() == session.Loaded {
+		v.mu.Lock()
+		check := !v.contextChecked
+		if check {
+			v.contextChecked = true
+		}
+		v.mu.Unlock()
+		if check {
+			v.startTopUpIfNeeded(ctl, sess)
+		}
 		return
 	}
 	v.mu.Lock()
@@ -957,6 +1000,7 @@ func (v *View) Open() {
 		return
 	}
 	v.loading, v.loadErr = true, ""
+	v.contextChecked = true
 	v.mu.Unlock()
 	v.postUI(func() { v.syncLoad() })
 	go func() {
@@ -976,6 +1020,31 @@ func (v *View) Open() {
 			})
 		}
 		err := loadRetryingClose(v.env.Ctx, load)
+		if err == nil {
+			sess := ctl.Store().Session(v.id)
+			if v.topUpNeeded(sess) {
+				v.mu.Lock()
+				v.loading = false
+				v.autoTopping = true
+				v.olderLoading = true
+				v.olderErr = ""
+				v.mu.Unlock()
+				v.postUI(func() {
+					v.syncLoad()
+					v.syncSession(false)
+				})
+				v.fetchOlderContext(ctl, sess)
+				v.mu.Lock()
+				v.autoTopping = false
+				v.olderLoading = false
+				v.mu.Unlock()
+				v.postUI(func() {
+					v.syncLoad()
+					v.syncSession(true)
+				})
+				return
+			}
+		}
 		v.mu.Lock()
 		v.loading = false
 		if err != nil {
@@ -1196,10 +1265,19 @@ func (v *View) Release() {
 	if ctl := v.env.Controller; ctl != nil {
 		if sess := ctl.Store().Session(v.id); sess != nil {
 			if n := sess.MessageCount(); n > LoadedMessageLimit && (atEnd || n > releaseAbove) {
-				ctl.Store().TrimOlderMessages(v.id, LoadedMessageLimit)
+				keep := n
+				sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) { keep = safeTrimKeep(msgs) })
+				if keep < n {
+					ctl.Store().TrimOlderMessages(v.id, keep)
+				}
 			}
 		}
 	}
+	v.trimAfter = 0
+	v.lastUserEntryID = ""
+	v.mu.Lock()
+	v.contextChecked = false
+	v.mu.Unlock()
 	v.builder.Reset()
 	v.noticeReader, v.notices = transcript.NoticeReader{}, nil
 	v.entries, v.rowCache = nil, rowCache{}
@@ -1229,10 +1307,23 @@ func (v *View) trimAtEnd() {
 		return
 	}
 	sess := ctl.Store().Session(v.id)
-	if sess == nil || sess.MessageCount() <= keepLoadedAtEnd {
+	if sess == nil {
 		return
 	}
-	ctl.Store().TrimOlderMessages(v.id, LoadedMessageLimit)
+	n := sess.MessageCount()
+	if n <= keepLoadedAtEnd || n < v.trimAfter {
+		return
+	}
+	keep := n
+	sess.ReadMessages(func(msgs []protocol.FactoryDroidMessage) { keep = safeTrimKeep(msgs) })
+	if keep >= n-olderPage {
+		// Not enough to let go of, or the active turn holds all of it: wait
+		// until a page more arrived before scanning again.
+		v.trimAfter = n + olderPage
+		return
+	}
+	ctl.Store().TrimOlderMessages(v.id, keep)
+	v.trimAfter = 0
 }
 
 // Busy: the view holds what would be lost with it, a load or a compaction
