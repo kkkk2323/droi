@@ -1,3 +1,15 @@
+## 1.106.5 - 2026-12-20
+
+### Changed
+
+- Chat transcripts now fold low-noise exploration (Read, Grep, Glob, LS, and web reads) and pure exploration Scripts into one Activity Summary instead of event counts: the running state shows the current action and elapsed time with completed counts; the completed state shows semantic counts (files read, changed, and created; searches; commands; other actions), duration, and failures; expanding shows Script sections grouped by comments, Thoughts, searches, and other calls, paginates large groups 50 rows at a time, and opens a Script's source, inputs, stats, and log path from its header (#391).
+- Trimming now keeps complete user turns, keeps the active turn whole, and retains at least 3 turns and 400 messages when available; opening a Session tops up older messages until the loaded window starts at a user turn, and `Release` and `trimAtEnd` trim only at user turn boundaries (#391).
+
+### Fixed
+
+- Fixed image-only Scripts being hidden and exploration Scripts losing access to their detail view after folding; high-signal calls, failures, and Scripts with output stay on standalone rows (#391).
+- Fixed thinking-only Activity Summaries repeating their duration and long exploration Scripts rebuilding their nested rows on every streamed call (#391).
+
 ## 1.106.4 - 2026-12-20
 
 ### Fixed
