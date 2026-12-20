@@ -126,9 +126,8 @@ type Env struct {
 	// Empty mounts what stands in for a Session with no messages yet, and
 	// reports whether it did; false keeps the prompt to start.
 	Empty func() bool
-	// FoldActivity collapses consecutive thinking and non-Workstream tool
-	// blocks into expandable Activity segments (used for Workstream
-	// orchestrator sessions).
+	// FoldActivity is kept for callers that set it. Activity Summary
+	// folding now applies to every Session, orchestrator or not.
 	FoldActivity bool
 	// NewWebView creates a sandboxed embedded web view in the host window
 	// for rendering <droid-visualization> blocks; nil falls back to a native
@@ -222,33 +221,34 @@ type View struct {
 	activitySlot *rowSlot
 
 	// Reactive signals driving the retained UI.
-	sessionSig      *ui.Signal[*session.Session]
-	loadedSig       *ui.Signal[bool]
-	hasLoadedSig    *ui.Signal[bool]
-	loadSig         *ui.Signal[loadStatus]
-	workingSig      *ui.Signal[string]
-	compactingSig   *ui.Signal[bool]
-	retryAttemptSig *ui.Signal[int]
-	hasOlderSig     *ui.Signal[bool]
-	msgCountSig     *ui.Signal[int]
-	hasEntriesSig   *ui.Signal[bool]
-	entriesSig      *ui.Signal[[]*transcript.Entry]
-	noticesSig      *ui.Signal[[]transcript.Notice]
-	listItems       *ui.Signal[[]*rowSlot]
-	listWidthSig    *ui.Signal[float32]
-	permsSig        *ui.Signal[[]controller.Permission]
-	asksSig         *ui.Signal[[]controller.AskUser]
-	errSig          *ui.Signal[string]
-	promptErrSig    *ui.Signal[string]
-	foldActivitySig *ui.Signal[bool]
-	pendingJumpSig  *ui.Signal[string]
-	zoomOpenSig     *ui.Signal[bool]
-	zoomImgSig      *ui.Signal[zoomState]
-	listedSig       *ui.Signal[[]sessions.Summary]
-	linksMemo       *ui.Memo[*subagents.Links]
-	jobsSig         *ui.Signal[[]transcript.Job]
-	jobsStopping    *ui.Set[string]
-	bgWorkSig       *ui.Signal[bgWorkState]
+	sessionSig         *ui.Signal[*session.Session]
+	loadedSig          *ui.Signal[bool]
+	hasLoadedSig       *ui.Signal[bool]
+	loadSig            *ui.Signal[loadStatus]
+	workingSig         *ui.Signal[string]
+	compactingSig      *ui.Signal[bool]
+	retryAttemptSig    *ui.Signal[int]
+	hasOlderSig        *ui.Signal[bool]
+	msgCountSig        *ui.Signal[int]
+	hasEntriesSig      *ui.Signal[bool]
+	entriesSig         *ui.Signal[[]*transcript.Entry]
+	noticesSig         *ui.Signal[[]transcript.Notice]
+	listItems          *ui.Signal[[]*rowSlot]
+	listWidthSig       *ui.Signal[float32]
+	permsSig           *ui.Signal[[]controller.Permission]
+	asksSig            *ui.Signal[[]controller.AskUser]
+	errSig             *ui.Signal[string]
+	promptErrSig       *ui.Signal[string]
+	foldActivitySig    *ui.Signal[bool]
+	pendingJumpSig     *ui.Signal[string]
+	zoomOpenSig        *ui.Signal[bool]
+	zoomImgSig         *ui.Signal[zoomState]
+	listedSig          *ui.Signal[[]sessions.Summary]
+	linksMemo          *ui.Memo[*subagents.Links]
+	jobsSig            *ui.Signal[[]transcript.Job]
+	jobsStopping       *ui.Set[string]
+	bgWorkSig          *ui.Signal[bgWorkState]
+	runningActivitySig *ui.Signal[bool]
 
 	// Currently mounted virtual list element (nil while unmounted).
 	listEl          *ui.ListElement[*rowSlot, string]
@@ -286,6 +286,10 @@ type View struct {
 	md Markdown
 	// calls memoizes decoded tool call views per immutable *transcript.ToolCall.
 	calls map[*transcript.ToolCall]*callView
+	// scriptSectionsCache and activityPages keep a Script's parsed sections
+	// and each expanded group's page counts for the life of the view.
+	scriptSectionsCache map[string][]transcript.ScriptSection
+	activityPages       map[string]*ui.Signal[int]
 	// seenNested and nestedAnimAt track genuinely newly arrived nested Script
 	// calls so historical sessions never play enter animations on load/scroll.
 	seenNested     map[string]struct{}
@@ -320,47 +324,48 @@ func New(id string, env Env) *View {
 	activity := &rowSlot{key: "activity", kind: rowActivity}
 	initialSlots := []*rowSlot{lead, activity}
 	v := &View{
-		answering:       ui.NewSet[string](),
-		env:             env,
-		id:              id,
-		leadSlot:        lead,
-		activitySlot:    activity,
-		rowSlots:        initialSlots,
-		slotMap:         map[string]*rowSlot{},
-		sessionSig:      ui.NewSignalFunc[*session.Session](nil, sameSessionHandle),
-		loadedSig:       ui.NewSignal(false),
-		hasLoadedSig:    ui.NewSignal(false),
-		loadSig:         ui.NewSignal(loadStatus{}),
-		workingSig:      ui.NewSignal(string(protocol.DroidWorkingStateIdle)),
-		compactingSig:   ui.NewSignal(false),
-		retryAttemptSig: ui.NewSignal(0),
-		hasOlderSig:     ui.NewSignal(false),
-		msgCountSig:     ui.NewSignal(0),
-		hasEntriesSig:   ui.NewSignal(false),
-		entriesSig:      ui.NewSignalFunc[[]*transcript.Entry](nil, nil),
-		noticesSig:      ui.NewSignalFunc[[]transcript.Notice](nil, sameNoticesSlice),
-		listItems:       ui.NewSignalFunc[[]*rowSlot](initialSlots, nil),
-		listWidthSig:    ui.NewSignal[float32](0),
-		permsSig:        ui.NewSignalFunc[[]controller.Permission](nil, nil),
-		asksSig:         ui.NewSignalFunc[[]controller.AskUser](nil, nil),
-		errSig:          ui.NewSignal(""),
-		promptErrSig:    ui.NewSignal(""),
-		foldActivitySig: ui.NewSignal(env.FoldActivity),
-		pendingJumpSig:  ui.NewSignal(""),
-		zoomOpenSig:     ui.NewSignal(false),
-		zoomImgSig:      ui.NewSignal(zoomState{}),
-		listedSig:       ui.NewSignalFunc[[]sessions.Summary](nil, sameSummarySlice),
-		jobsSig:         ui.NewSignalFunc[[]transcript.Job](nil, nil),
-		jobsStopping:    ui.NewSet[string](),
-		bgWorkSig:       ui.NewSignal(bgWorkState{}),
-		flags:           map[string]*ui.Signal[bool]{},
-		calls:           map[*transcript.ToolCall]*callView{},
-		seenNested:      map[string]struct{}{},
-		freshNested:     map[string]struct{}{},
-		nestedAnimAt:    map[string]time.Time{},
-		images:          map[string]cachedBitmap{},
-		subagentSigs:    map[string]*ui.Signal[int64]{},
-		plain:           plainComposer{text: ui.NewSignal("")},
+		answering:          ui.NewSet[string](),
+		env:                env,
+		id:                 id,
+		leadSlot:           lead,
+		activitySlot:       activity,
+		rowSlots:           initialSlots,
+		slotMap:            map[string]*rowSlot{},
+		sessionSig:         ui.NewSignalFunc[*session.Session](nil, sameSessionHandle),
+		loadedSig:          ui.NewSignal(false),
+		hasLoadedSig:       ui.NewSignal(false),
+		loadSig:            ui.NewSignal(loadStatus{}),
+		workingSig:         ui.NewSignal(string(protocol.DroidWorkingStateIdle)),
+		compactingSig:      ui.NewSignal(false),
+		retryAttemptSig:    ui.NewSignal(0),
+		hasOlderSig:        ui.NewSignal(false),
+		msgCountSig:        ui.NewSignal(0),
+		hasEntriesSig:      ui.NewSignal(false),
+		entriesSig:         ui.NewSignalFunc[[]*transcript.Entry](nil, nil),
+		noticesSig:         ui.NewSignalFunc[[]transcript.Notice](nil, sameNoticesSlice),
+		listItems:          ui.NewSignalFunc[[]*rowSlot](initialSlots, nil),
+		listWidthSig:       ui.NewSignal[float32](0),
+		permsSig:           ui.NewSignalFunc[[]controller.Permission](nil, nil),
+		asksSig:            ui.NewSignalFunc[[]controller.AskUser](nil, nil),
+		errSig:             ui.NewSignal(""),
+		promptErrSig:       ui.NewSignal(""),
+		foldActivitySig:    ui.NewSignal(env.FoldActivity),
+		pendingJumpSig:     ui.NewSignal(""),
+		zoomOpenSig:        ui.NewSignal(false),
+		zoomImgSig:         ui.NewSignal(zoomState{}),
+		listedSig:          ui.NewSignalFunc[[]sessions.Summary](nil, sameSummarySlice),
+		jobsSig:            ui.NewSignalFunc[[]transcript.Job](nil, nil),
+		jobsStopping:       ui.NewSet[string](),
+		bgWorkSig:          ui.NewSignal(bgWorkState{}),
+		runningActivitySig: ui.NewSignal(false),
+		flags:              map[string]*ui.Signal[bool]{},
+		calls:              map[*transcript.ToolCall]*callView{},
+		seenNested:         map[string]struct{}{},
+		freshNested:        map[string]struct{}{},
+		nestedAnimAt:       map[string]time.Time{},
+		images:             map[string]cachedBitmap{},
+		subagentSigs:       map[string]*ui.Signal[int64]{},
+		plain:              plainComposer{text: ui.NewSignal("")},
 	}
 	emptyLinks := &subagents.Links{RunOf: v.subagentRun}
 	v.linksMemo = ui.NewMemoFunc(func() *subagents.Links {
@@ -817,6 +822,7 @@ func (v *View) syncRows(dirtyFrom int, entriesChanged bool) {
 	_, running, streamingID := v.effectiveWorking()
 	rows, rowDirtyFrom, changed := v.cutRowsIncremental(&v.rowCache, v.entries, dirtyFrom, entriesChanged, streamingID, running)
 	v.trackNestedArrivals(rows, running)
+	v.runningActivitySig.Set(hasRunningActivity(rows))
 	if !changed && len(v.rowSlots) == len(rows)+2 {
 		return
 	}
@@ -1245,14 +1251,12 @@ func (v *View) flagPeek(prefix, id string, def bool) bool {
 	return def
 }
 
-// SetFoldActivity switches activity segment folding for this View,
-// recutting rows when the setting changes.
+// SetFoldActivity keeps the old setting for callers that still set it;
+// Activity Summary folding is always on now.
 func (v *View) SetFoldActivity(on bool) {
 	if v.foldActivitySig.Peek() != on {
 		v.env.FoldActivity = on
 		v.foldActivitySig.Set(on)
-		v.rowsGen++
-		v.syncRows(0, true)
 	}
 }
 
@@ -1288,6 +1292,8 @@ func (v *View) Release() {
 	v.entriesSig.Set(nil)
 	v.noticesSig.Set(nil)
 	clear(v.calls)
+	clear(v.scriptSectionsCache)
+	clear(v.activityPages)
 	clear(v.seenNested)
 	clear(v.freshNested)
 	clear(v.nestedAnimAt)
@@ -1419,6 +1425,9 @@ type callView struct {
 }
 
 func (v *View) callView(call *transcript.ToolCall) *callView {
+	if v.calls == nil {
+		v.calls = map[*transcript.ToolCall]*callView{}
+	}
 	cv := v.calls[call]
 	if cv == nil {
 		cv = &callView{}

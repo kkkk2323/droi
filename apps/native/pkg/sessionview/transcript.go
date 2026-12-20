@@ -202,6 +202,7 @@ func (v *View) activityRow() {
 	act := ui.NewMemo(func() activityState {
 		ws := v.workingSig.Get()
 		compacting := v.compactingSig.Get()
+		runningActivity := v.runningActivitySig.Get()
 		if compacting {
 			ws = string(protocol.DroidWorkingStateCompactingConversation)
 		}
@@ -211,6 +212,9 @@ func (v *View) activityRow() {
 		// shows while one runs.
 		if attempt := v.retryAttemptSig.Get(); attempt > 0 && running && !compacting {
 			label = transcript.RetryLabel(attempt)
+		} else if runningActivity && (ws == string(protocol.DroidWorkingStateThinking) || ws == string(protocol.DroidWorkingStateExecutingTool)) {
+			// A running Activity Summary already says what is happening.
+			label = ""
 		}
 		return activityState{ws: ws, label: label}
 	})
@@ -438,56 +442,6 @@ var toolIcons = map[string]string{
 	"FetchUrl":   "globe",
 	"WebSearch":  "globe",
 	"Skill":      "book-open",
-}
-
-// cluster is a ToolCluster's trigger, "Used Read, Edit"; its calls are
-// rows of their own (see rows), shown while it is open, as by default.
-func (v *View) cluster(slot *rowSlot) {
-	k, t := v.look()
-	blockOf := func(r transcriptRow) transcript.Block {
-		if r.subBlock != nil {
-			return *r.subBlock
-		}
-		if r.e != nil && r.block >= 0 && r.block < len(r.e.Blocks) {
-			return r.e.Blocks[r.block]
-		}
-		return transcript.Block{}
-	}
-	initBlock := blockOf(slot.data.Peek())
-	open := v.flag("cluster:"+initBlock.ID, true)
-	type clusterMeta struct {
-		label   string
-		pending bool
-	}
-	meta := ui.NewMemo(func() clusterMeta {
-		lbl, pend := transcript.ClusterLabel(blockOf(slot.data.Get()).Calls)
-		return clusterMeta{label: lbl, pending: pend}
-	})
-	ui.Column().Children(func() {
-		tr := ui.ButtonBase().Label(func() string { return meta.Get().label }).Expanded(open).Style(
-			s.Direction(s.Horizontal), s.Align(s.Center), s.AlignSelf(s.Start),
-			s.Height(k.Px(24)), s.Gap(k.Px(6)), s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)),
-			s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
-			s.TextColor(t.MutedForeground), s.Hover(s.TextColor(t.Foreground)),
-		).OnClick(func() {
-			open.Set(!open.Peek())
-			v.rowsGen++
-			v.hold()
-			v.syncRows(0, true)
-		})
-		tr.Children(func() {
-			ui.Show(func() bool { return meta.Get().pending }, func() {
-				k.Spinner(12, t.MutedForeground)
-			})
-			kit.TextOf(k, func() string { return meta.Get().label }, 12, 16).Style(s.FontWeight(s.Medium))
-			k.Icon("chevron-right", 12, s.Color{}).Style(s.Rotate(func() float32 {
-				if open.Get() {
-					return 90
-				}
-				return 0
-			}))
-		})
-	})
 }
 
 // rowTrigger is the 28px trigger of a tool row; it lights on hover.
@@ -1059,12 +1013,13 @@ func sourceView(k *kit.Kit, script string, marked map[int]bool, maxH float32) {
 }
 
 // countL is a count with its noun, "1 tool" or "3 tools"; one and many are
-// l10n.N keys holding a %d.
-func countL(n int, one, many string) string {
+// l10n.N keys holding a %d, and extra values fill any other verbs.
+func countL(n int, one, many string, extra ...any) string {
+	key := many
 	if n == 1 {
-		return fmt.Sprintf(l10n.T(one), n)
+		key = one
 	}
-	return fmt.Sprintf(l10n.T(many), n)
+	return fmt.Sprintf(l10n.T(key), append([]any{n}, extra...)...)
 }
 
 var taskStateLabels = map[subagents.TaskState]string{

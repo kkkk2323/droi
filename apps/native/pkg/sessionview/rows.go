@@ -27,13 +27,12 @@ type rowKind uint8
 const (
 	rowUser rowKind = iota
 	rowBlock
-	rowCluster
 	rowCall
 	rowNested
 	// rowGroup is the header of a run of calls done to several agents.
 	rowGroup
-	// rowActivitySegment is the trigger of a folded run of regular activity.
-	rowActivitySegment
+	// rowActivitySummary is a folded run of low-noise exploration and thinking.
+	rowActivitySummary
 	rowTurnEnd
 	// rowLead and rowActivity are the list's fixed leading and trailing rows.
 	rowLead
@@ -60,29 +59,26 @@ func rowBlockKind(r transcriptRow) transcript.BlockKind {
 }
 
 type transcriptRow struct {
-	kind     rowKind
-	key      string
-	e        *transcript.Entry
-	block    int
-	subBlock *transcript.Block
-	call     *transcript.ToolCall
+	kind  rowKind
+	key   string
+	e     *transcript.Entry
+	block int
+	call  *transcript.ToolCall
 	// top and bottom are the room above and below the row, in px.
 	top, bottom float32
-	// first: the first call of its cluster, or the first nested call of
+	// first: the first call of its tool block, or the first nested call of
 	// its Script. last: the last nested call of its Script.
 	first, last bool
 	// hasNested: true on a rowCall whose Script has nested calls.
 	hasNested bool
 	// grouped: the call is under a group's header; lifted: the row stands at
-	// the top, not in a cluster.
-	grouped, lifted bool
-	// inSegment marks rows drawn inside an expanded activity segment.
-	inSegment bool
+	// the top, not under a cluster; standalone: a call drawn at the top
+	// without the cluster's rail.
+	grouped, lifted, standalone bool
 	// label is a group header's text; groupKey identifies its fold state.
 	label, groupKey string
-	// segEvents, segFailed and segWorking describe a rowActivitySegment.
-	segEvents, segFailed int
-	segWorking           bool
+	// activity holds a rowActivitySummary's data.
+	activity *activityGroup
 	// streaming: the entry streams and this is its last text.
 	streaming bool
 	end       transcript.TurnEnd
@@ -109,9 +105,9 @@ func sameBlockData(a, b transcript.Block) bool {
 func sameTranscriptRow(a, b transcriptRow) bool {
 	if a.kind != b.kind || a.key != b.key || a.block != b.block || a.call != b.call ||
 		a.top != b.top || a.bottom != b.bottom || a.first != b.first || a.last != b.last ||
-		a.hasNested != b.hasNested || a.grouped != b.grouped ||
-		a.lifted != b.lifted || a.inSegment != b.inSegment || a.label != b.label || a.groupKey != b.groupKey ||
-		a.segEvents != b.segEvents || a.segFailed != b.segFailed || a.segWorking != b.segWorking ||
+		a.hasNested != b.hasNested || a.grouped != b.grouped || a.standalone != b.standalone ||
+		a.lifted != b.lifted || a.label != b.label || a.groupKey != b.groupKey ||
+		!sameActivityGroup(a.activity, b.activity) ||
 		a.streaming != b.streaming || a.end != b.end {
 		return false
 	}
@@ -142,14 +138,6 @@ func sameTranscriptRow(a, b transcriptRow) bool {
 	}
 	if len(a.turn) > 0 && (a.turn[0] != b.turn[0] || a.turn[len(a.turn)-1] != b.turn[len(b.turn)-1]) {
 		return false
-	}
-	if (a.subBlock == nil) != (b.subBlock == nil) {
-		return false
-	}
-	if a.subBlock != nil {
-		if a.subBlock.ID != b.subBlock.ID || !slices.Equal(a.subBlock.Calls, b.subBlock.Calls) {
-			return false
-		}
 	}
 	return true
 }
@@ -227,7 +215,7 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		if from == len(entries) && from == len(rc.entries) {
 			return rc.rows, len(rc.rows), false
 		}
-		if v.env.FoldActivity && from > 0 && from < len(rc.turns) && (from >= len(entries) || !entries[from].User) {
+		if from > 0 && from < len(rc.turns) && (from >= len(entries) || !entries[from].User) {
 			from = rc.turns[from].first
 		}
 	}
@@ -259,8 +247,8 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 			rc.streamingAt = i
 		}
 		if e.User {
-			if v.env.FoldActivity && turnRowStart < len(rows) {
-				rows = v.foldActivityTurn(rows, turnRowStart, streamingID)
+			if turnRowStart < len(rows) {
+				rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt)
 			}
 			rc.starts = append(rc.starts, len(rows))
 			rc.turns = append(rc.turns, st)
@@ -286,8 +274,8 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		}
 		rows = v.cutEntry(rows, prevRows, entries, i, st.first, streamingID, end, closes)
 	}
-	if v.env.FoldActivity && turnRowStart < len(rows) {
-		rows = v.foldActivityTurn(rows, turnRowStart, streamingID)
+	if turnRowStart < len(rows) {
+		rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt)
 	}
 	rc.rows, rc.entries, rc.streamingID, rc.running, rc.gen = rows, entries, streamingID, running, v.rowsGen
 	return rows, rowDirtyFrom, true
@@ -322,17 +310,8 @@ func (v *View) cutEntry(rows, prevRows []transcriptRow, entries []*transcript.En
 		}
 		if pos := len(rows); pos < len(prevRows) {
 			old := &prevRows[pos]
-			if old.block == bi && old.subBlock == nil && old.e != nil && old.e.ID == e.ID {
-				switch b.Kind {
-				case transcript.Tools:
-					if old.kind == rowCluster {
-						key = old.key
-					}
-				default:
-					if old.kind == rowBlock {
-						key = old.key
-					}
-				}
+			if old.block == bi && old.e != nil && old.e.ID == e.ID && b.Kind != transcript.Tools && old.kind == rowBlock {
+				key = old.key
 			}
 		}
 		switch b.Kind {
@@ -388,24 +367,11 @@ func (v *View) cutEntry(rows, prevRows []transcriptRow, entries []*transcript.En
 					}
 					continue
 				}
-				sub := part.block
-				var subPtr *transcript.Block
-				if part.split {
-					subCopy := sub
-					subPtr = &subCopy
-				}
-				rowKey := ""
-				if part.split {
-					rowKey = blockKey() + "/" + sub.Calls[0].Use.ID + "/cluster"
-				} else {
-					rowKey = blockKey()
-				}
-				add(transcriptRow{kind: rowCluster, key: rowKey, block: bi, subBlock: subPtr}, 8, 8)
-				if !v.flagPeek("cluster:", sub.ID, true) {
-					continue
-				}
+				// Regular calls are rows of their own; folding groups the
+				// low-noise ones into an Activity Summary and leaves the rest
+				// standing at the top.
 				j := 0
-				for _, call := range sub.Calls {
+				for _, call := range part.block.Calls {
 					callKey := ""
 					if pos := len(rows); pos < len(prevRows) {
 						old := &prevRows[pos]
@@ -416,7 +382,12 @@ func (v *View) cutEntry(rows, prevRows []transcriptRow, entries []*transcript.En
 					if callKey == "" {
 						callKey = blockKey() + "/" + call.Use.ID
 					}
-					rows = append(rows, transcriptRow{kind: rowCall, key: callKey, e: e, block: bi, call: call, first: j == 0, hasNested: len(call.Nested) > 0})
+					r := transcriptRow{kind: rowCall, key: callKey, e: e, block: bi, call: call, first: j == 0, hasNested: len(call.Nested) > 0}
+					if j == 0 {
+						add(r, 8, 8)
+					} else {
+						rows = append(rows, r)
+					}
 					j++
 					for ci, inner := range call.Nested {
 						nestedKey := ""
@@ -491,7 +462,7 @@ func (v *View) row(slot *rowSlot) {
 			return t.Foreground
 		}),
 	)
-	if slot.kind != rowCall && slot.kind != rowNested && slot.kind != rowGroup && slot.kind != rowActivitySegment {
+	if slot.kind != rowCall && slot.kind != rowNested && slot.kind != rowGroup && slot.kind != rowActivitySummary {
 		col.Role(ui.RoleGroup).Label(l10n.L("Assistant"))
 	}
 	if slot.kind == rowBlock && slot.blockKind == transcript.Text {
@@ -522,12 +493,10 @@ func (v *View) row(slot *rowSlot) {
 	}
 	draw := func() {
 		switch slot.kind {
-		case rowActivitySegment:
-			v.activitySegmentRow(slot)
+		case rowActivitySummary:
+			v.activitySummaryRow(slot)
 		case rowTurnEnd:
 			v.turnEndRow(slot)
-		case rowCluster:
-			v.cluster(slot)
 		case rowGroup:
 			ui.Column().Style(s.PaddingTop(func() float32 {
 				if slot.data.Get().first {
@@ -567,15 +536,7 @@ func (v *View) row(slot *rowSlot) {
 			}
 		}
 	}
-	col.Children(func() {
-		inSeg := ui.NewMemo(func() bool { return slot.data.Get().inSegment })
-		ui.Column().Style(s.When(inSeg, s.Of(
-			s.MarginLeft(k.Px(7)),
-			s.BorderWidth(0, 0, 0, 1),
-			s.BorderColor(t.Border),
-			s.PaddingLeft(k.Px(12)),
-		))).Children(draw)
-	})
+	col.Children(draw)
 }
 
 func (v *View) turnEndRow(slot *rowSlot) {
@@ -631,6 +592,14 @@ func (v *View) callSlotRow(slot *rowSlot) {
 		})
 		return
 	}
+	if init.standalone {
+		if slot.kind == rowCall && init.call != nil && init.call.Nested != nil {
+			v.scriptGroup(slot)
+		} else {
+			v.toolRow(slot)
+		}
+		return
+	}
 	// The cluster's calls column: 4px under its trigger and 2px
 	// between calls; a Script's calls hang right under its row.
 	ui.Column().Style(
@@ -668,83 +637,186 @@ func (v *View) callSlotRow(slot *rowSlot) {
 	})
 }
 
-// foldActivityTurn merges runs of consecutive non-interactive thinking and
-// non-lifted tool clusters within one turn into expandable Activity segments.
-func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string) []transcriptRow {
+// foldActivityTurn folds the low-noise exploration and thinking of one turn
+// into Activity Summary rows: high-signal calls, text, Workstream rows and
+// turn ends end the current group and stay rows of their own.
+func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64) []transcriptRow {
 	turn := slices.Clone(rows[start:])
 	out := rows[:start]
-	var seg []transcriptRow
-	events, failed := 0, 0
-	working := false
+	var items []activityItem
+	var waitRows []transcriptRow
+	var failedRows []transcriptRow
+	var groupTop, groupBottom float32
+	groupFailed := 0
+	hasGroup := false
+
+	addItem := func(it activityItem, r transcriptRow) {
+		if !hasGroup {
+			groupTop = r.top
+			if groupTop == 0 {
+				groupTop = 2
+			}
+			hasGroup = true
+		}
+		groupBottom = r.bottom
+		items = append(items, it)
+	}
+	noteFailed := func(r transcriptRow) {
+		if !hasGroup {
+			groupTop = r.top
+			if groupTop == 0 {
+				groupTop = 2
+			}
+			hasGroup = true
+		}
+		groupBottom = r.bottom
+		groupFailed++
+		failedRows = append(failedRows, r)
+	}
+	emitStandalone := func(r transcriptRow, top, bottom float32) {
+		r.standalone = true
+		r.top, r.bottom = top, bottom
+		out = append(out, r)
+	}
 	flush := func() {
-		if len(seg) == 0 {
+		if !hasGroup {
 			return
 		}
-		if events < 2 {
-			out = append(out, seg...)
-		} else {
-			segKey := "actseg:" + seg[0].key
-			open := v.flagPeek("", segKey, false)
-			hdr := transcriptRow{
-				kind:       rowActivitySegment,
-				key:        segKey,
-				e:          seg[0].e,
-				top:        seg[0].top,
-				bottom:     seg[len(seg)-1].bottom,
-				segEvents:  events,
-				segFailed:  failed,
-				segWorking: working,
-			}
-			if open {
-				hdr.bottom = 4
-				out = append(out, hdr)
-				for idx, sr := range seg {
-					sr.inSegment = true
-					if idx == 0 {
-						sr.top = 4
-					}
-					out = append(out, sr)
-				}
-			} else {
-				out = append(out, hdr)
+		nonWait := 0
+		for _, it := range items {
+			if it.kind != actWait {
+				nonWait++
 			}
 		}
-		seg = nil
-		events, failed, working = 0, 0, false
+		if nonWait == 0 {
+			first := true
+			last := -1
+			for _, wr := range waitRows {
+				top := float32(2)
+				if first {
+					top = groupTop
+					first = false
+				}
+				emitStandalone(wr, top, 0)
+				last = len(out) - 1
+			}
+			for _, fr := range failedRows {
+				top := float32(2)
+				if first {
+					top = groupTop
+					first = false
+				}
+				emitStandalone(fr, top, 0)
+				last = len(out) - 1
+			}
+			if last >= 0 {
+				out[last].bottom = groupBottom
+			}
+		} else {
+			if len(waitRows) > 0 {
+				filtered := items[:0]
+				for _, it := range items {
+					if it.kind != actWait {
+						filtered = append(filtered, it)
+					}
+				}
+				items = filtered
+			}
+			if len(items) == 1 && groupFailed == 0 && (items[0].kind == actThinking || items[0].kind == actTool) {
+				it := items[0]
+				if it.kind == actThinking {
+					out = append(out, transcriptRow{kind: rowBlock, key: it.key, e: it.e, block: it.block, top: groupTop, bottom: groupBottom})
+				} else {
+					emitStandalone(transcriptRow{kind: rowCall, key: it.key, e: it.e, block: it.block, call: it.call, first: true, hasNested: len(it.call.Nested) > 0}, groupTop, groupBottom)
+				}
+			} else {
+				gkey := "actsum:" + items[0].key
+				g := v.buildActivityGroup(gkey, items, streamingID, groupFailed, turnStartedAt)
+				hdr := transcriptRow{kind: rowActivitySummary, key: gkey, e: items[0].e, top: groupTop, bottom: 0, activity: g}
+				out = append(out, hdr)
+				last := len(out) - 1
+				for _, fr := range failedRows {
+					emitStandalone(fr, 2, 0)
+					last = len(out) - 1
+				}
+				out[last].bottom = groupBottom
+			}
+		}
+		items, waitRows, failedRows = nil, nil, nil
+		groupFailed = 0
+		hasGroup = false
 	}
 
 	for i := 0; i < len(turn); {
 		r := turn[i]
-		if r.kind == rowBlock && r.block >= 0 && r.e.Blocks[r.block].Kind == transcript.Thinking {
-			seg = append(seg, r)
-			events++
-			if r.e.ID == streamingID && r.block == len(r.e.Blocks)-1 {
-				working = true
-			}
+		switch {
+		case r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Thinking:
+			addItem(activityItem{kind: actThinking, e: r.e, block: r.block, at: r.e.CreatedAt, key: r.key}, r)
 			i++
-			continue
-		}
-		if r.kind == rowCluster && r.block >= 0 {
-			b := r.e.Blocks[r.block]
-			if r.subBlock != nil {
-				b = *r.subBlock
-			}
-			ev, fl, wk := activityBlockStats(b)
-			seg = append(seg, r)
+		case r.kind == rowCall && !r.lifted && r.call != nil:
 			j := i + 1
-			for j < len(turn) && (turn[j].kind == rowCall || turn[j].kind == rowNested) && !turn[j].lifted {
-				seg = append(seg, turn[j])
+			for j < len(turn) && turn[j].kind == rowNested && !turn[j].lifted {
 				j++
 			}
-			events += ev
-			failed += fl
-			working = working || wk
-			i = j
-			continue
+			nested := turn[i+1 : j]
+			nestedBottom := r.bottom
+			if len(nested) > 0 {
+				nestedBottom = nested[len(nested)-1].bottom
+			}
+			cls := v.classifyActivityCall(r.call)
+			switch cls {
+			case actClassLow:
+				addItem(activityItem{kind: actTool, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
+				groupBottom = nestedBottom
+				i = j
+			case actClassScript:
+				addItem(activityItem{kind: actScript, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
+				groupBottom = nestedBottom
+				i = j
+			case actClassWait:
+				addItem(activityItem{kind: actWait, e: r.e, block: r.block, call: r.call, at: r.e.CreatedAt, key: r.key}, r)
+				waitRows = append(waitRows, r)
+				groupBottom = nestedBottom
+				i = j
+			case actClassFailedLow:
+				noteFailed(r)
+				groupBottom = nestedBottom
+				i = j
+			default:
+				flush()
+				top := r.top
+				if top == 0 {
+					top = 2
+				}
+				emitStandalone(r, top, 0)
+				if len(nested) > 0 {
+					for k := range nested {
+						nr := nested[k]
+						nr.top, nr.bottom = 0, 0
+						out = append(out, nr)
+					}
+					out[len(out)-1].bottom = nestedBottom
+				} else {
+					out[len(out)-1].bottom = r.bottom
+				}
+				i = j
+			}
+		case r.kind == rowCall && r.lifted, r.kind == rowGroup:
+			flush()
+			out = append(out, r)
+			i++
+		case r.kind == rowNested:
+			flush()
+			out = append(out, r)
+			i++
+		default:
+			flush()
+			if r.top == 0 && r.bottom == 0 {
+				r.top = 2
+			}
+			out = append(out, r)
+			i++
 		}
-		flush()
-		out = append(out, r)
-		i++
 	}
 	flush()
 	return out
@@ -757,10 +829,10 @@ type toolBlockPart struct {
 }
 
 // splitToolsBlock separates top-level liftable Workstream tool calls from
-// regular tool calls when activity folding is active, so that a Read followed
-// by spawn_agent in consecutive turns never swallows spawn_agent into Activity.
+// regular tool calls, so that a Read followed by spawn_agent in consecutive
+// turns never swallows spawn_agent into an Activity Summary.
 func (v *View) splitToolsBlock(b transcript.Block, scratch *[1]toolBlockPart) []toolBlockPart {
-	if !v.env.FoldActivity || len(b.Calls) <= 1 {
+	if len(b.Calls) <= 1 {
 		scratch[0] = toolBlockPart{block: b, lifted: v.lifted(b)}
 		return scratch[:1]
 	}
@@ -793,41 +865,6 @@ func (v *View) splitToolsBlock(b transcript.Block, scratch *[1]toolBlockPart) []
 		i = j
 	}
 	return parts
-}
-
-func activityBlockStats(b transcript.Block) (events, failed int, working bool) {
-	leaves := transcript.LeafCalls(b.Calls)
-	for _, call := range leaves {
-		events++
-		switch transcript.StateOf(call) {
-		case transcript.CallRunning:
-			working = true
-		case transcript.CallFailed:
-			failed++
-		}
-	}
-	for _, call := range b.Calls {
-		if !call.Lifecycle {
-			continue
-		}
-		run := transcript.ReadScriptRun(call)
-		if len(call.Nested) == 0 {
-			events++
-			switch {
-			case transcript.StateOf(call) == transcript.CallRunning || run.Status == "running":
-				working = true
-			case transcript.StateOf(call) == transcript.CallFailed || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled":
-				failed++
-			}
-			continue
-		}
-		if run.Status == "running" {
-			working = true
-		} else if (transcript.StateOf(call) == transcript.CallFailed || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled") && failed == 0 {
-			failed++
-		}
-	}
-	return events, failed, working
 }
 
 // userEntry mounts the user's bubble (or wake / queued / handoff / agent card).

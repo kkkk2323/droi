@@ -1,6 +1,7 @@
 package app
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
@@ -173,9 +174,9 @@ func TestAScriptWithOtherCallsOrAFailureKeepsItsShell(t *testing.T) {
 	}
 	mixed := build([]map[string]any{nested("n1", "spawn_agent", map[string]any{"title": "Alpha", "prompt": "a"}), nested("n2", "Read", map[string]any{"file_path": "/x"})},
 		[]fakedaemon.Message{wsResult("n1", `Started agent "Alpha" (agent-7).`, false), wsResult("n2", "text", false)}, "completed")
-	mixed.until("the folded segment", func() bool { return mixed.finds("Activity · 2 events") })
-	mixed.click("Activity · 2 events")
-	mixed.until("the rows", func() bool { return mixed.hasText("Alpha") && mixed.hasText("Used 2 tools") })
+	mixed.until("the Script row and its calls", func() bool {
+		return mixed.hasText("Script") && mixed.hasText("2 calls") && mixed.hasText("Alpha") && mixed.hasText("Read: /x")
+	})
 	failed := build([]map[string]any{nested("n1", "spawn_agent", map[string]any{"title": "Alpha", "prompt": "a"})},
 		[]fakedaemon.Message{wsResult("n1", `Started agent "Alpha" (agent-7).`, false)}, "failed")
 	failed.until("the rows", func() bool { return failed.hasText("Alpha") && failed.hasText("Script") })
@@ -245,21 +246,44 @@ func TestOrchestratorTranscriptFoldsConsecutiveActivity(t *testing.T) {
 	}
 	h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("activity segment", func() bool {
-		return h.hasText("Activity · 3 events") && h.hasText("1 failed") && h.hasText("Worker") && h.hasText("Delegated to Worker.")
+	var summaryLabel string
+	h.until("activity summary", func() bool {
+		for _, txt := range h.tt.Texts() {
+			if strings.HasPrefix(txt, "Read 1 file") {
+				summaryLabel = txt
+				return true
+			}
+		}
+		return false
 	})
-	if h.hasText("Reasoning") || h.hasText("Used 2 tools") {
-		t.Fatalf("activity showed before expanding segment: %q", h.tt.Texts())
+	if !h.hasText("1 failed") || !h.hasText("Worker") || !h.hasText("Delegated to Worker.") {
+		t.Fatalf("activity summary or rows missing: %q", h.tt.Texts())
 	}
-	h.click("Activity · 3 events, 1 failed")
+	if h.hasText("Reasoning") || h.hasText("Read: /a.go") {
+		t.Fatalf("folded activity showed before expanding summary: %q", h.tt.Texts())
+	}
+	if !h.hasText("Grep: foo") {
+		t.Fatalf("the failed Grep row should stay visible: %q", h.tt.Texts())
+	}
+	h.click(summaryLabel)
+	var thoughtsLabel string
 	h.until("expanded activity", func() bool {
-		return h.hasText("Reasoning") && h.hasText("Used 2 tools") && h.hasText("Read: /a.go") && h.hasText("Grep: foo")
+		for _, txt := range h.tt.Texts() {
+			if strings.HasPrefix(txt, "Thought") {
+				thoughtsLabel = txt
+			}
+		}
+		return h.hasText("Read: /a.go") && thoughtsLabel != ""
 	})
+	h.click(thoughtsLabel)
+	h.until("thinking text", func() bool { return h.hasText("Reasoning") })
 
-	// Switching to an agent tab must not fold its regular activity.
+	// An agent tab uses the same Activity Summary syntax.
 	h.until("the agent's row", func() bool { return h.finds("gRPC endpoints, Idle") })
 	h.click("gRPC endpoints, Idle")
-	h.until("agent transcript", func() bool { return h.hasText("Reasoning") && h.hasText("Used Read") && !h.hasText("Activity ·") })
+	h.until("agent transcript", func() bool {
+		return h.hasText("Read 1 file") && !h.hasText("Used Read") && !h.hasText("Activity ·")
+	})
 }
 
 func TestAgentTranscriptRendersFromOrchestratorAsCollapsibleCard(t *testing.T) {

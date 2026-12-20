@@ -273,16 +273,17 @@ func runIncrementalSession(t *testing.T, turns int) incrementalResult {
 }
 
 // TestIncrementalBudget8000Messages proves that on an 8,000-message session
-// (6,000 entries, 12,002 virtual rows), appending a streaming text chunk or
-// a tool call + result touches O(1) elements (identical cost to a 40-message
-// session, 0 unchanged rows rebuilt/remeasured, 0 reactive invariant errors).
+// (4,000 entries, about 8,000 virtual rows with Activity Summary folding),
+// appending a streaming text chunk or a tool call + result touches O(1)
+// elements (identical cost to a 40-message session, 0 unchanged rows
+// rebuilt/remeasured, 0 reactive invariant errors).
 func TestIncrementalBudget8000Messages(t *testing.T) {
 	ui.TakeTurn(t)
 	small := runIncrementalSession(t, 10)   // 40 messages
 	large := runIncrementalSession(t, 2000) // 8,000 messages
 
-	if large.entries < 4000 || large.rowSlots < 10000 {
-		t.Fatalf("expected >=4000 entries & >=10000 rows, got entries=%d rows=%d", large.entries, large.rowSlots)
+	if large.entries < 4000 || large.rowSlots < 8000 {
+		t.Fatalf("expected >=4000 entries & >=8000 rows, got entries=%d rows=%d", large.entries, large.rowSlots)
 	}
 	t.Logf("40-msg  (entries=%d rows=%d): stream=%+v tool_use=%+v tool_result=%+v",
 		small.entries, small.rowSlots, small.chunkLast, small.toolUse, small.toolResult)

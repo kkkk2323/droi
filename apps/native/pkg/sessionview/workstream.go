@@ -413,65 +413,6 @@ func (v *View) groupHeader(slot *rowSlot) {
 	})
 }
 
-// activitySegmentRow is the trigger of a folded run of thinking and regular
-// tool calls in a Workstream orchestrator's transcript.
-func (v *View) activitySegmentRow(slot *rowSlot) {
-	k, t := v.look()
-	open := v.flag(slot.key, false)
-	labelFn := func() string {
-		r := slot.data.Get()
-		if r.segWorking {
-			return l10n.L("Working · %d events", r.segEvents)
-		}
-		return l10n.L("Activity · %d events", r.segEvents)
-	}
-	failedFn := func() string {
-		if n := slot.data.Get().segFailed; n > 0 {
-			return l10n.L("%d failed", n)
-		}
-		return ""
-	}
-	accLabel := func() string {
-		lbl := labelFn()
-		if fl := failedFn(); fl != "" {
-			return lbl + ", " + fl
-		}
-		return lbl
-	}
-	tr := ui.ButtonBase().Label(accLabel).Expanded(open).Style(
-		s.Direction(s.Horizontal), s.Align(s.Center), s.AlignSelf(s.Start),
-		s.Height(k.Px(24)), s.Gap(k.Px(6)), s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)),
-		s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
-		s.TextColor(t.MutedForeground),
-		s.Hover(s.TextColor(t.Foreground)),
-		s.Focused(s.TextColor(t.Foreground)),
-	).OnClick(func() {
-		open.Set(!open.Peek())
-		v.rowsGen++
-		v.hold()
-		v.syncRows(0, true)
-	})
-	tr.Children(func() {
-		ui.Show(func() bool { return slot.data.Get().segWorking }, func() {
-			k.Spinner(12, t.MutedForeground)
-		})
-		kit.TextOf(k, labelFn, 12, 16).Style(s.FontWeight(s.Medium), s.SingleLine(true))
-		ui.Show(func() bool { return slot.data.Get().segFailed > 0 }, func() {
-			kit.TextOf(k, failedFn, 11.5, 16).Style(
-				s.TextColor(t.DestructiveForeground), s.FontFeatures("tnum"), s.SingleLine(true),
-			)
-		})
-		k.Icon("chevron-right", 12, s.Color{}).Style(
-			s.Rotate(func() float32 {
-				if open.Get() {
-					return 90
-				}
-				return 0
-			}),
-		)
-	})
-}
-
 // agentMessageCard is a message the Host gave the orchestrator for an agent's
 // report: a card that opens to the report, with a button to the agent.
 func (v *View) agentMessageCard(id string, m transcript.AgentMessage) {
