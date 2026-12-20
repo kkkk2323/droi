@@ -110,6 +110,10 @@ func scriptRunNeedsStandalone(run transcript.ScriptRun) bool {
 	return strings.TrimSpace(run.Error) != "" || len(run.Images) > 0
 }
 
+func scriptRunHasText(run transcript.ScriptRun) bool {
+	return strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != ""
+}
+
 func (v *View) classifyActivityCall(call *transcript.ToolCall) activityClass {
 	if call == nil {
 		return actClassHigh
@@ -118,7 +122,7 @@ func (v *View) classifyActivityCall(call *transcript.ToolCall) activityClass {
 	if name == transcript.WaitForScriptTool {
 		run := v.scriptRun(call)
 		failed := run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" || callIsError(call)
-		if failed || scriptRunNeedsStandalone(run) {
+		if failed || scriptRunNeedsStandalone(run) || scriptRunHasText(run) {
 			return actClassHigh
 		}
 		return actClassWait
@@ -127,7 +131,7 @@ func (v *View) classifyActivityCall(call *transcript.ToolCall) activityClass {
 		run := v.scriptRun(call)
 		failed := run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" || callIsError(call)
 		st := v.scriptActivity(call)
-		if failed || scriptRunNeedsStandalone(run) || st.nonExploration > 0 || (len(call.Nested) > 0 && st.exploration == 0) {
+		if failed || scriptRunNeedsStandalone(run) || st.nonExploration > 0 || st.exploration == 0 {
 			return actClassHigh
 		}
 		return actClassScript
@@ -632,6 +636,9 @@ func activityOnlyThinking(g *activityGroup) bool {
 // when at least a second passed, and the failure suffix.
 func activityCompletedLabel(g *activityGroup) string {
 	parts := activityPhrases(g)
+	if len(parts) == 0 && g.failed == 0 {
+		parts = append(parts, l10n.L("Script"))
+	}
 	if len(parts) > 0 && !activityOnlyThinking(g) {
 		if d := activityDurationMs(g); d >= 1000 {
 			parts = append(parts, l10n.L("Took %s", transcript.FormatDuration(d)))

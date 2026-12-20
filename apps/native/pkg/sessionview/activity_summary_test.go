@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
@@ -245,8 +246,8 @@ func TestScriptNeedsStandaloneOnlyForFailureErrorImagesOrHighSignalNested(t *tes
 		Input:  map[string]any{"toolCallId": "s1"},
 		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"printed output"},{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]`)},
 	}
-	if got := v.classifyActivityCall(waitOutput); got != actClassWait {
-		t.Fatalf("WaitForScript with output class = %v", got)
+	if got := v.classifyActivityCall(waitOutput); got != actClassHigh {
+		t.Fatalf("WaitForScript with output class = %v, want standalone", got)
 	}
 	waitError := &transcript.ToolCall{
 		Use:    protocol.ToolUse{ID: "w2", Name: transcript.WaitForScriptTool},
@@ -255,6 +256,69 @@ func TestScriptNeedsStandaloneOnlyForFailureErrorImagesOrHighSignalNested(t *tes
 	}
 	if got := v.classifyActivityCall(waitError); got != actClassHigh {
 		t.Fatalf("WaitForScript with error class = %v", got)
+	}
+}
+
+func TestWaitForScriptWithOutputAndReadKeepsRowAndOutput(t *testing.T) {
+	wait := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "w1", Name: transcript.WaitForScriptTool},
+		Input:  map[string]any{"toolCallId": "s1"},
+		Result: &protocol.ToolResult{Content: json.RawMessage(`[{"type":"text","text":"printed output"},{"type":"text","text":"{\"toolCallId\":\"s1\",\"status\":\"completed\"}"}]`)},
+	}
+	read := doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{wait, read}}}},
+	}
+	v := newViewForRows()
+	rows := v.cachedRows(entries, "", false)
+	found := false
+	for _, r := range rows {
+		if r.kind == rowActivitySummary {
+			t.Fatalf("WaitForScript with output was folded away: %+v", rows)
+		}
+		if r.kind == rowCall && r.call == wait && r.standalone {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("WaitForScript row missing or not standalone: %+v", rows)
+	}
+	if got := v.result(wait).Text; !strings.Contains(got, "printed output") {
+		t.Fatalf("WaitForScript result lost its output: %q", got)
+	}
+}
+
+func TestZeroNestedScriptWithOutputStaysStandaloneAndLabelsNeverBlank(t *testing.T) {
+	v := newViewForRows()
+	script := scriptTestCall("s1", "await text('hello');", nil, scriptCompletedContent("s1", "completed", "printed output"))
+	if got := v.classifyActivityCall(script); got != actClassHigh {
+		t.Fatalf("zero-nested Script class = %v, want standalone", got)
+	}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{script}}}},
+	}
+	rows := v.cachedRows(entries, "", false)
+	if len(rows) != 3 || rows[1].kind != rowCall || rows[1].call != script || !rows[1].standalone {
+		t.Fatalf("zero-nested rows = %+v", rows)
+	}
+	if run := v.scriptRun(script); run.Output != "printed output" {
+		t.Fatalf("zero-nested Script output = %q", run.Output)
+	}
+	g := &activityGroup{startedAt: 1000, endedAt: 2000}
+	if got := activityCompletedLabel(g); got == "" {
+		t.Fatal("completed label is empty for an empty group")
+	}
+	if got := v.activityAccessibleLabel(g, time.UnixMilli(2000)); got == "" {
+		t.Fatal("accessible label is empty for an empty group")
+	}
+	if got := v.activityAccessibleLabel(&activityGroup{running: true}, time.UnixMilli(2000)); got == "" {
+		t.Fatal("accessible label is empty for a running group with no current action")
+	}
+	k := kit.New(theme.Parse("light"), theme.FontChoice(""), theme.TextSize(""), 1)
+	if spans := activityCompletedSpans(k, k.T, g); len(spans) == 0 {
+		t.Fatal("completed spans are empty for an empty group")
 	}
 }
 

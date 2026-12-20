@@ -42,27 +42,33 @@ func IsSearchTool(name string) bool {
 	return IsReadOnlyWebTool(name)
 }
 
-// IsReadOnlyWebTool reports whether name is a read-only web search, fetch or
-// reader MCP tool, matched by its web/search/fetch/reader words and never by
-// names that also carry a write, send, execute or other mutating verb.
+// readOnlyWebTools are the exact tool names accepted as read-only web
+// search, fetch and reader tools. Unknown suffixes or extra verbs are never
+// accepted, so mutating or exporting tools cannot be folded by mistake.
+var readOnlyWebTools = map[string]bool{
+	"web_search":              true,
+	"web_search_exa":          true,
+	"web_search_advanced_exa": true,
+	"web_fetch":               true,
+	"web_fetch_exa":           true,
+	"web_reader":              true,
+	"metaso_web_search":       true,
+	"metaso_web_reader":       true,
+	"fetch_url":               true,
+}
+
+// IsReadOnlyWebTool reports whether name is a known read-only web search,
+// fetch or reader MCP tool. A server prefix (server__tool, server___tool or
+// mcp__server__tool) is stripped before matching the exact tool name.
 func IsReadOnlyWebTool(name string) bool {
-	tokens := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
-		return r == '_' || r == '-' || r == '.' || r == '/' || r == ' '
-	})
-	web, action := false, false
-	for _, token := range tokens {
-		switch token {
-		case "write", "send", "execute", "exec", "delete", "remove", "create", "update", "insert", "put", "post",
-			"patch", "edit", "append", "upload", "submit", "save", "publish", "comment", "reply", "message",
-			"add", "set", "modify", "install", "shell", "command", "run", "kill", "stop", "start", "launch":
-			return false
-		case "web":
-			web = true
-		case "search", "fetch", "reader":
-			action = true
+	normalized := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(name), "___", "__"), "-", "_")
+	parts := strings.Split(normalized, "__")
+	for i := range parts {
+		if readOnlyWebTools[strings.Join(parts[i:], "__")] {
+			return true
 		}
 	}
-	return web && action
+	return false
 }
 
 // IsEditTool reports whether name changes an existing file or removes one.
@@ -116,8 +122,6 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 	}
 	var sections []ScriptSection
 	var pending []string
-	var block []string
-	inBlock := false
 	depth := 0
 	var loopDepths []int
 	openSection := func() *ScriptSection {
@@ -160,106 +164,173 @@ func ScriptSections(call *ToolCall) []ScriptSection {
 			strings.Contains(line, ".forEach(") || strings.Contains(line, ".map(") ||
 			strings.Contains(line, "do {")
 	}
-	var quote byte
+	lex := scriptLexState{}
 	for _, raw := range strings.Split(script, "\n") {
 		line := strings.TrimSpace(raw)
-		if inBlock {
-			if end := strings.Index(line, "*/"); end >= 0 {
-				if text := strings.TrimSpace(line[:end]); text != "" {
-					block = append(block, text)
-				}
-				inBlock = false
-				if len(block) > 0 {
-					pending = append(pending, "/* "+collapseSpace(strings.Join(block, " "))+" */")
-				}
-				block = nil
-				line = strings.TrimSpace(line[end+2:])
-				quote = 0
-			} else {
-				if line != "" {
-					block = append(block, line)
-				}
-				continue
-			}
+		code := scanScriptLine(line, &lex, &pending)
+		if strings.TrimSpace(code) == "" {
+			continue
 		}
-		for {
-			start, lineComment := findScriptComment(line, &quote)
-			if start < 0 {
-				break
-			}
-			before := strings.TrimSpace(line[:start])
-			if before != "" {
-				addCalls(before, len(loopDepths) > 0 || lineStartsLoop(before))
-			}
-			if lineComment {
-				pending = append(pending, collapseSpace(strings.TrimSpace(line[start:])))
-				line = ""
-				break
-			}
-			rest := line[start+2:]
-			if end := strings.Index(rest, "*/"); end >= 0 {
-				if text := strings.TrimSpace(rest[:end]); text != "" {
-					pending = append(pending, "/* "+collapseSpace(text)+" */")
-				}
-				line = strings.TrimSpace(rest[end+2:])
-				quote = 0
-				continue
-			}
-			if text := strings.TrimSpace(rest); text != "" {
-				block = append(block, text)
-			}
-			inBlock = true
-			line = ""
-			break
+		loopLine := lineStartsLoop(code)
+		addCalls(code, len(loopDepths) > 0 || loopLine)
+		opens := strings.Count(code, "{")
+		closes := strings.Count(code, "}")
+		depth += opens - closes
+		if opens > closes && loopLine {
+			loopDepths = append(loopDepths, depth)
 		}
-		if line != "" {
-			loopLine := lineStartsLoop(line)
-			addCalls(line, len(loopDepths) > 0 || loopLine)
-			opens := strings.Count(line, "{")
-			closes := strings.Count(line, "}")
-			depth += opens - closes
-			if opens > closes && loopLine {
-				loopDepths = append(loopDepths, depth)
-			}
-			for len(loopDepths) > 0 && depth < loopDepths[len(loopDepths)-1] {
-				loopDepths = loopDepths[:len(loopDepths)-1]
-			}
+		for len(loopDepths) > 0 && depth < loopDepths[len(loopDepths)-1] {
+			loopDepths = loopDepths[:len(loopDepths)-1]
 		}
 	}
 	return sections
 }
 
-// findScriptComment finds the next // or /* outside a quoted string in line,
-// keeping quote state across lines for template literals. It reports -1 when
-// the line has no comment start.
-func findScriptComment(line string, quote *byte) (start int, lineComment bool) {
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if *quote != 0 {
-			if c == '\\' {
-				i++
-				continue
+type scriptLexState struct {
+	quote   byte
+	inBlock bool
+	block   []string
+}
+
+// scanScriptLine removes comments and masks string, template and regex
+// literal contents with spaces, so comment markers inside them are ignored
+// and fake tool calls inside strings are not extracted. Single and double
+// quotes end at the newline; template literals keep their state across lines.
+func scanScriptLine(line string, st *scriptLexState, pending *[]string) string {
+	var out strings.Builder
+	i := 0
+	if st.inBlock {
+		if end := strings.Index(line, "*/"); end >= 0 {
+			if text := strings.TrimSpace(line[:end]); text != "" {
+				st.block = append(st.block, text)
 			}
-			if c == *quote {
-				*quote = 0
+			if len(st.block) > 0 {
+				*pending = append(*pending, "/* "+collapseSpace(strings.Join(st.block, " "))+" */")
 			}
-			continue
-		}
-		switch c {
-		case '\'', '"', '`':
-			*quote = c
-		case '/':
-			if i+1 < len(line) {
-				switch line[i+1] {
-				case '/':
-					return i, true
-				case '*':
-					return i, false
-				}
+			st.inBlock, st.block = false, nil
+			i = end + 2
+		} else {
+			if text := strings.TrimSpace(line); text != "" {
+				st.block = append(st.block, text)
 			}
+			return ""
 		}
 	}
-	return -1, false
+	for i < len(line) {
+		c := line[i]
+		if st.quote != 0 {
+			if c == '\\' {
+				out.WriteString("  ")
+				i += 2
+				continue
+			}
+			if c == st.quote {
+				st.quote = 0
+			}
+			out.WriteByte(' ')
+			i++
+			continue
+		}
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			st.quote = c
+			out.WriteByte(' ')
+			i++
+		case c == '/' && i+1 < len(line) && line[i+1] == '/':
+			*pending = append(*pending, collapseSpace(strings.TrimSpace(line[i:])))
+			i = len(line)
+		case c == '/' && i+1 < len(line) && line[i+1] == '*':
+			rest := line[i+2:]
+			if end := strings.Index(rest, "*/"); end >= 0 {
+				if text := strings.TrimSpace(rest[:end]); text != "" {
+					*pending = append(*pending, "/* "+collapseSpace(text)+" */")
+				}
+				i += 2 + end + 2
+			} else {
+				st.inBlock = true
+				if text := strings.TrimSpace(rest); text != "" {
+					st.block = append(st.block, text)
+				}
+				i = len(line)
+			}
+		case c == '/' && regexAllowedAfter(out.String()):
+			if end, ok := scanRegexLiteral(line, i); ok {
+				for k := i; k < end; k++ {
+					out.WriteByte(' ')
+				}
+				i = end
+			} else {
+				out.WriteByte(c)
+				i++
+			}
+		default:
+			out.WriteByte(c)
+			i++
+		}
+	}
+	if st.quote == '\'' || st.quote == '"' {
+		st.quote = 0
+	}
+	return out.String()
+}
+
+func regexAllowedAfter(code string) bool {
+	trimmed := strings.TrimRight(code, " \t")
+	if trimmed == "" {
+		return true
+	}
+	last := trimmed[len(trimmed)-1]
+	if strings.ContainsRune("=(:,[!&|?{};+-*%^~<>", rune(last)) {
+		return true
+	}
+	j := len(trimmed)
+	for j > 0 {
+		c := trimmed[j-1]
+		if c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			j--
+			continue
+		}
+		break
+	}
+	if j < len(trimmed) {
+		switch trimmed[j:] {
+		case "return", "case", "throw", "typeof", "void", "delete", "in", "of", "yield", "await":
+			return true
+		}
+	}
+	return false
+}
+
+func scanRegexLiteral(line string, start int) (end int, ok bool) {
+	inClass := false
+	for i := start + 1; i < len(line); i++ {
+		c := line[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if c == '[' {
+			inClass = true
+			continue
+		}
+		if c == ']' {
+			inClass = false
+			continue
+		}
+		if c == '/' && !inClass {
+			end = i + 1
+			for end < len(line) {
+				f := line[end]
+				if f >= 'a' && f <= 'z' || f >= 'A' && f <= 'Z' {
+					end++
+					continue
+				}
+				break
+			}
+			return end, true
+		}
+	}
+	return 0, false
 }
 
 func collapseSpace(s string) string {
@@ -321,6 +392,11 @@ func toolMatchesName(sectionTool, sectionPath, callName string) bool {
 	}
 	if normalizeScriptCallName(sectionPath) == normalizeScriptCallName(callName) {
 		return true
+	}
+	// A multi-segment path names one server's tool; never fall back to its
+	// bare short name, or another server's same-named tool would match.
+	if sectionPath != sectionTool {
+		return false
 	}
 	_, tool := ToolName(callName)
 	return tool == sectionTool

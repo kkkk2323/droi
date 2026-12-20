@@ -171,10 +171,13 @@ func (v *View) activitySummaryRow(slot *rowSlot) {
 
 func (v *View) activityAccessibleLabel(g *activityGroup, now time.Time) string {
 	if g == nil {
-		return ""
+		return l10n.L("Script")
 	}
 	if g.running {
 		main, mono := activityCurrentText(g.current)
+		if main == "" {
+			main = l10n.L("Script")
+		}
 		label := main
 		if mono != "" {
 			label += " " + mono
@@ -184,7 +187,10 @@ func (v *View) activityAccessibleLabel(g *activityGroup, now time.Time) string {
 		}
 		return label
 	}
-	return activityCompletedLabel(g)
+	if label := activityCompletedLabel(g); label != "" {
+		return label
+	}
+	return l10n.L("Script")
 }
 
 func (v *View) activityCompletedHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot, open *ui.Signal[bool]) {
@@ -209,6 +215,9 @@ func activityCompletedSpans(k *kit.Kit, t *theme.Tokens, g *activityGroup) []ui.
 	timeStyle := s.Of(s.FontSize(k.Px(11.5)), s.FontFeatures("tnum"), s.TextColor(t.MutedForeground), s.GroupHover(s.TextColor(t.Foreground)))
 	failStyle := s.Of(s.FontWeight(s.Medium), s.TextColor(t.DestructiveForeground))
 	phrases := activityPhrases(g)
+	if len(phrases) == 0 && g.failed == 0 {
+		phrases = []string{l10n.L("Script")}
+	}
 	var spans []ui.Span
 	addSep := func() {
 		if len(spans) > 0 {

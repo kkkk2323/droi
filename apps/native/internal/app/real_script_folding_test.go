@@ -107,6 +107,54 @@ await tools.Grep({ pattern: 'contrast' });`
 	}}
 }
 
+func TestZeroNestedScriptWithOutputStaysStandaloneAndShowsOutput(t *testing.T) {
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "run script"},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": "await text('hello');"}},
+		}},
+		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
+			{"type": "text", "text": "printed output"},
+			{"type": "text", "text": "[Script completed · 1 call]"},
+			{"type": "text", "text": `{"toolCallId":"s1","status":"completed"}`},
+		}}}},
+	}
+	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Zero script", Cwd: "/repo", Messages: msgs}}}, "")
+	h.until("the list", func() bool { return h.hasText("Zero script") })
+	h.a.Go(Route{Name: "session", SessionID: h.d.Sessions[0].SessionID})
+	h.until("the standalone Script row", func() bool { return h.hasText("Script: script: await text('hello');") })
+	for _, txt := range h.tt.Texts() {
+		if strings.HasPrefix(txt, "Read ") || strings.HasPrefix(txt, "Searched ") {
+			t.Fatalf("zero-nested Script became a blank Activity Summary: %q", h.tt.Texts())
+		}
+	}
+	h.click("Script: script: await text('hello');")
+	h.until("the Script output", func() bool { return h.hasText("printed output") })
+}
+
+func TestWaitForScriptWithOutputBesideReadKeepsRowAndOutput(t *testing.T) {
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "wait script"},
+		{Role: "assistant", Content: []map[string]any{
+			{"type": "tool_use", "id": "w1", "name": "WaitForScript", "input": map[string]any{"toolCallId": "s1"}},
+			{"type": "tool_use", "id": "r1", "name": "Read", "input": map[string]any{"file_path": "/repo/a.go"}},
+		}},
+		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "w1", "content": []map[string]any{
+			{"type": "text", "text": "printed output"},
+			{"type": "text", "text": `{"toolCallId":"s1","status":"completed"}`},
+		}}}},
+		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "r1", "content": "package a"}}},
+	}
+	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Wait output", Cwd: "/repo", Messages: msgs}}}, "")
+	h.until("the list", func() bool { return h.hasText("Wait output") })
+	h.a.Go(Route{Name: "session", SessionID: h.d.Sessions[0].SessionID})
+	h.until("the WaitForScript and Read rows", func() bool {
+		return h.hasText("WaitForScript: toolCallId: s1") && h.hasText("Read: /repo/a.go")
+	})
+	h.click("WaitForScript: toolCallId: s1")
+	h.until("the WaitForScript output", func() bool { return h.hasText("printed output") })
+}
+
 func TestRealScriptsWithTextOutputFoldIntoOneActivitySummary(t *testing.T) {
 	sc := realScriptScenario()
 	h := newHarness(t, sc, "")
