@@ -175,10 +175,11 @@ func entryHasText(entries []*transcript.Entry, sub string) bool {
 
 func TestTrimAtEndIsDebouncedOnABigActiveTurn(t *testing.T) {
 	h := newHarness(t, bigTurnScenario(0, 1))
-	s := h.ctl.Store().Session(h.v.ID())
 	h.until("the top-up", func() bool {
-		return s.MessageCount() == 1623 && !h.v.Busy() && entryHasText(h.v.Entries(), trimQuestion)
+		s := h.ctl.Store().Session(h.v.ID())
+		return s != nil && s.MessageCount() == 1623 && !h.v.Busy() && entryHasText(h.v.Entries(), trimQuestion)
 	})
+	s := h.ctl.Store().Session(h.v.ID())
 	h.frame()
 	n := s.MessageCount()
 	h.v.trimAfter = 0
@@ -223,10 +224,11 @@ func TestTrimAtEndIsDebouncedOnABigActiveTurn(t *testing.T) {
 
 func TestReleaseKeepsTheActiveTurnWhole(t *testing.T) {
 	h := newHarness(t, bigTurnScenario(200, 5))
-	s := h.ctl.Store().Session(h.v.ID())
 	h.until("the top-up", func() bool {
-		return s.MessageCount() >= 1620 && !h.v.Busy() && entryHasText(h.v.Entries(), trimQuestion)
+		s := h.ctl.Store().Session(h.v.ID())
+		return s != nil && s.MessageCount() >= 1620 && !h.v.Busy() && entryHasText(h.v.Entries(), trimQuestion)
 	})
+	s := h.ctl.Store().Session(h.v.ID())
 	h.frame()
 	h.v.Release()
 	msgs := s.Messages()
@@ -279,10 +281,11 @@ func reviewer509Scenario() fakedaemon.Scenario {
 
 func TestAutoTopUpStopsOnTheRetainedWindow(t *testing.T) {
 	h := newHarness(t, reviewer509Scenario())
-	s := h.ctl.Store().Session(h.v.ID())
 	h.until("the top-up", func() bool {
-		return !h.v.Busy() && entryHasText(h.v.Entries(), "Big question") && s.MessageCount() >= LoadedMessageLimit
+		s := h.ctl.Store().Session(h.v.ID())
+		return s != nil && !h.v.Busy() && entryHasText(h.v.Entries(), "Big question") && s.MessageCount() >= LoadedMessageLimit
 	})
+	s := h.ctl.Store().Session(h.v.ID())
 	msgs := s.Messages()
 	if len(msgs) < LoadedMessageLimit {
 		t.Fatalf("retained %d messages, want at least %d", len(msgs), LoadedMessageLimit)
