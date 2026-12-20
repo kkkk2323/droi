@@ -92,7 +92,7 @@ await tools.droi_workstream.write_shared_file({ path: 'plan.md', content: 'Updat
 func TestDoubleUnderscoreWorkstreamScriptsAndReadOnlyFolding(t *testing.T) {
 	h := workstreamsHarnessOf(t, doubleUnderscoreOrchestratorScenario(), &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("the folded read-only query", func() bool { return h.hasText("Looked up 1 item") })
+	h.until("the folded read-only query", func() bool { return h.hasText("Looked up 1 time") })
 	if h.hasText("droi-workstream__") {
 		t.Fatalf("a raw double-underscore Workstream name leaked: %q", h.tt.Texts())
 	}
@@ -116,16 +116,16 @@ func TestDoubleUnderscoreWorkstreamScriptsAndReadOnlyFolding(t *testing.T) {
 	}
 	var summaryLabel string
 	for _, txt := range h.tt.Texts() {
-		if strings.HasPrefix(txt, "Looked up 1 item") {
+		if strings.HasPrefix(txt, "Looked up 1 time") {
 			summaryLabel = txt
 		}
 	}
 	if summaryLabel == "" {
-		t.Fatalf("no Looked up 1 item summary in %q", h.tt.Texts())
+		t.Fatalf("no Looked up 1 time summary in %q", h.tt.Texts())
 	}
 	h.click(summaryLabel)
 	h.until("the expanded Script header", func() bool {
-		return h.hasText("Script: list_agents") && h.finds("// Check available agents Looked up 1 item")
+		return h.hasText("Script: list_agents") && h.finds("// Check available agents Looked up 1 time")
 	})
 	if h.hasText("droi-workstream__") {
 		t.Fatalf("a raw double-underscore Workstream name leaked after expanding: %q", h.tt.Texts())

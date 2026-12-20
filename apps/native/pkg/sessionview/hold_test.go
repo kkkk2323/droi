@@ -21,6 +21,7 @@ func TestAFoldOpenedAtTheEndKeepsItsPlace(t *testing.T) {
 	reasoning := strings.Repeat("A line of reasoning about the next step.\n\n", 40)
 	msgs = append(msgs, fakedaemon.Message{Role: "user", Text: "Last question"}, fakedaemon.Message{Role: "assistant", Content: []map[string]any{
 		{"type": "thinking", "thinking": reasoning, "signature": "sig", "durationMs": 3000},
+		{"type": "thinking", "thinking": reasoning, "signature": "sig2", "durationMs": 2000},
 		{"type": "text", "text": "Final answer"},
 	}})
 	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Folds", Cwd: "/Users/dev/acme-web", Messages: msgs}}})
@@ -28,25 +29,25 @@ func TestAFoldOpenedAtTheEndKeepsItsPlace(t *testing.T) {
 	for range 5 {
 		h.frame()
 	}
-	before, ok := h.tt.Find("Thought for 3s")
+	before, ok := h.tt.Find("Thought for 5s")
 	if !ok {
 		t.Fatalf("no fold in %q", h.tt.Texts())
 	}
-	if err := h.tt.Click("Thought for 3s"); err != nil {
+	if err := h.tt.Click("Thought for 5s"); err != nil {
 		t.Fatal(err)
 	}
 	h.until("the thought section", func() bool {
-		_, ok := h.tt.Find("Thought · 1 · 3s")
+		_, ok := h.tt.Find("Thoughts · 2 · 5s")
 		return ok
 	})
 	for range 10 {
 		h.frame()
 	}
-	after, _ := h.tt.Find("Thought for 3s")
+	after, _ := h.tt.Find("Thought for 5s")
 	if d := after.Y - before.Y; d > 1 || d < -1 {
 		t.Fatalf("the fold moved from %v to %v as it opened", before.Y, after.Y)
 	}
-	h.click("Thought · 1 · 3s")
+	h.click("Thoughts · 2 · 5s")
 	h.until("the reasoning row", func() bool {
 		_, ok := h.tt.Find("Reasoned for 3s")
 		return ok

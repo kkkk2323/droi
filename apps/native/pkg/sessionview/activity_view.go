@@ -378,7 +378,7 @@ func activitySectionCallsLabel(calls []*transcript.ToolCall) string {
 	case allSearch:
 		return countL(len(calls), l10n.N("Searched %d time"), l10n.N("Searched %d times"))
 	case allLookup:
-		return countL(len(calls), l10n.N("Looked up %d item"), l10n.N("Looked up %d items"))
+		return countL(len(calls), l10n.N("Looked up %d time"), l10n.N("Looked up %d times"))
 	}
 	return countCallsLabel(len(calls))
 }
@@ -423,6 +423,12 @@ func (v *View) activityExpanded(g *activityGroup) {
 	})
 }
 
+func activityWaitHasDetail(run transcript.ScriptRun) bool {
+	return strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" ||
+		strings.TrimSpace(run.Error) != "" || len(run.Images) > 0 ||
+		strings.TrimSpace(run.Stats) != "" || strings.TrimSpace(run.LogPath) != ""
+}
+
 func (v *View) activityWaitBlock(item activityItem) {
 	k, t := v.look()
 	call := item.call
@@ -431,6 +437,7 @@ func (v *View) activityWaitBlock(item activityItem) {
 	if summary == "" {
 		summary = transcript.ScriptSummary(call)
 	}
+	hasDetail := activityWaitHasDetail(run)
 	open := v.flag("wait:"+call.Use.ID, false)
 	ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
 		p := v.rowTrigger(open, call.Use.Name+": "+summary)
@@ -442,16 +449,20 @@ func (v *View) activityWaitBlock(item activityItem) {
 				s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
 			)
 			switch {
-			case call.Result == nil || run.Status == "running":
+			case call.Result == nil || item.running:
 				k.Spinner(13, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
 			case callIsFailedResult(call) || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled":
 				k.Icon("circle-x", 13, t.DestructiveForeground).Label(l10n.L("Failed"))
 			default:
 				k.Icon("check", 13, t.Success).Label(l10n.L("Succeeded"))
 			}
-			v.quietChevron(open, 12)
+			if hasDetail {
+				v.quietChevron(open, 12)
+			}
 		})
-		p.Panel(func(ui.Element) { v.scriptDetail(call, run) })
+		if hasDetail {
+			p.Panel(func(ui.Element) { v.scriptDetail(call, run) })
+		}
 	})
 }
 
@@ -476,7 +487,7 @@ func (v *View) activityScriptBlock(g *activityGroup, item activityItem) {
 				)
 			}
 			switch {
-			case call.Result == nil || run.Status == "running":
+			case call.Result == nil || item.running:
 				k.Spinner(13, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
 			case callIsFailedResult(call) || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled":
 				k.Icon("circle-x", 13, t.DestructiveForeground).Label(l10n.L("Failed"))

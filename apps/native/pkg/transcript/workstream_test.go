@@ -39,6 +39,9 @@ func TestWorkstreamToolAcceptsDoubleUnderscoreNames(t *testing.T) {
 		"droi_workstream__update_task",
 		"mcp__droi-workstream__update_task",
 		"mcp__droi_workstream__update_task",
+		"mcp__droi-workstream___update_task",
+		"mcp___droi-workstream___update_task",
+		"mcp___droi_workstream___update_task",
 	} {
 		c := &ToolCall{Use: protocol.ToolUse{Name: name}}
 		if got, ok := WorkstreamTool(c); !ok || got != ToolUpdateTask {

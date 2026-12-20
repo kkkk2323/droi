@@ -128,25 +128,26 @@ func CreatedFileDiff(c *ToolCall) *Diff {
 	return d
 }
 
-// ToolName splits an MCP tool name into its server and tool. It prefers the
-// Daemon's `<server>___<tool>` form, then falls back to the `<server>__<tool>`
-// form and the `mcp__<server>__<tool>` form. Names with leading or trailing
-// double underscores are not split; Server is empty for the Daemon's own tools.
+// ToolName splits an MCP tool name into its server and tool. It strips a
+// leading `mcp___` or `mcp__` prefix, then prefers the Daemon's
+// `<server>___<tool>` form and falls back to `<server>__<tool>`. Names with
+// leading or trailing double underscores are not split; Server is empty for
+// the Daemon's own tools.
 func ToolName(name string) (server, tool string) {
-	if at := strings.Index(name, "___"); at > 0 && at+3 < len(name) {
-		return name[:at], name[at+3:]
+	rest := name
+	if r, ok := strings.CutPrefix(rest, "mcp___"); ok {
+		rest = r
+	} else if r, ok := strings.CutPrefix(rest, "mcp__"); ok {
+		rest = r
 	}
-	if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
-		if at := strings.Index(rest, "__"); at > 0 && at+2 < len(rest) {
-			return rest[:at], rest[at+2:]
-		}
+	if strings.HasPrefix(rest, "__") || strings.HasSuffix(rest, "__") {
 		return "", name
 	}
-	if strings.HasPrefix(name, "__") || strings.HasSuffix(name, "__") {
-		return "", name
+	if at := strings.Index(rest, "___"); at > 0 && at+3 < len(rest) {
+		return rest[:at], rest[at+3:]
 	}
-	if at := strings.Index(name, "__"); at > 0 && at+2 < len(name) {
-		return name[:at], name[at+2:]
+	if at := strings.Index(rest, "__"); at > 0 && at+2 < len(rest) {
+		return rest[:at], rest[at+2:]
 	}
 	return "", name
 }

@@ -245,8 +245,8 @@ func TestFoldActivityCollapsesConsecutiveActivityAndLeavesBoundariesOutside(t *t
 	if rows[3].kind != rowCall || !rows[3].lifted {
 		t.Fatalf("lifted spawn = %+v", rows[3])
 	}
-	if rows[4].kind != rowActivitySummary || rows[4].activity == nil || len(rows[4].activity.items) != 1 || rows[4].activity.items[0].kind != actThinking {
-		t.Fatalf("single thinking should fold into a summary: %+v", rows[4])
+	if rows[4].kind != rowBlock || rows[4].block < 0 || entries[1].Blocks[rows[4].block].Kind != transcript.Thinking {
+		t.Fatalf("single thinking should stay a direct reasoning row: %+v", rows[4])
 	}
 }
 

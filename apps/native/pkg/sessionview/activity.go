@@ -23,12 +23,14 @@ const (
 // regular tool call, a Script run, a WaitForScript poll, or a quiet metadata
 // call (ToolSearch/TodoWrite) that adds no count.
 type activityItem struct {
-	kind  activityItemKind
-	e     *transcript.Entry
-	block int
-	call  *transcript.ToolCall
-	at    float64
-	key   string
+	kind      activityItemKind
+	e         *transcript.Entry
+	block     int
+	call      *transcript.ToolCall
+	startedAt float64
+	endedAt   float64
+	running   bool
+	key       string
 }
 
 type activityCurrentKind uint8
@@ -82,7 +84,8 @@ func sameActivityGroup(a, b *activityGroup) bool {
 	}
 	for i := range a.items {
 		x, y := a.items[i], b.items[i]
-		if x.kind != y.kind || x.e != y.e || x.block != y.block || x.call != y.call || x.at != y.at || x.key != y.key {
+		if x.kind != y.kind || x.e != y.e || x.block != y.block || x.call != y.call ||
+			x.startedAt != y.startedAt || x.endedAt != y.endedAt || x.running != y.running || x.key != y.key {
 			return false
 		}
 	}
@@ -531,26 +534,124 @@ func (s *scriptActivityState) drop(paths map[string]int, path string) {
 	paths[path]--
 }
 
+type activityRunState struct {
+	active   bool
+	atTail   bool
+	doneRuns map[string]bool
+}
+
+func (s activityRunState) liveTail() bool { return s.active && s.atTail }
+
+func activityThinkingMs(it *activityItem) float64 {
+	if it != nil && it.e != nil && it.block >= 0 && it.block < len(it.e.Blocks) {
+		if d := it.e.Blocks[it.block].DurationMs; d != nil && *d > 0 {
+			return *d
+		}
+	}
+	return 0
+}
+
+func activityItemSpan(it *activityItem) (start, end float64) {
+	if it == nil {
+		return 0, 0
+	}
+	start, end = it.startedAt, it.endedAt
+	var entryAt, blockAt float64
+	if it.e != nil {
+		entryAt = it.e.CreatedAt
+		if it.block >= 0 && it.block < len(it.e.Blocks) {
+			blockAt = it.e.Blocks[it.block].CreatedAt
+		}
+	}
+	if it.kind == actThinking {
+		if start <= 0 {
+			start = blockAt
+			if start <= 0 {
+				start = entryAt
+			}
+		}
+		if end <= 0 {
+			if d := activityThinkingMs(it); d > 0 {
+				end = start + d
+			}
+		}
+		if end <= 0 {
+			end = start
+		}
+		if start <= 0 {
+			start = end
+		}
+		return start, end
+	}
+	if it.call != nil {
+		if start <= 0 {
+			start = it.call.StartedAt
+		}
+		if end <= 0 {
+			end = it.call.EndedAt
+		}
+	}
+	if start <= 0 {
+		start = blockAt
+		if start <= 0 {
+			start = entryAt
+		}
+	}
+	if end <= 0 {
+		end = blockAt
+		if end <= 0 {
+			end = entryAt
+		}
+	}
+	if start <= 0 {
+		start = end
+	}
+	if end < start {
+		end = start
+	}
+	return start, end
+}
+
+func activityRunID(call *transcript.ToolCall) string {
+	if call == nil {
+		return ""
+	}
+	return transcript.ScriptRunOf(call.Use, call.Input)
+}
+
+func activityWaitTerminal(call *transcript.ToolCall, run transcript.ScriptRun) bool {
+	if call == nil || call.Result == nil {
+		return false
+	}
+	if callIsError(call) {
+		return true
+	}
+	return run.Status != "running" && run.Status != "stalled"
+}
+
 // buildActivityGroup computes the summary data of a folded run of items.
-func (v *View) buildActivityGroup(key string, items []activityItem, streamingID string, failedExtra int, turnStartedAt float64) *activityGroup {
+func (v *View) buildActivityGroup(key string, items []activityItem, streamingID string, failedExtra int, turnStartedAt float64, state activityRunState) *activityGroup {
 	g := &activityGroup{key: key, items: items, failed: failedExtra}
 	if len(items) == 0 {
 		return g
 	}
-	g.startedAt = items[0].at
-	if g.startedAt <= 0 {
-		g.startedAt = turnStartedAt
-	}
+	var minStart, maxEnd float64
 	singleScript := len(items) == 1 && items[0].kind == actScript
 	var reads, edits, creates map[string]struct{}
 	if !singleScript {
 		reads, edits, creates = map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{}
 	}
 	running := false
+	liveTail := state.liveTail()
 	for i := range items {
 		it := &items[i]
-		if it.e != nil && it.e.CreatedAt > g.endedAt {
-			g.endedAt = it.e.CreatedAt
+		it.running = false
+		start, end := activityItemSpan(it)
+		if start > 0 && (minStart == 0 || start < minStart) {
+			minStart = start
+		}
+		if end > maxEnd {
+			maxEnd = end
 		}
 		switch it.kind {
 		case actThinking:
@@ -561,12 +662,14 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 					g.thinkingMs += *b.DurationMs
 				}
 				if b.Streaming && it.e.ID == streamingID && it.block == len(it.e.Blocks)-1 {
+					it.running = true
 					running = true
 				}
 			}
 		case actTool:
 			switch transcript.StateOf(it.call) {
 			case transcript.CallRunning:
+				it.running = true
 				running = true
 			case transcript.CallFailed:
 				g.failed++
@@ -576,7 +679,14 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 		case actScript:
 			run := v.scriptRun(it.call)
 			st := v.scriptActivity(it.call)
-			if it.call.Result == nil || run.Status == "running" || st.running > 0 {
+			scriptRunning := false
+			if it.call.Result == nil {
+				scriptRunning = state.atTail
+			} else if run.Status == "running" {
+				scriptRunning = liveTail && !state.doneRuns[activityRunID(it.call)]
+			}
+			it.running = scriptRunning || (state.atTail && st.running > 0)
+			if it.running {
 				running = true
 			}
 			g.failed += st.failed
@@ -598,12 +708,18 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				g.counts.other += st.counts.other
 			}
 		case actWait:
-			run := v.scriptRun(it.call)
-			if it.call.Result == nil || run.Status == "running" {
+			it.running = state.atTail && it.call.Result == nil
+			if it.running {
 				running = true
 			}
 		}
 	}
+	if minStart > 0 {
+		g.startedAt = minStart
+	} else {
+		g.startedAt = turnStartedAt
+	}
+	g.endedAt = maxEnd
 	if !singleScript {
 		g.counts.reads = len(reads)
 		g.counts.edits = len(edits)
@@ -614,27 +730,28 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 		found := false
 		for i := len(items) - 1; i >= 0 && !found; i-- {
 			it := &items[i]
+			if !it.running {
+				continue
+			}
 			switch it.kind {
 			case actTool:
-				if transcript.StateOf(it.call) == transcript.CallRunning {
-					g.current = currentOfTool(it.call)
-					found = true
-				}
+				g.current = currentOfTool(it.call)
+				found = true
 			case actScript:
 				run := v.scriptRun(it.call)
-				if it.call.Result == nil || run.Status == "running" {
+				if it.call.Result == nil || (run.Status == "running" && !state.doneRuns[activityRunID(it.call)]) {
 					g.current = v.currentOfScript(it.call)
 					found = true
 				} else if inner := runningNestedCall(it.call); inner != nil {
 					g.current = currentOfTool(inner)
 					found = true
-				}
-			case actWait:
-				run := v.scriptRun(it.call)
-				if it.call.Result == nil || run.Status == "running" {
-					g.current = currentOfTool(it.call)
+				} else {
+					g.current = v.currentOfScript(it.call)
 					found = true
 				}
+			case actWait:
+				g.current = currentOfTool(it.call)
+				found = true
 			}
 		}
 		if !found {
@@ -660,13 +777,14 @@ func activityThinkingDuration(g *activityGroup) float64 {
 }
 
 func activityDurationMs(g *activityGroup) float64 {
+	var wall float64
 	if g.endedAt > g.startedAt {
-		return g.endedAt - g.startedAt
+		wall = g.endedAt - g.startedAt
 	}
-	if g.thinkingMs > 0 {
+	if g.thinkingMs > wall {
 		return g.thinkingMs
 	}
-	return 0
+	return wall
 }
 
 // activityPhrases is the completed summary's semantic phrases, up to three,
@@ -696,7 +814,7 @@ func activityPhrases(g *activityGroup) []string {
 		add(countL(c.searches, l10n.N("Searched %d time"), l10n.N("Searched %d times")))
 	}
 	if c.lookups > 0 {
-		add(countL(c.lookups, l10n.N("Looked up %d item"), l10n.N("Looked up %d items")))
+		add(countL(c.lookups, l10n.N("Looked up %d time"), l10n.N("Looked up %d times")))
 	}
 	if c.other > 0 {
 		add(countL(c.other, l10n.N("Ran %d tool"), l10n.N("Ran %d tools")))

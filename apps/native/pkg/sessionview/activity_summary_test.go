@@ -553,7 +553,7 @@ func TestReadOnlyWorkstreamQueriesFoldAndWritesStayHighSignal(t *testing.T) {
 	if summary == nil || summary.counts.lookups != 3 || summary.counts.reads != 0 {
 		t.Fatalf("summary = %+v", summary)
 	}
-	if got := activityCompletedLabel(summary); !strings.HasPrefix(got, "Looked up 3 items") || strings.Contains(got, "Read") {
+	if got := activityCompletedLabel(summary); !strings.HasPrefix(got, "Looked up 3 times") || strings.Contains(got, "Read") {
 		t.Fatalf("completed label = %q", got)
 	}
 	if got := v.activityAccessibleLabel(summary, time.UnixMilli(2000)); got == "" {
@@ -901,8 +901,8 @@ func TestActivitySummaryCountsUseSingularForOne(t *testing.T) {
 		{activityCounts{reads: 2}, "Read 2 files"},
 		{activityCounts{searches: 1}, "Searched 1 time"},
 		{activityCounts{searches: 2}, "Searched 2 times"},
-		{activityCounts{lookups: 1}, "Looked up 1 item"},
-		{activityCounts{lookups: 2}, "Looked up 2 items"},
+		{activityCounts{lookups: 1}, "Looked up 1 time"},
+		{activityCounts{lookups: 2}, "Looked up 2 times"},
 		{activityCounts{other: 1}, "Ran 1 tool"},
 		{activityCounts{other: 2}, "Ran 2 tools"},
 	}
@@ -924,8 +924,8 @@ func TestActivitySummaryCountsUseSingularForOne(t *testing.T) {
 		{[]*transcript.ToolCall{call("r1", "Read"), call("r2", "Read")}, "2 files"},
 		{[]*transcript.ToolCall{call("g1", "Grep")}, "Searched 1 time"},
 		{[]*transcript.ToolCall{call("g1", "Grep"), call("g2", "Grep")}, "Searched 2 times"},
-		{[]*transcript.ToolCall{call("l1", "droi-workstream__list_agents")}, "Looked up 1 item"},
-		{[]*transcript.ToolCall{call("l1", "droi-workstream__list_agents"), call("l2", "droi-workstream___read_task")}, "Looked up 2 items"},
+		{[]*transcript.ToolCall{call("l1", "droi-workstream__list_agents")}, "Looked up 1 time"},
+		{[]*transcript.ToolCall{call("l1", "droi-workstream__list_agents"), call("l2", "droi-workstream___read_task")}, "Looked up 2 times"},
 		{[]*transcript.ToolCall{call("l1", "Task")}, "1 call"},
 		{[]*transcript.ToolCall{call("e1", "Edit")}, "1 call"},
 	}
@@ -940,8 +940,8 @@ func TestActivityGroupDurationUsesFirstItemTimeNotTurnStart(t *testing.T) {
 	v := newViewForRows()
 	grep := doneCall("g1", "Grep", map[string]any{"pattern": "x"}, false)
 	entry := &transcript.Entry{ID: "a1", CreatedAt: 602000}
-	items := []activityItem{{kind: actTool, e: entry, call: grep, at: 600000, key: "a1/0/g1"}}
-	g := v.buildActivityGroup("actsum:g1", items, "", 0, 0)
+	items := []activityItem{{kind: actTool, e: entry, call: grep, startedAt: 600000, endedAt: 602000, key: "a1/0/g1"}}
+	g := v.buildActivityGroup("actsum:g1", items, "", 0, 0, activityRunState{})
 	if g.startedAt != 600000 {
 		t.Fatalf("startedAt = %v, want first item time 600000", g.startedAt)
 	}

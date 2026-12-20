@@ -30,8 +30,8 @@ func isApplyPatch(c *ToolCall) bool {
 	if c == nil {
 		return false
 	}
-	_, name := ToolName(c.Use.Name)
-	if name == "ApplyPatch" {
+	server, name := ToolName(c.Use.Name)
+	if server == "" && name == "ApplyPatch" {
 		return true
 	}
 	raw, _ := c.Input["input"].(string)

@@ -529,6 +529,7 @@ func TestIsExplorationTool(t *testing.T) {
 		"metaso__web_search", "metaso__metaso_web_search", "metaso__web_reader",
 		"droi-workstream__list_agents", "droi-workstream___list_tasks", "droi_workstream__read_task",
 		"droi_workstream___list_agents", "mcp__droi-workstream__list_agents", "mcp__droi_workstream__read_task",
+		"mcp__droi-workstream___list_agents", "mcp___droi-workstream___read_task", "mcp___exa___web_search_exa",
 	} {
 		if !IsExplorationTool(name) {
 			t.Errorf("%s is not an exploration tool", name)
@@ -542,6 +543,7 @@ func TestIsExplorationTool(t *testing.T) {
 		"exa__web_search_write", "metaso__web_send", "mcp__web_search_execute", "web_search_and_write", "write_web_search",
 		"droi-workstream___create_task", "droi-workstream__update_task", "droi-workstream___spawn_agent",
 		"droi-workstream__write_shared_file", "mcp__droi-workstream__create_task", "droi_workstream__send_message",
+		"mcp__droi-workstream___update_task", "mcp___droi-workstream___update_task",
 		"ToolSearch", "TodoWrite",
 	} {
 		if IsExplorationTool(name) {

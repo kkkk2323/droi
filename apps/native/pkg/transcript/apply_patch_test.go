@@ -7,6 +7,19 @@ import (
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 )
 
+func TestApplyPatchRequiresBuiltinToolName(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"foo__ApplyPatch", "mcp__x__ApplyPatch"} {
+		c := &ToolCall{Use: protocol.ToolUse{ID: "ap", Name: name}, Input: map[string]any{"input": "not a patch"}}
+		if isApplyPatch(c) {
+			t.Errorf("%q must not be treated as the builtin ApplyPatch", name)
+		}
+	}
+	if !isApplyPatch(&ToolCall{Use: protocol.ToolUse{ID: "ap", Name: "ApplyPatch"}}) {
+		t.Fatal("builtin ApplyPatch must be recognized")
+	}
+}
+
 func TestApplyPatchSummaryInputAndDiff(t *testing.T) {
 	patch := `*** Begin Patch
 *** Update File: apps/native/pkg/foo.go

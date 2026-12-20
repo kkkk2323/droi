@@ -26,6 +26,7 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 	}
 	results := map[string]*protocol.ToolResult{}
 	resultAt := map[string]int{}
+	resultTime := map[string]float64{}
 	for i, m := range messages {
 		if m.Role != protocol.MessageRoleTool {
 			continue
@@ -34,6 +35,7 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 			if d.typ == protocol.ContentBlockTypeToolResult && d.ok {
 				results[d.result.ToolUseID] = d.result
 				resultAt[d.result.ToolUseID] = i
+				resultTime[d.result.ToolUseID] = m.CreatedAt
 			}
 		}
 	}
@@ -74,14 +76,17 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 			}
 			switch d.typ {
 			case protocol.ContentBlockTypeText:
-				blocks = append(blocks, Block{Kind: Text, ID: d.id, Text: d.text, Streaming: d.streaming})
+				blocks = append(blocks, Block{Kind: Text, ID: d.id, Text: d.text, Streaming: d.streaming, CreatedAt: m.CreatedAt})
 			case protocol.ContentBlockTypeImage:
-				blocks = append(blocks, Block{Kind: Picture, ID: d.id, Image: d.image})
+				blocks = append(blocks, Block{Kind: Picture, ID: d.id, Image: d.image, CreatedAt: m.CreatedAt})
 			case protocol.ContentBlockTypeThinking:
-				blocks = append(blocks, Block{Kind: Thinking, ID: d.id, Text: d.text, DurationMs: d.durationMs, Streaming: d.streaming})
+				blocks = append(blocks, Block{Kind: Thinking, ID: d.id, Text: d.text, DurationMs: d.durationMs, Streaming: d.streaming, CreatedAt: m.CreatedAt})
 			case protocol.ContentBlockTypeToolUse:
 				use := d.use
-				call := &ToolCall{Use: use, Input: d.input, RawInput: d.rawInput, Keys: d.keys, Result: results[use.ID]}
+				call := &ToolCall{Use: use, Input: d.input, RawInput: d.rawInput, Keys: d.keys, Result: results[use.ID], StartedAt: m.CreatedAt}
+				if call.Result != nil {
+					call.EndedAt = resultTime[use.ID]
+				}
 				call.Queued = queuedStateOf(call, resolved)
 				if use.ScriptExecution != nil {
 					if owner := watching[use.ScriptExecution.OuterToolUseID]; owner != nil {
@@ -90,6 +95,9 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 							continue
 						}
 						owner.Nested = append(owner.Nested, call)
+						if call.EndedAt > owner.EndedAt {
+							owner.EndedAt = call.EndedAt
+						}
 						continue
 					}
 				}
@@ -98,17 +106,17 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 					watching[run] = call
 				}
 				if use.Name == TaskTool {
-					blocks = append(blocks, Block{Kind: Subagent, ID: d.id, Call: call})
+					blocks = append(blocks, Block{Kind: Subagent, ID: d.id, Call: call, CreatedAt: m.CreatedAt})
 					continue
 				}
 				if use.Name == SpecTool {
-					blocks = append(blocks, Block{Kind: Spec, ID: d.id, Call: call})
+					blocks = append(blocks, Block{Kind: Spec, ID: d.id, Call: call, CreatedAt: m.CreatedAt})
 					continue
 				}
 				if n := len(blocks); n > 0 && blocks[n-1].Kind == Tools {
 					blocks[n-1].Calls = append(blocks[n-1].Calls, call)
 				} else {
-					blocks = append(blocks, Block{Kind: Tools, ID: d.id, Calls: []*ToolCall{call}})
+					blocks = append(blocks, Block{Kind: Tools, ID: d.id, Calls: []*ToolCall{call}, CreatedAt: m.CreatedAt})
 				}
 			}
 		}
@@ -125,6 +133,9 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 			}
 			for k, c := range bg {
 				owners[k].Nested = append(owners[k].Nested, c)
+				if c.EndedAt > owners[k].EndedAt {
+					owners[k].EndedAt = c.EndedAt
+				}
 			}
 		}
 		if len(blocks) == 0 {
