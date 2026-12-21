@@ -102,8 +102,8 @@ func (w Work) log(s string) {
 var SessionSummarySchema = map[string]any{
 	"type": "object",
 	"properties": map[string]any{
-		"summary": map[string]any{"type": "string"},
-		"slug":    map[string]any{"type": "string"},
+		"summary": map[string]any{"type": "string", "description": "Markdown account of the Session, or empty string when nothing is worth keeping."},
+		"slug":    map[string]any{"type": "string", "description": "Two to six lowercase English words separated by hyphens naming the Session, or empty string when summary is empty."},
 	},
 	"required":             []string{"summary", "slug"},
 	"additionalProperties": false,
