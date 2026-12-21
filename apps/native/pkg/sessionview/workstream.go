@@ -6,7 +6,6 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
@@ -319,102 +318,6 @@ func (v *View) wsRow(key string, r wsRow) {
 				).Children(r.panel)
 			})
 		}
-	})
-}
-
-// liftedCall reports whether one call is eligible for workstream lifting (ok)
-// and whether it contributes at least one leaf workstream call (hasLeaf).
-// Read-only Workstream queries are exploration tools that fold into an
-// Activity Summary instead of lifting.
-func (v *View) liftedCall(call *transcript.ToolCall) (ok bool, hasLeaf bool) {
-	if call.Lifecycle {
-		run := v.scriptRun(call)
-		if st := run.Status; st == "failed" || st == "cancelled" || st == "stalled" {
-			return false, false
-		}
-		// What the program printed or returned is shown by its row.
-		if strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" {
-			return false, false
-		}
-		for _, inner := range call.Nested {
-			if _, ws := transcript.WorkstreamTool(inner); !ws || transcript.IsReadOnlyWorkstreamTool(inner.Use.Name) {
-				return false, false
-			}
-			hasLeaf = true
-		}
-		return true, hasLeaf
-	}
-	_, ws := transcript.WorkstreamTool(call)
-	if ws && transcript.IsReadOnlyWorkstreamTool(call.Use.Name) {
-		return false, false
-	}
-	return ws, ws
-}
-
-// lifted is whether a cluster holds only calls of the Workstream's state-
-// changing tools, made directly or by Scripts that ran well and said nothing,
-// which then show as rows of their own with no cluster or Script row over
-// them: a Script that failed, or was cancelled, or has output, keeps its row.
-func (v *View) lifted(b transcript.Block) bool {
-	hasLeaf := false
-	for _, call := range b.Calls {
-		ok, leaf := v.liftedCall(call)
-		if !ok {
-			return false
-		}
-		if leaf {
-			hasLeaf = true
-		}
-	}
-	return hasLeaf
-}
-
-// groupHeader is the line over a run of calls done to several agents: what
-// was done to how many. Clicking it folds or unfolds the group's calls.
-func (v *View) groupHeader(slot *rowSlot) {
-	k, t := v.look()
-	init := slot.data.Peek()
-	tool, _ := transcript.WorkstreamTool(init.call)
-	icon := map[string]string{
-		transcript.ToolSpawnAgent: "bot", transcript.ToolSendMessage: "send",
-		transcript.ToolInterruptAgent: "square", transcript.ToolRenameAgent: "pencil",
-		transcript.ToolArchiveAgent: "archive",
-	}[tool]
-	open := v.flag("wsgroup:"+init.groupKey, true)
-	tr := ui.ButtonBase().Group().Label(func() string { return slot.data.Get().label }).Expanded(open).Style(
-		s.Direction(s.Horizontal), s.Align(s.Center), s.AlignSelf(s.Start),
-		s.Height(k.Px(24)), s.Gap(k.Px(6)), s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)),
-		s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
-		s.TextColor(t.MutedForeground),
-		s.Hover(s.TextColor(t.Foreground)),
-		s.Focused(s.TextColor(t.Foreground)),
-	).OnClick(func() {
-		open.Set(!open.Peek())
-		v.rowsGen++
-		v.hold()
-		v.syncRows(0, true)
-	})
-	tr.Children(func() {
-		k.Icon(icon, 12, s.Color{})
-		kit.TextOf(k, func() string { return slot.data.Get().label }, 12, 16).Style(
-			s.FontWeight(s.Medium), s.SingleLine(true),
-		)
-		k.Icon("chevron-right", 12, s.Color{}).Style(
-			s.Rotate(func() float32 {
-				if open.Get() {
-					return 90
-				}
-				return 0
-			}),
-			s.Opacity(func() float32 {
-				if open.Get() {
-					return 0
-				}
-				return 1
-			}),
-			s.GroupHover(s.Opacity(1)),
-			s.GroupFocusWithin(s.Opacity(1)),
-		)
 	})
 }
 

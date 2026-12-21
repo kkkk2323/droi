@@ -777,22 +777,16 @@ func (v *View) diffView(d *transcript.Diff) {
 	})
 }
 
-type scriptGroupState struct {
-	call      *transcript.ToolCall
-	hasNested bool
-}
-
 // scriptGroup is a ScriptGroup's row, which opens to its program, inputs
-// and output; the calls its run made are rows of their own (see rows).
+// and output.
 func (v *View) scriptGroup(slot *rowSlot) {
-	ui.DynamicOn(func() scriptGroupState {
-		r := slot.data.Get()
-		return scriptGroupState{call: r.call, hasNested: r.hasNested}
-	}, func(st scriptGroupState) {
-		if st.call == nil {
+	ui.DynamicOn(func() *transcript.ToolCall {
+		return slot.data.Get().call
+	}, func(call *transcript.ToolCall) {
+		if call == nil {
 			return
 		}
-		v.renderScriptGroup(st.call, st.hasNested)
+		v.renderScriptGroup(call, len(call.Nested) > 0)
 	})
 }
 

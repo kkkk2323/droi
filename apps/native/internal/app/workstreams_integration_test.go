@@ -152,19 +152,25 @@ func integrationShot(h *harness, name string) {
 func TestWorkstreamChatIntegrationLinksAndTaskRows(t *testing.T) {
 	h := workstreamsHarnessOf(t, integrationScenario(), integrationFakeWorkstreams(), nil)
 	h.openOrchestrator()
-	h.until("chat links, task reference, and create_task row rendered", func() bool {
+	h.until("chat links and the task summary", func() bool {
 		return h.hasText("gRPC endpoints") && h.hasText("Client switch") &&
-			h.hasText("Migration Plan") && h.hasText("TASK-1") &&
-			h.hasText("Implement gRPC server") && h.hasText("Created task") &&
-			h.finds("Implement gRPC server: Created task")
+			h.hasText("Migration Plan") && h.hasText("TASK-1") && h.hasText("Created 1 task")
 	})
 	integrationAssertNoRaw(t, h, "agent://", "document://", "task://", "droi-workstream___", "agent-1", "agent-2")
 
-	// The create_task row expands its result.
-	h.click("Implement gRPC server: Created task")
+	// The create_task step expands its result.
+	header, ok := h.findPrefix("Created 1 task")
+	if !ok {
+		t.Fatalf("no task summary in %q", h.tt.Texts())
+	}
+	h.click(header)
+	h.until("the Created task step", func() bool { return h.finds("Created task") })
+	h.click("Created task")
 	h.until("create_task result panel", func() bool { return h.hasText("TASK-1 created.") })
-	h.click("Implement gRPC server: Created task")
+	h.click("Created task")
 	h.until("create_task result panel closed", func() bool { return !h.hasText("TASK-1 created.") })
+	h.click(header)
+	h.until("the summary collapsed", func() bool { return !h.hasText("Created task") })
 
 	// Task links read the Workstream's tasks.
 	h.until("tasks cached for the task link", func() bool {
@@ -226,8 +232,14 @@ func TestWorkstreamIntegratedDarkTasksAndChat(t *testing.T) {
 	closeTransport(t, h)
 	h.openOrchestrator()
 	h.until("chat rendered in the dark theme", func() bool {
-		return h.hasText("gRPC endpoints") && h.hasText("Migration Plan") && h.hasText("Created task")
+		return h.hasText("gRPC endpoints") && h.hasText("Migration Plan") && h.hasText("Created 1 task")
 	})
+	header, ok := h.findPrefix("Created 1 task")
+	if !ok {
+		t.Fatalf("no task summary in %q", h.tt.Texts())
+	}
+	h.click(header)
+	h.until("the Created task step in the dark theme", func() bool { return h.finds("Created task") })
 	h.click("Tasks")
 	h.until("Tasks V2 rendered in the dark theme", func() bool {
 		return h.hasText("Implement gRPC server") && h.hasText("Verify client switch") &&

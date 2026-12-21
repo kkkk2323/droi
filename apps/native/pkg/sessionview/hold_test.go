@@ -36,8 +36,8 @@ func TestAFoldOpenedAtTheEndKeepsItsPlace(t *testing.T) {
 	if err := h.tt.Click("Thought for 5s"); err != nil {
 		t.Fatal(err)
 	}
-	h.until("the thought section", func() bool {
-		_, ok := h.tt.Find("Thoughts · 2 · 5s")
+	h.until("the thought steps", func() bool {
+		_, ok := h.tt.Find("Steps")
 		return ok
 	})
 	for range 10 {
@@ -47,12 +47,7 @@ func TestAFoldOpenedAtTheEndKeepsItsPlace(t *testing.T) {
 	if d := after.Y - before.Y; d > 1 || d < -1 {
 		t.Fatalf("the fold moved from %v to %v as it opened", before.Y, after.Y)
 	}
-	h.click("Thoughts · 2 · 5s")
-	h.until("the reasoning row", func() bool {
-		_, ok := h.tt.Find("Reasoned for 3s")
-		return ok
-	})
-	h.click("Reasoned for 3s")
+	h.click("Thought")
 	h.until("the reasoning", func() bool { return h.hasText("A line of reasoning") })
 
 	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 100000)

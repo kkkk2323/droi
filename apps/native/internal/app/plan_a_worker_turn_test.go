@@ -78,56 +78,45 @@ func planAWorkerTurnScenario() fakedaemon.Scenario {
 	}}
 }
 
-func TestPlanAWorkerTurnFoldsExecutionAndKeepsReportRow(t *testing.T) {
+func TestPlanAWorkerTurnFoldsExecutionAndKeepsReportStep(t *testing.T) {
 	h := newHarness(t, planAWorkerTurnScenario(), "")
 	h.until("the list", func() bool { return h.hasText("Worker turn 10") })
 	h.a.Go(Route{Name: "session", SessionID: h.d.Sessions[0].SessionID})
 	var summaryLabel string
 	h.until("the folded summary", func() bool {
 		for _, txt := range h.tt.Texts() {
-			if strings.HasPrefix(txt, "Edited 1 file · Ran 3 commands") {
+			if strings.HasPrefix(txt, "Edited 1 file · Sent 1 report · Ran 3 commands") {
 				summaryLabel = txt
 				return true
 			}
 		}
 		return false
 	})
-	if summaryLabel == "" {
-		t.Fatalf("no Plan A summary in %q", h.tt.Texts())
-	}
 	if h.hasText("droi-workstream__") {
 		t.Fatalf("a raw Workstream name leaked: %q", h.tt.Texts())
-	}
-	if h.hasText("WaitForScript: action: status · toolCallId: bg-1") || h.hasText("Edit: apps/native/pkg/theme/theme.go") || h.hasText("Script: Execute") {
-		t.Fatalf("folded execution rows visible before expanding: %q", h.tt.Texts())
 	}
 	if h.hasText("Reasoned for") {
 		t.Fatalf("thinking stayed an independent Reasoning row: %q", h.tt.Texts())
 	}
-	for _, want := range []string{"Script: TodoWrite · report", "Sent report back to the orchestrator", "Checks passed and I reported the result."} {
-		if !h.hasText(want) {
-			t.Errorf("high-signal row %q missing from %q", want, h.tt.Texts())
-		}
+	if !h.hasText("Checks passed and I reported the result.") {
+		t.Fatalf("the final reply is missing: %q", h.tt.Texts())
+	}
+	if h.hasText("Script · Execute") || h.hasText("Waited for Script") {
+		t.Fatalf("process steps showed before expanding: %q", h.tt.Texts())
 	}
 	h.click(summaryLabel)
-	h.until("the expanded execution rows", func() bool {
-		return h.hasText("WaitForScript: action: status · toolCallId: bg-1") && h.hasText("WaitForScript: action: status · toolCallId: bg-2") &&
-			h.hasText("Edit: apps/native/pkg/theme/theme.go") && h.hasText("Script: Execute")
+	h.until("the expanded timeline", func() bool {
+		return h.hasText("Steps") && h.textCount("Thought") == 10 && h.textCount("Script · Execute") >= 3 &&
+			h.hasText("Edited 1 file") && h.hasText("Script · TodoWrite · report") && h.hasText("Waited for Script")
 	})
-	if !h.finds("Thoughts · 5 · 4s") {
-		t.Fatalf("five thinking blocks did not fold into one section: %q", h.tt.Texts())
-	}
-	if err := h.tt.Click("Script: Execute"); err != nil {
-		t.Fatalf("open a folded Script: %v", err)
-	}
-	h.frame()
+	h.click("Script · Execute")
 	h.until("the Script detail and output", func() bool {
 		return h.hasText("SOURCE") && h.hasText("go test ./apps/native/pkg/theme passed")
 	})
-	h.click("WaitForScript: action: status · toolCallId: bg-1")
+	h.click("Waited for Script")
 	h.until("the WaitForScript output", func() bool { return h.hasText("bg-1 completed") })
 	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 1400)
 	h.frame()
-	h.click("Edit: apps/native/pkg/theme/theme.go")
+	h.click("Edited 1 file")
 	h.until("the Edit diff", func() bool { return h.hasText("old line") && h.hasText("new line") })
 }

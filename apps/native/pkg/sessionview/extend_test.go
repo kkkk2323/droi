@@ -31,6 +31,10 @@ func TestARegisteredToolViewDrawsItsCalls(t *testing.T) {
 		{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "call_q", "content": "a\nb\nc"}}},
 		{Role: "assistant", Text: "Three."},
 	}}}})
+	h.until("the Thinking State", func() bool { return h.hasText("Ran 1 tool") })
+	h.clickPrefix("Ran 1 tool")
+	h.until("the step", func() bool { return h.hasText("Ran 1 tool") })
+	h.click("Ran 1 tool")
 	h.until("the custom panel", func() bool { return h.hasText("Rows: |||") })
 	for _, s := range h.tt.Texts() {
 		if s == "a\nb\nc" {

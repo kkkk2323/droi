@@ -56,7 +56,7 @@ func TestWorkstreamShotsForTheReview(t *testing.T) {
 	t.Run("dark", func(t *testing.T) {
 		h := themedWorkstreams(t, "dark", orchestratorTalks(), paymentWorkstream())
 		h.a.Go(Route{Name: "session", SessionID: "orch-1"})
-		h.until("rows", func() bool { return h.hasText("Started 2 of 3 agents") })
+		h.until("rows", func() bool { return h.hasText("Messaged 1 agent · Spawned 2 agents") })
 		h.shot("workstream-dark-transcript")
 		h.click("Received message from")
 		h.until("report", func() bool { return h.hasText("Moved the first endpoint.") })
@@ -298,7 +298,9 @@ func TestWorkstreamShotsForTheReview(t *testing.T) {
 		h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 		h.openOrchestrator()
 		h.until("activity and rename", func() bool {
-			return h.hasText("Script:") && h.hasText("2 calls") && h.hasText("Read: /x") && h.hasText("Renamed 1 of 2 agents") && h.hasText("Renamed gRPC API")
+			return h.hasText("Spawned 1 agent · Read 1 file · Ran 1 tool") && h.hasText("Alpha") &&
+				h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch") &&
+				h.hasText("Started the initial investigation.")
 		})
 		h.shot("workstream-sync-07-transcript-activity-rename")
 	})

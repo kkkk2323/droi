@@ -107,7 +107,7 @@ await tools.Grep({ pattern: 'contrast' });`
 	}}
 }
 
-func TestZeroNestedScriptWithOutputStaysStandaloneAndShowsOutput(t *testing.T) {
+func TestZeroNestedScriptFoldsIntoThinkingStateAndShowsOutput(t *testing.T) {
 	msgs := []fakedaemon.Message{
 		{Role: "user", Text: "run script"},
 		{Role: "assistant", Content: []map[string]any{
@@ -122,13 +122,15 @@ func TestZeroNestedScriptWithOutputStaysStandaloneAndShowsOutput(t *testing.T) {
 	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Zero script", Cwd: "/repo", Messages: msgs}}}, "")
 	h.until("the list", func() bool { return h.hasText("Zero script") })
 	h.a.Go(Route{Name: "session", SessionID: h.d.Sessions[0].SessionID})
-	h.until("the standalone Script row", func() bool { return h.hasText("Script: script: await text('hello');") })
-	for _, txt := range h.tt.Texts() {
-		if strings.HasPrefix(txt, "Read ") || strings.HasPrefix(txt, "Searched ") {
-			t.Fatalf("zero-nested Script became a blank Activity Summary: %q", h.tt.Texts())
-		}
-	}
-	h.click("Script: script: await text('hello');")
+	var header string
+	h.until("the Thinking State header", func() bool {
+		var ok bool
+		header, ok = h.findPrefix("Script · Took")
+		return ok
+	})
+	h.click(header)
+	h.until("the Script step", func() bool { return h.hasText("Script") })
+	h.click("Script")
 	h.until("the Script output", func() bool { return h.hasText("printed output") })
 }
 
@@ -150,22 +152,18 @@ func TestWaitForScriptWithOutputFoldsBesideReadAndShowsOutput(t *testing.T) {
 	h.a.Go(Route{Name: "session", SessionID: h.d.Sessions[0].SessionID})
 	var summaryLabel string
 	h.until("the folded summary", func() bool {
-		for _, txt := range h.tt.Texts() {
-			if strings.HasPrefix(txt, "Read 1 file") {
-				summaryLabel = txt
-				return true
-			}
-		}
-		return false
+		var ok bool
+		summaryLabel, ok = h.findPrefix("Read 1 file")
+		return ok
 	})
-	if h.hasText("WaitForScript: toolCallId: s1") || h.hasText("Read: /repo/a.go") {
-		t.Fatalf("WaitForScript/Read rows visible before expanding: %q", h.tt.Texts())
+	if h.hasText("Waited for Script") || h.hasText("Read: /repo/a.go") {
+		t.Fatalf("steps showed before expanding: %q", h.tt.Texts())
 	}
 	h.click(summaryLabel)
-	h.until("the WaitForScript and Read rows", func() bool {
-		return h.hasText("WaitForScript: toolCallId: s1") && h.hasText("Read: /repo/a.go")
+	h.until("the WaitForScript and Read steps", func() bool {
+		return h.hasText("Waited for Script") && h.hasText("Read 1 file")
 	})
-	h.click("WaitForScript: toolCallId: s1")
+	h.click("Waited for Script")
 	h.until("the WaitForScript output", func() bool { return h.hasText("printed output") })
 }
 
@@ -191,33 +189,29 @@ func TestRealScriptsWithTextOutputFoldIntoOneActivitySummary(t *testing.T) {
 		t.Fatalf("metadata leaked into the summary: %q", summaryLabel)
 	}
 	if n := h.textCount(summaryLabel); n != 1 {
-		t.Fatalf("summary appears %d times, want one merged Activity Summary: %q", n, h.tt.Texts())
+		t.Fatalf("summary appears %d times, want one Thinking State: %q", n, h.tt.Texts())
 	}
 	if h.hasText("Search found 2 theme references.") {
 		t.Fatal("the Script output is shown before expanding the summary")
 	}
-	if h.hasText("Edit: apps/native/pkg/theme/tokens.go") {
-		t.Fatalf("the folded Edit row is visible before expanding: %q", h.tt.Texts())
-	}
 	h.click(summaryLabel)
-	h.until("the script blocks, thoughts and Edit", func() bool {
-		return h.hasText("// Search and read theme files") && h.hasText("// Fetch docs and read files") &&
-			h.hasText("Thoughts · 2") && h.hasText("Edit: apps/native/pkg/theme/tokens.go")
+	h.until("the flat timeline", func() bool {
+		return h.hasText("Steps") &&
+			h.hasText("Script · web_search_exa · Read · Glob · Grep") &&
+			h.hasText("Script · web_fetch_exa · Read · Grep") &&
+			h.textCount("Thought") == 4 && h.hasText("Edited 1 file")
 	})
-	if !h.finds("// Search and read theme files 6 calls") || !h.finds("// Fetch docs and read files 6 calls") {
-		t.Fatalf("MCP calls did not map into their Script sections: %q", h.tt.Texts())
+	if !h.hasText("theme.go") || !h.hasText("tokens.go") {
+		t.Fatalf("resource chips missing: %q", h.tt.Texts())
 	}
-	if h.hasText("exa__web_search_exa · Grep") {
-		t.Fatalf("an extra unmapped MCP section appeared: %q", h.tt.Texts())
-	}
-	h.click("Script: web_search_exa · Read · Glob · Grep")
+	h.click("Script · web_search_exa · Read · Glob · Grep")
 	h.until("the first Script output", func() bool {
 		return h.hasText("Search found 2 theme references.") && h.hasText("SOURCE") && h.hasText("INPUTS.NOTES") &&
 			h.hasText("theme notes") && h.hasText("6 calls") && h.hasText("/tmp/droi-script-s1.log")
 	})
-	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 1600)
+	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 2600)
 	h.frame()
-	h.click("Script: web_fetch_exa · Read · Grep")
+	h.click("Script · web_fetch_exa · Read · Grep")
 	h.until("the second Script output", func() bool {
 		return h.hasText("Fetched the theme docs and found 4 contrast mentions.") && h.hasText("/tmp/droi-script-s2.log")
 	})

@@ -298,12 +298,10 @@ type View struct {
 	scriptSectionsCache map[string][]transcript.ScriptSection
 	scriptActivityCache map[string]*scriptActivityState
 	activityPages       map[string]*ui.Signal[int]
-	// seenNested and nestedAnimAt track genuinely newly arrived nested Script
-	// calls so historical sessions never play enter animations on load/scroll.
-	seenNested     map[string]struct{}
-	freshNested    map[string]struct{}
-	nestedAnimAt   map[string]time.Time
-	nestedHydrated bool
+	// thinkingOpen holds each turn's Thinking State open signal, and
+	// thinkingUser whether the user chose it: 1 open, -1 closed, 0 auto.
+	thinkingOpen map[string]*ui.Signal[bool]
+	thinkingUser map[string]int8
 	// images caches decoded bitmaps by block/call id until Release(); an
 	// entry whose picture content changed is decoded again.
 	images map[string]cachedBitmap
@@ -368,9 +366,6 @@ func New(id string, env Env) *View {
 		runningActivitySig: ui.NewSignal(false),
 		flags:              map[string]*ui.Signal[bool]{},
 		calls:              map[*transcript.ToolCall]*callView{},
-		seenNested:         map[string]struct{}{},
-		freshNested:        map[string]struct{}{},
-		nestedAnimAt:       map[string]time.Time{},
 		images:             map[string]cachedBitmap{},
 		subagentSigs:       map[string]*ui.Signal[int64]{},
 		plain:              plainComposer{text: ui.NewSignal("")},
@@ -712,6 +707,7 @@ func (v *View) syncPrompts() {
 	}
 	v.permsSig.Set(perms)
 	v.asksSig.Set(asks)
+	v.syncThinkingOpen()
 }
 
 func (v *View) syncAll() {
@@ -828,38 +824,12 @@ func (v *View) effectiveWorking() (ws string, running bool, streamingID string) 
 func (v *View) syncRows(dirtyFrom int, entriesChanged bool) {
 	_, running, streamingID := v.effectiveWorking()
 	rows, rowDirtyFrom, changed := v.cutRowsIncremental(&v.rowCache, v.entries, dirtyFrom, entriesChanged, streamingID, running)
-	v.trackNestedArrivals(rows, running)
+	v.syncThinkingOpen()
 	v.runningActivitySig.Set(hasRunningActivity(rows))
 	if !changed && len(v.rowSlots) == len(rows)+2 {
 		return
 	}
 	v.applyRowDelta(rows, rowDirtyFrom)
-}
-
-func (v *View) trackNestedArrivals(rows []transcriptRow, running bool) {
-	if len(rows) == 0 {
-		return
-	}
-	if v.seenNested == nil {
-		v.seenNested = map[string]struct{}{}
-	}
-	if v.freshNested == nil {
-		v.freshNested = map[string]struct{}{}
-	}
-	for _, r := range rows {
-		if r.kind != rowNested || r.call == nil {
-			continue
-		}
-		id := r.call.Use.ID
-		if _, seen := v.seenNested[id]; seen {
-			continue
-		}
-		v.seenNested[id] = struct{}{}
-		if v.nestedHydrated && (running || r.call.Result == nil) {
-			v.freshNested[id] = struct{}{}
-		}
-	}
-	v.nestedHydrated = true
 }
 
 // applyRowDelta updates v.rowSlots and row signals from rowDirtyFrom onward.
@@ -1319,10 +1289,8 @@ func (v *View) Release() {
 	clear(v.scriptSectionsCache)
 	clear(v.scriptActivityCache)
 	clear(v.activityPages)
-	clear(v.seenNested)
-	clear(v.freshNested)
-	clear(v.nestedAnimAt)
-	v.nestedHydrated = false
+	clear(v.thinkingOpen)
+	clear(v.thinkingUser)
 	clear(v.images)
 	v.jobs.reader, v.jobs.byID, v.jobs.list, v.jobs.syncedWithNotice = transcript.JobReader{}, nil, nil, false
 	v.jobsSig.Set(nil)

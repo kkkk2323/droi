@@ -1,12 +1,14 @@
 package sessionview
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/kkkk2323/droid-sdk-go/controller"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
@@ -17,6 +19,10 @@ import (
 const (
 	activityPage = 50
 	activityMore = 100
+	// thinkingChipsDefault is how many resource chips a step shows before
+	// folding the rest into +N more; each page then adds thinkingChipsPage.
+	thinkingChipsDefault = 3
+	thinkingChipsPage    = 50
 )
 
 func (v *View) nowTime() time.Time {
@@ -26,9 +32,9 @@ func (v *View) nowTime() time.Time {
 	return time.Now()
 }
 
-// activityNowSignal is the clock a running Activity Summary reads; it ticks
-// once a second while the row is mounted and running, and stops when the
-// group ends, the row unmounts, the window is suspended or motion is reduced.
+// activityNowSignal is the clock a running Thinking State reads; it ticks once
+// a second while the row is mounted and running, and stops when the turn ends,
+// the row unmounts, the window is suspended or motion is reduced.
 func (v *View) activityNowSignal(slot *rowSlot) *ui.Signal[time.Time] {
 	nowSig := ui.NewSignal(v.nowTime())
 	reduce := ui.Untrack(func() bool { return ui.Current().Preferences().ReduceMotion })
@@ -37,7 +43,7 @@ func (v *View) activityNowSignal(slot *rowSlot) *ui.Signal[time.Time] {
 	gen := 0
 	isRunning := func() bool {
 		g := slot.data.Peek().activity
-		return g != nil && g.running
+		return g != nil && (g.running || g.waiting)
 	}
 	var tick func(int)
 	stopTimer := func() {
@@ -79,7 +85,7 @@ func (v *View) activityNowSignal(slot *rowSlot) *ui.Signal[time.Time] {
 	}
 	ui.Watch(func() bool {
 		g := slot.data.Get().activity
-		return g != nil && g.running
+		return g != nil && (g.running || g.waiting)
 	}, func(running bool, _ bool) {
 		if running {
 			start()
@@ -122,8 +128,81 @@ func (v *View) activityPage(key string) *ui.Signal[int] {
 	return sig
 }
 
-// activitySummaryRow draws one Activity Summary: a quiet single-line completed
-// summary, a two-line live summary while it runs, and the expanded tree.
+// promptsWaiting reports whether the Daemon waits on the user for a permission
+// or an answer.
+func (v *View) promptsWaiting() bool {
+	var perms []controller.Permission
+	var asks []controller.AskUser
+	if v.permsSig != nil {
+		perms = v.permsSig.Peek()
+	}
+	if v.asksSig != nil {
+		asks = v.asksSig.Peek()
+	}
+	return WaitsOnUser(perms, asks)
+}
+
+// thinkingDefaultOpen is a turn's automatic open state: running, failed or
+// waiting for the user opens it; a quiet finish collapses it.
+func thinkingDefaultOpen(g *activityGroup) bool {
+	return g != nil && (g.running || g.failed > 0 || g.waiting)
+}
+
+func (v *View) thinkingOpenFor(g *activityGroup) *ui.Signal[bool] {
+	if v.thinkingOpen == nil {
+		v.thinkingOpen = map[string]*ui.Signal[bool]{}
+	}
+	sig := v.thinkingOpen[g.key]
+	if sig == nil {
+		sig = ui.NewSignal(thinkingDefaultOpen(g))
+		v.thinkingOpen[g.key] = sig
+	}
+	return sig
+}
+
+// syncThinkingOpen applies each turn's automatic open state unless the user
+// has chosen it themselves, so streaming and completion never override a
+// manual click.
+func (v *View) syncThinkingOpen() {
+	if v.thinkingOpen == nil {
+		v.thinkingOpen = map[string]*ui.Signal[bool]{}
+	}
+	if v.thinkingUser == nil {
+		v.thinkingUser = map[string]int8{}
+	}
+	waiting := v.promptsWaiting()
+	live := make(map[string]struct{}, 8)
+	for i := range v.rowCache.rows {
+		r := &v.rowCache.rows[i]
+		if r.kind != rowActivitySummary || r.activity == nil {
+			continue
+		}
+		g := r.activity
+		live[g.key] = struct{}{}
+		sig := v.thinkingOpen[g.key]
+		if sig == nil {
+			sig = ui.NewSignal(thinkingDefaultOpen(g))
+			v.thinkingOpen[g.key] = sig
+		}
+		if _, chosen := v.thinkingUser[g.key]; chosen {
+			continue
+		}
+		want := g.running || g.failed > 0 || (g.atTail && (g.waiting || waiting))
+		if sig.Peek() != want {
+			sig.Set(want)
+		}
+	}
+	for key := range v.thinkingOpen {
+		if _, ok := live[key]; !ok {
+			delete(v.thinkingOpen, key)
+			delete(v.thinkingUser, key)
+		}
+	}
+}
+
+// activitySummaryRow draws one turn's Unified Thinking State: a quiet header
+// with the 3×3 mark and one-line summary, the always-visible artifact strip,
+// and the flat single-level timeline while open.
 func (v *View) activitySummaryRow(slot *rowSlot) {
 	k, t := v.look()
 	init := slot.data.Peek()
@@ -131,52 +210,58 @@ func (v *View) activitySummaryRow(slot *rowSlot) {
 	if g == nil {
 		return
 	}
-	open := v.flag(g.key, false)
+	open := v.thinkingOpenFor(g)
 	nowSig := v.activityNowSignal(slot)
-	running := func() bool {
-		a := slot.data.Get().activity
-		return a != nil && a.running
-	}
 	p := ui.CollapsibleBase(open)
 	p.Trigger.Label(func() string { return v.activityAccessibleLabel(slot.data.Get().activity, nowSig.Peek()) })
-	p.Trigger.OnChange(func() { v.hold() })
+	p.Trigger.OnChange(func() {
+		if cur := slot.data.Get().activity; cur != nil {
+			if v.thinkingUser == nil {
+				v.thinkingUser = map[string]int8{}
+			}
+			if open.Peek() {
+				v.thinkingUser[cur.key] = 1
+			} else {
+				v.thinkingUser[cur.key] = -1
+			}
+		}
+		v.hold()
+	})
 	p.Trigger.Group()
 	p.Trigger.Style(
-		s.Direction(s.Vertical), s.Align(s.Start), s.Width(s.Fill),
-		s.Padding(k.Px(0), k.Px(6)), s.MarginLeft(-k.Px(6)), s.Radius(k.Px(8)),
-		s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(t.Muted.Alpha(0.6))),
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
+		s.Height(k.Dense(32, 36)), s.Padding(0, k.Px(8)), s.MarginLeft(-k.Px(8)),
+		s.Gap(k.Px(10)), s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
 	)
-	p.Trigger.Children(func() {
-		ui.Show(running, func() {
-			v.activityRunningHeader(k, t, slot, nowSig, open)
-		}, func() {
-			v.activityCompletedHeader(k, t, slot, open)
-		})
+	p.Trigger.Children(func() { v.thinkingHeader(k, t, slot, nowSig, open) })
+	ui.DynamicOn(func() *activityGroup { return slot.data.Get().activity }, func(g *activityGroup) {
+		if g == nil || len(g.artifacts) == 0 {
+			return
+		}
+		v.thinkingArtifacts(k, g)
 	})
 	p.Panel(func(panel ui.Element) {
-		panel.Style(
-			s.MarginLeft(k.Px(7)), s.MarginTop(k.Px(4)),
-			s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border), s.BorderStyle(s.Dashed),
-			s.PaddingLeft(k.Px(12)), s.PaddingBottom(k.Px(4)),
-		)
+		panel.Style(s.Padding(0), s.MarginTop(k.Px(4)))
 		ui.DynamicOn(func() *activityGroup { return slot.data.Get().activity }, func(g *activityGroup) {
 			if g == nil {
 				return
 			}
-			v.activityExpanded(g)
+			v.thinkingTimeline(slot, g, nowSig)
 		})
 	})
 }
 
 func (v *View) activityAccessibleLabel(g *activityGroup, now time.Time) string {
 	if g == nil {
-		return l10n.L("Script")
+		return l10n.L("Completed")
+	}
+	if g.waiting {
+		return l10n.L("Waiting for you")
 	}
 	if g.running {
 		main, mono := activityCurrentText(g.current)
 		if main == "" {
-			main = l10n.L("Script")
+			main = l10n.L("Thinking")
 		}
 		label := main
 		if mono != "" {
@@ -190,204 +275,951 @@ func (v *View) activityAccessibleLabel(g *activityGroup, now time.Time) string {
 	if label := activityCompletedLabel(g); label != "" {
 		return label
 	}
-	return l10n.L("Script")
+	return l10n.L("Completed")
 }
 
-func (v *View) activityCompletedHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot, open *ui.Signal[bool]) {
-	ui.Row().Style(s.Height(k.Px(24)), s.Align(s.Center), s.Gap(k.Px(6))).Children(func() {
-		ui.Spans(func() []ui.Span {
-			g := slot.data.Get().activity
-			if g == nil {
-				return nil
-			}
-			return activityCompletedSpans(k, t, g)
-		}).Style(
-			s.FontSize(k.Px(12.5)), s.FixedLineHeight(k.Px(18.75)),
-			s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
-		)
-		v.chevron(open, 12, t.MutedForeground)
+func (v *View) thinkingHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot, nowSig *ui.Signal[time.Time], open *ui.Signal[bool]) {
+	v.thinkingMark(k, t, slot)
+	waiting := func() bool {
+		g := slot.data.Get().activity
+		return g != nil && g.waiting
+	}
+	running := func() bool {
+		g := slot.data.Get().activity
+		return g != nil && g.running
+	}
+	ui.Show(waiting, func() {
+		v.thinkingWaitingHeader(k, t, slot, nowSig)
+	}, func() {
+		ui.Show(running, func() {
+			v.thinkingRunningHeader(k, t, slot, nowSig)
+		}, func() {
+			v.thinkingCompletedHeader(k, t, slot)
+		})
 	})
+	v.thinkingChevron(k, t, open)
+}
+
+func (v *View) thinkingCompletedHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot) {
+	ui.Spans(func() []ui.Span {
+		g := slot.data.Get().activity
+		if g == nil {
+			return nil
+		}
+		return activityCompletedSpans(k, t, g)
+	}).Style(
+		s.FontSize(k.Px(13)), s.FixedLineHeight(k.Px(20)), s.FontWeight(s.Medium),
+		s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+	)
 }
 
 func activityCompletedSpans(k *kit.Kit, t *theme.Tokens, g *activityGroup) []ui.Span {
-	summary := s.Of(s.FontWeight(s.Medium), s.TextColor(t.MutedForeground), s.GroupHover(s.TextColor(t.Foreground)))
-	sep := s.Of(s.TextColor(t.MutedForeground.Alpha(0.55)))
-	timeStyle := s.Of(s.FontSize(k.Px(11.5)), s.FontFeatures("tnum"), s.TextColor(t.MutedForeground), s.GroupHover(s.TextColor(t.Foreground)))
-	failStyle := s.Of(s.FontWeight(s.Medium), s.TextColor(t.DestructiveForeground))
-	phrases := activityPhrases(g)
-	if len(phrases) == 0 && g.failed == 0 {
-		phrases = []string{l10n.L("Script")}
+	title := s.Of(s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.88)), s.GroupHover(s.TextColor(t.MutedForeground)))
+	sep := s.Of(s.FontWeight(s.Regular), s.TextColor(t.MutedForeground.Alpha(0.55)))
+	timeAlpha := float32(0.45)
+	if t.Dark {
+		timeAlpha = 0.5
 	}
+	timeStyle := s.Of(s.FontWeight(s.Regular), s.TextColor(t.MutedForeground.Alpha(timeAlpha)), s.FontFeatures("tnum"))
+	failStyle := s.Of(s.FontWeight(s.Medium), s.TextColor(t.DestructiveForeground))
 	var spans []ui.Span
 	addSep := func() {
 		if len(spans) > 0 {
 			spans = append(spans, ui.Span{Text: " · ", Style: sep})
 		}
 	}
-	for _, p := range phrases {
+	for _, part := range activityCompletedParts(g) {
 		addSep()
-		spans = append(spans, ui.Span{Text: p, Style: summary})
-	}
-	if len(phrases) > 0 && !activityOnlyThinking(g) {
-		if d := activityDurationMs(g); d >= 1000 {
-			addSep()
-			spans = append(spans, ui.Span{Text: l10n.L("Took %s", transcript.FormatDuration(d)), Style: timeStyle})
+		switch part.kind {
+		case partTime:
+			spans = append(spans, ui.Span{Text: part.text, Style: timeStyle})
+		case partFailed:
+			spans = append(spans, ui.Span{Text: part.text, Style: failStyle})
+		default:
+			spans = append(spans, ui.Span{Text: part.text, Style: title})
 		}
-	}
-	if f := activityFailedText(g.failed); f != "" {
-		addSep()
-		spans = append(spans, ui.Span{Text: f, Style: failStyle})
 	}
 	return spans
 }
 
-func (v *View) activityRunningHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot, nowSig *ui.Signal[time.Time], open *ui.Signal[bool]) {
-	ui.Column().Style(s.Width(s.Fill), s.PaddingY(k.Px(2)), s.Gap(k.Px(2))).Children(func() {
-		ui.Row().Style(s.Height(k.Px(22)), s.Align(s.Center), s.Gap(k.Px(7))).Children(func() {
-			currentText := func() (string, string) {
-				g := slot.data.Get().activity
-				if g == nil {
-					return "", ""
-				}
-				return activityCurrentText(g.current)
-			}
-			sp := k.Spinner(12, t.MutedForeground)
-			sp.Role(ui.RoleStatus).Label(func() string {
-				main, _ := currentText()
-				return main
-			})
-			kit.TextOf(k, func() string {
-				main, _ := currentText()
-				return main
-			}, 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.86)), s.NoShrink(true))
-			ui.Show(func() bool {
-				_, mono := currentText()
-				return mono != ""
-			}, func() {
-				kit.TextOf(k, func() string {
-					_, mono := currentText()
-					return mono
-				}, 11.5, 16.5).Style(
-					s.Font(k.Mono), s.TextColor(t.MutedForeground),
-					s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
-				)
-			})
-			ui.Box().Style(s.Grow(1))
-			kit.TextOf(k, func() string {
-				g := slot.data.Get().activity
-				if g == nil {
-					return ""
-				}
-				elapsed := float64(nowSig.Get().UnixMilli()) - g.startedAt
-				if elapsed < 0 {
-					elapsed = 0
-				}
-				return transcript.FormatDuration(elapsed)
-			}, 11.5, 16.5).AccessHidden(true).Style(
-				s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true),
+func (v *View) thinkingRunningHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot, nowSig *ui.Signal[time.Time]) {
+	mainFn := func() string {
+		g := slot.data.Get().activity
+		if g == nil {
+			return ""
+		}
+		main, _ := activityCurrentText(g.current)
+		if main == "" {
+			return l10n.L("Thinking")
+		}
+		return main
+	}
+	monoFn := func() string {
+		g := slot.data.Get().activity
+		if g == nil {
+			return ""
+		}
+		_, mono := activityCurrentText(g.current)
+		return mono
+	}
+	// A 1.6 s breathing opacity stands in for the reference's text shimmer,
+	// resting at full opacity under Reduce Motion.
+	wave := ui.Loop(1600*time.Millisecond, ui.Bounce(ui.EaseInOut))
+	ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(8)), s.Grow(1), s.Shrink(1), s.MinWidth(0)).Children(func() {
+		kit.TextOf(k, mainFn, 13, 20).Style(
+			s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.88)),
+			s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+			ui.LiveOpacity(func() float32 { return 0.55 + 0.45*wave.Get() }),
+		)
+		ui.Show(func() bool { return monoFn() != "" }, func() {
+			kit.TextOf(k, monoFn, 12, 20).Style(
+				s.Font(k.Mono), s.TextColor(t.MutedForeground),
+				s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
 			)
-			v.chevron(open, 12, t.MutedForeground)
 		})
-		ui.Show(func() bool {
-			g := slot.data.Get().activity
-			return g != nil && activityPlainSummary(g) != ""
-		}, func() {
-			ui.Box().Style(s.Width(s.Fill), s.PaddingLeft(k.Px(19))).Children(func() {
-				ui.Spans(func() []ui.Span {
-					g := slot.data.Get().activity
-					if g == nil {
-						return nil
+	})
+	kit.TextOf(k, func() string {
+		g := slot.data.Get().activity
+		if g == nil {
+			return ""
+		}
+		elapsed := float64(nowSig.Get().UnixMilli()) - g.startedAt
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		return transcript.FormatDuration(elapsed)
+	}, 13, 20).AccessHidden(true).Style(
+		s.TextColor(t.MutedForeground.Alpha(0.45)), s.FontFeatures("tnum"), s.NoShrink(true),
+	)
+}
+
+func (v *View) thinkingWaitingHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot, nowSig *ui.Signal[time.Time]) {
+	kit.TextOf(k, func() string { return l10n.L("Waiting for you") }, 13, 20).Style(
+		s.FontWeight(s.Medium), s.TextColor(t.AttentionForeground),
+		s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+	)
+	kit.TextOf(k, func() string {
+		g := slot.data.Get().activity
+		if g == nil {
+			return ""
+		}
+		elapsed := float64(nowSig.Get().UnixMilli()) - g.startedAt
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		return transcript.FormatDuration(elapsed)
+	}, 13, 20).AccessHidden(true).Style(
+		s.TextColor(t.MutedForeground.Alpha(0.45)), s.FontFeatures("tnum"), s.NoShrink(true),
+	)
+}
+
+// thinkingChevron is hidden until hover, focus or open, with no background
+// fill; it turns from right to down as the body opens.
+func (v *View) thinkingChevron(k *kit.Kit, t *theme.Tokens, open *ui.Signal[bool]) ui.Element {
+	return k.Icon("chevron-right", 16, t.MutedForeground.Alpha(0.75)).Style(
+		s.NoShrink(true), s.MarginLeft(-k.Px(4)),
+		s.Rotate(func() float32 {
+			if open.Get() {
+				return 90
+			}
+			return 0
+		}),
+		s.Opacity(func() float32 {
+			if open.Get() {
+				return 0.6
+			}
+			return 0
+		}),
+		s.GroupHover(s.Opacity(0.6)),
+		s.GroupFocusWithin(s.Opacity(0.6)),
+		ui.Animate(&ui.Transition{
+			Animation: ui.Animation{Duration: 260 * time.Millisecond, Ease: ui.CubicBezier(0.22, 1, 0.36, 1)},
+			Pose:      true,
+		}),
+	)
+}
+
+// thinkingMark paints the 3×3 pixel mark: the turn's identity and live state.
+// It ripples diagonally while running and rests as a still grid otherwise.
+func (v *View) thinkingMark(k *kit.Kit, t *theme.Tokens, slot *rowSlot) ui.Element {
+	cell := k.Px(3)
+	gap := k.Px(1.5)
+	radius := k.Px(0.75)
+	return ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(16)), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		g := slot.data.Peek().activity
+		color := t.Tint
+		animated := false
+		if g != nil {
+			switch {
+			case g.waiting:
+				color = t.Attention
+			case g.failed > 0 && !g.running:
+				color = t.DestructiveForeground
+			case g.running:
+				animated = !p.ReduceMotion()
+			}
+		}
+		total := 3*cell + 2*gap
+		x0 := r.X + (r.W-total)/2
+		y0 := r.Y + (r.H-total)/2
+		var elapsed float64
+		if animated {
+			paceRailGrid(p, 30)
+			elapsed = float64(p.Now().UnixNano()) / 1e6
+		}
+		for row := range 3 {
+			for col := range 3 {
+				a := float32(1)
+				if animated {
+					const period = 1200.0
+					ph := math.Mod(elapsed-float64((row+col)*120), period)
+					if ph < 0 {
+						ph += period
 					}
-					return activityRunningSummarySpans(k, t, g)
-				}).Style(
-					s.FontSize(k.Px(11.5)), s.FixedLineHeight(k.Px(16.5)),
-					s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+					ph /= period
+					tri := 1 - math.Abs(2*ph-1)
+					a = float32(1 - 0.8*tri)
+				}
+				x := x0 + float32(col)*(cell+gap)
+				y := y0 + float32(row)*(cell+gap)
+				p.Fill(ui.Rect{X: x, Y: y, W: cell, H: cell}, color.Alpha(a), radius)
+			}
+		}
+	})
+}
+
+// thinkingArtifacts is the always-visible strip of pictures the turn produced,
+// shown below the header outside the collapsible body.
+func (v *View) thinkingArtifacts(k *kit.Kit, g *activityGroup) {
+	t := k.T
+	ui.Row().Style(
+		s.Wrap(true), s.Gap(k.Px(8)), s.PaddingLeft(k.Px(26)), s.MarginTop(k.Px(8)), s.MarginBottom(k.Px(4)),
+	).Children(func() {
+		for _, a := range g.artifacts {
+			a := a
+			bm := v.image(a.id, a.img)
+			if bm == nil {
+				continue
+			}
+			label := l10n.L("Picture from %s", a.source)
+			if a.source == "Script" {
+				label = l10n.L("Picture from Script")
+			}
+			ui.Image(bm).Fit(ui.Cover).Label(label).Role(ui.RoleButton).Focusable().Tooltip(l10n.L("Click to enlarge")).Style(
+				s.Width(k.Px(96)), s.Height(k.Px(64)), s.Shrink(0), s.MinWidth(0),
+				theme.Border(t.Border), s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
+			).OnClick(func() {
+				v.zoomImgSig.Set(zoomState{bm: bm, label: label})
+				v.zoomOpenSig.Set(true)
+			})
+		}
+	})
+}
+
+func (v *View) thinkingTimeline(slot *rowSlot, g *activityGroup, nowSig *ui.Signal[time.Time]) {
+	k, t := v.look()
+	now := func() time.Time { return nowSig.Get() }
+	ui.Column().Role(ui.RoleGroup).Label(l10n.L("Steps")).Style(
+		s.PaddingTop(k.Px(8)), s.PaddingBottom(k.Px(2)),
+	).Children(func() {
+		for i := range g.steps {
+			step := g.steps[i]
+			v.thinkingStepRow(slot, g, step, i, len(g.steps), now)
+		}
+		if !g.running && g.failed == 0 && !g.waiting {
+			v.thinkingDoneRow(k, t, g)
+		}
+	})
+}
+
+func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingStep, idx, total int, now func() time.Time) {
+	k, t := v.look()
+	label := activityStepLabel(&step)
+	open := v.flag("step:"+step.id, step.status == stepFailedStatus)
+	ui.Row().Style(s.Align(s.Start), s.Gap(k.Px(10))).Children(func() {
+		v.thinkingGutter(k, t, step, idx == 0, idx == total-1)
+		ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.PaddingBottom(k.Px(12))).Children(func() {
+			p := ui.CollapsibleBase(open)
+			p.Trigger.Group().Label(label).OnChange(func() { v.hold() }).Style(
+				s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
+				s.Height(k.Px(20)), s.Gap(k.Px(10)), s.Cursor(s.CursorPointer),
+			)
+			p.Trigger.Children(func() {
+				labelStyle := s.Of(
+					s.FontSize(k.Px(13)), s.FixedLineHeight(k.Px(20)), s.SingleLine(true),
+					s.Grow(1), s.Shrink(1), s.MinWidth(0),
+					s.TextColor(t.MutedForeground), s.GroupHover(s.TextColor(t.Foreground)),
 				)
+				switch step.status {
+				case stepFailedStatus:
+					labelStyle = s.Of(labelStyle, s.FontWeight(s.Medium), s.TextColor(t.DestructiveForeground))
+				case stepWaitingStatus:
+					labelStyle = s.Of(labelStyle, s.FontWeight(s.Medium), s.TextColor(t.AttentionForeground))
+				}
+				kit.TextOf(k, func() string { return v.stepLabel(&step) }, 13, 20).Style(labelStyle)
+				if step.kind == stepWorkstream && step.call != nil && step.status != stepFailedStatus {
+					if kind, _ := step.call.Input["kind"].(string); kind != "" {
+						if badge, color := v.reportKind(kind); badge != "" {
+							ui.Row().Style(
+								s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.NoShrink(true),
+								theme.Border(t.Border), s.Radius(k.Px(4)),
+							).Children(func() {
+								k.Text(badge, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(color()))
+							})
+						}
+					}
+				}
+				dur := func() float64 { return activityStepDurationMs(&step, now()) }
+				ui.Show(func() bool { return dur() > 0 }, func() {
+					kit.TextOf(k, func() string { return transcript.FormatDuration(dur()) }, 11.5, 20).AccessHidden(true).Style(
+						s.TextColor(t.MutedForeground.Alpha(0.65)), s.FontFeatures("tnum"), s.NoShrink(true),
+					)
+				})
+			})
+			v.thinkingChips(g, &step)
+			p.Panel(func(panel ui.Element) {
+				panel.Style(s.PaddingTop(k.Px(6)), s.PaddingBottom(k.Px(2)))
+				ui.DynamicOn(func() *activityGroup { return slot.data.Get().activity }, func(cur *activityGroup) {
+					if cur == nil {
+						return
+					}
+					st := cur.stepByID(step.id)
+					if st == nil {
+						return
+					}
+					v.thinkingStepDetail(cur, *st)
+				})
 			})
 		})
 	})
 }
 
-func activityRunningSummarySpans(k *kit.Kit, t *theme.Tokens, g *activityGroup) []ui.Span {
-	strong := s.Of(s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.72)))
-	sep := s.Of(s.TextColor(t.MutedForeground.Alpha(0.55)))
-	failStyle := s.Of(s.FontWeight(s.Medium), s.TextColor(t.DestructiveForeground))
-	phrases := activityPhrases(g)
-	var spans []ui.Span
-	addSep := func() {
-		if len(spans) > 0 {
-			spans = append(spans, ui.Span{Text: " · ", Style: sep})
+// stepLabel names a step, using the app's agent title for Workstream calls.
+func (v *View) stepLabel(step *thinkingStep) string {
+	if step != nil && step.kind == stepWorkstream && step.call != nil {
+		if tool, ok := transcript.WorkstreamTool(step.call); ok {
+			_, title, info := v.agentOf(step.call)
+			if info.Title != "" {
+				title = info.Title
+			}
+			return transcript.WorkstreamLine(step.call, tool, title)
 		}
 	}
-	for _, p := range phrases {
-		addSep()
-		spans = append(spans, ui.Span{Text: p, Style: strong})
-	}
-	if f := activityFailedText(g.failed); f != "" {
-		addSep()
-		spans = append(spans, ui.Span{Text: f, Style: failStyle})
-	}
-	return spans
+	return activityStepLabel(step)
 }
 
-func filterFailedCalls(calls []*transcript.ToolCall) []*transcript.ToolCall {
-	out := make([]*transcript.ToolCall, 0, len(calls))
-	for _, c := range calls {
-		if !callIsFailedResult(c) {
-			out = append(out, c)
+// thinkingGutter draws the 1px vertical rail and the step's node: a soft dot
+// when done, a pulsing tint square while running, a red circle-x when failed,
+// an amber clock when waiting.
+func (v *View) thinkingGutter(k *kit.Kit, t *theme.Tokens, step thinkingStep, first, last bool) ui.Element {
+	var line, mark ui.Path
+	status := step.status
+	return ui.Box().Style(s.Width(k.Px(16)), s.AlignSelf(s.Stretch), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		cx := r.X + r.W/2
+		cy := r.Y + k.Px(10)
+		gap := k.Px(5.5)
+		wire := k.Px(1)
+		if wire < 1 {
+			wire = 1
 		}
-	}
-	return out
-}
-
-func isSearchToolName(name string) bool {
-	return transcript.IsSearchTool(name)
-}
-
-func activityAllReads(calls []*transcript.ToolCall) bool {
-	if len(calls) == 0 {
-		return false
-	}
-	for _, c := range calls {
-		if c.Use.Name != "Read" {
-			return false
+		if !first && cy-gap > r.Y {
+			line.Reset().MoveTo(cx, r.Y).LineTo(cx, cy-gap)
+			p.StrokePath(&line, wire, t.Border.Alpha(0.7))
 		}
+		if !last && r.Y+r.H > cy+gap {
+			line.Reset().MoveTo(cx, cy+gap).LineTo(cx, r.Y+r.H)
+			p.StrokePath(&line, wire, t.Border.Alpha(0.7))
+		}
+		switch status {
+		case stepRunningStatus:
+			if p.ReduceMotion() {
+				p.Fill(ui.Rect{X: cx - k.Px(3), Y: cy - k.Px(3), W: k.Px(6), H: k.Px(6)}, t.Tint, k.Px(1.5))
+				return
+			}
+			paceRailGrid(p, 30)
+			w := float32(p.Now().UnixNano()%int64(time.Second)) / float32(time.Second)
+			pulse := 0.5 + 0.5*float32(math.Cos(2*math.Pi*float64(w)))
+			size := k.Px(6) * (0.7 + 0.3*pulse)
+			p.Fill(ui.Rect{X: cx - k.Px(4.5), Y: cy - k.Px(4.5), W: k.Px(9), H: k.Px(9)}, t.Tint.Alpha(0.16), k.Px(3))
+			p.Fill(ui.Rect{X: cx - size/2, Y: cy - size/2, W: size, H: size}, t.Tint.Alpha(0.45+0.55*pulse), k.Px(1.5))
+		case stepFailedStatus:
+			mark.Reset().Circle(cx, cy, k.Px(5.5))
+			p.StrokePath(&mark, k.Px(1.5), t.DestructiveForeground)
+			mark.Reset().MoveTo(cx-k.Px(2.2), cy-k.Px(2.2)).LineTo(cx+k.Px(2.2), cy+k.Px(2.2))
+			p.StrokePath(&mark, k.Px(1.5), t.DestructiveForeground)
+			mark.Reset().MoveTo(cx+k.Px(2.2), cy-k.Px(2.2)).LineTo(cx-k.Px(2.2), cy+k.Px(2.2))
+			p.StrokePath(&mark, k.Px(1.5), t.DestructiveForeground)
+		case stepWaitingStatus:
+			mark.Reset().Circle(cx, cy, k.Px(5.5))
+			p.StrokePath(&mark, k.Px(1.5), t.AttentionForeground)
+			mark.Reset().MoveTo(cx, cy-k.Px(3)).LineTo(cx, cy).LineTo(cx+k.Px(2), cy+k.Px(1.5))
+			p.StrokePath(&mark, k.Px(1.5), t.AttentionForeground)
+		default:
+			p.Fill(ui.Rect{X: cx - k.Px(2.5), Y: cy - k.Px(2.5), W: k.Px(5), H: k.Px(5)}, t.MutedForeground.Alpha(0.5), k.Px(2.5))
+		}
+	})
+}
+
+func (v *View) thinkingDoneRow(k *kit.Kit, t *theme.Tokens, g *activityGroup) {
+	var circle, tick ui.Path
+	ui.Row().Style(s.Align(s.Start), s.Gap(k.Px(10))).Children(func() {
+		ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(20)), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+			cx, cy := r.X+r.W/2, r.Y+r.H/2
+			circle.Reset().Circle(cx, cy, k.Px(7.5))
+			p.FillPath(&circle, t.Tint)
+			tick.Reset().MoveTo(cx-k.Px(3.4), cy+k.Px(0.2)).LineTo(cx-k.Px(1.0), cy+k.Px(2.6)).LineTo(cx+k.Px(3.6), cy-k.Px(2.6))
+			p.StrokePath(&tick, k.Px(1.5), t.OnFill)
+		})
+		ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(10)), s.Height(k.Px(20)), s.Grow(1), s.Shrink(1), s.MinWidth(0)).Children(func() {
+			k.Text(l10n.L("Completed"), 13, 20).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.88)))
+			ui.Box().Style(s.Grow(1))
+			if d := activityDurationMs(g); d > 0 {
+				k.Text(transcript.FormatDuration(d), 11.5, 20).Style(
+					s.TextColor(t.MutedForeground.Alpha(0.65)), s.FontFeatures("tnum"), s.NoShrink(true),
+				)
+			}
+		})
+	})
+}
+
+type chipKind uint8
+
+const (
+	chipFile chipKind = iota
+	chipTask
+	chipAgent
+	chipWeb
+	chipQuery
+	chipListAgents
+)
+
+type thinkingChip struct {
+	kind    chipKind
+	id      string
+	label   string
+	badge   string
+	icon    string
+	open    string
+	tooltip string
+}
+
+func fileChip(path string) thinkingChip {
+	label := activityShortPath(path)
+	badge := "{ }"
+	if i := strings.LastIndexByte(label, '.'); i >= 0 && i+1 < len(label) {
+		ext := strings.ToLower(label[i+1:])
+		if len(ext) > 3 {
+			ext = ext[:3]
+		}
+		badge = ext
+	}
+	return thinkingChip{kind: chipFile, id: path, label: label, badge: badge, open: path, tooltip: path}
+}
+
+func chipKey(c thinkingChip) string {
+	if c.kind == chipFile || c.kind == chipTask || c.kind == chipAgent {
+		return strconv.Itoa(int(c.kind)) + ":" + c.id
+	}
+	return strconv.Itoa(int(c.kind)) + ":" + c.id
+}
+
+// addCallChip turns one call into its resource chip, if it has one; it returns
+// false when the page limit is reached so callers stop scanning.
+func addCallChip(call *transcript.ToolCall, add func(thinkingChip) bool) bool {
+	if call == nil || transcript.IsMetadataTool(call.Use.Name) {
+		return true
+	}
+	if kind := workstreamKindOf(call); kind != wsNone {
+		switch kind {
+		case wsUpdateTask, wsCreateTask, wsDeleteTask:
+			id := activityTaskKey(call)
+			return add(thinkingChip{kind: chipTask, id: id, label: id, badge: "#", tooltip: id})
+		case wsWriteSharedFile:
+			if p := activityStringInput(call, "path"); p != "" {
+				return add(fileChip(p))
+			}
+			return true
+		case wsSendMessage, wsSpawnAgent:
+			id, title := transcript.AgentOf(call)
+			if id == "" {
+				id = activityStringInput(call, "agent_id")
+			}
+			label := title
+			if label == "" {
+				label = id
+				if len(label) > 8 {
+					label = label[:8]
+				}
+			}
+			if label == "" {
+				return true
+			}
+			return add(thinkingChip{kind: chipAgent, id: id, label: label, icon: "bot", tooltip: label})
+		}
+		return true
+	}
+	if transcript.IsReadOnlyWorkstreamTool(call.Use.Name) {
+		_, name := transcript.ToolName(call.Use.Name)
+		if name == transcript.ToolListAgents {
+			return add(thinkingChip{kind: chipListAgents, id: call.Use.ID, label: name, icon: "users", tooltip: l10n.L("Listed available agents")})
+		}
+		label := transcript.Summary(call)
+		if label == "" {
+			label = name
+		}
+		return add(thinkingChip{kind: chipQuery, id: call.Use.ID, label: label, icon: "search", tooltip: label})
+	}
+	switch activityCallCategory(call) {
+	case catRead, catEdit, catCreate:
+		p := activityCallPath(call)
+		if p == "" || p == call.Use.ID {
+			return true
+		}
+		return add(fileChip(p))
+	case catSearch:
+		if u := firstActivityInput(call, "url", "uri"); u != "" {
+			return add(thinkingChip{kind: chipWeb, id: call.Use.ID, label: activityURLHost(u), icon: "globe", open: u, tooltip: u})
+		}
+		label := firstActivityInput(call, "path", "pattern", "query", "q")
+		if label == "" {
+			_, name := transcript.ToolName(call.Use.Name)
+			label = name
+		} else {
+			label = activityShortPath(label)
+		}
+		return add(thinkingChip{kind: chipQuery, id: call.Use.ID, label: label, icon: "search", tooltip: label})
+	case catOther:
+		if p := firstActivityInput(call, "path", "file_path"); p != "" {
+			return add(fileChip(p))
+		}
+		if q := firstActivityInput(call, "query", "url", "pattern"); q != "" {
+			label, icon, open := q, "search", ""
+			if strings.HasPrefix(q, "http://") || strings.HasPrefix(q, "https://") {
+				label, icon, open = activityURLHost(q), "globe", q
+			}
+			return add(thinkingChip{kind: chipQuery, id: call.Use.ID, label: label, icon: icon, open: open, tooltip: q})
+		}
+		_, name := transcript.ToolName(call.Use.Name)
+		return add(thinkingChip{kind: chipQuery, id: call.Use.ID, label: name, icon: "wrench", tooltip: name})
 	}
 	return true
 }
 
-func activitySectionCallsLabel(calls []*transcript.ToolCall) string {
-	if len(calls) == 0 {
-		return ""
-	}
-	allRead, allSearch, allLookup := true, true, true
-	for _, c := range calls {
-		if c.Use.Name != "Read" {
-			allRead = false
+func stepChipTotal(step *thinkingStep) int {
+	switch step.kind {
+	case stepTool:
+		c := step.counts
+		switch step.cat {
+		case catRead:
+			return c.reads
+		case catSearch:
+			return c.searches
+		case catEdit:
+			return c.edits
+		case catCreate:
+			return c.creates
+		case catLookup:
+			return c.lookups
+		case catOther:
+			return c.other
 		}
-		if !isSearchToolName(c.Use.Name) {
-			allSearch = false
-		}
-		if !transcript.IsReadOnlyWorkstreamTool(c.Use.Name) {
-			allLookup = false
-		}
+	case stepScript:
+		c := step.counts
+		return c.reads + c.edits + c.creates + c.searches + c.lookups +
+			c.updatedTasks + c.createdTasks + c.deletedTasks + c.messagedAgents + c.spawnedAgents + c.wroteSharedFiles
 	}
-	switch {
-	case allRead:
-		return countL(len(activityPathSet(calls)), l10n.N("%d file"), l10n.N("%d files"))
-	case allSearch:
-		return countL(len(calls), l10n.N("Searched %d time"), l10n.N("Searched %d times"))
-	case allLookup:
-		return countL(len(calls), l10n.N("Looked up %d time"), l10n.N("Looked up %d times"))
-	}
-	return countCallsLabel(len(calls))
+	return 0
 }
 
-func countCallsLabel(n int) string {
-	if n == 1 {
-		return l10n.L("1 call")
+// stepChips derives a step's resource chips lazily: at most limit chips are
+// built and deduplicated, so a Script with hundreds of nested reads never
+// mounts more than the page shown.
+func (v *View) stepChips(g *activityGroup, step *thinkingStep, limit int) ([]thinkingChip, int) {
+	if step == nil || limit <= 0 {
+		return nil, 0
 	}
-	return l10n.L("%d calls", n)
+	var out []thinkingChip
+	seen := map[string]struct{}{}
+	add := func(chip thinkingChip) bool {
+		if len(out) >= limit {
+			return false
+		}
+		key := chipKey(chip)
+		if _, ok := seen[key]; ok {
+			return true
+		}
+		seen[key] = struct{}{}
+		out = append(out, chip)
+		return true
+	}
+	switch step.kind {
+	case stepWorkstream, stepMetadata:
+		for i := range step.items {
+			if !addCallChip(step.items[i].call, add) {
+				break
+			}
+		}
+		return out, len(out)
+	case stepTool:
+		total := stepChipTotal(step)
+		if total == 0 {
+			return nil, 0
+		}
+		for i := range step.items {
+			if !addCallChip(step.items[i].call, add) {
+				break
+			}
+		}
+		if len(out) > total {
+			total = len(out)
+		}
+		return out, total
+	case stepScript:
+		total := stepChipTotal(step)
+		if total == 0 || step.call == nil {
+			return nil, 0
+		}
+		for _, nested := range step.call.Nested {
+			if !addCallChip(nested, add) {
+				break
+			}
+		}
+		if len(out) > total {
+			total = len(out)
+		}
+		return out, total
+	}
+	return nil, 0
+}
+
+func (v *View) thinkingChips(g *activityGroup, step *thinkingStep) {
+	if step == nil || stepChipTotal(step) == 0 && (step.kind == stepTool || step.kind == stepScript) {
+		return
+	}
+	if step.kind != stepTool && step.kind != stepScript && step.kind != stepWorkstream && step.kind != stepMetadata {
+		return
+	}
+	if step.kind == stepScript && step.call == nil {
+		return
+	}
+	pageSig := v.activityPage("chips:" + step.id)
+	k, _ := v.look()
+	ui.DynamicOn(func() int { return pageSig.Get() }, func(page int) {
+		limit := thinkingChipsDefault + page*thinkingChipsPage
+		chips, total := v.stepChips(g, step, limit)
+		if len(chips) == 0 {
+			return
+		}
+		remaining := total - len(chips)
+		ui.Row().Style(
+			s.Wrap(true), s.Gap(k.Px(6)), s.MarginTop(k.Px(8)), s.Padding(1, 0, 2, 0), s.Align(s.Center),
+		).Children(func() {
+			for _, chip := range chips {
+				v.thinkingChip(chip)
+			}
+			if page > 0 || remaining > 0 {
+				label := l10n.L("+%d more", remaining)
+				if remaining <= 0 {
+					label = l10n.L("Show less")
+				}
+				v.thinkingChipsMore(pageSig, page, label)
+			}
+		})
+	})
+}
+
+func (v *View) thinkingChip(chip thinkingChip) {
+	k, t := v.look()
+	label := chip.label
+	tooltip := chip.tooltip
+	if chip.kind == chipTask && v.env.Task != nil {
+		if info, ok := v.env.Task(chip.id); ok && info.Title != "" {
+			tooltip = chip.id + " · " + info.Title
+		}
+	}
+	if chip.kind == chipAgent && v.env.Agent != nil {
+		if info, ok := v.env.Agent(chip.id); ok && info.Title != "" {
+			tooltip = info.Title
+		}
+	}
+	b := ui.ButtonBase().Label(label).Tooltip(tooltip).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center),
+		s.Height(k.Dense(24, 26)), s.Padding(0, k.Px(8), 0, k.Px(6)), s.Gap(k.Px(6)),
+		s.Radius(k.Px(6)), s.NoShrink(true), s.Cursor(s.CursorPointer),
+		s.Background(t.Card), s.BorderWidth(1), s.BorderColor(t.Border),
+		s.TextColor(t.Foreground.Alpha(0.88)),
+		s.Hover(s.Background(t.Muted)),
+	).OnClick(func() { v.openChip(chip) })
+	b.Children(func() {
+		ui.Box().Style(
+			s.Width(k.Px(14)), s.Height(k.Px(14)), s.Radius(k.Px(4)), s.NoShrink(true),
+			s.Background(t.Muted), s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			if chip.icon != "" {
+				k.Icon(chip.icon, 10, t.MutedForeground)
+			} else {
+				k.Text(chip.badge, 8, 12).Style(s.Font(k.Mono), s.FontWeight(s.Medium), s.TextColor(t.MutedForeground))
+			}
+		})
+		k.Text(label, 12, 16).Style(s.SingleLine(true), s.MaxWidth(k.Px(200)))
+	})
+}
+
+func (v *View) thinkingChipsMore(pageSig *ui.Signal[int], page int, label string) {
+	k, t := v.look()
+	expanded := func() bool { return page > 0 }
+	b := ui.ButtonBase().Label(func() string { return label }).Expanded(expanded).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+		s.Height(k.Dense(24, 26)), s.Padding(0, k.Px(8)),
+		s.Radius(k.Px(6)), s.NoShrink(true), s.Cursor(s.CursorPointer),
+		s.BorderWidth(1), s.BorderColor(t.Border.Alpha(0.5)),
+		s.TextColor(t.MutedForeground),
+		s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
+	).OnClick(func() {
+		if page > 0 {
+			pageSig.Set(0)
+		} else {
+			pageSig.Set(page + 1)
+		}
+		v.hold()
+	})
+	b.Children(func() {
+		k.Text(label, 12, 16).Style(s.FontWeight(s.Medium))
+	})
+}
+
+func (v *View) openChip(chip thinkingChip) {
+	switch chip.kind {
+	case chipTask:
+		if chip.id != "" {
+			v.openChipLink("task://" + chip.id)
+		}
+	case chipAgent:
+		if chip.id != "" && !v.openChipLink("agent://"+chip.id) && v.env.OpenSession != nil {
+			v.env.OpenSession(chip.id)
+		}
+	case chipListAgents:
+		if v.env.OpenAgents != nil {
+			v.env.OpenAgents()
+		}
+	case chipFile, chipWeb, chipQuery:
+		if chip.open != "" {
+			v.openChipLink(chip.open)
+		}
+	}
+}
+
+func (v *View) openChipLink(u string) bool {
+	if v.md.OnLink != nil {
+		v.md.OnLink(u)
+		return true
+	}
+	return v.env.OnLink != nil && v.env.OnLink(u)
+}
+
+func stepBlockText(step *thinkingStep) string {
+	if step == nil || step.e == nil || step.block < 0 || step.block >= len(step.e.Blocks) {
+		return ""
+	}
+	return step.e.Blocks[step.block].Text
+}
+
+func (v *View) thinkingStepDetail(g *activityGroup, step thinkingStep) {
+	k, t := v.look()
+	ui.Column().Style(
+		s.Background(t.CodeBg), s.Radius(k.Px(6)), s.Padding(k.Px(8), k.Px(10)), s.Gap(k.Px(6)), s.Overflow(s.Clip),
+	).Children(func() {
+		switch step.kind {
+		case stepThinking:
+			ui.Column().Selectable().Children(func() {
+				markdownText(func() string { return stepBlockText(&step) }, func() bool { return true }, v.md.Options(k, mdThinking), false)
+			})
+		case stepCommentary:
+			ui.Column().Selectable().Children(func() {
+				markdownText(func() string { return stepBlockText(&step) }, func() bool { return true }, v.md.Options(k, mdReply), false)
+			})
+		case stepTool, stepAsk, stepMetadata:
+			for i := range step.items {
+				v.thinkingCallDetail(step.items[i].call)
+			}
+			if step.error != "" && len(step.items) == 0 {
+				k.Text(step.error, 11.5, 18).Selectable().Style(s.Font(k.Mono), s.TextColor(t.DestructiveForeground))
+			}
+		case stepWorkstream:
+			v.thinkingWorkstreamDetail(step.call)
+			if step.error != "" {
+				k.Text(step.error, 11.5, 18).Selectable().Style(s.Font(k.Mono), s.TextColor(t.DestructiveForeground))
+			}
+		case stepScript:
+			if step.call != nil {
+				v.scriptDetail(step.call, v.scriptRun(step.call))
+				v.thinkingNestedCalls(step)
+			}
+		case stepWait:
+			if step.call != nil {
+				v.scriptDetail(step.call, v.scriptRun(step.call))
+				v.thinkingNestedCalls(step)
+			}
+		}
+	})
+}
+
+func (v *View) thinkingCallDetail(call *transcript.ToolCall) {
+	if call == nil {
+		return
+	}
+	if custom, ok := toolViewOf(call.Use.Name); ok && custom.Detail != nil {
+		v.customToolDetail(custom, call, v.result(call))
+		return
+	}
+	k, t := v.look()
+	server, name := transcript.ToolName(call.Use.Name)
+	res := v.result(call)
+	title := name
+	if server != "" {
+		title = server + " · " + name
+	}
+	summary := transcript.Summary(call)
+	ui.Column().Style(s.Gap(k.Px(4)), s.MarginBottom(k.Px(4))).Children(func() {
+		ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
+			k.Text(title, 11.5, 17).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.85)), s.NoShrink(true))
+			if summary != "" {
+				k.Text(summary, 11, 17).Style(
+					s.Font(k.Mono), s.TextColor(t.MutedForeground),
+					s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+				)
+			}
+			if res.IsError {
+				k.Icon("circle-x", 12, t.DestructiveForeground)
+			}
+		})
+		mono := func(text string, color s.Color) ui.Element {
+			return k.Text(text, 11.5, 18).Selectable().Style(s.Font(k.Mono), s.TextColor(color))
+		}
+		input := transcript.InputText(call)
+		if res.Diff != nil {
+			mono(input, t.Foreground)
+			v.diffView(res.Diff)
+			return
+		}
+		if input != "" {
+			mono(transcript.TruncateLines(input, resultPreviewLines), t.MutedForeground)
+		}
+		switch {
+		case res.Status != nil:
+			msg := res.Status.Message
+			if msg == "" {
+				if res.Status.Success {
+					msg = l10n.L("Succeeded")
+				} else {
+					msg = l10n.L("Failed")
+				}
+			}
+			color := t.Success
+			if !res.Status.Success {
+				color = t.DestructiveForeground
+			}
+			mono(msg, color)
+		case res.Text != "":
+			color := t.MutedForeground
+			if res.IsError {
+				color = t.DestructiveForeground
+			}
+			mono(transcript.TruncateLines(res.Text, resultPreviewLines), color)
+		}
+		for i, img := range res.Images {
+			v.picture(call.Use.ID+":"+strconv.Itoa(i), img, 240, l10n.L("Picture from %s", call.Use.Name))
+		}
+	})
+}
+
+func (v *View) thinkingWorkstreamDetail(call *transcript.ToolCall) {
+	if call == nil {
+		return
+	}
+	k, t := v.look()
+	body := ""
+	for _, key := range []string{"message", "prompt", "content"} {
+		if s := activityStringInput(call, key); s != "" {
+			body = s
+			break
+		}
+	}
+	if body != "" {
+		ui.Column().Selectable().Children(func() { v.reply(body, mdReply) })
+	}
+	if text := transcript.ResultText(call.Result); text != "" {
+		color := t.MutedForeground
+		if callIsError(call) {
+			color = t.DestructiveForeground
+		}
+		k.Text(transcript.TruncateLines(text, resultPreviewLines), 11.5, 18).Selectable().Style(s.Font(k.Mono), s.TextColor(color))
+	}
+}
+
+// thinkingNestedCalls lists a Script's nested calls inside its single-level
+// detail, section by section, paging 50 at a time so a 993-call run never
+// mounts its whole list.
+func (v *View) thinkingNestedCalls(step thinkingStep) {
+	call := step.call
+	if call == nil || len(call.Nested) == 0 {
+		return
+	}
+	k, t := v.look()
+	pageSig := v.activityPage("nested:" + step.id)
+	ui.Column().Style(s.MarginTop(k.Px(4)), s.Gap(k.Px(2))).Children(func() {
+		ui.DynamicOn(func() int { return pageSig.Get() }, func(page int) {
+			limit := activityPage + page*activityMore
+			if limit > len(call.Nested) {
+				limit = len(call.Nested)
+			}
+			shown := 0
+			full := false
+			renderCall := func(c *transcript.ToolCall) {
+				if shown >= limit {
+					full = true
+					return
+				}
+				shown++
+				if tool, ok := transcript.WorkstreamTool(c); ok {
+					v.workstreamRow(c, tool)
+					return
+				}
+				v.renderToolRowWith(c, toolRowOptions{nestedInScript: true})
+			}
+			sections, unknown := transcript.MapScriptSections(call, v.scriptSections(call))
+			for _, sec := range sections {
+				if len(sec.Calls) == 0 {
+					continue
+				}
+				label := sec.Comment
+				if label == "" {
+					label = sectionFallbackLabel(sec)
+				}
+				k.Text(label, 11, 16).Style(s.Font(k.Mono), s.TextColor(t.MutedForeground), s.SingleLine(true))
+				for _, c := range sec.Calls {
+					renderCall(c)
+					if full {
+						break
+					}
+				}
+				if full {
+					break
+				}
+			}
+			if !full {
+				for _, c := range unknown {
+					renderCall(c)
+					if full {
+						break
+					}
+				}
+			}
+			if limit < len(call.Nested) {
+				v.activityMoreButton(pageSig, len(call.Nested)-limit, activityAllReads(call.Nested))
+			}
+		})
+	})
 }
 
 func sectionFallbackLabel(sec transcript.ScriptCallSection) string {
@@ -408,177 +1240,26 @@ func sectionFallbackLabel(sec transcript.ScriptCallSection) string {
 	return strings.Join(tools, " · ")
 }
 
-func (v *View) activityExpanded(g *activityGroup) {
-	k, _ := v.look()
-	ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
-		for _, it := range g.items {
-			switch it.kind {
-			case actScript:
-				v.activityScriptBlock(g, it)
-			case actWait:
-				v.activityWaitBlock(it)
-			}
+func activityPathSet(calls []*transcript.ToolCall) map[string]struct{} {
+	set := map[string]struct{}{}
+	for _, c := range calls {
+		if c.Use.Name == "Read" {
+			set[activityCallPath(c)] = struct{}{}
 		}
-		v.activityNonScriptSections(g)
-	})
-}
-
-func activityWaitHasDetail(run transcript.ScriptRun) bool {
-	return strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" ||
-		strings.TrimSpace(run.Error) != "" || len(run.Images) > 0 ||
-		strings.TrimSpace(run.Stats) != "" || strings.TrimSpace(run.LogPath) != ""
-}
-
-func (v *View) activityWaitBlock(item activityItem) {
-	k, t := v.look()
-	call := item.call
-	run := v.scriptRun(call)
-	summary := transcript.Summary(call)
-	if summary == "" {
-		summary = transcript.ScriptSummary(call)
 	}
-	hasDetail := activityWaitHasDetail(run)
-	open := v.flag("wait:"+call.Use.ID, false)
-	ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
-		p := v.rowTrigger(open, call.Use.Name+": "+summary)
-		p.Trigger.Children(func() {
-			k.Icon("clock", 14, t.MutedForeground)
-			k.Text(call.Use.Name, 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.NoShrink(true))
-			k.Text(summary, 11.5, 17.25).Style(
-				s.Font(k.Mono), s.TextColor(t.MutedForeground),
-				s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-			)
-			switch {
-			case call.Result == nil || item.running:
-				k.Spinner(13, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
-			case callIsFailedResult(call) || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled":
-				k.Icon("circle-x", 13, t.DestructiveForeground).Label(l10n.L("Failed"))
-			default:
-				k.Icon("check", 13, t.Success).Label(l10n.L("Succeeded"))
-			}
-			if hasDetail {
-				v.quietChevron(open, 12)
-			}
-		})
-		if hasDetail {
-			p.Panel(func(ui.Element) { v.scriptDetail(call, run) })
-		}
-	})
+	return set
 }
 
-func (v *View) activityScriptBlock(g *activityGroup, item activityItem) {
-	k, t := v.look()
-	call := item.call
-	run := v.scriptRun(call)
-	summary := v.scriptSummary(call)
-	open := v.flag("script:"+call.Use.ID, false)
-	ui.Column().Style(s.Gap(k.Px(2))).Children(func() {
-		p := v.rowTrigger(open, call.Use.Name+": "+summary)
-		p.Trigger.Children(func() {
-			k.Icon("braces", 14, t.MutedForeground)
-			k.Text(l10n.L("Script"), 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground), s.NoShrink(true))
-			k.Text(summary, 11.5, 17.25).Style(
-				s.Font(k.Mono), s.TextColor(t.MutedForeground),
-				s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-			)
-			if d := activityDurationMs(g); d >= 1000 {
-				k.Text(transcript.FormatDuration(d), 11.5, 16.5).Style(
-					s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true),
-				)
-			}
-			switch {
-			case call.Result == nil || item.running:
-				k.Spinner(13, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
-			case callIsFailedResult(call) || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled":
-				k.Icon("circle-x", 13, t.DestructiveForeground).Label(l10n.L("Failed"))
-			default:
-				k.Icon("check", 13, t.Success).Label(l10n.L("Succeeded"))
-			}
-			v.quietChevron(open, 12)
-		})
-		p.Panel(func(ui.Element) { v.scriptDetail(call, run) })
-		var failed []*transcript.ToolCall
-		for _, inner := range call.Nested {
-			if callIsFailedResult(inner) {
-				failed = append(failed, inner)
-			}
-		}
-		sections, unknown := transcript.MapScriptSections(call, v.scriptSections(call))
-		var views []transcript.ScriptCallSection
-		for _, sec := range sections {
-			if calls := filterFailedCalls(sec.Calls); len(calls) > 0 {
-				sec.Calls = calls
-				views = append(views, sec)
-			}
-		}
-		if calls := filterFailedCalls(unknown); len(calls) > 0 {
-			views = append(views, transcript.ScriptCallSection{Calls: calls})
-		}
-		if len(failed) == 0 && len(views) == 0 {
-			return
-		}
-		ui.Column().Style(
-			s.MarginLeft(k.Px(7)), s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border),
-			s.BorderStyle(s.Dashed), s.PaddingLeft(k.Px(12)), s.Gap(k.Px(2)),
-		).Children(func() {
-			for _, fc := range failed {
-				v.renderToolRowWith(fc, toolRowOptions{})
-			}
-			for idx, sec := range views {
-				v.activityScriptSection(g, item.key, idx, sec)
-			}
-		})
-	})
-}
-
-func (v *View) activityScriptSection(g *activityGroup, itemKey string, idx int, sec transcript.ScriptCallSection) {
-	k, t := v.look()
-	key := g.key + ":" + itemKey + ":" + strconv.Itoa(idx)
-	defaultOpen := len(sec.Calls) <= 8
-	open := v.flag("actsec:"+key, defaultOpen)
-	label := sec.Comment
-	if label == "" {
-		label = sectionFallbackLabel(sec)
+func activityAllReads(calls []*transcript.ToolCall) bool {
+	if len(calls) == 0 {
+		return false
 	}
-	countText := activitySectionCallsLabel(sec.Calls)
-	ui.Column().Children(func() {
-		p := ui.CollapsibleBase(open)
-		p.Trigger.Label(label+" "+countText).OnChange(func() { v.hold() }).Style(
-			s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
-			s.Height(k.Px(24)), s.Gap(k.Px(6)), s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)),
-			s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
-			s.Hover(s.Background(t.Muted.Alpha(0.6))),
-		)
-		p.Trigger.Children(func() {
-			v.chevron(open, 12, t.MutedForeground)
-			k.Text(label, 11.5, 16.5).Style(
-				s.Font(k.Mono), s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.86)),
-				s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-			)
-			if countText != "" {
-				k.Text(countText, 11.5, 16.5).Style(
-					s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true),
-				)
-			}
-		})
-		p.Panel(func(ui.Element) {
-			pageSig := v.activityPage("actpage:" + key)
-			ui.DynamicOn(func() int {
-				n := activityPage + pageSig.Get()*activityMore
-				if n > len(sec.Calls) {
-					n = len(sec.Calls)
-				}
-				return n
-			}, func(n int) {
-				for _, c := range sec.Calls[:n] {
-					v.renderToolRowWith(c, toolRowOptions{})
-				}
-				if n < len(sec.Calls) {
-					v.activityMoreButton(pageSig, len(sec.Calls)-n, activityAllReads(sec.Calls))
-				}
-			})
-		})
-	})
+	for _, c := range calls {
+		if c.Use.Name != "Read" {
+			return false
+		}
+	}
+	return true
 }
 
 func (v *View) activityMoreButton(pageSig *ui.Signal[int], remaining int, files bool) {
@@ -602,158 +1283,5 @@ func (v *View) activityMoreButton(pageSig *ui.Signal[int], remaining int, files 
 	b.Children(func() {
 		k.Icon("chevron-down", 12, t.MutedForeground)
 		kit.TextOf(k, labelFn, 11.5, 16.5)
-	})
-}
-
-func (v *View) activityNonScriptSections(g *activityGroup) {
-	var thoughts []activityItem
-	var edits, creates, commands, reads, searches, lookups, others []*transcript.ToolCall
-	for _, it := range g.items {
-		switch it.kind {
-		case actThinking:
-			thoughts = append(thoughts, it)
-		case actTool:
-			name := it.call.Use.Name
-			switch {
-			case transcript.IsEditTool(name):
-				edits = append(edits, it.call)
-			case transcript.IsCreateTool(name):
-				creates = append(creates, it.call)
-			case transcript.IsCommandTool(name):
-				commands = append(commands, it.call)
-			case name == "Read":
-				reads = append(reads, it.call)
-			case transcript.IsReadOnlyWorkstreamTool(name):
-				lookups = append(lookups, it.call)
-			case isSearchToolName(name):
-				searches = append(searches, it.call)
-			default:
-				others = append(others, it.call)
-			}
-		}
-	}
-	if len(thoughts) > 0 {
-		v.activityThoughtSection(g, thoughts)
-	}
-	if len(edits) > 0 {
-		label := countL(len(activityUniquePaths(edits)), l10n.N("Edited file · %d"), l10n.N("Edited files · %d"))
-		v.activityCallSection(g, "edits", label, edits, len(edits) <= 8)
-	}
-	if len(creates) > 0 {
-		label := countL(len(activityUniquePaths(creates)), l10n.N("Created file · %d"), l10n.N("Created files · %d"))
-		v.activityCallSection(g, "creates", label, creates, len(creates) <= 8)
-	}
-	if len(commands) > 0 {
-		label := countL(len(commands), l10n.N("Command · %d"), l10n.N("Commands · %d"))
-		v.activityCallSection(g, "commands", label, commands, len(commands) <= 8)
-	}
-	if len(reads) > 0 {
-		label := countL(len(activityPathSet(reads)), l10n.N("Read file · %d"), l10n.N("Read files · %d"))
-		v.activityCallSection(g, "reads", label, reads, len(reads) <= 8)
-	}
-	if len(searches) > 0 {
-		label := countL(len(searches), l10n.N("Search · %d"), l10n.N("Searches · %d"))
-		v.activityCallSection(g, "searches", label, searches, len(searches) <= 8)
-	}
-	if len(lookups) > 0 {
-		label := countL(len(lookups), l10n.N("Lookup · %d"), l10n.N("Lookups · %d"))
-		v.activityCallSection(g, "lookups", label, lookups, len(lookups) <= 8)
-	}
-	if len(others) > 0 {
-		label := countL(len(others), l10n.N("Tool · %d"), l10n.N("Tools · %d"))
-		v.activityCallSection(g, "others", label, others, len(others) <= 8)
-	}
-}
-
-func (v *View) activityCallSection(g *activityGroup, key, label string, calls []*transcript.ToolCall, defaultOpen bool) {
-	k, t := v.look()
-	open := v.flag("actsec:"+g.key+":"+key, defaultOpen)
-	ui.Column().Children(func() {
-		p := ui.CollapsibleBase(open)
-		p.Trigger.Label(label).OnChange(func() { v.hold() }).Style(
-			s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
-			s.Height(k.Px(24)), s.Gap(k.Px(6)), s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)),
-			s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
-			s.Hover(s.Background(t.Muted.Alpha(0.6))),
-		)
-		p.Trigger.Children(func() {
-			v.chevron(open, 12, t.MutedForeground)
-			k.Text(label, 11.5, 16.5).Style(
-				s.Font(k.Mono), s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.86)),
-				s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-			)
-		})
-		p.Panel(func(ui.Element) {
-			pageSig := v.activityPage("actpage:" + g.key + ":" + key)
-			ui.DynamicOn(func() int {
-				n := activityPage + pageSig.Get()*activityMore
-				if n > len(calls) {
-					n = len(calls)
-				}
-				return n
-			}, func(n int) {
-				for _, c := range calls[:n] {
-					v.renderToolRowWith(c, toolRowOptions{})
-				}
-				if n < len(calls) {
-					v.activityMoreButton(pageSig, len(calls)-n, activityAllReads(calls))
-				}
-			})
-		})
-	})
-}
-
-func (v *View) activityThoughtSection(g *activityGroup, items []activityItem) {
-	k, t := v.look()
-	open := v.flag("actsec:"+g.key+":think", false)
-	label := countL(len(items), l10n.N("Thought · %d"), l10n.N("Thoughts · %d"))
-	if d := activityThinkingDuration(g); d >= 1000 {
-		label = countL(len(items), l10n.N("Thought · %d · %s"), l10n.N("Thoughts · %d · %s"), transcript.FormatDuration(d))
-	}
-	ui.Column().Children(func() {
-		p := ui.CollapsibleBase(open)
-		p.Trigger.Label(label).OnChange(func() { v.hold() }).Style(
-			s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
-			s.Height(k.Px(24)), s.Gap(k.Px(6)), s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)),
-			s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
-			s.Hover(s.Background(t.Muted.Alpha(0.6))),
-		)
-		p.Trigger.Children(func() {
-			v.chevron(open, 12, t.MutedForeground)
-			k.Text(label, 11.5, 16.5).Style(
-				s.Font(k.Mono), s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.86)),
-				s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-			)
-		})
-		p.Panel(func(ui.Element) {
-			for _, it := range items {
-				v.activityThinkingRow(g, it)
-			}
-		})
-	})
-}
-
-func (v *View) activityThinkingRow(g *activityGroup, it activityItem) {
-	k, t := v.look()
-	if it.e == nil || it.block < 0 || it.block >= len(it.e.Blocks) {
-		return
-	}
-	block := it.e.Blocks[it.block]
-	open := v.flag("actthink:"+g.key+":"+block.ID, false)
-	label := l10n.L("Reasoning")
-	if block.DurationMs != nil && *block.DurationMs > 0 {
-		label = l10n.L("Reasoned for %s", transcript.FormatDuration(*block.DurationMs))
-	}
-	ui.Column().Children(func() {
-		p := v.disclosure(open, func() string { return label }, 12.5, 18.75, 0)
-		p.Trigger.Style(s.Padding(k.Px(2), k.Px(6)))
-		p.Panel(func(ui.Element) {
-			ui.Column().Selectable().Style(
-				s.MarginTop(k.Px(6)), s.BorderWidth(0, 0, 0, 2), s.BorderColor(t.Border),
-				s.PaddingLeft(k.Px(16)),
-			).Children(func() {
-				markdownText(func() string { return block.Text }, func() bool { return true }, v.md.Options(k, mdThinking), false)
-			})
-		})
 	})
 }
