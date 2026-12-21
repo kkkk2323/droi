@@ -1,3 +1,14 @@
+## 1.107.1 - 2026-12-21
+
+### Changed
+
+- Thinking State: tighten the header and spacing around summaries, replies, and wake cards; keep intermediate assistant replies in the transcript and fold each process segment into its own Thinking State; place the chevron next to the summary, show durations directly, and shorten Chinese summary wording; remove the redundant completed row from the expanded timeline; drive the running 3×3 mark's ripple through MyGo live opacities and keep it still under Reduce Motion (#398).
+
+### Fixed
+
+- Thinking State: hide the redundant turn-end footer and Copy reply when a turn has no visible reply outside the shell, and make Copy reply copy only the visible reply text (#398).
+- Transcript: load older messages automatically only when the list is not at its end, so a short folded transcript keeps its "Load previous messages" action instead of fetching all older pages on open (#398).
+
 ## 1.107.0 - 2026-12-21
 
 ### Changed
