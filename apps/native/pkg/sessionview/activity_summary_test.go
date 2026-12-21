@@ -171,24 +171,28 @@ func TestUnifiedTurnFoldsAllProcessIntoOneThinkingState(t *testing.T) {
 		}},
 	}
 	rows := newViewForRows().cachedRows(entries, "", false)
-	if len(rows) != 4 {
-		t.Fatalf("rows = %d, want user + one Thinking State + final text + turn end: %+v", len(rows), rows)
+	// The assistant text separates two Thinking States: process → body →
+	// process → final reply → turn end.
+	if len(rows) != 6 {
+		t.Fatalf("rows = %d, want user + 2 Thinking States + 2 bodies + turn end: %+v", len(rows), rows)
 	}
-	if rows[1].kind != rowActivitySummary || rows[1].activity == nil {
-		t.Fatalf("row 1 = %+v, want one Thinking State", rows[1])
+	if rows[1].kind != rowActivitySummary || rows[1].activity == nil || rows[3].kind != rowActivitySummary || rows[3].activity == nil {
+		t.Fatalf("rows = %+v, want Thinking States at 1 and 3", rows)
 	}
-	if rows[2].kind != rowBlock || entries[1].Blocks[rows[2].block].Kind != transcript.Text || entries[1].Blocks[rows[2].block].Text != "Final answer." {
-		t.Fatalf("row 2 = %+v, want the final reply outside the fold", rows[2])
+	if rows[2].kind != rowBlock || entries[1].Blocks[rows[2].block].Text != "Working on it now." ||
+		rows[4].kind != rowBlock || entries[1].Blocks[rows[4].block].Text != "Final answer." {
+		t.Fatalf("bodies = %+v, want the assistant texts outside the folds", rows)
 	}
 	g := rows[1].activity
-	if len(activitySummaryRows(rows)) != 1 {
-		t.Fatalf("summaries = %d, want 1", len(activitySummaryRows(rows)))
+	g2 := rows[3].activity
+	if len(activitySummaryRows(rows)) != 2 {
+		t.Fatalf("summaries = %d, want 2", len(activitySummaryRows(rows)))
 	}
 	kinds := make([]thinkingStepKind, len(g.steps))
 	for i, st := range g.steps {
 		kinds[i] = st.kind
 	}
-	want := []thinkingStepKind{stepThinking, stepTool, stepTool, stepCommentary, stepScript, stepWait, stepTool}
+	want := []thinkingStepKind{stepThinking, stepTool, stepTool}
 	if len(kinds) != len(want) {
 		t.Fatalf("steps = %v, want %v", kinds, want)
 	}
@@ -200,11 +204,19 @@ func TestUnifiedTurnFoldsAllProcessIntoOneThinkingState(t *testing.T) {
 	if g.steps[1].cat != catRead || g.steps[1].counts.reads != 2 || g.steps[2].cat != catSearch {
 		t.Fatalf("tool steps = %+v", g.steps[:3])
 	}
-	if g.counts.reads != 2 || g.counts.searches != 1 || g.counts.edits != 1 {
-		t.Fatalf("counts = %+v, want 2 reads, 1 search, 1 edit (deduped across items)", g.counts)
+	if g.counts.reads != 2 || g.counts.searches != 1 || g2.counts.edits != 1 {
+		t.Fatalf("counts = %+v / %+v, want 2 reads, 1 search in the first segment and 1 edit in the second", g.counts, g2.counts)
 	}
-	if got := activityStepDoneLabel(&g.steps[3]); got != "Working on it now." {
-		t.Fatalf("commentary label = %q", got)
+	kinds2 := make([]thinkingStepKind, len(g2.steps))
+	for i, st := range g2.steps {
+		kinds2[i] = st.kind
+	}
+	want2 := []thinkingStepKind{stepScript, stepWait, stepTool}
+	if len(kinds2) != len(want2) {
+		t.Fatalf("second segment steps = %v, want %v", kinds2, want2)
+	}
+	if rows[5].kind != rowTurnEnd || rows[5].reply != "Working on it now.\n\nFinal answer." {
+		t.Fatalf("turn end = %+v, want both visible bodies", rows[5])
 	}
 }
 
@@ -558,7 +570,7 @@ func TestActivityGroupDurationUsesFirstItemTimeNotTurnStart(t *testing.T) {
 	if got := activityDurationMs(g); got != 2000 {
 		t.Fatalf("duration = %v, want 2000ms (not the turn start)", got)
 	}
-	if label := activityCompletedLabel(g); !strings.Contains(label, "Took 2s") || strings.Contains(label, "10m") {
+	if label := activityCompletedLabel(g); !strings.Contains(label, "2s") || strings.Contains(label, "10m") {
 		t.Fatalf("completed label = %q", label)
 	}
 	sameEntry := &activityGroup{startedAt: 600000, endedAt: 600000, thinkingMs: 2000, counts: activityCounts{searches: 1}}

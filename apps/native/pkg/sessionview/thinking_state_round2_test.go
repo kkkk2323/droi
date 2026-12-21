@@ -127,8 +127,8 @@ func TestActivityTurnKeyIsStableWhenFirstItemChanges(t *testing.T) {
 		{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{read}, CreatedAt: 2000},
 	}}}
 	stage2 := []*transcript.Entry{u, {ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{
-		{Kind: transcript.Text, ID: "a1:0", Text: "Looking now.", CreatedAt: 2000},
-		{Kind: transcript.Tools, ID: "a1:1", Calls: []*transcript.ToolCall{read}, CreatedAt: 2000},
+		{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{read}, CreatedAt: 2000},
+		{Kind: transcript.Text, ID: "a1:1", Text: "Looking now.", CreatedAt: 2000},
 	}}}
 	v := newViewForRows()
 	rows1 := v.cachedRows(stage1, "", true)
@@ -281,13 +281,13 @@ func TestActivityNoticeBlocksStayOutOfTheTurn(t *testing.T) {
 	if strings.Contains(label, "503h") || strings.Contains(label, "21d") || strings.Contains(label, "h 22m") {
 		t.Fatalf("a notice stretched the turn: %q", label)
 	}
-	if !strings.Contains(label, "Took 2s") {
-		t.Fatalf("summary = %q, want Took 2s", label)
+	if !strings.Contains(label, "2s") {
+		t.Fatalf("summary = %q, want 2s", label)
 	}
 	for i := range g.steps {
-		step := &g.steps[i]
-		if step.kind == stepCommentary {
-			t.Fatalf("a notice became commentary: %q", activityStepLabel(step))
+		label := activityStepLabel(&g.steps[i])
+		if strings.Contains(label, "Model changed") || strings.Contains(label, "compacted") {
+			t.Fatalf("a notice became a step: %q", label)
 		}
 	}
 	var blocks []string
@@ -317,8 +317,8 @@ func TestActivityNoticeBlocksStayOutOfTheTurn(t *testing.T) {
 	if endRow.end.EndedAt != base+1000 || endRow.end.EndedAt-endRow.end.StartedAt != 1000 {
 		t.Fatalf("the turn end moved with the notice: %+v", endRow.end)
 	}
-	if got := transcript.ReplyText(endRow.turn); got != "The real final answer." {
-		t.Fatalf("Copy reply = %q, want only the real reply", got)
+	if endRow.reply != "The real final answer." {
+		t.Fatalf("Copy reply = %q, want only the real reply", endRow.reply)
 	}
 }
 

@@ -81,9 +81,11 @@ func TestThinkingStateUICompletedExpandedAndKeepsStepDetail(t *testing.T) {
 	h.click(header)
 	h.until("the flat timeline", func() bool {
 		return h.hasText("Steps") && h.hasText("Thought") && h.hasText("Read 2 files") &&
-			h.hasText("Searched 1 time") && h.hasText("Edited 1 file") && h.hasText("Ran 1 command") &&
-			h.hasText("Completed")
+			h.hasText("Searched 1 time") && h.hasText("Edited 1 file") && h.hasText("Ran 1 command")
 	})
+	if h.hasText("Completed") {
+		t.Fatalf("the timeline still ends with a done row: %q", h.tt.Texts())
+	}
 	if !h.hasText("a.go") || !h.hasText("b.go") || !h.hasText("go") {
 		t.Fatalf("resource chips missing: %q", h.tt.Texts())
 	}
@@ -351,7 +353,7 @@ func TestThinkingStateUISingleThinkingNoReasonedRow(t *testing.T) {
 		t.Fatalf("single thinking still rendered an independent Reasoned row: %q", h.tt.Texts())
 	}
 	h.click("Thought for 3s")
-	h.until("the thinking step", func() bool { return h.hasText("Thought") && h.hasText("Completed") })
+	h.until("the thinking step", func() bool { return h.hasText("Thought") })
 	h.click("Thought")
 	h.until("the reasoning", func() bool { return h.hasText("A quiet line of reasoning.") })
 }
@@ -383,21 +385,19 @@ func TestThinkingStateUICommentaryExpands(t *testing.T) {
 		{Role: "assistant", Text: "All done."},
 	}
 	h := newHarness(t, thinkingScenario(msgs...))
-	var header string
-	h.until("the summary", func() bool {
-		for _, s := range h.tt.Texts() {
-			if strings.HasPrefix(s, "Read 1 file") {
-				header = s
-				return true
-			}
-		}
-		return false
+	h.until("the bodies and both Thinking States", func() bool {
+		return h.hasText("Working on the fix now.") && h.hasText("Second paragraph with details.") &&
+			h.hasText("All done.") && h.hasText("Thought for 1s") && h.hasText("Read 1 file")
 	})
-	if h.hasText("Second paragraph with details.") {
-		t.Fatalf("commentary full text showed before expanding: %q", h.tt.Texts())
+	if h.hasText("Steps") {
+		t.Fatalf("a completed turn opened by itself: %q", h.tt.Texts())
 	}
-	h.click(header)
-	h.until("the commentary step", func() bool { return h.hasText("Working on the fix now.") })
-	h.click("Working on the fix now.")
-	h.until("the full commentary", func() bool { return h.hasText("Second paragraph with details.") })
+	var second string
+	for _, s := range h.tt.Texts() {
+		if strings.HasPrefix(s, "Read 1 file") {
+			second = s
+		}
+	}
+	h.click(second)
+	h.until("the second segment's step", func() bool { return h.hasText("Steps") && h.hasText("Read 1 file") })
 }

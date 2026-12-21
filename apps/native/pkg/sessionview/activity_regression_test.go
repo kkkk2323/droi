@@ -105,8 +105,8 @@ func TestActivitySummaryUsesRealMergedEntryTimestamps(t *testing.T) {
 	if got := activityDurationMs(g); got != 5000 {
 		t.Fatalf("summary duration = %v, want 5000ms", got)
 	}
-	if got := activityCompletedLabel(g); got != "Read 1 file · Took 5s" {
-		t.Fatalf("completed label = %q, want Read 1 file · Took 5s", got)
+	if got := activityCompletedLabel(g); got != "Read 1 file · 5s" {
+		t.Fatalf("completed label = %q, want Read 1 file · 5s", got)
 	}
 	// The Task card stays outside the fold, above the final reply.
 	var cards int
@@ -163,14 +163,15 @@ func TestActivitySummaryBackgroundScriptDoesNotStayRunningAfterTerminalWait(t *t
 		t.Fatalf("summaries = %d, want 1: %+v", len(groups), rows)
 	}
 	g := groups[0]
-	if g.running {
-		t.Fatalf("summary stays running after terminal Wait: %+v", g)
+	// The session is still working, but no Script or Wait step stays running.
+	if !g.running || g.current.kind != curNone {
+		t.Fatalf("live summary after terminal Wait = running %v current %+v", g.running, g.current)
 	}
 	if hasRunningActivity(rows) {
 		t.Fatal("a running activity row remains after terminal Wait")
 	}
-	if got := activityCompletedLabel(g); got != "Read 1 file · Took 6s" {
-		t.Fatalf("completed label = %q, want Read 1 file · Took 6s", got)
+	if got := activityCompletedLabel(g); got != "Read 1 file · 6s" {
+		t.Fatalf("completed label = %q, want Read 1 file · 6s", got)
 	}
 	if got := newViewForRows().activityAccessibleLabel(g, time.UnixMilli(9000)); strings.HasPrefix(got, "Running") {
 		t.Fatalf("accessible label = %q, want completed", got)
@@ -276,7 +277,7 @@ func TestActivitySummaryScriptWithoutResultDoesNotStayRunningAfterTerminalWait(t
 	entries := transcript.Build(msgs)
 	rows := newViewForRows().cachedRows(entries, "", true)
 	groups := activitySummaryRows(rows)
-	if len(groups) != 1 || groups[0].running {
+	if len(groups) != 1 || !groups[0].running || groups[0].current.kind != curNone {
 		t.Fatalf("live Script without result after terminal Wait = %+v", groups)
 	}
 	if hasRunningActivity(rows) {
@@ -286,6 +287,10 @@ func TestActivitySummaryScriptWithoutResultDoesNotStayRunningAfterTerminalWait(t
 		if it.running {
 			t.Fatalf("item still running after terminal Wait: %+v", it)
 		}
+	}
+	ended := activitySummaryRows(newViewForRows().cachedRows(entries, "", false))
+	if len(ended) != 1 || ended[0].running {
+		t.Fatalf("ended Script without result after terminal Wait = %+v", ended)
 	}
 }
 

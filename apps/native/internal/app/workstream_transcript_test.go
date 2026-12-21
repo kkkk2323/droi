@@ -367,7 +367,7 @@ func TestOrchestratorTranscriptFoldsConsecutiveActivity(t *testing.T) {
 	var agentHeader string
 	h.until("agent transcript", func() bool {
 		var ok bool
-		agentHeader, ok = h.findPrefix("Read 1 file · Took")
+		agentHeader, ok = h.findPrefix("Read 1 file · ")
 		return ok
 	})
 	if h.hasText("Used Read") || h.hasText("Activity ·") {

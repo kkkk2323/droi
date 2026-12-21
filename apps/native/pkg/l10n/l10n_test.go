@@ -208,3 +208,34 @@ func TestSetAppName(t *testing.T) {
 		t.Errorf("back to Droi: %q, %q", got, AppName())
 	}
 }
+
+// Chinese summary wording stays concise: no repeated 已, no redundant 用时,
+// and the duration stands alone.
+func TestChineseSummaryWordingIsConcise(t *testing.T) {
+	want := map[string]string{
+		"Updated %d task":      "更新 %d 个任务",
+		"Updated %d tasks":     "更新 %d 个任务",
+		"Created %d task":      "创建 %d 个任务",
+		"Deleted %d task":      "删除 %d 个任务",
+		"Messaged %d agent":    "通知 %d 个 Agent",
+		"Spawned %d agent":     "启动 %d 个 Agent",
+		"Wrote %d shared file": "写入 %d 个共享文件",
+		"Sent %d report":       "发送 %d 份汇报",
+		"Edited %d file":       "编辑 %d 个文件",
+		"Created %d file":      "创建 %d 个文件",
+		"Read %d file":         "读取 %d 个文件",
+		"Ran %d command":       "运行 %d 条命令",
+		"Ran %d tool":          "运行 %d 个工具",
+		"Searched %d time":     "搜索 %d 次",
+		"Looked up %d time":    "查询 %d 次",
+		"Thought for %s":       "思考 %s",
+	}
+	for k, w := range want {
+		if got := zh[k]; got != w {
+			t.Errorf("%q = %q, want %q", k, got, w)
+		}
+	}
+	if _, ok := zh["Took %s"]; ok {
+		t.Error("the Took duration key should be gone: durations stand alone")
+	}
+}
