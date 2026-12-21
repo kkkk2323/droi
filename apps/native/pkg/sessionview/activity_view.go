@@ -588,7 +588,10 @@ func (v *View) thinkingMark(k *kit.Kit, t *theme.Tokens, slot *rowSlot) ui.Eleme
 			}
 		})
 	}
-	box := ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(16)), s.NoShrink(true))
+	box := ui.Box().Style(
+		s.Width(k.Px(16)), s.Height(k.Px(16)), s.NoShrink(true),
+		s.Align(s.Center), s.Justify(s.Center), s.PaddingTop(k.Px(1)),
+	)
 	box.Children(func() {
 		running := func() bool {
 			g := slot.data.Get().activity

@@ -252,7 +252,10 @@ type View struct {
 	runningActivitySig *ui.Signal[bool]
 
 	// Currently mounted virtual list element (nil while unmounted).
-	listEl          *ui.ListElement[*rowSlot, string]
+	listEl *ui.ListElement[*rowSlot, string]
+	// listScroll tracks the transcript list's scroll offsets reactively, so the
+	// TurnRail's active mark follows wheel and scrollbar movement.
+	listScroll      *ui.ScrollState
 	disableAutoTrim bool
 	// fetchOlderPage and topUpPages replace the controller's older-page fetch
 	// and page cap in tests; nil and 0 use the controller and autoTopUpMaxPages.
@@ -361,6 +364,7 @@ func New(id string, env Env) *View {
 		noticesSig:         ui.NewSignalFunc[[]transcript.Notice](nil, sameNoticesSlice),
 		listItems:          ui.NewSignalFunc[[]*rowSlot](initialSlots, nil),
 		listWidthSig:       ui.NewSignal[float32](0),
+		listScroll:         ui.NewScrollState(),
 		permsSig:           ui.NewSignalFunc[[]controller.Permission](nil, nil),
 		asksSig:            ui.NewSignalFunc[[]controller.AskUser](nil, nil),
 		errSig:             ui.NewSignal(""),
@@ -1413,14 +1417,25 @@ func (v *View) Built() int64 { return v.built }
 func (v *View) Entries() []*transcript.Entry { return v.entriesSig.Get() }
 
 // ReadingEntry is the entry of the first row in view, nil while the list
-// shows its end or its lead.
+// shows its end.
 func (v *View) ReadingEntry() *transcript.Entry {
 	if v.listEl == nil || !v.listEl.Valid() {
 		return nil
 	}
+	// Visible() reads the virtual list's last laid-out bounds without a
+	// signal; reading the scroll offset subscribes a reactive caller to
+	// every wheel or scrollbar movement so the TurnRail mark follows it.
+	if v.listScroll != nil {
+		_ = v.listScroll.Y()
+	}
+	if v.listEl.AtEnd() {
+		return nil
+	}
 	rows := v.rowCache.rows
-	if first, _ := v.listEl.Visible(); !v.listEl.AtEnd() && first >= 1 && first-1 < len(rows) {
-		return rows[first-1].e
+	first, _ := v.listEl.Visible()
+	row := max(first-1, 0)
+	if row < len(rows) {
+		return rows[row].e
 	}
 	return nil
 }

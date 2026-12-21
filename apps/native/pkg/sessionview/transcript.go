@@ -57,6 +57,7 @@ func (v *View) transcriptView() {
 				v.listWidthSig.Set(inner + 2*scrollGutter)
 				v.setRoom(inner)
 			}).Style(s.Width(s.Fill), s.Height(s.Fill), s.PaddingX(scrollGutter))
+			list.TrackScroll(v.listScroll)
 
 			v.listEl = list
 			ui.OnCleanup(func() {

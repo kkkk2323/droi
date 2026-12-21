@@ -167,8 +167,8 @@ func TestActivitySummaryBackgroundScriptDoesNotStayRunningAfterTerminalWait(t *t
 	if !g.running || g.current.kind != curNone {
 		t.Fatalf("live summary after terminal Wait = running %v current %+v", g.running, g.current)
 	}
-	if hasRunningActivity(rows) {
-		t.Fatal("a running activity row remains after terminal Wait")
+	if !hasRunningActivity(rows) {
+		t.Fatal("a running Thinking State without a current action should hide the bottom activity row")
 	}
 	if got := activityCompletedLabel(g); got != "Read 1 file · 6s" {
 		t.Fatalf("completed label = %q, want Read 1 file · 6s", got)
@@ -280,8 +280,8 @@ func TestActivitySummaryScriptWithoutResultDoesNotStayRunningAfterTerminalWait(t
 	if len(groups) != 1 || !groups[0].running || groups[0].current.kind != curNone {
 		t.Fatalf("live Script without result after terminal Wait = %+v", groups)
 	}
-	if hasRunningActivity(rows) {
-		t.Fatal("live Script without result still has a running activity row after terminal Wait")
+	if !hasRunningActivity(rows) {
+		t.Fatal("a live Script without result should hide the bottom activity row after terminal Wait")
 	}
 	for _, it := range groups[0].items {
 		if it.running {
@@ -291,6 +291,32 @@ func TestActivitySummaryScriptWithoutResultDoesNotStayRunningAfterTerminalWait(t
 	ended := activitySummaryRows(newViewForRows().cachedRows(entries, "", false))
 	if len(ended) != 1 || ended[0].running {
 		t.Fatalf("ended Script without result after terminal Wait = %+v", ended)
+	}
+}
+
+// Between steps the Thinking State header owns the Thinking label; the bottom
+// activity row must not render a second Thinking label below it.
+func TestRunningThinkingStateOwnsTheThinkingLabel(t *testing.T) {
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "Run the tests"},
+		{Role: "assistant", Content: []map[string]any{
+			thinkingToolUse("r1", "Read", map[string]any{"file_path": "apps/a.go"}),
+		}},
+		thinkingToolResult("r1", "package a"),
+	}
+	h := newHarness(t, thinkingScenario(msgs...))
+	h.markWorking(protocol.DroidWorkingStateThinking)
+	h.until("the running Thinking State", func() bool {
+		return h.hasText("Thinking") && h.hasText("Steps")
+	})
+	n := 0
+	for _, s := range h.tt.Texts() {
+		if s == "Thinking" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("Thinking appears %d times, want only the header: %q", n, h.tt.Texts())
 	}
 }
 

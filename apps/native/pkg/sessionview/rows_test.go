@@ -408,3 +408,17 @@ func TestScriptsFoldIntoStepsWithoutNestedRows(t *testing.T) {
 		t.Fatalf("script steps lost their calls: %+v", g.steps)
 	}
 }
+
+// rowOf still finds a row whose cached entry pointer is stale when an entry
+// with the same ID replaced it, so jumps keep working across incremental cuts.
+func TestRowOfMatchesEntryIDWhenPointerDiffers(t *testing.T) {
+	stored := &transcript.Entry{ID: "a1"}
+	rows := []transcriptRow{{kind: rowBlock, key: "a1/0", e: stored}}
+	fresh := &transcript.Entry{ID: "a1"}
+	if got := rowOf(rows, fresh); got != 1 {
+		t.Fatalf("rowOf(stale pointer) = %d, want 1", got)
+	}
+	if got := rowOf(rows, &transcript.Entry{ID: "other"}); got != -1 {
+		t.Fatalf("rowOf(other entry) = %d, want -1", got)
+	}
+}

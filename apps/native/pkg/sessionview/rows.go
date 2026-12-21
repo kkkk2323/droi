@@ -936,10 +936,14 @@ func (v *View) queuedRecord(records []transcript.QueuedRecord) {
 
 // rowOf is the list row where entry starts: row 0 is the lead.
 func rowOf(rows []transcriptRow, e *transcript.Entry) int {
+	match := -1
 	for i, r := range rows {
 		if r.e == e {
 			return i + 1
 		}
+		if match < 0 && e != nil && e.ID != "" && r.e != nil && r.e.ID == e.ID {
+			match = i + 1
+		}
 	}
-	return -1
+	return match
 }
