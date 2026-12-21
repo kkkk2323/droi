@@ -1,3 +1,9 @@
+## 1.107.2 - 2026-12-21
+
+### Fixed
+
+- Thinking State: keep failed segments and failed steps collapsed by default instead of opening error output and Script source automatically; the red failure mark, failure count, and failed-step cue stay visible, and opening the segment and step shows the details on demand. A failed turn that was still running collapses when it finishes unless the user opened it manually (#400).
+
 ## 1.107.1 - 2026-12-21
 
 ### Changed
