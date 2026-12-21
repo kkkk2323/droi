@@ -148,10 +148,11 @@ func (v *View) promptsWaiting() bool {
 	return WaitsOnUser(perms, asks)
 }
 
-// thinkingDefaultOpen is a segment's automatic open state: running, waiting
-// for the user, or failed opens it; an earlier finished segment collapses.
+// thinkingDefaultOpen is a segment's automatic open state: running or waiting
+// for the user opens it; finished segments, failed ones included, stay closed
+// until the user opens them.
 func thinkingDefaultOpen(g *activityGroup) bool {
-	return g != nil && (g.running || g.waiting || g.failed > 0)
+	return g != nil && (g.running || g.waiting)
 }
 
 func (v *View) thinkingOpenFor(g *activityGroup) *ui.Signal[bool] {
@@ -199,7 +200,7 @@ func (v *View) syncThinkingOpen() {
 		if _, chosen := v.thinkingUser[g.key]; chosen {
 			continue
 		}
-		want := g.running || g.failed > 0 || (g.atTail && (g.waiting || waiting))
+		want := g.running || (g.atTail && (g.waiting || waiting))
 		if sig.Peek() != want {
 			sig.Set(want)
 		}
@@ -745,14 +746,12 @@ func (v *View) stepIcon(step *thinkingStep) string {
 	return ""
 }
 
-// stepAutoOpen is a step's automatic open state: a failed step, or one whose
-// tool the app asked to open, opens itself.
+// stepAutoOpen is a step's automatic open state: a tool the app asked to open
+// opens itself. A failed step keeps its red marker and label but stays closed
+// until the user opens it.
 func (v *View) stepAutoOpen(step *thinkingStep) bool {
 	if step == nil {
 		return false
-	}
-	if step.status == stepFailedStatus {
-		return true
 	}
 	if custom, ok := v.stepCustom(step); ok {
 		return custom.Open

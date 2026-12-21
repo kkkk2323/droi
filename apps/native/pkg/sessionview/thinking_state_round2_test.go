@@ -188,18 +188,20 @@ func thinkingNotifyText(t *testing.T, h *harness, id, text string) {
 	})
 }
 
-// A step that fails while the turn runs opens itself, for a tool, a Script
-// and a WaitForScript alike.
-func TestThinkingStateUIRunningStepOpensWhenItFails(t *testing.T) {
+// A failure while the turn runs keeps its step closed, and when the turn
+// finishes the segment collapses too, leaving the red failure count on its
+// header until the user opens it.
+func TestThinkingStateUIRunningFailureStaysClosed(t *testing.T) {
 	cases := []struct {
 		name   string
 		tool   string
 		input  map[string]any
+		label  string
 		output string
 	}{
-		{"tool", "Execute", map[string]any{"command": "go test ./..."}, "boom-output"},
-		{"script", transcript.ScriptTool, map[string]any{"script": "// boom\nthrow new Error('x')"}, "boom-script-output"},
-		{"wait", transcript.WaitForScriptTool, map[string]any{"runId": "run-1"}, "boom-wait-output"},
+		{"tool", "Execute", map[string]any{"command": "go test ./..."}, "Failed to run Execute", "boom-output"},
+		{"script", transcript.ScriptTool, map[string]any{"script": "// boom\nthrow new Error('x')"}, "Failed to run Script", "boom-script-output"},
+		{"wait", transcript.WaitForScriptTool, map[string]any{"runId": "run-1"}, "Failed to run WaitForScript", "boom-wait-output"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -214,7 +216,19 @@ func TestThinkingStateUIRunningStepOpensWhenItFails(t *testing.T) {
 				t.Fatalf("the failure output showed while running: %q", h.tt.Texts())
 			}
 			thinkingNotifyToolResult(t, h, "c1", c.output, true)
-			h.until("the failed step auto-opened", func() bool { return h.hasText(c.output) })
+			h.until("the failed step label", func() bool { return h.hasText(c.label) })
+			if h.hasText(c.output) {
+				t.Fatalf("the failed step opened by default: %q", h.tt.Texts())
+			}
+			h.click(c.label)
+			h.until("the failed step opened manually", func() bool { return h.hasText(c.output) })
+			thinkingNotifyText(t, h, "done", "The run failed.")
+			h.until("the finished failed turn", func() bool {
+				return h.hasText("The run failed.") && h.hasText("1 failed") && !h.hasText("Steps")
+			})
+			if h.hasText(c.output) {
+				t.Fatalf("the finished failed turn kept its detail open: %q", h.tt.Texts())
+			}
 		})
 	}
 }
@@ -223,19 +237,67 @@ func TestThinkingStateUIRunningStepOpensWhenItFails(t *testing.T) {
 func TestThinkingStateUIStepManualCloseSurvivesUpdate(t *testing.T) {
 	msgs := []fakedaemon.Message{
 		{Role: "user", Text: "Run it"},
+		{Role: "assistant", Content: []map[string]any{
+			thinkingToolUse("c1", "Execute", map[string]any{"command": "go test ./..."}),
+			thinkingToolUse("r1", "Read", map[string]any{"file_path": "apps/a.go"}),
+		}},
+	}
+	h := newHarness(t, thinkingScenario(msgs...))
+	h.markWorking(protocol.DroidWorkingStateExecutingTool)
+	h.until("the running timeline", func() bool { return h.hasText("Steps") })
+	thinkingNotifyToolResult(t, h, "c1", "boom-output", true)
+	h.until("the failed step label", func() bool { return h.hasText("Failed to run Execute") })
+	if h.hasText("boom-output") {
+		t.Fatalf("the failed step opened by default: %q", h.tt.Texts())
+	}
+	h.click("Failed to run Execute")
+	h.until("the failed step opened manually", func() bool { return h.hasText("boom-output") })
+	h.click("Failed to run Execute")
+	h.until("the manual collapse", func() bool { return !h.hasText("boom-output") })
+	thinkingNotifyToolResult(t, h, "r1", "package a", false)
+	h.until("the read step finished", func() bool { return h.hasText("Read 1 file") })
+	if h.hasText("boom-output") {
+		t.Fatalf("the later update reopened the step: %q", h.tt.Texts())
+	}
+}
+
+// lastActivityLabel is the accessible name of the last Thinking State header.
+func lastActivityLabel(t *testing.T, h *harness) string {
+	t.Helper()
+	var g *activityGroup
+	for i := range h.v.rowCache.rows {
+		r := &h.v.rowCache.rows[i]
+		if r.kind == rowActivitySummary && r.activity != nil {
+			g = r.activity
+		}
+	}
+	if g == nil {
+		t.Fatal("no Thinking State")
+	}
+	return h.v.activityAccessibleLabel(g, h.clock)
+}
+
+// A user who opens a failed turn while it runs keeps it open after it finishes.
+func TestThinkingStateUIFailedTurnManualOpenSurvivesFinish(t *testing.T) {
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "Run it"},
 		{Role: "assistant", Content: []map[string]any{thinkingToolUse("c1", "Execute", map[string]any{"command": "go test ./..."})}},
 	}
 	h := newHarness(t, thinkingScenario(msgs...))
 	h.markWorking(protocol.DroidWorkingStateExecutingTool)
 	h.until("the running timeline", func() bool { return h.hasText("Steps") })
 	thinkingNotifyToolResult(t, h, "c1", "boom-output", true)
-	h.until("the failed step auto-opened", func() bool { return h.hasText("boom-output") })
+	h.until("the failed step label", func() bool { return h.hasText("Failed to run Execute") })
+	h.click(lastActivityLabel(t, h))
+	h.until("the manual close", func() bool { return !h.hasText("Steps") })
+	h.click(lastActivityLabel(t, h))
+	h.until("the manual open lock", func() bool { return h.hasText("Steps") })
 	h.click("Failed to run Execute")
-	h.until("the manual collapse", func() bool { return !h.hasText("boom-output") })
-	thinkingNotifyText(t, h, "later", "Still here.")
-	h.until("the later text", func() bool { return h.hasText("Still here.") })
-	if h.hasText("boom-output") {
-		t.Fatalf("the later update reopened the step: %q", h.tt.Texts())
+	h.until("the failed step opened manually", func() bool { return h.hasText("boom-output") })
+	thinkingNotifyText(t, h, "done", "The run failed.")
+	h.until("the finished turn", func() bool { return h.hasText("The run failed.") && h.hasText("1 failed") })
+	if !h.hasText("Steps") || !h.hasText("boom-output") {
+		t.Fatalf("the user's manual open was overridden: %q", h.tt.Texts())
 	}
 }
 
@@ -482,34 +544,56 @@ func stepsScenario(t *testing.T, n, failedAt int) []fakedaemon.Message {
 	}
 }
 
-// A long failed turn mounts its first page plus the failed step, and each
-// "Show more" reveals the next page until every step shows.
+// A long failed turn stays collapsed until opened; then it mounts its first
+// page plus the failed step, and each "Show more" reveals the next page until
+// every step shows.
 func TestThinkingStateUILongTurnPagesSteps(t *testing.T) {
 	h := newHarness(t, thinkingScenario(stepsScenario(t, 120, 100)...))
-	h.until("the failed turn", func() bool {
-		return h.hasText("1 failed") && h.hasText("Failed to run Execute") && h.hasText("boom-output")
+	var header string
+	h.until("the failed summary", func() bool {
+		for _, s := range h.tt.Texts() {
+			if strings.HasPrefix(s, "Ran 59 commands") && strings.Contains(s, "1 failed") {
+				header = s
+			}
+		}
+		return header != "" && h.hasText("Done.")
 	})
+	if h.hasText("Steps") || h.hasText("Failed to run Execute") || h.hasText("boom-output") {
+		t.Fatalf("a failed turn opened by default: %q", h.tt.Texts())
+	}
+	h.click(header)
+	h.until("the failed segment", func() bool {
+		return h.hasText("Steps") && h.hasText("Failed to run Execute")
+	})
+	if h.hasText("boom-output") {
+		t.Fatalf("the failed step opened by default: %q", h.tt.Texts())
+	}
 	if !h.hasText("file001.go") {
 		t.Fatalf("the first page is missing: %q", h.tt.Texts())
 	}
 	if h.hasText("file081.go") || h.hasText("file111.go") {
 		t.Fatalf("a step beyond the first page mounted: %q", h.tt.Texts())
 	}
-	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 2000)
+	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 100000)
+	h.frame()
+	h.click("Failed to run Execute")
+	h.until("the failed step detail", func() bool { return h.hasText("boom-output") })
+	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 100000)
 	h.frame()
 	h.click("Show 69 more steps")
 	h.until("the second page", func() bool { return h.hasText("file081.go") && h.hasText("Show 19 more steps") })
 	if h.hasText("file111.go") {
 		t.Fatalf("the second page mounted too much: %q", h.tt.Texts())
 	}
-	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 4000)
+	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 100000)
 	h.frame()
 	h.click("Show 19 more steps")
 	h.until("every step", func() bool { return h.hasText("file111.go") && !h.hasText("Show 19 more steps") })
 }
 
-// A 954-step failed turn mounts one page at first: the frame and scroll stay
-// cheap, and the failed step deep in the turn is still on screen.
+// A 954-step failed turn starts collapsed, and once opened mounts one page at
+// first: the frame and scroll stay cheap, and the failed step deep in the
+// turn is still on screen.
 func TestThinkingStateUILongTurnStaysCheap(t *testing.T) {
 	theme.RegisterFonts()
 	const sessionID = "sess-long-turn"
@@ -561,11 +645,38 @@ func TestThinkingStateUILongTurnStaysCheap(t *testing.T) {
 
 	t0 := time.Now()
 	tt.Frame()
-	first := time.Since(t0)
-	stats := tt.Stats()
+	collapsed := time.Since(t0)
 	texts := strings.Join(tt.Texts(), "\n")
-	if !strings.Contains(texts, "Failed to run Execute") || !strings.Contains(texts, "boom-output") {
+	if !strings.Contains(texts, "1 failed") {
+		t.Fatalf("the failed summary is missing: %q", texts)
+	}
+	if strings.Contains(texts, "Failed to run Execute") || strings.Contains(texts, "boom-output") || strings.Contains(texts, "Show 903 more steps") {
+		t.Fatalf("a failed turn opened by default: %q", texts)
+	}
+	var header string
+	for _, s := range tt.Texts() {
+		if strings.HasPrefix(s, "Ran 476 commands") && strings.Contains(s, "1 failed") {
+			header = s
+		}
+	}
+	if header == "" {
+		t.Fatalf("no failed header in %q", tt.Texts())
+	}
+	before := tt.Stats()
+	t1 := time.Now()
+	if err := tt.Click(header); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	first := time.Since(t1)
+	after := tt.Stats()
+	made := after.Made - before.Made
+	texts = strings.Join(tt.Texts(), "\n")
+	if !strings.Contains(texts, "Failed to run Execute") {
 		t.Fatalf("the failed step is missing: %q", texts)
+	}
+	if strings.Contains(texts, "boom-output") {
+		t.Fatalf("the failed step opened by default: %q", texts)
 	}
 	if !strings.Contains(texts, "Show 903 more steps") {
 		t.Fatalf("the pager is missing: %q", texts)
@@ -573,20 +684,23 @@ func TestThinkingStateUILongTurnStaysCheap(t *testing.T) {
 	if strings.Contains(texts, "file701.go") {
 		t.Fatalf("a hidden step mounted: %q", texts)
 	}
-	t1 := time.Now()
+	t2 := time.Now()
 	tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 600)
 	tt.Frame()
-	scroll := time.Since(t1)
-	t.Logf("954 steps: first frame %v, scroll frame %v, made=%d measured=%d arranged=%d painted=%d texts=%d",
-		first, scroll, stats.Made, stats.Measured, stats.Arranged, stats.Painted, len(tt.Texts()))
+	scroll := time.Since(t2)
+	t.Logf("954 steps: collapsed frame %v, expanded frame %v, scroll frame %v, made=%d measured=%d arranged=%d painted=%d texts=%d",
+		collapsed, first, scroll, made, after.Measured-before.Measured, after.Arranged-before.Arranged, after.Painted-before.Painted, len(tt.Texts()))
+	if collapsed > 150*time.Millisecond {
+		t.Errorf("collapsed frame took %v, want under 150ms", collapsed)
+	}
 	if first > 150*time.Millisecond {
-		t.Errorf("first frame took %v, want under 150ms", first)
+		t.Errorf("expanded frame took %v, want under 150ms", first)
 	}
 	if scroll > 150*time.Millisecond {
 		t.Errorf("scroll frame took %v, want under 150ms", scroll)
 	}
-	if stats.Made > 8000 {
-		t.Errorf("first frame made %d widgets, want under 8000", stats.Made)
+	if made > 8000 {
+		t.Errorf("expanded frame made %d widgets, want under 8000", made)
 	}
 }
 

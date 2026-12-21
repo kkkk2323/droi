@@ -98,7 +98,7 @@ func TestThinkingStateUICompletedExpandedAndKeepsStepDetail(t *testing.T) {
 	h.until("detail kept open", func() bool { return h.hasText("Steps") && h.hasText("package a") })
 }
 
-func TestThinkingStateUIFailedAutoOpenAndManualCollapse(t *testing.T) {
+func TestThinkingStateUIFailedTurnStaysCollapsedUntilOpened(t *testing.T) {
 	msgs := []fakedaemon.Message{
 		{Role: "user", Text: "Run the tests"},
 		{Role: "assistant", Content: []map[string]any{
@@ -112,18 +112,27 @@ func TestThinkingStateUIFailedAutoOpenAndManualCollapse(t *testing.T) {
 		{Role: "assistant", Text: "The tests failed."},
 	}
 	h := newHarness(t, thinkingScenario(msgs...))
-	h.until("the failed turn auto-open", func() bool {
-		return h.hasText("1 failed") && h.hasText("Failed to run Execute") && h.hasText("FAIL: boom")
-	})
 	var header string
-	for _, s := range h.tt.Texts() {
-		if strings.HasPrefix(s, "Read 1 file") && strings.Contains(s, "1 failed") {
-			header = s
+	h.until("the failed summary stays collapsed", func() bool {
+		for _, s := range h.tt.Texts() {
+			if strings.HasPrefix(s, "Read 1 file") && strings.Contains(s, "1 failed") {
+				header = s
+			}
 		}
+		return header != "" && h.hasText("The tests failed.")
+	})
+	if h.hasText("Steps") || h.hasText("Failed to run Execute") || h.hasText("FAIL: boom") {
+		t.Fatalf("a failed turn opened by default: %q", h.tt.Texts())
 	}
-	if header == "" {
-		t.Fatalf("no failed header in %q", h.tt.Texts())
+	h.click(header)
+	h.until("the failed segment opened manually", func() bool {
+		return h.hasText("Steps") && h.hasText("Failed to run Execute")
+	})
+	if h.hasText("FAIL: boom") {
+		t.Fatalf("the failed step opened by default: %q", h.tt.Texts())
 	}
+	h.click("Failed to run Execute")
+	h.until("the failed step opened manually", func() bool { return h.hasText("FAIL: boom") })
 	h.click(header)
 	h.until("manual collapse", func() bool { return !h.hasText("Steps") && !h.hasText("FAIL: boom") })
 	// A later update to the same turn must not reopen it over the user's choice.

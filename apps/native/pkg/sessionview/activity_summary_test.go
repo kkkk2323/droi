@@ -258,7 +258,7 @@ func TestSingleThinkingAndSingleToolUseThinkingState(t *testing.T) {
 	}
 }
 
-func TestFailedStepAutoOpensAndHeaderShowsFailed(t *testing.T) {
+func TestFailedStepStaysCollapsedAndHeaderShowsFailed(t *testing.T) {
 	isErr := true
 	failed := &transcript.ToolCall{
 		Use:    protocol.ToolUse{ID: "x1", Name: "Execute"},
@@ -282,8 +282,8 @@ func TestFailedStepAutoOpensAndHeaderShowsFailed(t *testing.T) {
 	if g.failed != 1 {
 		t.Fatalf("failed = %d, want 1", g.failed)
 	}
-	if !thinkingDefaultOpen(g) {
-		t.Fatal("a failed turn is not open by default")
+	if thinkingDefaultOpen(g) {
+		t.Fatal("a failed turn is open by default")
 	}
 	var failedStep *thinkingStep
 	for i := range g.steps {
@@ -296,6 +296,9 @@ func TestFailedStepAutoOpensAndHeaderShowsFailed(t *testing.T) {
 	}
 	if got := activityStepLabel(failedStep); got != "Failed to run Execute" {
 		t.Fatalf("failed label = %q", got)
+	}
+	if newViewForRows().stepAutoOpen(failedStep) {
+		t.Fatal("a failed step is open by default")
 	}
 	label := activityCompletedLabel(g)
 	if !strings.Contains(label, "1 failed") || strings.Contains(label, "Ran 1 command") {
@@ -523,11 +526,17 @@ func TestThinkingOpenTriStateAndSync(t *testing.T) {
 	if open.Peek() {
 		t.Fatal("completed turn did not auto-collapse")
 	}
-	g = &activityGroup{key: "think:1", failed: 1, atTail: true}
+	g = &activityGroup{key: "think:1", running: true, failed: 1, atTail: true}
 	v.rowCache.rows = []transcriptRow{{kind: rowActivitySummary, key: g.key, activity: g}}
 	v.syncThinkingOpen()
 	if !open.Peek() {
-		t.Fatal("failed turn did not auto-open")
+		t.Fatal("a running turn with a failure did not auto-open")
+	}
+	g = &activityGroup{key: "think:1", failed: 1, atTail: true}
+	v.rowCache.rows = []transcriptRow{{kind: rowActivitySummary, key: g.key, activity: g}}
+	v.syncThinkingOpen()
+	if open.Peek() {
+		t.Fatal("a finished failed turn did not auto-collapse")
 	}
 	g = &activityGroup{key: "think:1", waiting: true, atTail: true}
 	v.rowCache.rows = []transcriptRow{{kind: rowActivitySummary, key: g.key, activity: g}}
@@ -545,7 +554,7 @@ func TestThinkingOpenTriStateAndSync(t *testing.T) {
 	}
 	v.thinkingUser[g.key] = 1
 	open.Set(true)
-	g = &activityGroup{key: "think:1", atTail: true}
+	g = &activityGroup{key: "think:1", failed: 1, atTail: true}
 	v.rowCache.rows = []transcriptRow{{kind: rowActivitySummary, key: g.key, activity: g}}
 	v.syncThinkingOpen()
 	if !open.Peek() {

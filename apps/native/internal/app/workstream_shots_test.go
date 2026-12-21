@@ -299,9 +299,24 @@ func TestWorkstreamShotsForTheReview(t *testing.T) {
 		h.openOrchestrator()
 		h.until("activity and rename", func() bool {
 			return h.hasText("Spawned 1 agent · Read 1 file · 3s") && h.hasText("Ran 1 tool · 2s · 1 failed") &&
-				h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch") &&
 				h.hasText("Started the initial investigation.")
 		})
+		if h.hasText("Renamed gRPC API") || h.hasText("Failed to rename SDK switch") {
+			t.Fatalf("a failed rename segment opened by default: %q", h.tt.Texts())
+		}
+		header, ok := h.findPrefix("Ran 1 tool · 2s · 1 failed")
+		if !ok {
+			t.Fatalf("no failed header in %q", h.tt.Texts())
+		}
+		h.click(header)
+		h.until("the rename steps", func() bool {
+			return h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch")
+		})
+		if h.hasText("The user renamed agent") {
+			t.Fatalf("the failed rename step opened by default: %q", h.tt.Texts())
+		}
+		h.click("Failed to rename SDK switch")
+		h.until("the failure detail", func() bool { return h.hasText("The user renamed agent") })
 		h.shot("workstream-sync-07-transcript-activity-rename")
 	})
 	t.Run("zh archived long title and multi pr", func(t *testing.T) {
