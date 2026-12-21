@@ -598,12 +598,19 @@ func (v *sessionView) turnRail(sessR ui.Reader[*session.Session], widthR ui.Read
 }
 
 func (v *sessionView) entryIndex(e *transcript.Entry) int {
+	if e == nil {
+		return -1
+	}
+	match := -1
 	for i, x := range v.Entries() {
 		if x == e {
 			return i
 		}
+		if match < 0 && e.ID != "" && x != nil && x.ID == e.ID {
+			match = i
+		}
 	}
-	return -1
+	return match
 }
 
 func (v *sessionView) jumpTo(it railItem) {

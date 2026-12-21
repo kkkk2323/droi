@@ -1561,11 +1561,12 @@ func (v *View) scriptSections(call *transcript.ToolCall) []transcript.ScriptSect
 	return s
 }
 
-// hasRunningActivity reports whether any Thinking State row is running with a
-// current action, so the bottom activity row need not repeat it.
+// hasRunningActivity reports whether any Thinking State row is running, so
+// the bottom activity row need not repeat it while the model is between steps
+// with no current action.
 func hasRunningActivity(rows []transcriptRow) bool {
 	for _, r := range rows {
-		if r.kind == rowActivitySummary && r.activity != nil && r.activity.running && r.activity.current.kind != curNone {
+		if r.kind == rowActivitySummary && r.activity != nil && r.activity.running {
 			return true
 		}
 	}
