@@ -92,7 +92,8 @@ func TestStreamingTailTextKeepsFold(t *testing.T) {
 	}
 	d = bl.BuildWithNoticesDelta(msgs, nil)
 	rows3 := v.cachedRows(d.Entries, "a1", true)
-	if rows3[streamIdx].block == oldBlock {
+	stream := rows3[len(rows3)-1]
+	if stream.kind != rowBlock || !stream.streaming || stream.block != oldBlock+1 {
 		t.Fatalf("appending a block did not re-cut the streaming row: %+v", rows3)
 	}
 	if rows3[summaryIdx].activity == group {

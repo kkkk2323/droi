@@ -7,6 +7,7 @@
 package sessionview
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -297,6 +298,7 @@ type View struct {
 	// and each expanded group's page counts for the life of the view.
 	scriptSectionsCache map[string][]transcript.ScriptSection
 	scriptActivityCache map[string]*scriptActivityState
+	chipCaches          map[string]*scriptChipCache
 	activityPages       map[string]*ui.Signal[int]
 	// thinkingOpen holds each turn's Thinking State open signal, and
 	// thinkingUser whether the user chose it: 1 open, -1 closed, 0 auto.
@@ -831,8 +833,13 @@ func (v *View) effectiveWorking() (ws string, running bool, streamingID string) 
 // dirty rows into their *rowSlot signals (never touching unchanged rows).
 func (v *View) syncRows(dirtyFrom int, entriesChanged bool) {
 	_, running, streamingID := v.effectiveWorking()
+	oldRows := len(v.rowCache.rows)
 	rows, rowDirtyFrom, changed := v.cutRowsIncremental(&v.rowCache, v.entries, dirtyFrom, entriesChanged, streamingID, running)
-	v.syncThinkingOpen()
+	if rowDirtyFrom == 0 || len(rows) != oldRows {
+		v.syncThinkingOpen()
+	} else {
+		v.syncThinkingOpenFrom(rowDirtyFrom)
+	}
 	v.runningActivitySig.Set(hasRunningActivity(rows))
 	if !changed && len(v.rowSlots) == len(rows)+2 {
 		return
@@ -1296,6 +1303,7 @@ func (v *View) Release() {
 	clear(v.calls)
 	clear(v.scriptSectionsCache)
 	clear(v.scriptActivityCache)
+	clear(v.chipCaches)
 	clear(v.activityPages)
 	clear(v.thinkingOpen)
 	clear(v.thinkingUser)
@@ -1461,10 +1469,22 @@ func (v *View) callView(call *transcript.ToolCall) *callView {
 	return cv
 }
 
+// backgroundStartedNeedle is the start of the text transcript.StartedBackground
+// matches; a result without it cannot be a background start, so skip decoding
+// every tool result's JSON.
+var backgroundStartedNeedle = []byte("Background process started (PID:")
+
 func (v *View) startedBackground(call *transcript.ToolCall) bool {
+	if call == nil {
+		return false
+	}
 	cv := v.callView(call)
 	if cv.started == nil {
-		b := transcript.StartedBackground(call)
+		b := false
+		if r := call.Result; r != nil && (r.IsError == nil || !*r.IsError) &&
+			bytes.Contains(r.Content, backgroundStartedNeedle) {
+			b = transcript.StartedBackground(call)
+		}
 		cv.started = &b
 	}
 	return *cv.started

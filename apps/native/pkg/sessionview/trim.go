@@ -2,6 +2,7 @@ package sessionview
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/kkkk2323/droid-sdk-go/controller"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
@@ -17,23 +18,19 @@ import (
 // visible user turn is not trimmed at all.
 func safeTrimKeep(msgs []protocol.FactoryDroidMessage) int {
 	n := len(msgs)
-	var starts []int
-	for i := range msgs {
-		if transcript.IsUserTurnStartAt(msgs, i) {
-			starts = append(starts, i)
+	keepFrom, turns := n, 0
+	for i := n - 1; i >= 0; i-- {
+		if !couldBeUserTurnStart(&msgs[i]) || !transcript.IsUserTurnStartAt(msgs, i) {
+			continue
 		}
-	}
-	if len(starts) == 0 {
-		return n
-	}
-	keepFrom := starts[len(starts)-1]
-	turns := 1
-	for j := len(starts) - 2; j >= 0; j-- {
-		keepFrom = starts[j]
+		keepFrom = i
 		turns++
 		if n-keepFrom >= LoadedMessageLimit && turns >= recentTurns {
 			break
 		}
+	}
+	if turns == 0 {
+		return n
 	}
 	return n - keepFrom
 }
@@ -42,11 +39,19 @@ func safeTrimKeep(msgs []protocol.FactoryDroidMessage) int {
 func countUserTurns(msgs []protocol.FactoryDroidMessage) int {
 	n := 0
 	for i := range msgs {
-		if transcript.IsUserTurnStartAt(msgs, i) {
+		if couldBeUserTurnStart(&msgs[i]) && transcript.IsUserTurnStartAt(msgs, i) {
 			n++
 		}
 	}
 	return n
+}
+
+// couldBeUserTurnStart filters out messages that cannot open a visible user
+// turn without calling transcript.IsUserTurnStartAt, whose UI filtering
+// copies each message. A queued AskUser record also opens a turn; the Daemon
+// writes it as a user message, and its ID is checked here for any other role.
+func couldBeUserTurnStart(m *protocol.FactoryDroidMessage) bool {
+	return m.Role == protocol.MessageRoleUser || strings.HasPrefix(m.ID, "ask-user-answer:")
 }
 
 // transcriptContextReady reports whether the loaded window already starts at

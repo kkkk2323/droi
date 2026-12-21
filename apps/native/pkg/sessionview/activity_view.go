@@ -170,6 +170,17 @@ func (v *View) thinkingOpenFor(g *activityGroup) *ui.Signal[bool] {
 // has chosen it themselves, so streaming and completion never override a
 // manual click.
 func (v *View) syncThinkingOpen() {
+	v.syncThinkingOpenRows(0, true)
+}
+
+// syncThinkingOpenFrom does the same for rows at and after from, where an
+// incremental row cut may have changed a group. A matching row count keeps the
+// full sync's pruning out of the common streaming and live-update path.
+func (v *View) syncThinkingOpenFrom(from int) {
+	v.syncThinkingOpenRows(from, false)
+}
+
+func (v *View) syncThinkingOpenRows(from int, prune bool) {
 	if v.thinkingOpen == nil {
 		v.thinkingOpen = map[string]*ui.Signal[bool]{}
 	}
@@ -182,10 +193,18 @@ func (v *View) syncThinkingOpen() {
 	if v.stepUser == nil {
 		v.stepUser = map[string]int8{}
 	}
+	if from < 0 {
+		from = 0
+	}
 	waiting := v.promptsWaiting()
+	rows := v.rowCache.rows
 	liveGroups := 0
-	for i := range v.rowCache.rows {
-		r := &v.rowCache.rows[i]
+	first := 0
+	if !prune {
+		first = from
+	}
+	for i := first; i < len(rows); i++ {
+		r := &rows[i]
 		if r.kind != rowActivitySummary || r.activity == nil {
 			continue
 		}
@@ -204,7 +223,7 @@ func (v *View) syncThinkingOpen() {
 			sig.Set(want)
 		}
 	}
-	if liveGroups != len(v.thinkingOpen) {
+	if prune && liveGroups != len(v.thinkingOpen) {
 		live := v.thinkingLive
 		if live == nil {
 			live = make(map[string]struct{}, len(v.thinkingOpen))
@@ -212,8 +231,8 @@ func (v *View) syncThinkingOpen() {
 		} else {
 			clear(live)
 		}
-		for i := range v.rowCache.rows {
-			r := &v.rowCache.rows[i]
+		for i := range rows {
+			r := &rows[i]
 			if r.kind == rowActivitySummary && r.activity != nil {
 				live[r.activity.key] = struct{}{}
 			}
@@ -229,8 +248,8 @@ func (v *View) syncThinkingOpen() {
 		return
 	}
 	liveSteps := 0
-	for i := range v.rowCache.rows {
-		r := &v.rowCache.rows[i]
+	for i := first; i < len(rows); i++ {
+		r := &rows[i]
 		if r.kind != rowActivitySummary || r.activity == nil {
 			continue
 		}
@@ -250,6 +269,9 @@ func (v *View) syncThinkingOpen() {
 			}
 		}
 	}
+	if !prune {
+		return
+	}
 	if liveSteps != len(v.stepOpen) {
 		live := v.stepLive
 		if live == nil {
@@ -258,8 +280,8 @@ func (v *View) syncThinkingOpen() {
 		} else {
 			clear(live)
 		}
-		for i := range v.rowCache.rows {
-			r := &v.rowCache.rows[i]
+		for i := range rows {
+			r := &rows[i]
 			if r.kind != rowActivitySummary || r.activity == nil {
 				continue
 			}
@@ -318,11 +340,8 @@ func (v *View) activitySummaryRow(slot *rowSlot) {
 	})
 	p.Panel(func(panel ui.Element) {
 		panel.Style(s.Padding(0), s.MarginTop(k.Px(4)))
-		ui.DynamicOn(func() *activityGroup { return slot.data.Get().activity }, func(g *activityGroup) {
-			if g == nil {
-				return
-			}
-			v.thinkingTimeline(slot, g, nowSig)
+		ui.DynamicOn(func() string { return activityTimelineKey(slot.data.Get().activity) }, func(_ string) {
+			v.thinkingTimeline(slot, nowSig)
 		})
 	})
 }
@@ -627,7 +646,11 @@ func visibleSteps(steps []thinkingStep, limit int) []int {
 	return out
 }
 
-func (v *View) thinkingTimeline(slot *rowSlot, g *activityGroup, nowSig *ui.Signal[time.Time]) {
+func (v *View) thinkingTimeline(slot *rowSlot, nowSig *ui.Signal[time.Time]) {
+	g := slot.data.Peek().activity
+	if g == nil {
+		return
+	}
 	k, _ := v.look()
 	now := func() time.Time { return nowSig.Get() }
 	pageSig := v.activityPage("steps:" + g.key)
@@ -635,6 +658,10 @@ func (v *View) thinkingTimeline(slot *rowSlot, g *activityGroup, nowSig *ui.Sign
 		s.PaddingTop(k.Px(8)), s.PaddingBottom(k.Px(2)),
 	).Children(func() {
 		ui.DynamicOn(func() int { return pageSig.Get() }, func(page int) {
+			g := slot.data.Peek().activity
+			if g == nil {
+				return
+			}
 			visible := visibleSteps(g.steps, thinkingStepsDefault+page*thinkingStepsPage)
 			for j, idx := range visible {
 				step := g.steps[idx]
@@ -645,6 +672,100 @@ func (v *View) thinkingTimeline(slot *rowSlot, g *activityGroup, nowSig *ui.Sign
 			}
 		})
 	})
+}
+
+// activityTimelineKey fingerprints the structure a mounted timeline draws
+// statically: its steps, their status and labels. Live counting or chips
+// changes leave it alone, so only those step rows update reactively.
+func activityTimelineKey(g *activityGroup) string {
+	if g == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(64 + len(g.steps)*32)
+	b.WriteString(g.key)
+	if g.running {
+		b.WriteByte('r')
+	}
+	if g.waiting {
+		b.WriteByte('w')
+	}
+	if g.failed > 0 {
+		b.WriteByte('f')
+	}
+	if !g.running {
+		b.WriteString(strconv.FormatFloat(g.startedAt, 'g', -1, 64))
+		b.WriteByte('/')
+		b.WriteString(strconv.FormatFloat(g.endedAt, 'g', -1, 64))
+		b.WriteByte('/')
+		b.WriteString(strconv.FormatFloat(g.thinkingMs, 'g', -1, 64))
+		b.WriteByte('/')
+		b.WriteString(strconv.Itoa(g.failed))
+	}
+	for i := range g.steps {
+		st := &g.steps[i]
+		b.WriteByte('|')
+		b.WriteString(st.id)
+		b.WriteByte(',')
+		b.WriteString(strconv.Itoa(int(st.kind)))
+		b.WriteByte(',')
+		b.WriteString(strconv.Itoa(int(st.status)))
+		b.WriteByte(',')
+		b.WriteString(strconv.Itoa(int(st.cat)))
+		b.WriteByte(',')
+		if st.call != nil {
+			b.WriteString(st.call.Use.ID)
+			b.WriteByte(':')
+			b.WriteString(st.call.Use.Name)
+		}
+		if st.kind != stepScript {
+			c := st.counts
+			b.WriteByte(';')
+			b.WriteString(strconv.Itoa(c.reads))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.edits))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.creates))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.updatedTasks))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.createdTasks))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.deletedTasks))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.messagedAgents))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.spawnedAgents))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.wroteSharedFiles))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.searches))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.lookups))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.commands))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.other))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.reports))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(c.metadata))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(len(st.items)))
+		}
+	}
+	return b.String()
+}
+
+// activityStepAt reads one step from the row's latest activity group so
+// reactive text in a mounted step row follows group updates.
+func activityStepAt(slot *rowSlot, id string, fallback *thinkingStep) *thinkingStep {
+	if g := slot.data.Get().activity; g != nil {
+		if st := g.stepByID(id); st != nil {
+			return st
+		}
+	}
+	return fallback
 }
 
 func (v *View) thinkingStepsMoreButton(pageSig *ui.Signal[int], hidden int) {
@@ -677,7 +798,7 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 		v.thinkingGutter(k, t, step, first, last)
 		ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.PaddingBottom(k.Px(12))).Children(func() {
 			p := ui.CollapsibleBase(open)
-			p.Trigger.Group().Label(func() string { return v.stepLabel(&step) }).OnChange(func() {
+			p.Trigger.Group().Label(func() string { return v.stepLabel(activityStepAt(slot, step.id, &step)) }).OnChange(func() {
 				if v.stepUser == nil {
 					v.stepUser = map[string]int8{}
 				}
@@ -713,7 +834,7 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 				case stepWaitingStatus:
 					labelStyle = s.Of(labelStyle, s.FontWeight(s.Medium), s.TextColor(t.AttentionForeground))
 				}
-				kit.TextOf(k, func() string { return v.stepLabel(&step) }, 13, 20).Style(labelStyle)
+				kit.TextOf(k, func() string { return v.stepLabel(activityStepAt(slot, step.id, &step)) }, 13, 20).Style(labelStyle)
 				if step.kind == stepWorkstream && step.call != nil && step.status != stepFailedStatus {
 					if kind, _ := step.call.Input["kind"].(string); kind != "" {
 						if badge, color := v.reportKind(kind); badge != "" {
@@ -726,14 +847,16 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 						}
 					}
 				}
-				dur := func() float64 { return activityStepDurationMs(&step, now()) }
+				dur := func() float64 {
+					return activityStepDurationMs(activityStepAt(slot, step.id, &step), now())
+				}
 				ui.Show(func() bool { return dur() > 0 }, func() {
 					kit.TextOf(k, func() string { return transcript.FormatDuration(dur()) }, 11.5, 20).AccessHidden(true).Style(
 						s.TextColor(t.MutedForeground.Alpha(0.65)), s.FontFeatures("tnum"), s.NoShrink(true),
 					)
 				})
 			})
-			v.thinkingChips(g, &step)
+			v.thinkingChips(slot, &step)
 			p.Panel(func(panel ui.Element) {
 				panel.Style(s.PaddingTop(k.Px(6)), s.PaddingBottom(k.Px(2)))
 				ui.DynamicOn(func() *activityGroup { return slot.data.Get().activity }, func(cur *activityGroup) {
@@ -940,21 +1063,24 @@ func fileChip(p string) thinkingChip {
 // chipKey identifies a chip by its target: two files with the same name in
 // different folders, or two pages on one host, are different chips. Only a
 // search term without a target dedupes by its label.
-func chipKey(c thinkingChip) string {
-	target := ""
+type chipKey struct {
+	kind   chipKind
+	target string
+	label  string
+}
+
+func keyOfChip(c thinkingChip) chipKey {
+	k := chipKey{kind: c.kind}
 	switch c.kind {
-	case chipFile, chipWeb:
-		target = c.open
+	case chipFile, chipWeb, chipQuery:
+		k.target = c.open
 	case chipTask, chipAgent:
-		target = c.id
-	case chipQuery:
-		target = c.open
+		k.target = c.id
 	}
-	prefix := strconv.Itoa(int(c.kind))
-	if target != "" {
-		return prefix + ":target:" + target
+	if k.target == "" {
+		k.label = c.label
 	}
-	return prefix + ":label:" + c.label
+	return k
 }
 
 // addCallChip turns one call into its resource chip, if it has one; it returns
@@ -1055,9 +1181,9 @@ func (v *View) stepChips(g *activityGroup, step *thinkingStep, limit int) ([]thi
 		return nil, 0
 	}
 	var out []thinkingChip
-	seen := map[string]struct{}{}
+	seen := map[chipKey]struct{}{}
 	add := func(chip thinkingChip) bool {
-		key := chipKey(chip)
+		key := keyOfChip(chip)
 		if _, ok := seen[key]; ok {
 			return true
 		}
@@ -1126,12 +1252,12 @@ func disambiguateFileChips(step *thinkingStep, chips []thinkingChip) {
 		}
 	}
 	paths := map[string][]string{}
-	seen := map[string]struct{}{}
+	seen := map[chipKey]struct{}{}
 	collect := func(chip thinkingChip) bool {
 		if chip.kind != chipFile || !need[chip.label] {
 			return true
 		}
-		key := chipKey(chip)
+		key := keyOfChip(chip)
 		if _, ok := seen[key]; ok {
 			return true
 		}
@@ -1177,7 +1303,101 @@ func disambiguateFileChips(step *thinkingStep, chips []thinkingChip) {
 	}
 }
 
-func (v *View) thinkingChips(g *activityGroup, step *thinkingStep) {
+// scriptChipCache holds the unique chips of a Script step in call order so
+// live nested calls add only the new calls instead of rescanning the run.
+type scriptChipCache struct {
+	owner   string
+	calls   []*transcript.ToolCall
+	unique  []thinkingChip
+	seen    map[chipKey]struct{}
+	version uint64
+}
+
+// cachedScriptChips syncs a Script step's cached chips with its Nested calls.
+func (v *View) cachedScriptChips(step *thinkingStep) ([]thinkingChip, uint64) {
+	if step == nil || step.kind != stepScript || step.call == nil {
+		return nil, 0
+	}
+	if v.chipCaches == nil {
+		v.chipCaches = map[string]*scriptChipCache{}
+	}
+	c := v.chipCaches[step.id]
+	if c == nil {
+		c = &scriptChipCache{seen: map[chipKey]struct{}{}}
+		v.chipCaches[step.id] = c
+	}
+	nested := step.call.Nested
+	valid := step.call.Use.ID == c.owner && len(nested) >= len(c.calls)
+	if valid {
+		for i := range c.calls {
+			if c.calls[i] == nested[i] {
+				continue
+			}
+			// A result patched onto a nested call keeps its identity and
+			// input, so its chip does not change.
+			if c.calls[i] != nil && nested[i] != nil && c.calls[i].Use.ID == nested[i].Use.ID && c.calls[i].Use.Name == nested[i].Use.Name {
+				c.calls[i] = nested[i]
+				continue
+			}
+			valid = false
+			break
+		}
+	}
+	if !valid {
+		c.owner = step.call.Use.ID
+		c.calls = c.calls[:0]
+		c.unique = c.unique[:0]
+		clear(c.seen)
+		c.version++
+	}
+	if len(c.calls) < len(nested) {
+		add := func(chip thinkingChip) bool {
+			key := keyOfChip(chip)
+			if _, ok := c.seen[key]; ok {
+				return true
+			}
+			c.seen[key] = struct{}{}
+			c.unique = append(c.unique, chip)
+			c.version++
+			return true
+		}
+		for i := len(c.calls); i < len(nested); i++ {
+			addCallChip(nested[i], add)
+		}
+		c.calls = append(c.calls, nested[len(c.calls):]...)
+	}
+	return c.unique, c.version
+}
+
+// renderedStepChips returns a step's chips for limit and the version that
+// changes whenever the Script cache's visible chip set changes.
+func (v *View) renderedStepChips(step *thinkingStep, limit int) ([]thinkingChip, int, uint64) {
+	if step == nil {
+		return nil, 0, 0
+	}
+	if step.kind == stepScript {
+		unique, version := v.cachedScriptChips(step)
+		if len(unique) == 0 || limit <= 0 {
+			return nil, len(unique), version
+		}
+		n := min(limit, len(unique))
+		out := append([]thinkingChip(nil), unique[:n]...)
+		if hasDuplicateFileLabels(out) {
+			disambiguateFileChips(step, out)
+		}
+		return out, len(unique), version
+	}
+	chips, total := v.stepChips(nil, step, limit)
+	return chips, total, 0
+}
+
+type chipsViewKey struct {
+	id      string
+	page    int
+	version uint64
+}
+
+func (v *View) thinkingChips(slot *rowSlot, step *thinkingStep) {
 	if step == nil {
 		return
 	}
@@ -1187,11 +1407,20 @@ func (v *View) thinkingChips(g *activityGroup, step *thinkingStep) {
 	if step.kind == stepScript && step.call == nil {
 		return
 	}
-	pageSig := v.activityPage("chips:" + step.id)
+	id := step.id
+	pageSig := v.activityPage("chips:" + id)
 	k, _ := v.look()
-	ui.DynamicOn(func() int { return pageSig.Get() }, func(page int) {
-		limit := thinkingChipsDefault + page*thinkingChipsPage
-		chips, total := v.stepChips(g, step, limit)
+	ui.DynamicOn(func() chipsViewKey {
+		cur := activityStepAt(slot, id, step)
+		_, _, version := v.renderedStepChips(cur, 0)
+		return chipsViewKey{id: id, page: pageSig.Get(), version: version}
+	}, func(key chipsViewKey) {
+		cur := slot.data.Peek().activity.stepByID(id)
+		if cur == nil {
+			cur = step
+		}
+		limit := thinkingChipsDefault + key.page*thinkingChipsPage
+		chips, total, _ := v.renderedStepChips(cur, limit)
 		if len(chips) == 0 {
 			return
 		}
@@ -1202,12 +1431,12 @@ func (v *View) thinkingChips(g *activityGroup, step *thinkingStep) {
 			for _, chip := range chips {
 				v.thinkingChip(chip)
 			}
-			if page > 0 || remaining > 0 {
+			if key.page > 0 || remaining > 0 {
 				label := l10n.L("+%d more", remaining)
 				if remaining <= 0 {
 					label = l10n.L("Show less")
 				}
-				v.thinkingChipsMore(pageSig, page, label)
+				v.thinkingChipsMore(pageSig, key.page, label)
 			}
 		})
 	})
