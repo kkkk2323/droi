@@ -834,12 +834,8 @@ func (v *View) effectiveWorking() (ws string, running bool, streamingID string) 
 func (v *View) syncRows(dirtyFrom int, entriesChanged bool) {
 	_, running, streamingID := v.effectiveWorking()
 	oldRows := len(v.rowCache.rows)
-	rows, rowDirtyFrom, changed := v.cutRowsIncremental(&v.rowCache, v.entries, dirtyFrom, entriesChanged, streamingID, running)
-	if rowDirtyFrom == 0 || len(rows) != oldRows {
-		v.syncThinkingOpen()
-	} else {
-		v.syncThinkingOpenFrom(rowDirtyFrom)
-	}
+	rows, rowDirtyFrom, changed, tailText := v.cutRowsIncremental(&v.rowCache, v.entries, dirtyFrom, entriesChanged, streamingID, running)
+	v.syncThinkingOpenFor(rows, rowDirtyFrom, oldRows, tailText)
 	v.runningActivitySig.Set(hasRunningActivity(rows))
 	if !changed && len(v.rowSlots) == len(rows)+2 {
 		return

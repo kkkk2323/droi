@@ -3,6 +3,7 @@ package sessionview
 import (
 	"math"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -178,6 +179,34 @@ func (v *View) syncThinkingOpen() {
 // full sync's pruning out of the common streaming and live-update path.
 func (v *View) syncThinkingOpenFrom(from int) {
 	v.syncThinkingOpenRows(from, false)
+}
+
+// syncThinkingOpenFor picks the Thinking State sync for the rows just cut. A
+// tail-text update leaves every activity group's key and steps unchanged; any
+// other cut that touches a summary row may remove group or step keys, so it
+// runs the full sync that prunes them.
+func (v *View) syncThinkingOpenFor(rows []transcriptRow, rowDirtyFrom, oldRows int, tailText bool) {
+	if tailText && len(rows) == oldRows {
+		v.syncThinkingOpenFrom(rowDirtyFrom)
+		return
+	}
+	if rowDirtyFrom == 0 || len(rows) != oldRows || activitySummaryAtOrAfter(rows, rowDirtyFrom) {
+		v.syncThinkingOpen()
+		return
+	}
+	v.syncThinkingOpenFrom(rowDirtyFrom)
+}
+
+func activitySummaryAtOrAfter(rows []transcriptRow, from int) bool {
+	if from < 0 {
+		from = 0
+	}
+	for i := from; i < len(rows); i++ {
+		if rows[i].kind == rowActivitySummary {
+			return true
+		}
+	}
+	return false
 }
 
 func (v *View) syncThinkingOpenRows(from int, prune bool) {
@@ -1313,6 +1342,17 @@ type scriptChipCache struct {
 	version uint64
 }
 
+// callChipsOf is the chips one call adds, for comparing a replaced nested
+// call before and after its result arrives.
+func callChipsOf(call *transcript.ToolCall) []thinkingChip {
+	var out []thinkingChip
+	addCallChip(call, func(chip thinkingChip) bool {
+		out = append(out, chip)
+		return true
+	})
+	return out
+}
+
 // cachedScriptChips syncs a Script step's cached chips with its Nested calls.
 func (v *View) cachedScriptChips(step *thinkingStep) ([]thinkingChip, uint64) {
 	if step == nil || step.kind != stepScript || step.call == nil {
@@ -1328,22 +1368,27 @@ func (v *View) cachedScriptChips(step *thinkingStep) ([]thinkingChip, uint64) {
 	}
 	nested := step.call.Nested
 	valid := step.call.Use.ID == c.owner && len(nested) >= len(c.calls)
+	rebuild := false
 	if valid {
 		for i := range c.calls {
 			if c.calls[i] == nested[i] {
 				continue
 			}
-			// A result patched onto a nested call keeps its identity and
-			// input, so its chip does not change.
-			if c.calls[i] != nil && nested[i] != nil && c.calls[i].Use.ID == nested[i].Use.ID && c.calls[i].Use.Name == nested[i].Use.Name {
-				c.calls[i] = nested[i]
-				continue
+			// A result patched onto a nested call keeps its Use identity but
+			// can change a result-derived chip, such as an agent's title.
+			if c.calls[i] == nil || nested[i] == nil ||
+				c.calls[i].Use.ID != nested[i].Use.ID || c.calls[i].Use.Name != nested[i].Use.Name {
+				valid = false
+				break
 			}
-			valid = false
-			break
+			if !slices.Equal(callChipsOf(c.calls[i]), callChipsOf(nested[i])) {
+				rebuild = true
+				break
+			}
+			c.calls[i] = nested[i]
 		}
 	}
-	if !valid {
+	if !valid || rebuild {
 		c.owner = step.call.Use.ID
 		c.calls = c.calls[:0]
 		c.unique = c.unique[:0]

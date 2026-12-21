@@ -145,6 +145,42 @@ func TestScriptChipCacheMatchesStepChips(t *testing.T) {
 	}
 }
 
+// A nested Workstream call's chip label comes from its result (the agent's
+// title). Patching the result onto the call must refresh the cached chip.
+func TestScriptChipCacheRefreshesAgentChipWhenResultArrives(t *testing.T) {
+	v := newViewForRows()
+	script := doneCall("script_1", transcript.ScriptTool, map[string]any{"script": "// x"}, false)
+	send := &transcript.ToolCall{
+		Use:   protocol.ToolUse{ID: "w1", Name: transcript.WorkstreamServer + "___send_message"},
+		Input: map[string]any{"agent_id": "agent-1", "message": "hi"},
+	}
+	script.Nested = []*transcript.ToolCall{send}
+	step := thinkingStep{id: "step-1", kind: stepScript, call: script}
+	check := func(what string) ([]thinkingChip, uint64) {
+		got, gotTotal, version := v.renderedStepChips(&step, 10)
+		want, wantTotal := v.stepChips(nil, &step, 10)
+		if gotTotal != wantTotal || !slices.Equal(got, want) {
+			t.Fatalf("%s: got %d %+v, want %d %+v", what, gotTotal, got, wantTotal, want)
+		}
+		return got, version
+	}
+	got, before := check("before result")
+	if len(got) != 1 || got[0].kind != chipAgent || got[0].label != "agent-1" {
+		t.Fatalf("before result chip = %+v, want agent-1", got)
+	}
+
+	done := *send
+	done.Result = &protocol.ToolResult{Content: json.RawMessage(`"Sent to agent \"gRPC endpoints\" (agent-1). Its report arrives."`)}
+	script.Nested = []*transcript.ToolCall{&done}
+	got, after := check("after result")
+	if len(got) != 1 || got[0].label != "gRPC endpoints" {
+		t.Fatalf("after result chip = %+v, want gRPC endpoints", got)
+	}
+	if after == before {
+		t.Fatalf("result-derived chip change kept version %d", after)
+	}
+}
+
 func TestActivityTimelineKeyIgnoresLiveScriptCounts(t *testing.T) {
 	call := doneCall("script_1", transcript.ScriptTool, map[string]any{"script": "// x"}, false)
 	step := thinkingStep{id: "think:s1/0", kind: stepScript, status: stepRunningStatus, call: call}

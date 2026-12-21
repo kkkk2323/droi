@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
+	"github.com/kkkk2323/droid-sdk-go/controller"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
@@ -70,12 +72,12 @@ func TestStreamingTailTextKeepsFold(t *testing.T) {
 	if len(rows2) != len(rows) {
 		t.Fatalf("row count changed: %d -> %d", len(rows), len(rows2))
 	}
-	if got := rows2[summaryIdx]; got.activity != group || got.e != summary.e {
-		t.Fatalf("the fold was rebuilt on a tail text delta: activity %p -> %p", group, got.activity)
-	}
 	newEntry := d.Entries[len(d.Entries)-1]
 	if newEntry == oldEntry {
 		t.Fatal("Builder did not replace the streaming entry")
+	}
+	if got := rows2[summaryIdx]; got.activity != group || got.e != newEntry {
+		t.Fatalf("the fold was rebuilt or kept its old entry on a tail text delta: activity %p -> %p, entry %p -> %p", group, got.activity, newEntry, got.e)
 	}
 	if got := rows2[streamIdx]; got.e != newEntry || !got.streaming || got.key != rows[streamIdx].key {
 		t.Fatalf("streaming row not updated: %+v", got)
@@ -98,6 +100,176 @@ func TestStreamingTailTextKeepsFold(t *testing.T) {
 	}
 	if rows3[summaryIdx].activity == group {
 		t.Fatalf("appending a block did not rebuild the fold: %+v", rows3[summaryIdx].activity)
+	}
+}
+
+func tailTestMessage(t *testing.T, id, parent string, ts float64, role protocol.MessageRole, blocks ...map[string]any) protocol.FactoryDroidMessage {
+	t.Helper()
+	cb := make([]protocol.ContentBlock, len(blocks))
+	for i, m := range blocks {
+		cb[i] = tailTestBlock(t, m)
+	}
+	return protocol.FactoryDroidMessage{ID: id, ParentID: parent, Role: role, Visibility: protocol.MessageVisibilityBoth, Content: cb, CreatedAt: ts, UpdatedAt: ts}
+}
+
+// Growing a multi-block streaming entry updates every row of that entry to
+// the new entry pointer, matching a fresh cut for rowOf and ReadingEntry.
+func TestStreamingTailTextUpdatesEarlierBlockRows(t *testing.T) {
+	for name, first := range map[string]map[string]any{
+		"thinking": {"type": "thinking", "thinking": "plan", "signature": "s", "durationMs": 1000},
+		"text":     {"type": "text", "text": "intro"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			msgs := []protocol.FactoryDroidMessage{
+				tailTestMessage(t, "u1", "", 1767225601000, protocol.MessageRoleUser, map[string]any{"type": "text", "text": "go"}),
+				tailTestMessage(t, "a1", "u1", 1767225602000, protocol.MessageRoleAssistant, first, map[string]any{"type": "text", "text": "seed", "isStreaming": true}),
+			}
+			var bl transcript.Builder
+			v := newViewForRows()
+			d := bl.BuildWithNoticesDelta(msgs, nil)
+			_ = v.cachedRows(d.Entries, "a1", true)
+
+			msgs[1].Content = []protocol.ContentBlock{
+				tailTestBlock(t, first),
+				tailTestBlock(t, map[string]any{"type": "text", "text": "seed and more", "isStreaming": true}),
+			}
+			d = bl.BuildWithNoticesDelta(msgs, nil)
+			rows := v.cachedRows(d.Entries, "a1", true)
+			cur := d.Entries[len(d.Entries)-1]
+			for i, r := range rows {
+				if r.e != nil && r.e.ID == cur.ID && r.e != cur {
+					t.Fatalf("row %d (%s) kept the old entry %p, want %p", i, r.key, r.e, cur)
+				}
+			}
+			fresh := newViewForRows().cutRows(&rowCache{}, d.Entries, "a1", true)
+			if got, want := rowOf(rows, cur), rowOf(fresh, cur); got < 0 || got != want {
+				t.Fatalf("rowOf(cached) = %d, rowOf(fresh) = %d", got, want)
+			}
+			stream := rows[len(rows)-1]
+			if stream.kind != rowBlock || !stream.streaming || stream.e != cur {
+				t.Fatalf("streaming row = %+v", stream)
+			}
+			if got := stream.e.Blocks[stream.block].Text; got != "seed and more" {
+				t.Fatalf("streaming text = %q", got)
+			}
+		})
+	}
+}
+
+// A prompt that resolves while the same entry streams must re-cut the fold so
+// the Thinking State does not keep its stale waiting state.
+func TestStreamingTailTextRecutsWhenWaitingChanges(t *testing.T) {
+	v := newViewForRows()
+	v.permsSig = ui.NewSignalFunc[[]controller.Permission]([]controller.Permission{{RequestID: "p1"}}, nil)
+	msgs := tailTestMessages(t, "seed")
+	var bl transcript.Builder
+	d := bl.BuildWithNoticesDelta(msgs, nil)
+	rows := v.cachedRows(d.Entries, "a1", true)
+	summaryIdx := -1
+	for i := range rows {
+		if rows[i].kind == rowActivitySummary {
+			summaryIdx = i
+			break
+		}
+	}
+	if summaryIdx < 0 || rows[summaryIdx].activity == nil || !rows[summaryIdx].activity.waiting {
+		t.Fatalf("waiting fold missing: %+v", rows)
+	}
+	v.permsSig.Set(nil)
+	msgs[4].Content = []protocol.ContentBlock{tailTestBlock(t, map[string]any{"type": "text", "text": "seed and more", "isStreaming": true})}
+	d = bl.BuildWithNoticesDelta(msgs, nil)
+	rows2 := v.cachedRows(d.Entries, "a1", true)
+	if rows2[summaryIdx].activity == nil || rows2[summaryIdx].activity.waiting {
+		t.Fatalf("stale waiting fold: %+v", rows2[summaryIdx].activity)
+	}
+}
+
+// A streaming Text block that becomes whitespace-only falls back to a full cut
+// because the fold skips whitespace-only text pieces.
+func TestStreamingTailTextRecutsWhenTailBecomesBlank(t *testing.T) {
+	msgs := tailTestMessages(t, "seed")
+	var bl transcript.Builder
+	v := newViewForRows()
+	d := bl.BuildWithNoticesDelta(msgs, nil)
+	_ = v.cachedRows(d.Entries, "a1", true)
+	msgs[4].Content = []protocol.ContentBlock{tailTestBlock(t, map[string]any{"type": "text", "text": "   ", "isStreaming": true})}
+	d = bl.BuildWithNoticesDelta(msgs, nil)
+	rows := v.cachedRows(d.Entries, "a1", true)
+	fresh := newViewForRows().cutRows(&rowCache{}, d.Entries, "a1", true)
+	if len(rows) != len(fresh) {
+		t.Fatalf("blank tail kept rows: cached %d, fresh %d", len(rows), len(fresh))
+	}
+	for _, r := range rows {
+		if r.streaming {
+			t.Fatalf("blank streaming text kept a streaming row: %+v", rows)
+		}
+	}
+}
+
+// A re-cut that keeps the same row count but changes an activity group's key
+// or steps still prunes the removed Thinking State keys.
+func TestThinkingOpenPrunesRemovedKeysWhenRowCountUnchanged(t *testing.T) {
+	msgs := []protocol.FactoryDroidMessage{
+		tailTestMessage(t, "u1", "", 1767225601000, protocol.MessageRoleUser, map[string]any{"type": "text", "text": "one"}),
+		tailTestMessage(t, "a1", "u1", 1767225602000, protocol.MessageRoleAssistant, map[string]any{"type": "tool_use", "id": "c1", "name": "Read", "input": map[string]any{"file_path": "a.go"}}),
+		tailTestMessage(t, "r1", "a1", 1767225603000, protocol.MessageRoleTool, map[string]any{"type": "tool_result", "toolUseId": "c1", "content": "ok"}),
+		tailTestMessage(t, "u2", "r1", 1767225604000, protocol.MessageRoleUser, map[string]any{"type": "text", "text": "two"}),
+		tailTestMessage(t, "a2", "u2", 1767225605000, protocol.MessageRoleAssistant, map[string]any{"type": "tool_use", "id": "c2", "name": "Read", "input": map[string]any{"file_path": "b.go"}}),
+		tailTestMessage(t, "r2", "a2", 1767225606000, protocol.MessageRoleTool, map[string]any{"type": "tool_result", "toolUseId": "c2", "content": "ok"}),
+	}
+	var bl transcript.Builder
+	v := newViewForRows()
+	d := bl.BuildWithNoticesDelta(msgs, nil)
+	v.cachedRows(d.Entries, "", false)
+	v.syncThinkingOpen()
+	var oldGroup, oldStep string
+	for i := range v.rowCache.rows {
+		r := &v.rowCache.rows[i]
+		if r.kind == rowActivitySummary && r.activity != nil && r.e != nil && r.e.ID == "a2" {
+			oldGroup = r.activity.key
+			if len(r.activity.steps) > 0 {
+				oldStep = r.activity.steps[0].id
+			}
+		}
+	}
+	if oldGroup == "" || oldStep == "" {
+		t.Fatalf("second turn has no summary or step: %+v", v.rowCache.rows)
+	}
+	v.stepOpen = map[string]*ui.Signal[bool]{oldStep: ui.NewSignal(true)}
+	v.stepUser = map[string]int8{oldStep: 1}
+
+	newEntries := slices.Clone(d.Entries)
+	last := newEntries[len(newEntries)-1]
+	cp := *last
+	cp.ID = "a9"
+	newEntries[len(newEntries)-1] = &cp
+	oldRows := len(v.rowCache.rows)
+	rows, rowDirtyFrom, _, tailText := v.cutRowsIncremental(&v.rowCache, newEntries, len(newEntries)-1, true, "", false)
+	if len(rows) != oldRows || rowDirtyFrom == 0 || tailText {
+		t.Fatalf("cut rows=%d (was %d) dirtyFrom=%d tail=%v", len(rows), oldRows, rowDirtyFrom, tailText)
+	}
+	v.syncThinkingOpenFor(rows, rowDirtyFrom, oldRows, tailText)
+	if _, ok := v.thinkingOpen[oldGroup]; ok {
+		t.Fatalf("stale group key %q kept: %v", oldGroup, v.thinkingOpen)
+	}
+	if _, ok := v.stepOpen[oldStep]; ok {
+		t.Fatalf("stale step key %q kept", oldStep)
+	}
+	if _, ok := v.stepUser[oldStep]; ok {
+		t.Fatalf("stale step user choice %q kept", oldStep)
+	}
+	var newGroup string
+	for i := range rows {
+		r := &rows[i]
+		if r.kind == rowActivitySummary && r.activity != nil && r.e != nil && r.e.ID == "a9" {
+			newGroup = r.activity.key
+		}
+	}
+	if newGroup == "" || newGroup == oldGroup {
+		t.Fatalf("new group key = %q, old = %q", newGroup, oldGroup)
+	}
+	if v.thinkingOpen[newGroup] == nil {
+		t.Fatalf("new group key %q not added: %v", newGroup, v.thinkingOpen)
 	}
 }
 

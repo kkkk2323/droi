@@ -100,6 +100,9 @@ func sameTranscriptRow(a, b transcriptRow) bool {
 	}
 	if a.e != b.e {
 		switch a.kind {
+		case rowActivitySummary:
+			// A summary row draws from its activity group; its entry is only
+			// the anchor rowOf and ReadingEntry read from the row cache.
 		case rowCall:
 			// Call rows render from r.call and only read r.e.IsError for
 			// text color.
@@ -139,6 +142,8 @@ type rowCache struct {
 	// streamingAt is the index of the entry that streamed, -1 for none.
 	streamingAt int
 	running     bool
+	// waiting is whether the Daemon waited on the user when the rows were cut.
+	waiting bool
 	// gen is View.rowsGen the rows were cut at: a fold opened or closed.
 	gen  uint64
 	rows []transcriptRow
@@ -167,15 +172,17 @@ func (v *View) cachedRows(entries []*transcript.Entry, streamingID string, runni
 // cutRows brings rc's rows up to date with entries and returns them, in px
 // before Kit.Px. A zero rowCache cuts every entry.
 func (v *View) cutRows(rc *rowCache, entries []*transcript.Entry, streamingID string, running bool) []transcriptRow {
-	rows, _, _ := v.cutRowsIncremental(rc, entries, -1, true, streamingID, running)
+	rows, _, _, _ := v.cutRowsIncremental(rc, entries, -1, true, streamingID, running)
 	return rows
 }
 
 // cutRowsIncremental updates rc's rows in O(len(entries)-dirtyFrom) time when
-// dirtyFrom >= 0 is supplied by transcript.Builder.BuildWithNoticesDelta.
-func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dirtyFrom int, entriesChanged bool, streamingID string, running bool) ([]transcriptRow, int, bool) {
-	if rows, rowDirtyFrom, ok := v.cutTailText(rc, entries, dirtyFrom, entriesChanged, streamingID, running); ok {
-		return rows, rowDirtyFrom, true
+// dirtyFrom >= 0 is supplied by transcript.Builder.BuildWithNoticesDelta. The
+// last result is whether only the streaming tail text was updated.
+func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dirtyFrom int, entriesChanged bool, streamingID string, running bool) ([]transcriptRow, int, bool, bool) {
+	waiting := v.promptsWaiting()
+	if rows, rowDirtyFrom, ok := v.cutTailText(rc, entries, dirtyFrom, entriesChanged, streamingID, running, waiting); ok {
+		return rows, rowDirtyFrom, true, true
 	}
 	from := 0
 	if rc.gen == v.rowsGen && len(rc.starts) == len(rc.entries) {
@@ -194,7 +201,7 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 				}
 			}
 		}
-		if from < len(rc.entries) || len(entries) != len(rc.entries) || streamingID != rc.streamingID || running != rc.running {
+		if from < len(rc.entries) || len(entries) != len(rc.entries) || streamingID != rc.streamingID || running != rc.running || waiting != rc.waiting {
 			// The entry before a change may end its turn there or no longer,
 			// and the last one ends it while nothing runs.
 			from = max(0, min(from, len(rc.entries))-1)
@@ -203,7 +210,8 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 			from = min(from, rc.streamingAt)
 		}
 		if from == len(entries) && from == len(rc.entries) {
-			return rc.rows, len(rc.rows), false
+			rc.waiting = waiting
+			return rc.rows, len(rc.rows), false, false
 		}
 		if from > 0 && from < len(rc.turns) && (from >= len(entries) || !entries[from].User) {
 			from = rc.turns[from].first
@@ -238,7 +246,7 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		}
 		if e.User {
 			if turnRowStart < len(rows) {
-				rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, false, false)
+				rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, false, false, waiting)
 			}
 			if transcript.IsWake(e) && len(rows) > 0 {
 				// A wake line is a 28px line: the row before it sits at the
@@ -270,19 +278,19 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		rows = v.cutEntry(rows, prevRows, entries, i, st.first, streamingID, end, closes)
 	}
 	if turnRowStart < len(rows) {
-		rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, running, true)
+		rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, running, true, waiting)
 	}
-	rc.rows, rc.entries, rc.streamingID, rc.running, rc.gen = rows, entries, streamingID, running, v.rowsGen
-	return rows, rowDirtyFrom, true
+	rc.rows, rc.entries, rc.streamingID, rc.running, rc.waiting, rc.gen = rows, entries, streamingID, running, waiting, v.rowsGen
+	return rows, rowDirtyFrom, true, false
 }
 
 // cutTailText updates only the streaming final text row when a delta grew
 // the last text block of the last entry and nothing else in the turn
 // changed, so the fold of the turn's process and its Thinking State stay
 // untouched. It reports whether it handled the update.
-func (v *View) cutTailText(rc *rowCache, entries []*transcript.Entry, dirtyFrom int, entriesChanged bool, streamingID string, running bool) ([]transcriptRow, int, bool) {
-	if !entriesChanged || streamingID == "" || !running ||
-		rc.gen != v.rowsGen || rc.streamingID != streamingID || rc.running != running ||
+func (v *View) cutTailText(rc *rowCache, entries []*transcript.Entry, dirtyFrom int, entriesChanged bool, streamingID string, running, waiting bool) ([]transcriptRow, int, bool) {
+	if !entriesChanged || streamingID == "" || !running || waiting ||
+		rc.gen != v.rowsGen || rc.streamingID != streamingID || rc.running != running || rc.waiting != waiting ||
 		len(rc.starts) != len(rc.entries) || len(rc.entries) != len(entries) || len(entries) == 0 {
 		return nil, 0, false
 	}
@@ -310,16 +318,20 @@ func (v *View) cutTailText(rc *rowCache, entries []*transcript.Entry, dirtyFrom 
 		ob.Call != cb.Call || !slices.Equal(ob.Calls, cb.Calls) || ob.Image != cb.Image {
 		return nil, 0, false
 	}
+	if strings.TrimSpace(cb.Text) == "" {
+		return nil, 0, false
+	}
 	for i := 0; i < lastB; i++ {
 		if !sameBlockData(old.Blocks[i], cur.Blocks[i]) {
 			return nil, 0, false
 		}
 	}
-	if v.promptsWaiting() {
+	start := rc.starts[last]
+	if start < 0 || start > len(rc.rows) {
 		return nil, 0, false
 	}
 	idx := -1
-	for i := range rc.rows {
+	for i := start; i < len(rc.rows); i++ {
 		r := &rc.rows[i]
 		if r.kind == rowBlock && r.e != nil && r.e.ID == old.ID && r.block == lastB {
 			if idx >= 0 {
@@ -336,10 +348,21 @@ func (v *View) cutTailText(rc *rowCache, entries []*transcript.Entry, dirtyFrom 
 			return nil, 0, false
 		}
 	}
-	rc.rows[idx].e = cur
+	// Earlier blocks of the streaming entry may be body rows or rows folded
+	// into a Thinking State; every row of the entry follows the new entry
+	// pointer so rowOf and ReadingEntry still name its first row.
+	for i := start; i < len(rc.rows); i++ {
+		r := &rc.rows[i]
+		if r.e == old {
+			r.e = cur
+		} else if r.e != nil && r.e.ID == old.ID {
+			return nil, 0, false
+		}
+	}
 	rc.rows[idx].streaming = true
 	rc.entries = entries
-	return rc.rows, idx, true
+	rc.waiting = waiting
+	return rc.rows, start, true
 }
 
 // cutEntry appends the rows of the assistant's entries[i] to rows; turnStart
@@ -576,7 +599,7 @@ func (v *View) callSlotRow(slot *rowSlot) {
 // WaitForScript polls, Workstream actions and metadata all become steps of one
 // flat timeline. Only the final reply text, rich cards (Task, Spec, pictures),
 // notices and the turn end stay outside.
-func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64, running, lastTurn bool) []transcriptRow {
+func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64, running, lastTurn, waiting bool) []transcriptRow {
 	turn := slices.Clone(rows[start:])
 	out := rows[:start]
 	doneRuns := map[string]bool{}
@@ -682,7 +705,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		if p.seg != nil {
 			items := p.seg.items
 			idx := segIndex(p.seg)
-			state := activityRunState{active: running, atTail: lastTurn, waiting: v.promptsWaiting(), doneRuns: doneRuns}
+			state := activityRunState{active: running, atTail: lastTurn, waiting: waiting, doneRuns: doneRuns}
 			if idx != lastSeg {
 				state.active, state.atTail = false, false
 			} else {
