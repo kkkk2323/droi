@@ -1,3 +1,12 @@
+## 1.107.0 - 2026-12-21
+
+### Changed
+
+- Chat transcripts now fold each turn's execution process into one Unified Thinking State: a compact header with a status mark, semantic summary and live elapsed time; an always-visible strip for images the turn produced; and, when open, a flat single-level timeline with merged steps, resource chips deduplicated by target, adjacent thoughts merged, and long turns paged 50 steps at a time while failed, waiting and running steps stay visible; user-only system notices (model changes, compaction records) stay out of the process, the turn's duration and Copy reply, queued AskUser questions no longer mark the turn as waiting on the user, and registered custom tool views keep their open state and icon (#397).
+
+### Fixed
+
+- Holding Command or pressing Cmd+Enter in long sessions no longer rebuilds sidebar shortcut state for every message on each key event, removing the quadratic lag and memory spike (#396).
 ## 1.106.8 - 2026-12-21
 
 ### Changed
