@@ -15,7 +15,6 @@ type activityItemKind uint8
 
 const (
 	actThinking activityItemKind = iota
-	actCommentary
 	actTool
 	actScript
 	actWait
@@ -25,9 +24,9 @@ const (
 )
 
 // activityItem is one process item folded into a turn's Thinking State: a
-// thinking block, an intermediate commentary block, a tool call, a Script run,
-// a WaitForScript poll, a Workstream action, a human-interaction call, or a
-// quiet metadata call (ToolSearch/TodoWrite) that adds no count.
+// thinking block, a tool call, a Script run, a WaitForScript poll, a Workstream
+// action, a human-interaction call, or a quiet metadata call
+// (ToolSearch/TodoWrite) that adds no count.
 type activityItem struct {
 	kind      activityItemKind
 	e         *transcript.Entry
@@ -102,7 +101,6 @@ type thinkingStepKind uint8
 
 const (
 	stepThinking thinkingStepKind = iota
-	stepCommentary
 	stepTool
 	stepScript
 	stepWait
@@ -860,10 +858,13 @@ func scriptRunArtifacts(call *transcript.ToolCall, run transcript.ScriptRun) []t
 }
 
 type activityRunState struct {
-	active   bool
-	atTail   bool
-	waiting  bool
-	doneRuns map[string]bool
+	active  bool
+	atTail  bool
+	waiting bool
+	// replyOutside: the turn's final reply already sits outside the Thinking
+	// State (or streams there), so its process has finished.
+	replyOutside bool
+	doneRuns     map[string]bool
 }
 
 func (s activityRunState) liveTail() bool { return s.active && s.atTail }
@@ -889,7 +890,7 @@ func activityItemSpan(it *activityItem) (start, end float64) {
 			blockAt = it.e.Blocks[it.block].CreatedAt
 		}
 	}
-	if it.kind == actThinking || it.kind == actCommentary {
+	if it.kind == actThinking {
 		if start <= 0 {
 			start = blockAt
 			if start <= 0 {
@@ -1056,9 +1057,6 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				running = true
 			}
 			g.steps = append(g.steps, st)
-		case actCommentary:
-			flushAcc()
-			g.steps = append(g.steps, thinkingStep{id: it.key, kind: stepCommentary, e: it.e, block: it.block, startedAt: start, endedAt: end})
 		case actScript:
 			flushAcc()
 			run := v.scriptRun(it.call)
@@ -1280,7 +1278,11 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 	if !singleScript {
 		sets.apply(&g.counts)
 	}
-	g.running = running
+	// A live turn at the tail runs even between steps, while the model thinks
+	// or waits to start the next call: the mark keeps moving and the header
+	// keeps its live time instead of flickering to completed. Once the final
+	// reply sits outside, the process is done while that reply streams.
+	g.running = running || (liveTail && !state.waiting && !askPending && !state.replyOutside)
 	g.waiting = state.atTail && (state.waiting || askPending)
 	if running {
 		found := false
@@ -1458,7 +1460,7 @@ func activityCompletedParts(g *activityGroup) []activityPart {
 	}
 	if len(parts) > 0 && !activityOnlyThinking(g) {
 		if d := activityDurationMs(g); d >= 1000 {
-			parts = append(parts, activityPart{text: l10n.L("Took %s", transcript.FormatDuration(d)), kind: partTime})
+			parts = append(parts, activityPart{text: transcript.FormatDuration(d), kind: partTime})
 		}
 	}
 	if f := activityFailedText(g.failed); f != "" {
@@ -1480,10 +1482,6 @@ func activityFallbackPhrase(g *activityGroup) string {
 			return l10n.L("Waited for Script")
 		case stepAsk:
 			return activityAskDoneLabel(step.call)
-		case stepCommentary:
-			if text := activityCommentaryText(step); text != "" {
-				return text
-			}
 		}
 	}
 	return l10n.L("Completed")
@@ -1563,23 +1561,6 @@ func activityMetadataLabel(call *transcript.ToolCall) string {
 		return l10n.L("Searched tools")
 	}
 	return l10n.L("Ran %s", call.Use.Name)
-}
-
-// activityCommentaryText is a commentary block's first line, for its one-line
-// timeline step.
-func activityCommentaryText(step *thinkingStep) string {
-	if step == nil || step.e == nil || step.block < 0 || step.block >= len(step.e.Blocks) {
-		return ""
-	}
-	text := strings.TrimSpace(step.e.Blocks[step.block].Text)
-	if i := strings.IndexByte(text, '\n'); i >= 0 {
-		text = strings.TrimSpace(text[:i])
-	}
-	text = strings.Join(strings.Fields(text), " ")
-	if r := []rune(text); len(r) > 160 {
-		text = string(r[:157]) + "…"
-	}
-	return text
 }
 
 // activityWorkstreamName is the agent a Workstream call is about, for its row.
@@ -1666,7 +1647,7 @@ func activityStepDurationMs(step *thinkingStep, now time.Time) float64 {
 	if step == nil {
 		return 0
 	}
-	if step.kind == stepThinking || step.kind == stepCommentary {
+	if step.kind == stepThinking {
 		if step.durationMs > 0 {
 			return step.durationMs
 		}
@@ -1712,8 +1693,6 @@ func activityStepRunningLabel(step *thinkingStep) string {
 	switch step.kind {
 	case stepThinking:
 		return l10n.L("Thinking")
-	case stepCommentary:
-		return activityCommentaryText(step)
 	case stepScript:
 		label := l10n.L("Running Script")
 		if step.call != nil {
@@ -1792,8 +1771,6 @@ func activityStepDoneLabel(step *thinkingStep) string {
 	switch step.kind {
 	case stepThinking:
 		return l10n.L("Thought")
-	case stepCommentary:
-		return activityCommentaryText(step)
 	case stepScript:
 		label := l10n.L("Script")
 		if step.call != nil {

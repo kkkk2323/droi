@@ -125,7 +125,7 @@ func TestZeroNestedScriptFoldsIntoThinkingStateAndShowsOutput(t *testing.T) {
 	var header string
 	h.until("the Thinking State header", func() bool {
 		var ok bool
-		header, ok = h.findPrefix("Script · Took")
+		header, ok = h.findPrefix("Script · ")
 		return ok
 	})
 	h.click(header)

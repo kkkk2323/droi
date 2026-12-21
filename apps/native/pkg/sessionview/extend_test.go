@@ -53,9 +53,9 @@ func TestARegisteredToolViewDrawsItsCalls(t *testing.T) {
 	// The user's close holds across collapsing and reopening the turn.
 	h.click("Ran 1 tool")
 	h.until("the manual close", func() bool { return !h.hasText("Rows: |||") })
-	h.clickPrefix("Ran 1 tool · Took")
+	h.clickPrefix("Ran 1 tool · ")
 	h.until("collapsed", func() bool { return !h.hasText("Steps") })
-	h.clickPrefix("Ran 1 tool · Took")
+	h.clickPrefix("Ran 1 tool · ")
 	h.until("reopened", func() bool { return h.hasText("Steps") && h.hasText("Ran 1 tool") })
 	if h.hasText("Rows: |||") {
 		t.Fatalf("the user's close was overridden: %q", h.tt.Texts())

@@ -116,7 +116,8 @@ func TestSingleExplorationScriptGetsASummaryGroup(t *testing.T) {
 	}
 	v := &View{flags: map[string]*ui.Signal[bool]{}}
 	rows := v.cachedRows(entries, "", false)
-	if len(rows) != 3 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+	// No final reply outside the Thinking State: no footer row either.
+	if len(rows) != 2 || rows[1].kind != rowActivitySummary || rows[1].activity == nil {
 		t.Fatalf("rows = %+v", rows)
 	}
 	if rows[1].activity.counts.reads != 1 || len(rows[1].activity.items) != 1 || rows[1].activity.running {
@@ -371,14 +372,14 @@ func TestWakeAdjacentEntriesKeepTightSpacing(t *testing.T) {
 	if len(rows) != 6 {
 		t.Fatalf("got %d rows, want 6: %+v", len(rows), rows)
 	}
-	if rows[1].top != 20 {
-		t.Fatalf("entry after normal user bubble top = %v, want 20", rows[1].top)
+	if rows[1].top != 8 {
+		t.Fatalf("entry after normal user bubble top = %v, want 8", rows[1].top)
 	}
 	if rows[1].bottom != 2 {
 		t.Fatalf("entry before wake bottom = %v, want 2", rows[1].bottom)
 	}
-	if rows[3].top != 2 {
-		t.Fatalf("entry after wake top = %v, want 2", rows[3].top)
+	if rows[3].top != 4 {
+		t.Fatalf("entry after wake top = %v, want 4", rows[3].top)
 	}
 	if rows[5].bottom != 12 {
 		t.Fatalf("closing entry bottom = %v, want 12", rows[5].bottom)

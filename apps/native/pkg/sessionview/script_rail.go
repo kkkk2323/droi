@@ -140,13 +140,10 @@ func (v *View) scriptRailGutter(k *kit.Kit, t *theme.Tokens, id string, state ra
 	})
 }
 
+// paceRailGrid asks the window for the next frame of a drawing that moves at
+// fps: MyGo's AnimationFrameRate schedules the repaint and, where the display
+// can, refreshes it less often while nothing else moves.
 func paceRailGrid(p *ui.Painter, fps float32) {
-	step := int64(float32(time.Second) / fps)
-	rem := p.Now().UnixNano() % step
-	if rem > int64(time.Millisecond) && rem < step-int64(time.Millisecond) {
-		p.RepaintAfter(time.Duration(step - rem))
-		return
-	}
 	p.AnimationFrameRate(fps)
 }
 

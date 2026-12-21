@@ -148,10 +148,10 @@ func (v *View) promptsWaiting() bool {
 	return WaitsOnUser(perms, asks)
 }
 
-// thinkingDefaultOpen is a turn's automatic open state: running, failed or
-// waiting for the user opens it; a quiet finish collapses it.
+// thinkingDefaultOpen is a segment's automatic open state: running, waiting
+// for the user, or failed opens it; an earlier finished segment collapses.
 func thinkingDefaultOpen(g *activityGroup) bool {
-	return g != nil && (g.running || g.failed > 0 || g.waiting)
+	return g != nil && (g.running || g.waiting || g.failed > 0)
 }
 
 func (v *View) thinkingOpenFor(g *activityGroup) *ui.Signal[bool] {
@@ -270,7 +270,7 @@ func (v *View) activitySummaryRow(slot *rowSlot) {
 	p.Trigger.Group()
 	p.Trigger.Style(
 		s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
-		s.Height(k.Dense(32, 36)), s.Padding(0, k.Px(8)), s.MarginLeft(-k.Px(8)),
+		s.Height(k.Dense(26, 28)), s.Padding(0, k.Px(8)), s.MarginLeft(-k.Px(8)),
 		s.Gap(k.Px(10)), s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
 	)
 	p.Trigger.Children(func() { v.thinkingHeader(k, t, slot, nowSig, open) })
@@ -338,6 +338,7 @@ func (v *View) thinkingHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot, nowSig
 		})
 	})
 	v.thinkingChevron(k, t, open)
+	ui.Box().Style(s.Grow(1))
 }
 
 func (v *View) thinkingCompletedHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot) {
@@ -349,7 +350,7 @@ func (v *View) thinkingCompletedHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlo
 		return activityCompletedSpans(k, t, g)
 	}).Style(
 		s.FontSize(k.Px(13)), s.FixedLineHeight(k.Px(20)), s.FontWeight(s.Medium),
-		s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+		s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
 	)
 }
 
@@ -405,7 +406,7 @@ func (v *View) thinkingRunningHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot,
 	// A 1.6 s breathing opacity stands in for the reference's text shimmer,
 	// resting at full opacity under Reduce Motion.
 	wave := ui.Loop(1600*time.Millisecond, ui.Bounce(ui.EaseInOut))
-	ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(8)), s.Grow(1), s.Shrink(1), s.MinWidth(0)).Children(func() {
+	ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(8)), s.Shrink(1), s.MinWidth(0)).Children(func() {
 		kit.TextOf(k, mainFn, 13, 20).Style(
 			s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.88)),
 			s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
@@ -436,7 +437,7 @@ func (v *View) thinkingRunningHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot,
 func (v *View) thinkingWaitingHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot, nowSig *ui.Signal[time.Time]) {
 	kit.TextOf(k, func() string { return l10n.L("Waiting for you") }, 13, 20).Style(
 		s.FontWeight(s.Medium), s.TextColor(t.AttentionForeground),
-		s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+		s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
 	)
 	kit.TextOf(k, func() string {
 		g := slot.data.Get().activity
@@ -480,52 +481,70 @@ func (v *View) thinkingChevron(k *kit.Kit, t *theme.Tokens, open *ui.Signal[bool
 }
 
 // thinkingMark paints the 3×3 pixel mark: the turn's identity and live state.
-// It ripples diagonally while running and rests as a still grid otherwise.
+// While the turn runs, a diagonal ripple rides the window's frame loop through
+// live opacities, so it repaints every frame without a binding and stops when
+// the turn leaves running; it rests as a still, full grid otherwise and under
+// Reduce Motion.
 func (v *View) thinkingMark(k *kit.Kit, t *theme.Tokens, slot *rowSlot) ui.Element {
 	cell := k.Px(3)
 	gap := k.Px(1.5)
 	radius := k.Px(0.75)
-	return ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(16)), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-		g := slot.data.Peek().activity
-		color := t.Tint
-		animated := false
-		if g != nil {
-			switch {
-			case g.waiting:
-				color = t.Attention
-			case g.failed > 0 && !g.running:
-				color = t.DestructiveForeground
-			case g.running:
-				animated = !p.ReduceMotion()
-			}
+	color := func() s.Color {
+		g := slot.data.Get().activity
+		if g == nil {
+			return t.Tint
 		}
-		total := 3*cell + 2*gap
-		x0 := r.X + (r.W-total)/2
-		y0 := r.Y + (r.H-total)/2
-		var elapsed float64
-		if animated {
-			paceRailGrid(p, 30)
-			elapsed = float64(p.Now().UnixNano()) / 1e6
+		switch {
+		case g.waiting:
+			return t.Attention
+		case g.failed > 0 && !g.running:
+			return t.DestructiveForeground
 		}
-		for row := range 3 {
-			for col := range 3 {
-				a := float32(1)
-				if animated {
-					const period = 1200.0
-					ph := math.Mod(elapsed-float64((row+col)*120), period)
-					if ph < 0 {
-						ph += period
+		return t.Tint
+	}
+	grid := func(opacity func(row, col int) s.Attr) {
+		ui.Column().Style(s.Gap(gap)).Children(func() {
+			for row := range 3 {
+				ui.Row().Style(s.Gap(gap)).Children(func() {
+					for col := range 3 {
+						attrs := []s.Attr{
+							s.Width(cell), s.Height(cell), s.Radius(radius), s.Background(color),
+						}
+						if opacity != nil {
+							attrs = append(attrs, opacity(row, col))
+						}
+						ui.Box().Style(attrs...)
 					}
-					ph /= period
-					tri := 1 - math.Abs(2*ph-1)
-					a = float32(1 - 0.8*tri)
-				}
-				x := x0 + float32(col)*(cell+gap)
-				y := y0 + float32(row)*(cell+gap)
-				p.Fill(ui.Rect{X: x, Y: y, W: cell, H: cell}, color.Alpha(a), radius)
+				})
 			}
+		})
+	}
+	box := ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(16)), s.NoShrink(true))
+	box.Children(func() {
+		running := func() bool {
+			g := slot.data.Get().activity
+			return g != nil && g.running && !ui.Current().Preferences().ReduceMotion
 		}
+		ui.Show(running, func() {
+			wave := ui.Loop(1200*time.Millisecond, ui.Linear)
+			grid(func(row, col int) s.Attr {
+				phase := float64((row+col)*120) / 1200
+				return ui.LiveOpacity(func() float32 { return markAlpha(wave.Get(), phase) })
+			})
+		}, func() {
+			grid(nil)
+		})
 	})
+	return box
+}
+
+// markAlpha is the ripple's opacity at wave progress w for a cell phase
+// behind it: a triangle wave between 0.15 and 1.0, one diagonal wavefront.
+func markAlpha(w float32, phase float64) float32 {
+	p := float64(w) - phase
+	p -= math.Floor(p)
+	tri := 1 - math.Abs(2*p-1)
+	return float32(1 - 0.85*tri)
 }
 
 // thinkingArtifacts is the always-visible strip of pictures the turn produced,
@@ -573,7 +592,7 @@ func visibleSteps(steps []thinkingStep, limit int) []int {
 }
 
 func (v *View) thinkingTimeline(slot *rowSlot, g *activityGroup, nowSig *ui.Signal[time.Time]) {
-	k, t := v.look()
+	k, _ := v.look()
 	now := func() time.Time { return nowSig.Get() }
 	pageSig := v.activityPage("steps:" + g.key)
 	ui.Column().Role(ui.RoleGroup).Label(l10n.L("Steps")).Style(
@@ -587,9 +606,6 @@ func (v *View) thinkingTimeline(slot *rowSlot, g *activityGroup, nowSig *ui.Sign
 			}
 			if hidden := len(g.steps) - len(visible); hidden > 0 {
 				v.thinkingStepsMoreButton(pageSig, hidden)
-			}
-			if !g.running && g.failed == 0 && !g.waiting {
-				v.thinkingDoneRow(k, t, g)
 			}
 		})
 	})
@@ -825,28 +841,6 @@ func (v *View) thinkingGutter(k *kit.Kit, t *theme.Tokens, step thinkingStep, fi
 		default:
 			p.Fill(ui.Rect{X: cx - k.Px(2.5), Y: cy - k.Px(2.5), W: k.Px(5), H: k.Px(5)}, t.MutedForeground.Alpha(0.5), k.Px(2.5))
 		}
-	})
-}
-
-func (v *View) thinkingDoneRow(k *kit.Kit, t *theme.Tokens, g *activityGroup) {
-	var circle, tick ui.Path
-	ui.Row().Style(s.Align(s.Start), s.Gap(k.Px(10))).Children(func() {
-		ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(20)), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-			cx, cy := r.X+r.W/2, r.Y+r.H/2
-			circle.Reset().Circle(cx, cy, k.Px(7.5))
-			p.FillPath(&circle, t.Tint)
-			tick.Reset().MoveTo(cx-k.Px(3.4), cy+k.Px(0.2)).LineTo(cx-k.Px(1.0), cy+k.Px(2.6)).LineTo(cx+k.Px(3.6), cy-k.Px(2.6))
-			p.StrokePath(&tick, k.Px(1.5), t.OnFill)
-		})
-		ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(10)), s.Height(k.Px(20)), s.Grow(1), s.Shrink(1), s.MinWidth(0)).Children(func() {
-			k.Text(l10n.L("Completed"), 13, 20).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground.Alpha(0.88)))
-			ui.Box().Style(s.Grow(1))
-			if d := activityDurationMs(g); d > 0 {
-				k.Text(transcript.FormatDuration(d), 11.5, 20).Style(
-					s.TextColor(t.MutedForeground.Alpha(0.65)), s.FontFeatures("tnum"), s.NoShrink(true),
-				)
-			}
-		})
 	})
 }
 
@@ -1288,8 +1282,11 @@ func activityBlockText(e *transcript.Entry, block int) string {
 
 func (v *View) thinkingStepDetail(g *activityGroup, step thinkingStep) {
 	k, t := v.look()
+	// A light left hairline rather than a heavy filled card: thinking reads
+	// as part of the timeline, and tool details keep their own surfaces.
 	ui.Column().Style(
-		s.Background(t.CodeBg), s.Radius(k.Px(6)), s.Padding(k.Px(8), k.Px(10)), s.Gap(k.Px(6)), s.Overflow(s.Clip),
+		s.Padding(k.Px(2), 0, k.Px(4), k.Px(10)), s.Gap(k.Px(6)),
+		s.BorderWidth(0, 0, 0, 1), s.BorderColor(t.Border.Alpha(0.55)),
 	).Children(func() {
 		switch step.kind {
 		case stepThinking:
@@ -1305,10 +1302,6 @@ func (v *View) thinkingStepDetail(g *activityGroup, step thinkingStep) {
 					it := step.items[i]
 					markdownText(func() string { return activityBlockText(it.e, it.block) }, func() bool { return true }, v.md.Options(k, mdThinking), false)
 				}
-			})
-		case stepCommentary:
-			ui.Column().Selectable().Children(func() {
-				markdownText(func() string { return stepBlockText(&step) }, func() bool { return true }, v.md.Options(k, mdReply), false)
 			})
 		case stepTool, stepAsk, stepMetadata:
 			for i := range step.items {

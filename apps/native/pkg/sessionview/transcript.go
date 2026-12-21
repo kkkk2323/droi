@@ -149,7 +149,12 @@ func (v *View) lead() {
 	el := ui.Column().Style(s.Width(s.Fill))
 	inView := el.InView(ui.InViewOptions{})
 	ui.Watch(func() bool {
-		return inView.Get() && v.hasOlderSig.Get()
+		if !inView.Get() || !v.hasOlderSig.Get() {
+			return false
+		}
+		// A transcript shorter than its viewport keeps the lead on screen at
+		// its end; the button loads older messages there, not coming into view.
+		return v.listEl != nil && !v.listEl.AtEnd()
 	}, func(want, _ bool) {
 		if want {
 			v.loadOlder()

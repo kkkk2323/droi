@@ -71,6 +71,8 @@ type transcriptRow struct {
 	end       transcript.TurnEnd
 	// turn: a turn end's entries, from the user's message on, for Copy.
 	turn []*transcript.Entry
+	// reply: a turn end's visible final reply, the only text Copy reply copies.
+	reply string
 }
 
 func entryIsError(e *transcript.Entry) bool { return e != nil && e.IsError }
@@ -91,7 +93,7 @@ func sameBlockData(a, b transcript.Block) bool {
 
 func sameTranscriptRow(a, b transcriptRow) bool {
 	if a.kind != b.kind || a.key != b.key || a.block != b.block || a.call != b.call ||
-		a.top != b.top || a.bottom != b.bottom ||
+		a.top != b.top || a.bottom != b.bottom || a.reply != b.reply ||
 		!sameActivityGroup(a.activity, b.activity) ||
 		a.streaming != b.streaming || a.end != b.end {
 		return false
@@ -234,6 +236,11 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		if e.User {
 			if turnRowStart < len(rows) {
 				rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, false, false)
+			}
+			if transcript.IsWake(e) && len(rows) > 0 {
+				// A wake line is a 28px line: the row before it sits at the
+				// tool row's 2px gap.
+				rows[len(rows)-1].bottom = 2
 			}
 			rc.starts = append(rc.starts, len(rows))
 			rc.turns = append(rc.turns, st)
@@ -455,7 +462,11 @@ func (v *View) turnEndRow(slot *rowSlot) {
 	k, t := v.look()
 	c := ui.Current()
 	replyText := ui.NewMemo(func() string {
-		return transcript.ReplyText(slot.data.Get().turn)
+		r := slot.data.Get()
+		if r.reply != "" {
+			return r.reply
+		}
+		return transcript.ReplyText(r.turn)
 	})
 	ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
 		ui.Show(func() bool { return replyText.Get() != "" }, func() {
@@ -499,13 +510,6 @@ func (v *View) callSlotRow(slot *rowSlot) {
 func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64, running, lastTurn bool) []transcriptRow {
 	turn := slices.Clone(rows[start:])
 	out := rows[:start]
-	finalText := -1
-	for i := range turn {
-		r := turn[i]
-		if r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Text && !r.e.Blocks[r.block].Notice {
-			finalText = i
-		}
-	}
 	doneRuns := map[string]bool{}
 	for _, r := range turn {
 		if r.kind == rowCall && r.call != nil && r.call.Use.Name == transcript.WaitForScriptTool && r.call.Result != nil {
@@ -516,90 +520,192 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 			}
 		}
 	}
-	var items []activityItem
-	var outside []transcriptRow
-	var groupTop, groupBottom float32
-	hasGroup := false
-	noteTop := func(r transcriptRow) {
-		if !hasGroup {
-			groupTop = r.top
-			if groupTop == 0 {
-				groupTop = 2
-			}
-			hasGroup = true
-		}
-		groupBottom = r.bottom
+	type segment struct {
+		items  []activityItem
+		anchor string
 	}
-	newItem := func(kind activityItemKind, r transcriptRow, call *transcript.ToolCall) activityItem {
+	type piece struct {
+		seg *segment
+		row *transcriptRow
+		// body: a visible non-notice assistant text block.
+		body bool
+	}
+	var pieces []piece
+	var segments []*segment
+	var cur *segment
+	var bodyTexts []string
+	flush := func() { cur = nil }
+	addItem := func(kind activityItemKind, r transcriptRow, call *transcript.ToolCall) {
+		if cur == nil {
+			cur = &segment{anchor: r.key}
+			segments = append(segments, cur)
+			pieces = append(pieces, piece{seg: cur})
+		}
 		it := activityItem{kind: kind, e: r.e, block: r.block, call: call, key: r.key}
 		it.startedAt, it.endedAt = activityItemSpan(&it)
-		return it
+		cur.items = append(cur.items, it)
 	}
-	for i := 0; i < len(turn); {
+	for i := range turn {
 		r := turn[i]
 		switch {
 		case r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Thinking:
-			noteTop(r)
-			items = append(items, newItem(actThinking, r, nil))
-			i++
-		case r.kind == rowBlock && i == finalText:
-			outside = append(outside, r)
-			i++
-		case r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Text && r.e.Blocks[r.block].Notice:
-			// A user-only system notice (model change, compaction record)
-			// stays outside the process and never stretches its duration.
-			outside = append(outside, r)
-			i++
+			addItem(actThinking, r, nil)
 		case r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Text:
-			noteTop(r)
-			items = append(items, newItem(actCommentary, r, nil))
-			i++
+			b := r.e.Blocks[r.block]
+			text := strings.TrimSpace(b.Text)
+			switch {
+			case b.Notice:
+				// A user-only system notice (model change, compaction record)
+				// stays outside the process and never stretches its duration.
+				flush()
+				rr := r
+				pieces = append(pieces, piece{row: &rr})
+			case text == "":
+				// A blank text block is skipped: it neither renders nor
+				// splits the process around it.
+			default:
+				flush()
+				rr := r
+				pieces = append(pieces, piece{row: &rr, body: true})
+				bodyTexts = append(bodyTexts, text)
+			}
 		case r.kind == rowCall && r.call != nil && (transcript.StartedBackground(r.call) || subagents.TaskTarget(r.call) != ""):
 			// A command left running in the background and a call about a
 			// subagent stay rows of their own: the first shows its state and
 			// duration after the turn, the second opens the subagent's Session.
-			outside = append(outside, r)
-			i++
+			flush()
+			rr := r
+			pieces = append(pieces, piece{row: &rr})
 		case r.kind == rowCall && r.call != nil:
-			noteTop(r)
-			items = append(items, newItem(activityItemKindOf(r.call), r, r.call))
-			i++
+			addItem(activityItemKindOf(r.call), r, r.call)
 		default:
-			outside = append(outside, r)
-			i++
+			flush()
+			rr := r
+			pieces = append(pieces, piece{row: &rr})
 		}
 	}
-	if !hasGroup {
-		out = append(out, turn...)
-		return out
+	flush()
+
+	lastSeg := -1
+	if len(segments) > 0 {
+		lastSeg = len(segments) - 1
 	}
-	// The turn's key is anchored on its first entry, not on its first item:
-	// when streaming turns a commentary into the first item, the key stays.
-	anchor := ""
-	for _, r := range turn {
-		if r.e != nil && r.e.ID != "" {
-			anchor = r.e.ID
-			break
+	segIndex := func(s *segment) int {
+		for i, seg := range segments {
+			if seg == s {
+				return i
+			}
 		}
+		return -1
 	}
-	if anchor == "" {
-		anchor = items[0].key
+	bodyAfter := func(at int) bool {
+		for i := at + 1; i < len(pieces); i++ {
+			if pieces[i].body {
+				return true
+			}
+		}
+		return false
 	}
-	gkey := "think:" + anchor
-	state := activityRunState{active: running, atTail: lastTurn, waiting: v.promptsWaiting(), doneRuns: doneRuns}
-	g := v.buildActivityGroup(gkey, items, streamingID, 0, turnStartedAt, state)
-	out = append(out, transcriptRow{kind: rowActivitySummary, key: gkey, e: items[0].e, top: groupTop, bottom: 0, activity: g})
-	summaryIdx := len(out) - 1
-	for _, r := range outside {
-		if r.top == 0 && r.bottom == 0 {
-			r.top = 2
+	reply := strings.Join(bodyTexts, "\n\n")
+	lastSummary := -1
+	for pi := range pieces {
+		p := &pieces[pi]
+		if p.seg != nil {
+			items := p.seg.items
+			idx := segIndex(p.seg)
+			state := activityRunState{active: running, atTail: lastTurn, waiting: v.promptsWaiting(), doneRuns: doneRuns}
+			if idx != lastSeg {
+				state.active, state.atTail = false, false
+			} else {
+				state.replyOutside = bodyAfter(pi)
+			}
+			gkey := "think:" + p.seg.anchor
+			g := v.buildActivityGroup(gkey, items, streamingID, 0, turnStartedAt, state)
+			top := float32(8)
+			if n := len(out); n > 0 {
+				prev := out[n-1]
+				switch {
+				case prev.kind == rowUser && prev.e != nil:
+					top = activitySummaryTopAfterUser(prev.e)
+				case prev.kind == rowBlock:
+					top = 8
+				}
+			}
+			out = append(out, transcriptRow{kind: rowActivitySummary, key: gkey, e: items[0].e, top: top, bottom: 8, activity: g})
+			lastSummary = len(out) - 1
+			continue
+		}
+		r := *p.row
+		switch {
+		case r.kind == rowTurnEnd:
+			if len(bodyTexts) == 0 {
+				// No visible reply outside the Thinking State: a lone footer
+				// with a copy button would be empty and repeat the duration.
+				continue
+			}
+			if lastSummary == len(out)-1 && lastSummary >= 0 {
+				out[lastSummary].bottom = 0
+			}
+			r.top = 4
+			r.reply = reply
+		case p.body:
+			if lastSummary == len(out)-1 && lastSummary >= 0 {
+				out[lastSummary].bottom = 0
+				r.top = 6
+			} else if n := len(out); n > 0 && out[n-1].kind == rowUser && out[n-1].e != nil {
+				r.top = activitySummaryTopAfterUser(out[n-1].e)
+			} else if n := len(out); n > 0 && out[n-1].kind == rowBlock {
+				r.top = 8
+			}
+			r.bottom = 8
+		case r.kind == rowBlock && r.e != nil && r.block >= 0 && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Text:
+			if lastSummary == len(out)-1 && lastSummary >= 0 {
+				out[lastSummary].bottom = 0
+				r.top = 6
+			} else if r.top == 0 && r.bottom == 0 {
+				r.top = 8
+			}
+			r.bottom = 8
+		default:
+			if lastSummary == len(out)-1 && lastSummary >= 0 {
+				out[lastSummary].bottom = 0
+			}
+			if r.top == 0 && r.bottom == 0 {
+				r.top = 2
+			}
 		}
 		out = append(out, r)
 	}
-	if len(outside) == 0 {
-		out[summaryIdx].bottom = groupBottom
-	}
 	return out
+}
+
+// activitySummaryTopAfterUser is the room above a Thinking State that follows
+// a user entry: tight under the host's message cards and wake lines, and a
+// small gap under the user's own bubble.
+func activitySummaryTopAfterUser(e *transcript.Entry) float32 {
+	if e == nil {
+		return 8
+	}
+	if transcript.IsWake(e) {
+		return 4
+	}
+	var parts []string
+	for _, b := range e.Blocks {
+		if b.Kind == transcript.Text {
+			parts = append(parts, b.Text)
+		}
+	}
+	joined := strings.Join(parts, "\n")
+	if _, ok := transcript.ReadAgentMessage(joined); ok {
+		return 4
+	}
+	if _, ok := transcript.ReadOrchestratorMessage(joined); ok {
+		return 4
+	}
+	if _, ok := transcript.ReadSpecHandoff(joined); ok {
+		return 4
+	}
+	return 8
 }
 
 // userEntry mounts the user's bubble (or wake / queued / handoff / agent card).
