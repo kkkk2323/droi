@@ -183,30 +183,14 @@ func (v *View) syncThinkingOpenFrom(from int) {
 
 // syncThinkingOpenFor picks the Thinking State sync for the rows just cut. A
 // tail-text update leaves every activity group's key and steps unchanged; any
-// other cut that touches a summary row may remove group or step keys, so it
-// runs the full sync that prunes them.
+// other cut may add, remove or change summary rows, so it runs the full sync
+// that prunes removed group and step keys.
 func (v *View) syncThinkingOpenFor(rows []transcriptRow, rowDirtyFrom, oldRows int, tailText bool) {
 	if tailText && len(rows) == oldRows {
 		v.syncThinkingOpenFrom(rowDirtyFrom)
 		return
 	}
-	if rowDirtyFrom == 0 || len(rows) != oldRows || activitySummaryAtOrAfter(rows, rowDirtyFrom) {
-		v.syncThinkingOpen()
-		return
-	}
-	v.syncThinkingOpenFrom(rowDirtyFrom)
-}
-
-func activitySummaryAtOrAfter(rows []transcriptRow, from int) bool {
-	if from < 0 {
-		from = 0
-	}
-	for i := from; i < len(rows); i++ {
-		if rows[i].kind == rowActivitySummary {
-			return true
-		}
-	}
-	return false
+	v.syncThinkingOpen()
 }
 
 func (v *View) syncThinkingOpenRows(from int, prune bool) {

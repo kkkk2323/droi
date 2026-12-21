@@ -273,6 +273,74 @@ func TestThinkingOpenPrunesRemovedKeysWhenRowCountUnchanged(t *testing.T) {
 	}
 }
 
+// When a running Execute call leaves the folded Thinking State as a
+// standalone background row, the row count stays equal and the new suffix has
+// no summary row; the old group and step keys must still be pruned.
+func TestThinkingOpenPrunesWhenBackgroundExecuteLeavesFold(t *testing.T) {
+	msgs := []protocol.FactoryDroidMessage{
+		tailTestMessage(t, "u0", "", 1767225601000, protocol.MessageRoleUser, map[string]any{"type": "text", "text": "one"}),
+		tailTestMessage(t, "a0", "u0", 1767225602000, protocol.MessageRoleAssistant, map[string]any{"type": "text", "text": "done"}),
+		tailTestMessage(t, "u1", "a0", 1767225603000, protocol.MessageRoleUser, map[string]any{"type": "text", "text": "two"}),
+		tailTestMessage(t, "a1", "u1", 1767225604000, protocol.MessageRoleAssistant, map[string]any{"type": "tool_use", "id": "x1", "name": "Execute", "input": map[string]any{"command": "sleep 100"}}),
+	}
+	var bl transcript.Builder
+	v := newViewForRows()
+	d := bl.BuildWithNoticesDelta(msgs, nil)
+	v.cachedRows(d.Entries, "", true)
+	v.syncThinkingOpen()
+	var oldGroup, oldStep string
+	for i := range v.rowCache.rows {
+		r := &v.rowCache.rows[i]
+		if r.kind == rowActivitySummary && r.activity != nil {
+			oldGroup = r.activity.key
+			if len(r.activity.steps) > 0 {
+				oldStep = r.activity.steps[0].id
+			}
+		}
+	}
+	if oldGroup == "" || oldStep == "" {
+		t.Fatalf("running Execute is not folded: %+v", v.rowCache.rows)
+	}
+	v.thinkingUser = map[string]int8{oldGroup: 1}
+	v.stepOpen = map[string]*ui.Signal[bool]{oldStep: ui.NewSignal(true)}
+	v.stepUser = map[string]int8{oldStep: -1}
+
+	msgs = append(msgs, tailTestMessage(t, "r1", "a1", 1767225605000, protocol.MessageRoleTool,
+		map[string]any{"type": "tool_result", "toolUseId": "x1", "content": "Background process started (PID: 42)\nCommand: sleep 100"}))
+	d = bl.BuildWithNoticesDelta(msgs, nil)
+	oldRows := len(v.rowCache.rows)
+	rows, rowDirtyFrom, _, tailText := v.cutRowsIncremental(&v.rowCache, d.Entries, len(d.Entries)-1, true, "", true)
+	if len(rows) != oldRows || rowDirtyFrom == 0 || tailText {
+		t.Fatalf("cut rows=%d (was %d) dirtyFrom=%d tail=%v", len(rows), oldRows, rowDirtyFrom, tailText)
+	}
+	foundCall := false
+	for i := rowDirtyFrom; i < len(rows); i++ {
+		r := &rows[i]
+		if r.kind == rowActivitySummary {
+			t.Fatalf("background Execute stayed in the fold: %+v", rows)
+		}
+		if r.kind == rowCall && r.call != nil && r.call.Use.ID == "x1" {
+			foundCall = true
+		}
+	}
+	if !foundCall {
+		t.Fatalf("background Execute did not become a standalone row: %+v", rows)
+	}
+	v.syncThinkingOpenFor(rows, rowDirtyFrom, oldRows, tailText)
+	if _, ok := v.thinkingOpen[oldGroup]; ok {
+		t.Fatalf("stale group key %q kept: %v", oldGroup, v.thinkingOpen)
+	}
+	if _, ok := v.thinkingUser[oldGroup]; ok {
+		t.Fatalf("stale group choice %q kept", oldGroup)
+	}
+	if _, ok := v.stepOpen[oldStep]; ok {
+		t.Fatalf("stale step key %q kept", oldStep)
+	}
+	if _, ok := v.stepUser[oldStep]; ok {
+		t.Fatalf("stale step choice %q kept", oldStep)
+	}
+}
+
 func TestResultImagesFastPathMatchesReader(t *testing.T) {
 	mk := func(content string) *protocol.ToolResult {
 		return &protocol.ToolResult{Content: json.RawMessage(content)}
