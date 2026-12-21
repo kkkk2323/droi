@@ -143,6 +143,19 @@ func TestAJobReaderReadsWhatJobsReads(t *testing.T) {
 	eq(t, len(r.seen), len(changed[2:]))
 }
 
+// Reading a Session with no jobs must not reallocate the reader's buffers on
+// every update.
+func TestJobReaderNoJobReadDoesNotReallocate(t *testing.T) {
+	small := makeWorkingTranscript(10)
+	large := makeWorkingTranscript(1000)
+	var r JobReader
+	eq(t, len(r.Read(small)), 0)
+	eq(t, len(r.Read(large)), 0)
+	if allocs := testing.AllocsPerRun(10, func() { _ = r.Read(large) }); allocs != 0 {
+		t.Fatalf("unchanged no-job Read allocated %.1f times, want 0", allocs)
+	}
+}
+
 func TestScriptCompletionMatchesRunIDWhenDifferentFromToolUse(t *testing.T) {
 	running := []map[string]any{{"type": "text", "text": "[Script running · 1.0 s elapsed]"}, {"type": "text", "text": `{"toolCallId":"run-99","status":"running"}`}}
 	b, _ := json.Marshal([]map[string]any{{"type": "text", "text": `Script run-99 reached its terminal state with result {"toolCallId":"run-99","status":"completed","result":null}.`}})

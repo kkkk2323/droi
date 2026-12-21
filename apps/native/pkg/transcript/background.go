@@ -98,6 +98,8 @@ type JobReader struct {
 	// order. Most messages carry no job, so an entry here is only made when
 	// there is state to roll back.
 	undos []jobUndoRec
+	// preallocated marks the one-time buffer sizing from the first large read.
+	preallocated bool
 
 	uses  map[string]*jobStep
 	byID  map[string]*Job
@@ -506,21 +508,25 @@ func (jr *JobReader) ReadFrom(messages []protocol.FactoryDroidMessage, knownPref
 		return []Job{}
 	}
 	jr.ensureInit()
-	if len(jr.seen) == 0 && len(messages) > 16 {
-		jr.seen = make(map[string]*jobMessage, len(messages)/4)
+	if !jr.preallocated && len(messages) > 16 {
+		jr.preallocated = true
+		if len(jr.seen) == 0 {
+			jr.seen = make(map[string]*jobMessage, len(messages)/4)
+		}
+		if jr.undos == nil {
+			jr.undos = make([]jobUndoRec, 0, len(messages)/4)
+		}
 	}
+	headroom := max(64, len(messages)/16)
 	if cap(jr.stamps) < len(messages) {
-		grown := make([]jobStamp, len(jr.stamps), max(len(messages)+64, cap(jr.stamps)*2))
+		grown := make([]jobStamp, len(jr.stamps), max(len(messages)+headroom, cap(jr.stamps)*2))
 		copy(grown, jr.stamps)
 		jr.stamps = grown
 	}
 	if cap(jr.last) < len(messages) {
-		grown := make([]*jobMessage, len(jr.last), max(len(messages)+64, cap(jr.last)*2))
+		grown := make([]*jobMessage, len(jr.last), max(len(messages)+headroom, cap(jr.last)*2))
 		copy(grown, jr.last)
 		jr.last = grown
-	}
-	if len(jr.undos) == 0 && len(messages) > 16 {
-		jr.undos = make([]jobUndoRec, 0, len(messages)/4)
 	}
 
 	// Find unchanged prefix without copying FactoryDroidMessage values.
