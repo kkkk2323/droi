@@ -46,10 +46,23 @@ func orchestratorTalks() fakedaemon.Scenario {
 func TestTheOrchestratorsToolCallsHaveTheirOwnRows(t *testing.T) {
 	h := workstreamsHarnessOf(t, orchestratorTalks(), &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
+	var header string
 	h.until("the Thinking State", func() bool {
-		_, ok := h.findPrefix("Messaged 1 agent · Spawned 2 agents · Looked up 1 time")
-		return ok
+		var ok bool
+		header, ok = h.findPrefix("Messaged 1 agent · Spawned 2 agents · Looked up 1 time")
+		return ok && strings.Contains(header, "1 failed")
 	})
+	if h.hasText("Steps") || h.hasText("Failed to start") || h.hasText("Docs sweep") {
+		t.Fatalf("a failed turn showed its steps before clicking: %q", h.tt.Texts())
+	}
+	h.click(header)
+	h.until("the expanded tool rows", func() bool {
+		return h.hasText("Steps") && h.hasText("Docs sweep") && h.hasText("Looked up 1 time") && h.hasText("Failed to start")
+	})
+	h.click("Failed to start")
+	h.until("the failed spawn error", func() bool { return h.hasText("The agent was not started: no room") })
+	h.click("Failed to start")
+	h.until("the failed spawn closed", func() bool { return !h.hasText("The agent was not started: no room") })
 	for _, want := range []string{"Docs sweep", "Billing", "Too many", "Failed to start", "Looked up 1 time", "Messaged gRPC endpoints", "Received message from"} {
 		if !h.hasText(want) {
 			t.Errorf("no %q in %q", want, h.tt.Texts())
@@ -77,6 +90,13 @@ func TestTheOrchestratorsToolCallsHaveTheirOwnRows(t *testing.T) {
 func TestTheListAgentsRowOpensThePanel(t *testing.T) {
 	h := workstreamsHarnessOf(t, orchestratorTalks(), &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
+	var header string
+	h.until("the summary", func() bool {
+		var ok bool
+		header, ok = h.findPrefix("Messaged 1 agent · Spawned 2 agents · Looked up 1 time")
+		return ok
+	})
+	h.click(header)
 	h.until("the row", func() bool { return h.finds("Looked up 1 time") })
 	h.click("Hide panel")
 	h.until("the panel gone", func() bool { return h.finds("Show panel") })
@@ -216,9 +236,25 @@ func TestAScriptWithOtherCallsOrFailureFoldsWithVisibleError(t *testing.T) {
 	failed := build("// Run\nawait tools.droi_workstream.spawn_agent({ title: 'Alpha' });",
 		[]map[string]any{nested("n1", "spawn_agent", map[string]any{"title": "Alpha", "prompt": "a"})},
 		[]fakedaemon.Message{wsResult("n1", `Started agent "Alpha" (agent-7).`, false)}, "failed")
-	failed.until("the failed step", func() bool {
-		return failed.hasText("1 failed") && failed.hasText("Failed to run Script") && failed.hasText("Alpha: Started")
+	var failedHeader string
+	failed.until("the failed summary", func() bool {
+		for _, s := range failed.tt.Texts() {
+			if strings.Contains(s, "1 failed") {
+				failedHeader = s
+			}
+		}
+		return failedHeader != "" && failed.hasText("Go on")
 	})
+	if failed.hasText("Steps") || failed.hasText("Failed to run Script") || failed.hasText("Alpha: Started") {
+		t.Fatalf("a failed Script opened by default: %q", failed.tt.Texts())
+	}
+	failed.click(failedHeader)
+	failed.until("the failed step", func() bool { return failed.hasText("Failed to run Script") })
+	if failed.hasText("Alpha: Started") {
+		t.Fatalf("the failed Script detail opened by default: %q", failed.tt.Texts())
+	}
+	failed.click("Failed to run Script")
+	failed.until("the Script failure detail", func() bool { return failed.hasText("Alpha: Started") })
 
 	printed := build("// Run\nawait tools.droi_workstream.spawn_agent({ title: 'Alpha' });",
 		[]map[string]any{nested("n1", "spawn_agent", map[string]any{"title": "Alpha", "prompt": "a"})},
@@ -296,18 +332,26 @@ func TestRenameAgentStepsShowTitlesAndFailure(t *testing.T) {
 	}
 	h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("the rename steps", func() bool {
-		return h.hasText("1 failed") && h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch")
+	var header string
+	h.until("the failed summary", func() bool {
+		var ok bool
+		header, ok = h.findPrefix("Ran 1 tool")
+		return ok && strings.Contains(header, "1 failed")
 	})
-	if !h.hasText("The user renamed agent") {
-		t.Fatalf("the failure reason is not visible: %q", h.tt.Texts())
-	}
-	header, ok := h.findPrefix("Ran 1 tool")
-	if !ok {
-		t.Fatalf("no rename header in %q", h.tt.Texts())
+	if h.hasText("Steps") || h.hasText("Renamed gRPC API") || h.hasText("Failed to rename SDK switch") || h.hasText("The user renamed agent") {
+		t.Fatalf("a failed rename opened by default: %q", h.tt.Texts())
 	}
 	h.click(header)
-	h.until("collapsed", func() bool { return !h.hasText("Renamed gRPC API") })
+	h.until("the rename steps", func() bool {
+		return h.hasText("Steps") && h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch")
+	})
+	if h.hasText("The user renamed agent") {
+		t.Fatalf("the failed rename step opened by default: %q", h.tt.Texts())
+	}
+	h.click("Failed to rename SDK switch")
+	h.until("the failure reason", func() bool { return h.hasText("The user renamed agent") })
+	h.click(header)
+	h.until("collapsed", func() bool { return !h.hasText("Renamed gRPC API") && !h.hasText("The user renamed agent") })
 	h.click(header)
 	h.until("expanded", func() bool { return h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch") })
 }
@@ -342,22 +386,28 @@ func TestOrchestratorTranscriptFoldsConsecutiveActivity(t *testing.T) {
 	var summaryLabel string
 	h.until("activity summary", func() bool {
 		for _, txt := range h.tt.Texts() {
-			if strings.HasPrefix(txt, "Spawned 1 agent · Read 1 file") {
+			if strings.HasPrefix(txt, "Spawned 1 agent · Read 1 file") && strings.Contains(txt, "1 failed") {
 				summaryLabel = txt
 				return true
 			}
 		}
 		return false
 	})
-	if summaryLabel == "" || !h.hasText("1 failed") || !h.hasText("Worker") || !h.hasText("Delegated to Worker.") {
+	if summaryLabel == "" || !h.hasText("Worker") || !h.hasText("Delegated to Worker.") {
 		t.Fatalf("activity summary or rows missing: %q", h.tt.Texts())
 	}
-	if h.hasText("Reasoning") || h.hasText("Read: /a.go") {
-		t.Fatalf("step details showed before clicking: %q", h.tt.Texts())
+	if h.hasText("Steps") || h.hasText("Reasoning") || h.hasText("Read: /a.go") || h.hasText("Failed to run Grep") || h.hasText("boom") {
+		t.Fatalf("a failed turn showed its steps before clicking: %q", h.tt.Texts())
 	}
-	if !h.hasText("Failed to run Grep") || !h.hasText("boom") {
-		t.Fatalf("the failed Grep step should auto-open with its error: %q", h.tt.Texts())
+	h.click(summaryLabel)
+	h.until("the expanded failed segment", func() bool {
+		return h.hasText("Steps") && h.hasText("Failed to run Grep")
+	})
+	if h.hasText("boom") {
+		t.Fatalf("the failed Grep step opened by default: %q", h.tt.Texts())
 	}
+	h.click("Failed to run Grep")
+	h.until("the failed Grep step", func() bool { return h.hasText("boom") })
 	h.click("Thought")
 	h.until("thinking text", func() bool { return h.hasText("Checking files first.") })
 
