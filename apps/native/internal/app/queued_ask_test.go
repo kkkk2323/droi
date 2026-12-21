@@ -38,9 +38,16 @@ func TestAQueuedQuestionLeavesTheComposer(t *testing.T) {
 	h.until("the queued question and the turn's end", func() bool {
 		return h.hasText("Which region?") && h.hasText("Building meanwhile.") && !h.hasButton("Cancel")
 	})
-	for _, want := range []string{"The region decides the CDN; the build goes on meanwhile.", "Not blocking", "Waiting for you", "Needs your answer"} {
+	for _, want := range []string{"The region decides the CDN; the build goes on meanwhile.", "Not blocking", "Asked you a question"} {
 		if !h.hasText(want) {
 			t.Errorf("no %q: %q", want, h.tt.Texts())
+		}
+	}
+	// A queued question does not block the turn: the Thinking State must
+	// not claim the agent waits on the user.
+	for _, unwanted := range []string{"Waiting for you", "Needs your answer"} {
+		if h.hasText(unwanted) {
+			t.Errorf("a queued question showed %q: %q", unwanted, h.tt.Texts())
 		}
 	}
 	if !h.hasButton("Dismiss") || h.hasButton("Cancel") {

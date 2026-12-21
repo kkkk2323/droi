@@ -298,7 +298,7 @@ func TestWorkstreamShotsForTheReview(t *testing.T) {
 		h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 		h.openOrchestrator()
 		h.until("activity and rename", func() bool {
-			return h.hasText("Spawned 1 agent · Read 1 file · Ran 1 tool") && h.hasText("Alpha") &&
+			return h.hasText("Spawned 1 agent · Read 1 file · Ran 1 tool · Took 7s · 1 failed") && h.hasText("Alpha") &&
 				h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch") &&
 				h.hasText("Started the initial investigation.")
 		})

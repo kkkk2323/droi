@@ -23,6 +23,11 @@ const (
 	// folding the rest into +N more; each page then adds thinkingChipsPage.
 	thinkingChipsDefault = 3
 	thinkingChipsPage    = 50
+	// thinkingStepsDefault is how many timeline steps a turn mounts at first;
+	// each "Show more" adds thinkingStepsPage. Failed, waiting and running
+	// steps always show, however long the turn is.
+	thinkingStepsDefault = 50
+	thinkingStepsPage    = 50
 )
 
 func (v *View) nowTime() time.Time {
@@ -170,6 +175,12 @@ func (v *View) syncThinkingOpen() {
 	if v.thinkingUser == nil {
 		v.thinkingUser = map[string]int8{}
 	}
+	if v.stepOpen == nil {
+		v.stepOpen = map[string]*ui.Signal[bool]{}
+	}
+	if v.stepUser == nil {
+		v.stepUser = map[string]int8{}
+	}
 	waiting := v.promptsWaiting()
 	live := make(map[string]struct{}, 8)
 	for i := range v.rowCache.rows {
@@ -196,6 +207,34 @@ func (v *View) syncThinkingOpen() {
 		if _, ok := live[key]; !ok {
 			delete(v.thinkingOpen, key)
 			delete(v.thinkingUser, key)
+		}
+	}
+	liveSteps := make(map[string]struct{}, 32)
+	for i := range v.rowCache.rows {
+		r := &v.rowCache.rows[i]
+		if r.kind != rowActivitySummary || r.activity == nil {
+			continue
+		}
+		for j := range r.activity.steps {
+			st := &r.activity.steps[j]
+			liveSteps[st.id] = struct{}{}
+			sig := v.stepOpen[st.id]
+			if sig == nil {
+				continue
+			}
+			if _, chosen := v.stepUser[st.id]; chosen {
+				continue
+			}
+			want := v.stepAutoOpen(st)
+			if sig.Peek() != want {
+				sig.Set(want)
+			}
+		}
+	}
+	for id := range v.stepOpen {
+		if _, ok := liveSteps[id]; !ok {
+			delete(v.stepOpen, id)
+			delete(v.stepUser, id)
 		}
 	}
 }
@@ -516,35 +555,100 @@ func (v *View) thinkingArtifacts(k *kit.Kit, g *activityGroup) {
 	})
 }
 
+func thinkingStepHighSignal(st *thinkingStep) bool {
+	return st.status == stepFailedStatus || st.status == stepWaitingStatus || st.status == stepRunningStatus
+}
+
+// visibleSteps picks the steps a page shows: the first limit in order, plus
+// every failed, waiting or running step after it.
+func visibleSteps(steps []thinkingStep, limit int) []int {
+	out := make([]int, 0, limit)
+	for i := range steps {
+		if i < limit || thinkingStepHighSignal(&steps[i]) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
 func (v *View) thinkingTimeline(slot *rowSlot, g *activityGroup, nowSig *ui.Signal[time.Time]) {
 	k, t := v.look()
 	now := func() time.Time { return nowSig.Get() }
+	pageSig := v.activityPage("steps:" + g.key)
 	ui.Column().Role(ui.RoleGroup).Label(l10n.L("Steps")).Style(
 		s.PaddingTop(k.Px(8)), s.PaddingBottom(k.Px(2)),
 	).Children(func() {
-		for i := range g.steps {
-			step := g.steps[i]
-			v.thinkingStepRow(slot, g, step, i, len(g.steps), now)
-		}
-		if !g.running && g.failed == 0 && !g.waiting {
-			v.thinkingDoneRow(k, t, g)
-		}
+		ui.DynamicOn(func() int { return pageSig.Get() }, func(page int) {
+			visible := visibleSteps(g.steps, thinkingStepsDefault+page*thinkingStepsPage)
+			for j, idx := range visible {
+				step := g.steps[idx]
+				v.thinkingStepRow(slot, g, step, j == 0, j == len(visible)-1, now)
+			}
+			if hidden := len(g.steps) - len(visible); hidden > 0 {
+				v.thinkingStepsMoreButton(pageSig, hidden)
+			}
+			if !g.running && g.failed == 0 && !g.waiting {
+				v.thinkingDoneRow(k, t, g)
+			}
+		})
 	})
 }
 
-func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingStep, idx, total int, now func() time.Time) {
+func (v *View) thinkingStepsMoreButton(pageSig *ui.Signal[int], hidden int) {
 	k, t := v.look()
-	label := activityStepLabel(&step)
-	open := v.flag("step:"+step.id, step.status == stepFailedStatus)
+	label := func() string {
+		return countL(hidden, l10n.N("Show %d more step"), l10n.N("Show %d more steps"))
+	}
+	ui.Row().Style(s.PaddingLeft(k.Px(26)), s.PaddingBottom(k.Px(10))).Children(func() {
+		b := ui.ButtonBase().Label(label).Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Height(k.Px(24)), s.Gap(k.Px(4)),
+			s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)), s.Radius(k.Px(8)),
+			s.Cursor(s.CursorPointer), s.TextColor(t.MutedForeground),
+			s.Hover(s.TextColor(t.Foreground), s.Background(t.Muted.Alpha(0.6))),
+		).OnClick(func() {
+			pageSig.Set(pageSig.Peek() + 1)
+			v.hold()
+		})
+		b.Children(func() {
+			k.Icon("chevron-down", 12, t.MutedForeground)
+			kit.TextOf(k, label, 11.5, 16.5)
+		})
+	})
+}
+
+func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingStep, first, last bool, now func() time.Time) {
+	k, t := v.look()
+	open := v.stepOpenFor(&step)
+	custom, hasCustom := v.stepCustom(&step)
 	ui.Row().Style(s.Align(s.Start), s.Gap(k.Px(10))).Children(func() {
-		v.thinkingGutter(k, t, step, idx == 0, idx == total-1)
+		v.thinkingGutter(k, t, step, first, last)
 		ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.PaddingBottom(k.Px(12))).Children(func() {
 			p := ui.CollapsibleBase(open)
-			p.Trigger.Group().Label(label).OnChange(func() { v.hold() }).Style(
+			p.Trigger.Group().Label(func() string { return v.stepLabel(&step) }).OnChange(func() {
+				if v.stepUser == nil {
+					v.stepUser = map[string]int8{}
+				}
+				if open.Peek() {
+					v.stepUser[step.id] = 1
+				} else {
+					v.stepUser[step.id] = -1
+				}
+				v.hold()
+			}).Style(
 				s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
 				s.Height(k.Px(20)), s.Gap(k.Px(10)), s.Cursor(s.CursorPointer),
 			)
 			p.Trigger.Children(func() {
+				if hasCustom && custom.Icon != "" {
+					iconColor := t.MutedForeground
+					switch step.status {
+					case stepFailedStatus:
+						iconColor = t.DestructiveForeground
+					case stepWaitingStatus:
+						iconColor = t.AttentionForeground
+					}
+					k.Icon(custom.Icon, 13, iconColor)
+				}
 				labelStyle := s.Of(
 					s.FontSize(k.Px(13)), s.FixedLineHeight(k.Px(20)), s.SingleLine(true),
 					s.Grow(1), s.Shrink(1), s.MinWidth(0),
@@ -594,10 +698,73 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 	})
 }
 
+// stepCustom returns the ToolView entry for a step's tool, if the app
+// customised it: the step's own call, or its first call for a grouped step.
+func (v *View) stepCustom(step *thinkingStep) (ToolView, bool) {
+	if step == nil {
+		return ToolView{}, false
+	}
+	call := step.call
+	if call == nil {
+		for i := range step.items {
+			if step.items[i].call != nil {
+				call = step.items[i].call
+				break
+			}
+		}
+	}
+	if call == nil {
+		return ToolView{}, false
+	}
+	return toolViewOf(call.Use.Name)
+}
+
+// stepIcon is the icon a step's trigger draws: the custom ToolView icon when
+// the app gave one, else empty.
+func (v *View) stepIcon(step *thinkingStep) string {
+	if custom, ok := v.stepCustom(step); ok {
+		return custom.Icon
+	}
+	return ""
+}
+
+// stepAutoOpen is a step's automatic open state: a failed step, or one whose
+// tool the app asked to open, opens itself.
+func (v *View) stepAutoOpen(step *thinkingStep) bool {
+	if step == nil {
+		return false
+	}
+	if step.status == stepFailedStatus {
+		return true
+	}
+	if custom, ok := v.stepCustom(step); ok {
+		return custom.Open
+	}
+	return false
+}
+
+func (v *View) stepOpenFor(step *thinkingStep) *ui.Signal[bool] {
+	if v.stepOpen == nil {
+		v.stepOpen = map[string]*ui.Signal[bool]{}
+	}
+	sig := v.stepOpen[step.id]
+	if sig == nil {
+		sig = ui.NewSignal(v.stepAutoOpen(step))
+		v.stepOpen[step.id] = sig
+	}
+	return sig
+}
+
 // stepLabel names a step, using the app's agent title for Workstream calls.
 func (v *View) stepLabel(step *thinkingStep) string {
 	if step != nil && step.kind == stepWorkstream && step.call != nil {
 		if tool, ok := transcript.WorkstreamTool(step.call); ok {
+			if tool == transcript.ToolRenameAgent {
+				// A rename names the new title; the app's list may still hold
+				// the old one.
+				_, title := transcript.AgentOf(step.call)
+				return transcript.WorkstreamLine(step.call, tool, title)
+			}
 			_, title, info := v.agentOf(step.call)
 			if info.Title != "" {
 				title = info.Title
@@ -717,10 +884,7 @@ func fileChip(path string) thinkingChip {
 }
 
 func chipKey(c thinkingChip) string {
-	if c.kind == chipFile || c.kind == chipTask || c.kind == chipAgent {
-		return strconv.Itoa(int(c.kind)) + ":" + c.id
-	}
-	return strconv.Itoa(int(c.kind)) + ":" + c.id
+	return strconv.Itoa(int(c.kind)) + ":" + c.label
 }
 
 // addCallChip turns one call into its resource chip, if it has one; it returns
@@ -760,8 +924,16 @@ func addCallChip(call *transcript.ToolCall, add func(thinkingChip) bool) bool {
 	}
 	if transcript.IsReadOnlyWorkstreamTool(call.Use.Name) {
 		_, name := transcript.ToolName(call.Use.Name)
-		if name == transcript.ToolListAgents {
+		switch name {
+		case transcript.ToolListAgents:
 			return add(thinkingChip{kind: chipListAgents, id: call.Use.ID, label: name, icon: "users", tooltip: l10n.L("Listed available agents")})
+		case transcript.ToolReadTask:
+			if id := activityStringInput(call, "task_id"); id != "" {
+				return add(thinkingChip{kind: chipTask, id: id, label: id, badge: "#", tooltip: id})
+			}
+			return add(thinkingChip{kind: chipQuery, id: call.Use.ID, label: l10n.L("Reading task"), icon: "search", tooltip: l10n.L("Reading task")})
+		case transcript.ToolListTasks:
+			return add(thinkingChip{kind: chipQuery, id: call.Use.ID, label: l10n.L("Tasks"), icon: "search", tooltip: l10n.L("Listing tasks")})
 		}
 		label := transcript.Summary(call)
 		if label == "" {
@@ -805,35 +977,10 @@ func addCallChip(call *transcript.ToolCall, add func(thinkingChip) bool) bool {
 	return true
 }
 
-func stepChipTotal(step *thinkingStep) int {
-	switch step.kind {
-	case stepTool:
-		c := step.counts
-		switch step.cat {
-		case catRead:
-			return c.reads
-		case catSearch:
-			return c.searches
-		case catEdit:
-			return c.edits
-		case catCreate:
-			return c.creates
-		case catLookup:
-			return c.lookups
-		case catOther:
-			return c.other
-		}
-	case stepScript:
-		c := step.counts
-		return c.reads + c.edits + c.creates + c.searches + c.lookups +
-			c.updatedTasks + c.createdTasks + c.deletedTasks + c.messagedAgents + c.spawnedAgents + c.wroteSharedFiles
-	}
-	return 0
-}
-
-// stepChips derives a step's resource chips lazily: at most limit chips are
-// built and deduplicated, so a Script with hundreds of nested reads never
-// mounts more than the page shown.
+// stepChips derives a step's resource chips lazily: at most limit unique
+// chips are built, so a Script with hundreds of nested reads never mounts
+// more than the page shown. The total is the number of unique chips the step
+// has in all, so "+N more" matches what expanding reveals.
 func (v *View) stepChips(g *activityGroup, step *thinkingStep, limit int) ([]thinkingChip, int) {
 	if step == nil || limit <= 0 {
 		return nil, 0
@@ -841,59 +988,41 @@ func (v *View) stepChips(g *activityGroup, step *thinkingStep, limit int) ([]thi
 	var out []thinkingChip
 	seen := map[string]struct{}{}
 	add := func(chip thinkingChip) bool {
-		if len(out) >= limit {
-			return false
-		}
 		key := chipKey(chip)
 		if _, ok := seen[key]; ok {
 			return true
 		}
 		seen[key] = struct{}{}
-		out = append(out, chip)
+		if len(out) < limit {
+			out = append(out, chip)
+		}
 		return true
 	}
 	switch step.kind {
 	case stepWorkstream, stepMetadata:
 		for i := range step.items {
-			if !addCallChip(step.items[i].call, add) {
-				break
-			}
+			addCallChip(step.items[i].call, add)
 		}
-		return out, len(out)
+		return out, len(seen)
 	case stepTool:
-		total := stepChipTotal(step)
-		if total == 0 {
-			return nil, 0
-		}
 		for i := range step.items {
-			if !addCallChip(step.items[i].call, add) {
-				break
-			}
+			addCallChip(step.items[i].call, add)
 		}
-		if len(out) > total {
-			total = len(out)
-		}
-		return out, total
+		return out, len(seen)
 	case stepScript:
-		total := stepChipTotal(step)
-		if total == 0 || step.call == nil {
+		if step.call == nil {
 			return nil, 0
 		}
 		for _, nested := range step.call.Nested {
-			if !addCallChip(nested, add) {
-				break
-			}
+			addCallChip(nested, add)
 		}
-		if len(out) > total {
-			total = len(out)
-		}
-		return out, total
+		return out, len(seen)
 	}
 	return nil, 0
 }
 
 func (v *View) thinkingChips(g *activityGroup, step *thinkingStep) {
-	if step == nil || stepChipTotal(step) == 0 && (step.kind == stepTool || step.kind == stepScript) {
+	if step == nil {
 		return
 	}
 	if step.kind != stepTool && step.kind != stepScript && step.kind != stepWorkstream && step.kind != stepMetadata {
@@ -1018,10 +1147,17 @@ func (v *View) openChipLink(u string) bool {
 }
 
 func stepBlockText(step *thinkingStep) string {
-	if step == nil || step.e == nil || step.block < 0 || step.block >= len(step.e.Blocks) {
+	if step == nil {
 		return ""
 	}
-	return step.e.Blocks[step.block].Text
+	return activityBlockText(step.e, step.block)
+}
+
+func activityBlockText(e *transcript.Entry, block int) string {
+	if e == nil || block < 0 || block >= len(e.Blocks) {
+		return ""
+	}
+	return e.Blocks[block].Text
 }
 
 func (v *View) thinkingStepDetail(g *activityGroup, step thinkingStep) {
@@ -1032,7 +1168,17 @@ func (v *View) thinkingStepDetail(g *activityGroup, step thinkingStep) {
 		switch step.kind {
 		case stepThinking:
 			ui.Column().Selectable().Children(func() {
-				markdownText(func() string { return stepBlockText(&step) }, func() bool { return true }, v.md.Options(k, mdThinking), false)
+				if len(step.items) <= 1 {
+					markdownText(func() string { return stepBlockText(&step) }, func() bool { return true }, v.md.Options(k, mdThinking), false)
+					return
+				}
+				for i := range step.items {
+					if i > 0 {
+						ui.Box().Style(s.Height(k.Px(8)))
+					}
+					it := step.items[i]
+					markdownText(func() string { return activityBlockText(it.e, it.block) }, func() bool { return true }, v.md.Options(k, mdThinking), false)
+				}
 			})
 		case stepCommentary:
 			ui.Column().Selectable().Children(func() {

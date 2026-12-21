@@ -82,11 +82,14 @@ type Block struct {
 	Image      Image
 	DurationMs *float64
 	Streaming  bool
-	CreatedAt  float64
-	Calls      []*ToolCall
-	Call       *ToolCall
-	Records    []QueuedRecord
-	Notices    []Notice
+	// Notice marks a text block a user-only system or user notice wrote, such
+	// as a model change or a compaction record; it is not the reply of a turn.
+	Notice    bool
+	CreatedAt float64
+	Calls     []*ToolCall
+	Call      *ToolCall
+	Records   []QueuedRecord
+	Notices   []Notice
 }
 
 type Entry struct {
@@ -390,7 +393,7 @@ func sameEntry(a, b *Entry) bool {
 }
 
 func sameBlock(a, b *Block) bool {
-	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Image != b.Image || a.Streaming != b.Streaming || a.CreatedAt != b.CreatedAt ||
+	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Image != b.Image || a.Streaming != b.Streaming || a.Notice != b.Notice || a.CreatedAt != b.CreatedAt ||
 		(a.DurationMs == nil) != (b.DurationMs == nil) || a.DurationMs != nil && *a.DurationMs != *b.DurationMs ||
 		!sameCall(a.Call, b.Call) || len(a.Calls) != len(b.Calls) || (a.Calls == nil) != (b.Calls == nil) ||
 		(a.Notices == nil) != (b.Notices == nil) || (len(a.Notices) > 0 || len(b.Notices) > 0) && !reflect.DeepEqual(a.Notices, b.Notices) {

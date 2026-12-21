@@ -106,7 +106,7 @@ func TestPlanAWorkerTurnFoldsExecutionAndKeepsReportStep(t *testing.T) {
 	}
 	h.click(summaryLabel)
 	h.until("the expanded timeline", func() bool {
-		return h.hasText("Steps") && h.textCount("Thought") == 10 && h.textCount("Script · Execute") >= 3 &&
+		return h.hasText("Steps") && h.textCount("Thought") >= 4 && h.textCount("Script · Execute") >= 3 &&
 			h.hasText("Edited 1 file") && h.hasText("Script · TodoWrite · report") && h.hasText("Waited for Script")
 	})
 	h.click("Script · Execute")

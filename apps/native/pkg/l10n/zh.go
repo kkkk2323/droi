@@ -2132,10 +2132,15 @@ var zh = map[string]string{
 	"Copy path":                       "复制路径",
 
 	// Unified Turn Thinking State
-	"1 image":                 "1 张图片",
+	"%d image":                "%d 张图片",
 	"%d images":               "%d 张图片",
 	"+%d more":                "+%d 项",
-	"1 tool":                  "1 个工具",
+	"Show %d more step":       "再显示 %d 个步骤",
+	"Show %d more steps":      "再显示 %d 个步骤",
+	"Messaging agent":         "正在通知 Agent",
+	"Spawning agent":          "正在启动 Agent",
+	"Spawning %s":             "正在启动 %s",
+	"Sending report":          "正在发送汇报",
 	"Asked you a question":    "已向你提问",
 	"Answered your question":  "已回答你的问题",
 	"Dismissed your question": "已忽略你的问题",

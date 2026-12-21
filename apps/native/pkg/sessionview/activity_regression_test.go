@@ -392,17 +392,21 @@ func TestSingleThinkingUsesThinkingStateAndMultipleThinkingSteps(t *testing.T) {
 		t.Fatalf("single thinking did not use the Thinking State: %+v", rows)
 	}
 
+	three, two := 3000.0, 2000.0
 	multi := []*transcript.Entry{
 		{ID: "u2", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u2:0", Text: "go"}}},
 		{ID: "a2", CreatedAt: 2000, Blocks: []transcript.Block{
-			{Kind: transcript.Thinking, ID: "a2:0", Text: "one"},
-			{Kind: transcript.Thinking, ID: "a2:1", Text: "two"},
+			{Kind: transcript.Thinking, ID: "a2:0", Text: "one", DurationMs: &three},
+			{Kind: transcript.Thinking, ID: "a2:1", Text: "two", DurationMs: &two},
 			{Kind: transcript.Text, ID: "a2:2", Text: "done"},
 		}},
 	}
 	rows = newViewForRows().cachedRows(multi, "", false)
 	groups = activitySummaryRows(rows)
-	if len(groups) != 1 || groups[0].thoughts != 2 || len(groups[0].steps) != 2 {
+	if len(groups) != 1 || groups[0].thoughts != 2 || len(groups[0].steps) != 1 {
 		t.Fatalf("multiple thinking summary = %+v", groups)
+	}
+	if st := groups[0].steps[0]; len(st.items) != 2 || st.durationMs != 5000 {
+		t.Fatalf("consecutive thinking did not merge: %+v", st)
 	}
 }

@@ -302,6 +302,10 @@ type View struct {
 	// thinkingUser whether the user chose it: 1 open, -1 closed, 0 auto.
 	thinkingOpen map[string]*ui.Signal[bool]
 	thinkingUser map[string]int8
+	// stepOpen holds each timeline step's open signal, and stepUser whether
+	// the user chose it: 1 open, -1 closed, 0 auto.
+	stepOpen map[string]*ui.Signal[bool]
+	stepUser map[string]int8
 	// images caches decoded bitmaps by block/call id until Release(); an
 	// entry whose picture content changed is decoded again.
 	images map[string]cachedBitmap
@@ -1291,6 +1295,8 @@ func (v *View) Release() {
 	clear(v.activityPages)
 	clear(v.thinkingOpen)
 	clear(v.thinkingUser)
+	clear(v.stepOpen)
+	clear(v.stepUser)
 	clear(v.images)
 	v.jobs.reader, v.jobs.byID, v.jobs.list, v.jobs.syncedWithNotice = transcript.JobReader{}, nil, nil, false
 	v.jobsSig.Set(nil)

@@ -76,7 +76,7 @@ type transcriptRow struct {
 func entryIsError(e *transcript.Entry) bool { return e != nil && e.IsError }
 
 func sameBlockData(a, b transcript.Block) bool {
-	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Streaming != b.Streaming || a.CreatedAt != b.CreatedAt ||
+	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Streaming != b.Streaming || a.Notice != b.Notice || a.CreatedAt != b.CreatedAt ||
 		a.DurationMs != b.DurationMs || a.Call != b.Call || a.Image != b.Image {
 		return false
 	}
@@ -502,7 +502,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 	finalText := -1
 	for i := range turn {
 		r := turn[i]
-		if r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Text {
+		if r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Text && !r.e.Blocks[r.block].Notice {
 			finalText = i
 		}
 	}
@@ -545,6 +545,11 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		case r.kind == rowBlock && i == finalText:
 			outside = append(outside, r)
 			i++
+		case r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Text && r.e.Blocks[r.block].Notice:
+			// A user-only system notice (model change, compaction record)
+			// stays outside the process and never stretches its duration.
+			outside = append(outside, r)
+			i++
 		case r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Text:
 			noteTop(r)
 			items = append(items, newItem(actCommentary, r, nil))
@@ -568,7 +573,19 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		out = append(out, turn...)
 		return out
 	}
-	gkey := "think:" + items[0].key
+	// The turn's key is anchored on its first entry, not on its first item:
+	// when streaming turns a commentary into the first item, the key stays.
+	anchor := ""
+	for _, r := range turn {
+		if r.e != nil && r.e.ID != "" {
+			anchor = r.e.ID
+			break
+		}
+	}
+	if anchor == "" {
+		anchor = items[0].key
+	}
+	gkey := "think:" + anchor
 	state := activityRunState{active: running, atTail: lastTurn, waiting: v.promptsWaiting(), doneRuns: doneRuns}
 	g := v.buildActivityGroup(gkey, items, streamingID, 0, turnStartedAt, state)
 	out = append(out, transcriptRow{kind: rowActivitySummary, key: gkey, e: items[0].e, top: groupTop, bottom: 0, activity: g})

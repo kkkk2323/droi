@@ -237,16 +237,6 @@ func activityToolIsAsk(name string) bool {
 	return false
 }
 
-// activityToolIsSpecial reports whether a tool call has its own card or
-// custom view.
-func activityToolIsSpecial(name string) bool {
-	if activityToolIsAsk(name) {
-		return true
-	}
-	_, custom := toolViewOf(name)
-	return custom
-}
-
 // workstreamKindOf is what a Workstream call did, wsNone for read-only
 // queries and non-Workstream calls.
 func workstreamKindOf(call *transcript.ToolCall) workstreamKind {
@@ -1038,10 +1028,29 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 			}
 			isRunning := liveTail && block.Streaming && it.e != nil && it.e.ID == streamingID && it.block == len(it.e.Blocks)-1
 			it.running = isRunning
-			st := thinkingStep{id: it.key, kind: stepThinking, e: it.e, block: it.block, startedAt: start, endedAt: end, durationMs: activityThinkingMs(it)}
-			if st.durationMs <= 0 && end > start {
-				st.durationMs = end - start
+			dur := activityThinkingMs(it)
+			if dur <= 0 && end > start {
+				dur = end - start
 			}
+			if n := len(g.steps); n > 0 && g.steps[n-1].kind == stepThinking {
+				// Consecutive thinking blocks are one thought: one step, the
+				// summed duration, and every block in its detail.
+				prev := &g.steps[n-1]
+				prev.items = append(prev.items, *it)
+				prev.durationMs += dur
+				if start > 0 && (prev.startedAt == 0 || start < prev.startedAt) {
+					prev.startedAt = start
+				}
+				if end > prev.endedAt {
+					prev.endedAt = end
+				}
+				if isRunning {
+					prev.status = stepRunningStatus
+					running = true
+				}
+				continue
+			}
+			st := thinkingStep{id: it.key, kind: stepThinking, e: it.e, block: it.block, items: []activityItem{*it}, startedAt: start, endedAt: end, durationMs: dur}
 			if isRunning {
 				st.status = stepRunningStatus
 				running = true
@@ -1133,11 +1142,13 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 		case actAsk:
 			flushAcc()
 			callState := transcript.StateOf(it.call)
-			pending := it.call.Result == nil || it.call.Queued == transcript.QueuedWaiting
+			// Only a blocking AskUser waits on the user; a queued question
+			// returns at once and the agent keeps working.
+			pending := it.call.Result == nil
 			if pending && state.atTail {
 				askPending = true
 			}
-			it.running = it.call.Result == nil && pending && liveTail
+			it.running = pending && liveTail
 			it.failed = callState == transcript.CallFailed
 			if it.running {
 				running = true
@@ -1403,7 +1414,7 @@ func activityCompletedParts(g *activityGroup) []activityPart {
 		parts = append(parts, activityPart{text: p, kind: partPhrase})
 	}
 	if n := len(g.artifacts); n > 0 {
-		parts = append(parts, activityPart{text: countL(n, l10n.N("1 image"), l10n.N("%d images")), kind: partImages})
+		parts = append(parts, activityPart{text: countL(n, l10n.N("%d image"), l10n.N("%d images")), kind: partImages})
 	}
 	if len(parts) == 0 {
 		text := activityFallbackPhrase(g)
@@ -1556,6 +1567,33 @@ func activityWorkstreamLabel(call *transcript.ToolCall) string {
 	return transcript.WorkstreamLine(call, tool, activityWorkstreamName(call))
 }
 
+// activityWorkstreamRunningLabel is a Workstream call's line while it runs.
+func activityWorkstreamRunningLabel(call *transcript.ToolCall, title string) string {
+	switch workstreamKindOf(call) {
+	case wsUpdateTask:
+		return l10n.L("Updating task")
+	case wsCreateTask:
+		return l10n.L("Creating task")
+	case wsDeleteTask:
+		return l10n.L("Deleting task")
+	case wsSendMessage:
+		if title != "" {
+			return l10n.L("Messaging %s", title)
+		}
+		return l10n.L("Messaging agent")
+	case wsSpawnAgent:
+		if title != "" {
+			return l10n.L("Spawning %s", title)
+		}
+		return l10n.L("Spawning agent")
+	case wsWriteSharedFile:
+		return l10n.L("Writing shared file")
+	case wsReport:
+		return l10n.L("Sending report")
+	}
+	return activityWorkstreamLabel(call)
+}
+
 // activityAskDoneLabel names a finished human-interaction call.
 func activityAskDoneLabel(call *transcript.ToolCall) string {
 	if call == nil {
@@ -1654,7 +1692,7 @@ func activityStepRunningLabel(step *thinkingStep) string {
 	case stepWait:
 		return l10n.L("Waiting for Script")
 	case stepWorkstream:
-		return activityWorkstreamLabel(step.call)
+		return activityWorkstreamRunningLabel(step.call, activityWorkstreamName(step.call))
 	case stepAsk:
 		return l10n.L("Needs your answer")
 	case stepMetadata:
@@ -1712,7 +1750,7 @@ func activityStepFailedLabel(step *thinkingStep) string {
 			_, name := transcript.ToolName(step.items[0].call.Use.Name)
 			return l10n.L("Failed to run %s", name)
 		}
-		return l10n.L("Failed to run %s", countL(len(step.items), l10n.N("1 tool"), l10n.N("%d tools")))
+		return l10n.L("Failed to run %s", countL(len(step.items), l10n.N("%d tool"), l10n.N("%d tools")))
 	}
 	return l10n.L("Failed")
 }

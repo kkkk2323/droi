@@ -59,7 +59,8 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 			continue
 		}
 		role := m.Role
-		if m.Visibility == protocol.MessageVisibilityUserOnly && (role == protocol.MessageRoleSystem || role == protocol.MessageRoleUser) {
+		notice := m.Visibility == protocol.MessageVisibilityUserOnly && (role == protocol.MessageRoleSystem || role == protocol.MessageRoleUser)
+		if notice {
 			role = protocol.MessageRoleAssistant
 		}
 		if role != protocol.MessageRoleUser && role != protocol.MessageRoleAssistant {
@@ -76,7 +77,7 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 			}
 			switch d.typ {
 			case protocol.ContentBlockTypeText:
-				blocks = append(blocks, Block{Kind: Text, ID: d.id, Text: d.text, Streaming: d.streaming, CreatedAt: m.CreatedAt})
+				blocks = append(blocks, Block{Kind: Text, ID: d.id, Text: d.text, Streaming: d.streaming, Notice: notice, CreatedAt: m.CreatedAt})
 			case protocol.ContentBlockTypeImage:
 				blocks = append(blocks, Block{Kind: Picture, ID: d.id, Image: d.image, CreatedAt: m.CreatedAt})
 			case protocol.ContentBlockTypeThinking:

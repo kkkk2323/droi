@@ -1000,7 +1000,8 @@ func (bl *Builder) pushMessage(m *protocol.FactoryDroidMessage, i int) bool {
 	}
 
 	role := m.Role
-	if m.Visibility == protocol.MessageVisibilityUserOnly && (role == protocol.MessageRoleSystem || role == protocol.MessageRoleUser) {
+	notice := m.Visibility == protocol.MessageVisibilityUserOnly && (role == protocol.MessageRoleSystem || role == protocol.MessageRoleUser)
+	if notice {
 		role = protocol.MessageRoleAssistant
 	}
 	if role != protocol.MessageRoleUser && role != protocol.MessageRoleAssistant {
@@ -1036,7 +1037,7 @@ func (bl *Builder) pushMessage(m *protocol.FactoryDroidMessage, i int) bool {
 	if owns {
 		st.flags |= flagOwnsSeen
 	}
-	bl.processMessageBlocks(m, i, role, blocks, up)
+	bl.processMessageBlocks(m, i, role, blocks, up, notice)
 	return true
 }
 
@@ -1045,7 +1046,7 @@ func (bl *Builder) pushMessage(m *protocol.FactoryDroidMessage, i int) bool {
 // (live tail mode), mutations to prior entries are copy-on-write and recorded
 // in u for LIFO rollback; when u is nil (cold batch mode), batch-owned entries
 // are mutated in place to avoid quadratic cloning.
-func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, role protocol.MessageRole, blocks []*decodedBlock, u *msgUndo) {
+func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, role protocol.MessageRole, blocks []*decodedBlock, u *msgUndo, notice bool) {
 	type localCallRec struct {
 		useID          string
 		localBlockIdx  int
@@ -1189,6 +1190,12 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 				}
 				localWatches[run] = &localWatch{call: call, localBlockIdx: bIdx, localCallIdx: cIdx, useID: use.ID}
 			}
+		}
+	}
+
+	if notice {
+		for k := range newBlocks {
+			newBlocks[k].Notice = true
 		}
 	}
 
@@ -2015,7 +2022,8 @@ func (bl *Builder) buildBatchAndCommit(messages []protocol.FactoryDroidMessage, 
 		}
 
 		role := m.Role
-		if m.Visibility == protocol.MessageVisibilityUserOnly && (role == protocol.MessageRoleSystem || role == protocol.MessageRoleUser) {
+		notice := m.Visibility == protocol.MessageVisibilityUserOnly && (role == protocol.MessageRoleSystem || role == protocol.MessageRoleUser)
+		if notice {
 			role = protocol.MessageRoleAssistant
 		}
 		if role != protocol.MessageRoleUser && role != protocol.MessageRoleAssistant {
@@ -2042,7 +2050,7 @@ func (bl *Builder) buildBatchAndCommit(messages []protocol.FactoryDroidMessage, 
 		if owns {
 			st.flags |= flagOwnsSeen
 		}
-		bl.processMessageBlocks(m, i, role, blocks, nil)
+		bl.processMessageBlocks(m, i, role, blocks, nil, notice)
 	}
 
 	// Freeze capacity of batch-built slices so future incremental steps never

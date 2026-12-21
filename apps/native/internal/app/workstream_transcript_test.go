@@ -297,7 +297,7 @@ func TestRenameAgentStepsShowTitlesAndFailure(t *testing.T) {
 	h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
 	h.until("the rename steps", func() bool {
-		return h.hasText("1 failed") && h.hasText("Renamed gRPC API") && h.hasText("Failed to rename Client switch")
+		return h.hasText("1 failed") && h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch")
 	})
 	if !h.hasText("The user renamed agent") {
 		t.Fatalf("the failure reason is not visible: %q", h.tt.Texts())
@@ -309,7 +309,7 @@ func TestRenameAgentStepsShowTitlesAndFailure(t *testing.T) {
 	h.click(header)
 	h.until("collapsed", func() bool { return !h.hasText("Renamed gRPC API") })
 	h.click(header)
-	h.until("expanded", func() bool { return h.hasText("Renamed gRPC API") && h.hasText("Failed to rename Client switch") })
+	h.until("expanded", func() bool { return h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch") })
 }
 
 func TestOrchestratorTranscriptFoldsConsecutiveActivity(t *testing.T) {
