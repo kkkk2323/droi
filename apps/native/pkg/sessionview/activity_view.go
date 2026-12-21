@@ -183,14 +183,14 @@ func (v *View) syncThinkingOpen() {
 		v.stepUser = map[string]int8{}
 	}
 	waiting := v.promptsWaiting()
-	live := make(map[string]struct{}, 8)
+	liveGroups := 0
 	for i := range v.rowCache.rows {
 		r := &v.rowCache.rows[i]
 		if r.kind != rowActivitySummary || r.activity == nil {
 			continue
 		}
 		g := r.activity
-		live[g.key] = struct{}{}
+		liveGroups++
 		sig := v.thinkingOpen[g.key]
 		if sig == nil {
 			sig = ui.NewSignal(thinkingDefaultOpen(g))
@@ -204,13 +204,31 @@ func (v *View) syncThinkingOpen() {
 			sig.Set(want)
 		}
 	}
-	for key := range v.thinkingOpen {
-		if _, ok := live[key]; !ok {
-			delete(v.thinkingOpen, key)
-			delete(v.thinkingUser, key)
+	if liveGroups != len(v.thinkingOpen) {
+		live := v.thinkingLive
+		if live == nil {
+			live = make(map[string]struct{}, len(v.thinkingOpen))
+			v.thinkingLive = live
+		} else {
+			clear(live)
+		}
+		for i := range v.rowCache.rows {
+			r := &v.rowCache.rows[i]
+			if r.kind == rowActivitySummary && r.activity != nil {
+				live[r.activity.key] = struct{}{}
+			}
+		}
+		for key := range v.thinkingOpen {
+			if _, ok := live[key]; !ok {
+				delete(v.thinkingOpen, key)
+				delete(v.thinkingUser, key)
+			}
 		}
 	}
-	liveSteps := make(map[string]struct{}, 32)
+	if len(v.stepOpen) == 0 && len(v.stepUser) == 0 {
+		return
+	}
+	liveSteps := 0
 	for i := range v.rowCache.rows {
 		r := &v.rowCache.rows[i]
 		if r.kind != rowActivitySummary || r.activity == nil {
@@ -218,11 +236,11 @@ func (v *View) syncThinkingOpen() {
 		}
 		for j := range r.activity.steps {
 			st := &r.activity.steps[j]
-			liveSteps[st.id] = struct{}{}
 			sig := v.stepOpen[st.id]
 			if sig == nil {
 				continue
 			}
+			liveSteps++
 			if _, chosen := v.stepUser[st.id]; chosen {
 				continue
 			}
@@ -232,10 +250,28 @@ func (v *View) syncThinkingOpen() {
 			}
 		}
 	}
-	for id := range v.stepOpen {
-		if _, ok := liveSteps[id]; !ok {
-			delete(v.stepOpen, id)
-			delete(v.stepUser, id)
+	if liveSteps != len(v.stepOpen) {
+		live := v.stepLive
+		if live == nil {
+			live = make(map[string]struct{}, len(v.stepOpen))
+			v.stepLive = live
+		} else {
+			clear(live)
+		}
+		for i := range v.rowCache.rows {
+			r := &v.rowCache.rows[i]
+			if r.kind != rowActivitySummary || r.activity == nil {
+				continue
+			}
+			for j := range r.activity.steps {
+				live[r.activity.steps[j].id] = struct{}{}
+			}
+		}
+		for id := range v.stepOpen {
+			if _, ok := live[id]; !ok {
+				delete(v.stepOpen, id)
+				delete(v.stepUser, id)
+			}
 		}
 	}
 }
