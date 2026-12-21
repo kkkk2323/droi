@@ -1,3 +1,10 @@
+## 1.107.3 - 2026-12-21
+
+### Fixed
+
+- TurnRail: keep the active mark in sync with wheel scrolling and jumps, map the lead row to the first transcript message instead of the last, and resolve cached entries by ID when a row still holds a stale pointer (#401).
+- Thinking State: center the 3×3 mark in its 16px box so it aligns with Latin and CJK text and the timeline dot, and hide the bottom activity row whenever a Thinking State is running so "Thinking" is not shown twice (#401).
+
 ## 1.107.2 - 2026-12-21
 
 ### Fixed
