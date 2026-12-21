@@ -151,6 +151,8 @@ func TestApplyPatchInScriptShowsFileAndDiff(t *testing.T) {
 		return false
 	})
 	h.click(summaryLabel)
+	h.until("the Script step", func() bool { return h.hasText("Script · ApplyPatch") })
+	h.click("Script · ApplyPatch")
 	h.until("ApplyPatch row shows file and diff counts", func() bool {
 		return h.hasText("apps/native/pkg/foo.go") && h.hasText("+2 −1")
 	})

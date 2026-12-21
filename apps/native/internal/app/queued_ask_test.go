@@ -38,9 +38,16 @@ func TestAQueuedQuestionLeavesTheComposer(t *testing.T) {
 	h.until("the queued question and the turn's end", func() bool {
 		return h.hasText("Which region?") && h.hasText("Building meanwhile.") && !h.hasButton("Cancel")
 	})
-	for _, want := range []string{"The region decides the CDN; the build goes on meanwhile.", "Not blocking", "waiting for your answer"} {
+	for _, want := range []string{"The region decides the CDN; the build goes on meanwhile.", "Not blocking", "Asked you a question"} {
 		if !h.hasText(want) {
 			t.Errorf("no %q: %q", want, h.tt.Texts())
+		}
+	}
+	// A queued question does not block the turn: the Thinking State must
+	// not claim the agent waits on the user.
+	for _, unwanted := range []string{"Waiting for you", "Needs your answer"} {
+		if h.hasText(unwanted) {
+			t.Errorf("a queued question showed %q: %q", unwanted, h.tt.Texts())
 		}
 	}
 	if !h.hasButton("Dismiss") || h.hasButton("Cancel") {
@@ -72,7 +79,7 @@ func TestAQueuedQuestionLeavesTheComposer(t *testing.T) {
 			t.Errorf("the record's own text shows: %q", s)
 		}
 	}
-	if h.hasText("waiting for your answer") || !h.hasText("answered") {
+	if h.hasText("Needs your answer") || !h.hasText("Answered your question") {
 		t.Errorf("the AskUser row does not say it was answered: %q", h.tt.Texts())
 	}
 	if !h.hasText("eu-west") || h.hasText("Not blocking") {
@@ -93,7 +100,7 @@ func TestAQueuedQuestionCanBeDismissed(t *testing.T) {
 	h.until("the record of the dismissal", func() bool {
 		return h.hasText("Dismissed queued questions") && h.hasText("Understood, I will decide myself.")
 	})
-	if !h.hasText("dismissed") || h.hasButton("Dismiss") {
+	if !h.hasText("Dismissed your question") || h.hasButton("Dismiss") {
 		t.Errorf("after the dismissal: %q", h.tt.Texts())
 	}
 }

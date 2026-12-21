@@ -25,26 +25,6 @@ const (
 	railFPS           = 30
 )
 
-type railMeta struct {
-	call  *transcript.ToolCall
-	first bool
-	last  bool
-}
-
-// scriptNestedRow renders one virtualized nested call under a Script with a
-// connected activity rail on the left and compact resource chips on the right.
-func (v *View) scriptNestedRow(slot *rowSlot) {
-	ui.DynamicOn(func() railMeta {
-		r := slot.data.Get()
-		return railMeta{call: r.call, first: r.first, last: r.last}
-	}, func(m railMeta) {
-		if m.call == nil {
-			return
-		}
-		v.scriptRailRow(m.call, m.first, m.last)
-	})
-}
-
 func (v *View) scriptRailRow(call *transcript.ToolCall, first, last bool) {
 	k, t := v.look()
 	res := v.result(call)
@@ -58,9 +38,8 @@ func (v *View) scriptRailRow(call *transcript.ToolCall, first, last bool) {
 	if first {
 		topGap = 0
 	}
-	_, animateEnter := v.freshNested[call.Use.ID]
 	ui.Row().Style(s.Align(s.Stretch)).Children(func() {
-		v.scriptRailGutter(k, t, call.Use.ID, state, last, topGap, animateEnter)
+		v.scriptRailGutter(k, t, call.Use.ID, state, last, topGap)
 		ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.PaddingTop(topGap)).Children(func() {
 			if tool, ok := transcript.WorkstreamTool(call); ok {
 				v.workstreamRow(call, tool)
@@ -83,36 +62,12 @@ func scriptRailHeaderStem(k *kit.Kit, t *theme.Tokens) {
 	})
 }
 
-func (v *View) scriptRailGutter(k *kit.Kit, t *theme.Tokens, id string, state railState, last bool, topGap float32, animateEnter bool) {
+func (v *View) scriptRailGutter(k *kit.Kit, t *theme.Tokens, id string, state railState, last bool, topGap float32) {
 	var wirePath, dotPath ui.Path
 	ui.Box().Style(s.Width(k.Px(18)), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
 		now := p.Now()
 		reduce := p.ReduceMotion()
 		progress := float32(1)
-		if animateEnter && !reduce {
-			if v.nestedAnimAt == nil {
-				v.nestedAnimAt = map[string]time.Time{}
-			}
-			start, ok := v.nestedAnimAt[id]
-			if !ok {
-				start = now
-				v.nestedAnimAt[id] = start
-			}
-			elapsed := now.Sub(start)
-			if elapsed < railDrawDuration {
-				raw := float32(elapsed) / float32(railDrawDuration)
-				if raw < 0 {
-					raw = 0
-				}
-				inv := 1 - raw
-				progress = 1 - inv*inv*inv
-				paceRailGrid(p, railFPS)
-			} else {
-				delete(v.freshNested, id)
-			}
-		} else if animateEnter && reduce {
-			delete(v.freshNested, id)
-		}
 
 		cx := r.X + k.Px(7)
 		cy := r.Y + topGap + k.Px(14)

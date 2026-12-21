@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
@@ -92,49 +91,41 @@ await tools.droi_workstream.write_shared_file({ path: 'plan.md', content: 'Updat
 func TestDoubleUnderscoreWorkstreamScriptsAndReadOnlyFolding(t *testing.T) {
 	h := workstreamsHarnessOf(t, doubleUnderscoreOrchestratorScenario(), &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("the folded read-only query", func() bool { return h.hasText("Looked up 1 time") })
+	var header string
+	h.until("the Thinking State", func() bool {
+		var ok bool
+		header, ok = h.findPrefix("Updated 2 tasks · Created 1 task · Messaged 1 agent")
+		return ok
+	})
 	if h.hasText("droi-workstream__") {
 		t.Fatalf("a raw double-underscore Workstream name leaked: %q", h.tt.Texts())
 	}
-	if h.hasText("Script: list_agents") {
-		t.Fatalf("the read-only Script stayed a standalone row: %q", h.tt.Texts())
+	if h.hasText("TASK-7: Updated task") {
+		t.Fatalf("steps showed before expanding: %q", h.tt.Texts())
 	}
-	for _, want := range []string{
-		"TASK-7: Updated task",
-		"Audit theme: Created task",
-		"Messaged gRPC endpoints",
-		"TodoWrite",
-		"TASK-8: Updated task",
-		"plan.md: Wrote shared file",
-	} {
-		if !h.hasText(want) {
-			t.Errorf("clean Workstream row %q missing from %q", want, h.tt.Texts())
-		}
-	}
-	if h.hasText("Script: update_task · write_shared_file") {
-		t.Fatalf("the write-only Script kept its shell: %q", h.tt.Texts())
-	}
-	var summaryLabel string
-	for _, txt := range h.tt.Texts() {
-		if strings.HasPrefix(txt, "Looked up 1 time") {
-			summaryLabel = txt
-		}
-	}
-	if summaryLabel == "" {
-		t.Fatalf("no Looked up 1 time summary in %q", h.tt.Texts())
-	}
-	h.click(summaryLabel)
-	h.until("the expanded Script header", func() bool {
-		return h.hasText("Script: list_agents") && h.finds("// Check available agents Looked up 1 time")
+	h.click(header)
+	h.until("the Script steps and chips", func() bool {
+		return h.finds("Script · list_agents") && h.hasText("Script · update_task · write_shared_file") &&
+			h.hasText("TASK-7") && h.hasText("TASK-8") && h.hasText("Audit theme") && h.hasText("plan.md") &&
+			h.hasText("gRPC endpoints")
 	})
 	if h.hasText("droi-workstream__") {
 		t.Fatalf("a raw double-underscore Workstream name leaked after expanding: %q", h.tt.Texts())
 	}
-	if !h.hasText("Listed available agents") {
-		t.Fatalf("the expanded read-only query is not a clean Workstream row: %q", h.tt.Texts())
+	updateScript, ok := h.findPrefix("Script · update_task · create_task")
+	if !ok {
+		t.Fatalf("no update Script step in %q", h.tt.Texts())
 	}
-	h.click("Script: list_agents")
-	h.until("the Script detail and output", func() bool {
+	h.click(updateScript)
+	h.until("the write Script detail", func() bool {
+		return h.hasText("TASK-7: Updated task") && h.hasText("Audit theme: Created task") &&
+			h.hasText("Messaged gRPC endpoints") && h.hasText("TodoWrite")
+	})
+	if h.hasText("droi-workstream__") {
+		t.Fatalf("a raw double-underscore Workstream name leaked in the detail: %q", h.tt.Texts())
+	}
+	h.click("Script · list_agents")
+	h.until("the read-only Script detail and output", func() bool {
 		return h.hasText("SOURCE") && h.hasText("Available agents: gRPC endpoints, Client switch")
 	})
 }

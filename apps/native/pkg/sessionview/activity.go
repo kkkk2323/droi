@@ -2,26 +2,32 @@ package sessionview
 
 import (
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
-// activityItemKind is what one low-noise item of an Activity Summary is.
+// activityItemKind is what one process item of a turn is.
 type activityItemKind uint8
 
 const (
 	actThinking activityItemKind = iota
+	actCommentary
 	actTool
 	actScript
 	actWait
+	actWorkstream
+	actAsk
 	actMetadata
 )
 
-// activityItem is one action folded into a summary: a thinking block, a
-// regular tool call, a Script run, a WaitForScript poll, or a quiet metadata
-// call (ToolSearch/TodoWrite) that adds no count.
+// activityItem is one process item folded into a turn's Thinking State: a
+// thinking block, an intermediate commentary block, a tool call, a Script run,
+// a WaitForScript poll, a Workstream action, a human-interaction call, or a
+// quiet metadata call (ToolSearch/TodoWrite) that adds no count.
 type activityItem struct {
 	kind      activityItemKind
 	e         *transcript.Entry
@@ -30,6 +36,7 @@ type activityItem struct {
 	startedAt float64
 	endedAt   float64
 	running   bool
+	failed    bool
 	key       string
 }
 
@@ -42,32 +49,134 @@ const (
 	curScript
 )
 
-// activityCurrent is what a running summary shows on its first line.
+// activityCurrent is what a running Thinking State header says now.
 type activityCurrent struct {
 	kind    activityCurrentKind
 	tool    string
 	arg     string
 	comment string
 	summary string
+	call    *transcript.ToolCall
 }
 
+// activityCounts are the completed actions a turn's summary phrases count.
 type activityCounts struct {
 	reads, searches, lookups, edits, creates, commands, other int
+	updatedTasks, createdTasks, deletedTasks                  int
+	messagedAgents, spawnedAgents, wroteSharedFiles           int
+	reports, metadata                                         int
 }
 
-// activityGroup is the data behind one Activity Summary row: its folded
-// items, completed semantic counts, timing, failure count and running action.
+func (c activityCounts) empty() bool { return c == activityCounts{} }
+
+// toolCategory groups contiguous tool calls of a kind into one timeline step.
+type toolCategory uint8
+
+const (
+	catRead toolCategory = iota
+	catSearch
+	catEdit
+	catCreate
+	catCommand
+	catLookup
+	catOther
+)
+
+// workstreamKind is what a state-changing or coordinating Workstream call did.
+type workstreamKind uint8
+
+const (
+	wsNone workstreamKind = iota
+	wsUpdateTask
+	wsCreateTask
+	wsDeleteTask
+	wsSendMessage
+	wsSpawnAgent
+	wsWriteSharedFile
+	wsReport
+	wsOther
+)
+
+// thinkingStepKind is one step of a turn's flat timeline.
+type thinkingStepKind uint8
+
+const (
+	stepThinking thinkingStepKind = iota
+	stepCommentary
+	stepTool
+	stepScript
+	stepWait
+	stepWorkstream
+	stepAsk
+	stepMetadata
+)
+
+// stepStatus is how far a step went.
+type stepStatus uint8
+
+const (
+	stepDoneStatus stepStatus = iota
+	stepRunningStatus
+	stepFailedStatus
+	stepWaitingStatus
+)
+
+// thinkingStep is one row of the expanded timeline: one thinking block, one
+// commentary line, a run of same-kind tool calls, a Script, a WaitForScript,
+// a Workstream action, a human-interaction call, or a metadata call.
+type thinkingStep struct {
+	id         string
+	kind       thinkingStepKind
+	status     stepStatus
+	startedAt  float64
+	endedAt    float64
+	durationMs float64
+	cat        toolCategory
+	counts     activityCounts
+	e          *transcript.Entry
+	block      int
+	call       *transcript.ToolCall
+	items      []activityItem
+	error      string
+}
+
+// thinkingArtifact is a picture a turn's tools or Scripts produced.
+type thinkingArtifact struct {
+	id     string
+	img    transcript.Image
+	source string
+}
+
+// activityGroup is the data behind one turn's Thinking State: its flat steps,
+// completed semantic counts, timing, failure and waiting state, running action
+// and image artifacts.
 type activityGroup struct {
 	key        string
 	items      []activityItem
+	steps      []thinkingStep
 	startedAt  float64
 	endedAt    float64
 	running    bool
+	waiting    bool
+	atTail     bool
 	counts     activityCounts
 	failed     int
 	thoughts   int
 	thinkingMs float64
 	current    activityCurrent
+	artifacts  []thinkingArtifact
+}
+
+func (g *activityGroup) stepByID(id string) *thinkingStep {
+	if g == nil {
+		return nil
+	}
+	for i := range g.steps {
+		if g.steps[i].id == id {
+			return &g.steps[i]
+		}
+	}
+	return nil
 }
 
 func sameActivityGroup(a, b *activityGroup) bool {
@@ -78,121 +187,126 @@ func sameActivityGroup(a, b *activityGroup) bool {
 		return false
 	}
 	if a.key != b.key || a.startedAt != b.startedAt || a.endedAt != b.endedAt || a.running != b.running ||
-		a.counts != b.counts || a.failed != b.failed || a.thoughts != b.thoughts || a.thinkingMs != b.thinkingMs ||
-		a.current != b.current || len(a.items) != len(b.items) {
+		a.waiting != b.waiting || a.atTail != b.atTail || a.counts != b.counts || a.failed != b.failed ||
+		a.thoughts != b.thoughts || a.thinkingMs != b.thinkingMs || a.current != b.current ||
+		len(a.items) != len(b.items) || len(a.steps) != len(b.steps) || len(a.artifacts) != len(b.artifacts) {
 		return false
 	}
 	for i := range a.items {
 		x, y := a.items[i], b.items[i]
 		if x.kind != y.kind || x.e != y.e || x.block != y.block || x.call != y.call ||
-			x.startedAt != y.startedAt || x.endedAt != y.endedAt || x.running != y.running || x.key != y.key {
+			x.startedAt != y.startedAt || x.endedAt != y.endedAt || x.running != y.running ||
+			x.failed != y.failed || x.key != y.key {
+			return false
+		}
+	}
+	for i := range a.steps {
+		x, y := a.steps[i], b.steps[i]
+		if x.id != y.id || x.kind != y.kind || x.status != y.status || x.startedAt != y.startedAt ||
+			x.endedAt != y.endedAt || x.durationMs != y.durationMs || x.cat != y.cat || x.counts != y.counts ||
+			x.e != y.e || x.block != y.block || x.call != y.call || x.error != y.error ||
+			len(x.items) != len(y.items) {
+			return false
+		}
+		for j := range x.items {
+			if x.items[j].key != y.items[j].key || x.items[j].running != y.items[j].running ||
+				x.items[j].failed != y.items[j].failed || x.items[j].call != y.items[j].call {
+				return false
+			}
+		}
+	}
+	for i := range a.artifacts {
+		if a.artifacts[i] != b.artifacts[i] {
 			return false
 		}
 	}
 	return true
 }
 
-// activityClass is how a tool call is shown in the transcript.
-type activityClass uint8
-
-const (
-	actClassLow       activityClass = iota // foldable tool call
-	actClassFailedLow                      // failed tool call: standalone row, counted as failed
-	actClassScript                         // foldable Script run: part of the summary
-	actClassWait                           // successful WaitForScript poll: part of an adjacent summary
-	actClassHigh                           // standalone row
-)
-
 func callIsError(call *transcript.ToolCall) bool {
 	return call != nil && call.Result != nil && call.Result.IsError != nil && *call.Result.IsError
 }
 
-// scriptRunNeedsStandalone reports whether a Script run must keep its own
-// row: an error, or pictures the model or user must see. Ordinary text() and
-// returned output stay readable in the Script detail and do not stop folding.
-func scriptRunNeedsStandalone(run transcript.ScriptRun) bool {
-	return strings.TrimSpace(run.Error) != "" || len(run.Images) > 0
-}
-
-func scriptRunHasText(run transcript.ScriptRun) bool {
-	return strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != ""
-}
-
-// activityToolIsSpecial reports whether a tool call has its own card or
-// custom view and must stay a standalone row.
-func activityToolIsSpecial(name string) bool {
+// activityToolIsAsk reports whether a tool call is one of the human-
+// interaction calls that ask for a person's answer or approval.
+func activityToolIsAsk(name string) bool {
 	switch name {
 	case transcript.AskUserTool, transcript.SpecTool, transcript.TaskTool:
 		return true
 	}
-	_, custom := toolViewOf(name)
-	return custom
-}
-
-// activityWorkstreamWrite reports whether call is a state-changing or
-// coordinating Workstream tool, which keeps its own clean row.
-func activityWorkstreamWrite(call *transcript.ToolCall) bool {
-	if _, ws := transcript.WorkstreamTool(call); !ws {
-		return false
-	}
-	return !transcript.IsReadOnlyWorkstreamTool(call.Use.Name)
-}
-
-// activityNestedHighSignal reports whether a nested call inside a Script must
-// keep the Script standalone: a special card, a Workstream write, an image,
-// or a failed run.
-func activityNestedHighSignal(call *transcript.ToolCall) bool {
-	if call == nil {
-		return false
-	}
-	if activityToolIsSpecial(call.Use.Name) || activityWorkstreamWrite(call) {
-		return true
-	}
-	if len(transcript.ResultImages(call.Result)) > 0 {
-		return true
-	}
-	if call.Use.Name == transcript.ScriptTool || call.Use.Name == transcript.WaitForScriptTool || call.Lifecycle {
-		run := transcript.ReadScriptRun(call)
-		if strings.TrimSpace(run.Error) != "" || len(run.Images) > 0 ||
-			run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" {
-			return true
-		}
-	}
 	return false
 }
 
-func (v *View) classifyActivityCall(call *transcript.ToolCall) activityClass {
+// workstreamKindOf is what a Workstream call did, wsNone for read-only
+// queries and non-Workstream calls.
+func workstreamKindOf(call *transcript.ToolCall) workstreamKind {
+	tool, ok := transcript.WorkstreamTool(call)
+	if !ok {
+		return wsNone
+	}
+	switch tool {
+	case transcript.ToolUpdateTask:
+		return wsUpdateTask
+	case transcript.ToolCreateTask:
+		return wsCreateTask
+	case transcript.ToolDeleteTask:
+		return wsDeleteTask
+	case transcript.ToolSendMessage:
+		return wsSendMessage
+	case transcript.ToolSpawnAgent:
+		return wsSpawnAgent
+	case transcript.ToolWriteSharedFile:
+		return wsWriteSharedFile
+	case transcript.ToolReport:
+		return wsReport
+	case transcript.ToolListAgents, transcript.ToolListTasks, transcript.ToolReadTask:
+		return wsNone
+	}
+	return wsOther
+}
+
+// activityItemKindOf is what kind of process item a tool call becomes.
+func activityItemKindOf(call *transcript.ToolCall) activityItemKind {
 	if call == nil {
-		return actClassHigh
+		return actTool
 	}
 	name := call.Use.Name
-	if name == transcript.WaitForScriptTool {
-		run := v.scriptRun(call)
-		failed := run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" || callIsError(call)
-		if failed || scriptRunNeedsStandalone(run) {
-			return actClassHigh
-		}
-		return actClassWait
+	switch {
+	case name == transcript.WaitForScriptTool:
+		return actWait
+	case name == transcript.ScriptTool || call.Lifecycle:
+		return actScript
+	case activityToolIsAsk(name):
+		return actAsk
+	case workstreamKindOf(call) != wsNone:
+		return actWorkstream
+	case transcript.IsMetadataTool(name):
+		return actMetadata
 	}
-	if name == transcript.ScriptTool || call.Lifecycle {
-		run := v.scriptRun(call)
-		failed := run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" || callIsError(call)
-		st := v.scriptActivity(call)
-		if failed || scriptRunNeedsStandalone(run) || st.failed > 0 || st.highSignal > 0 || st.realCalls == 0 {
-			return actClassHigh
-		}
-		return actClassScript
+	return actTool
+}
+
+// activityCallCategory groups a tool call for the timeline step it joins.
+func activityCallCategory(call *transcript.ToolCall) toolCategory {
+	if call == nil {
+		return catOther
 	}
-	if activityToolIsSpecial(name) || activityWorkstreamWrite(call) {
-		return actClassHigh
+	name := call.Use.Name
+	switch {
+	case name == "Read":
+		return catRead
+	case transcript.IsReadOnlyWorkstreamTool(name):
+		return catLookup
+	case transcript.IsSearchTool(name):
+		return catSearch
+	case transcript.IsEditTool(name):
+		return catEdit
+	case transcript.IsCreateTool(name):
+		return catCreate
+	case transcript.IsCommandTool(name):
+		return catCommand
 	}
-	if len(transcript.ResultImages(call.Result)) > 0 {
-		return actClassHigh
-	}
-	if callIsError(call) {
-		return actClassFailedLow
-	}
-	return actClassLow
+	return catOther
 }
 
 func activityStringInput(call *transcript.ToolCall, key string) string {
@@ -242,29 +356,92 @@ func activityURLHost(raw string) string {
 	return strings.TrimSpace(raw)
 }
 
-func countActivityTool(call *transcript.ToolCall, reads, edits, creates map[string]struct{}, counts *activityCounts) {
-	name := call.Use.Name
-	switch {
-	case name == "Read":
-		reads[activityCallPath(call)] = struct{}{}
-		counts.reads = len(reads)
-	case transcript.IsReadOnlyWorkstreamTool(name):
-		counts.lookups++
-	case transcript.IsSearchTool(name):
-		counts.searches++
-	case transcript.IsEditTool(name):
-		edits[activityCallPath(call)] = struct{}{}
-		counts.edits = len(edits)
-	case transcript.IsCreateTool(name):
-		creates[activityCallPath(call)] = struct{}{}
-		counts.creates = len(creates)
-	case transcript.IsCommandTool(name):
-		counts.commands++
-	case transcript.IsMetadataTool(name):
-		// Quiet metadata calls add no count to the summary.
-	default:
-		counts.other++
+func activityTaskKey(call *transcript.ToolCall) string {
+	if id := activityStringInput(call, "task_id"); id != "" {
+		return id
 	}
+	if title := activityStringInput(call, "title"); title != "" {
+		return title
+	}
+	if call != nil {
+		return call.Use.ID
+	}
+	return ""
+}
+
+func activityAgentKey(call *transcript.ToolCall) string {
+	if id := activityStringInput(call, "agent_id"); id != "" {
+		return id
+	}
+	if title := activityStringInput(call, "title"); title != "" {
+		return title
+	}
+	id, title := transcript.AgentOf(call)
+	if id != "" {
+		return id
+	}
+	if title != "" {
+		return title
+	}
+	if call != nil {
+		return call.Use.ID
+	}
+	return ""
+}
+
+// activitySets dedupes resource counts across a group or a step.
+type activitySets struct {
+	reads, edits, creates                           map[string]struct{}
+	updatedTasks, createdTasks, deletedTasks        map[string]struct{}
+	messagedAgents, spawnedAgents, wroteSharedFiles map[string]struct{}
+}
+
+func newActivitySets() *activitySets {
+	return &activitySets{
+		reads: map[string]struct{}{}, edits: map[string]struct{}{}, creates: map[string]struct{}{},
+		updatedTasks: map[string]struct{}{}, createdTasks: map[string]struct{}{}, deletedTasks: map[string]struct{}{},
+		messagedAgents: map[string]struct{}{}, spawnedAgents: map[string]struct{}{}, wroteSharedFiles: map[string]struct{}{},
+	}
+}
+
+func (s *activitySets) add(cat toolCategory, call *transcript.ToolCall) {
+	switch cat {
+	case catRead:
+		s.reads[activityCallPath(call)] = struct{}{}
+	case catEdit:
+		s.edits[activityCallPath(call)] = struct{}{}
+	case catCreate:
+		s.creates[activityCallPath(call)] = struct{}{}
+	}
+}
+
+func (s *activitySets) addWorkstream(kind workstreamKind, call *transcript.ToolCall) {
+	switch kind {
+	case wsUpdateTask:
+		s.updatedTasks[activityTaskKey(call)] = struct{}{}
+	case wsCreateTask:
+		s.createdTasks[activityTaskKey(call)] = struct{}{}
+	case wsDeleteTask:
+		s.deletedTasks[activityTaskKey(call)] = struct{}{}
+	case wsSendMessage:
+		s.messagedAgents[activityAgentKey(call)] = struct{}{}
+	case wsSpawnAgent:
+		s.spawnedAgents[activityAgentKey(call)] = struct{}{}
+	case wsWriteSharedFile:
+		s.wroteSharedFiles[activityStringInput(call, "path")] = struct{}{}
+	}
+}
+
+func (s *activitySets) apply(c *activityCounts) {
+	c.reads = len(s.reads)
+	c.edits = len(s.edits)
+	c.creates = len(s.creates)
+	c.updatedTasks = len(s.updatedTasks)
+	c.createdTasks = len(s.createdTasks)
+	c.deletedTasks = len(s.deletedTasks)
+	c.messagedAgents = len(s.messagedAgents)
+	c.spawnedAgents = len(s.spawnedAgents)
+	c.wroteSharedFiles = len(s.wroteSharedFiles)
 }
 
 func runningNestedCall(call *transcript.ToolCall) *transcript.ToolCall {
@@ -286,6 +463,13 @@ func firstActivityInput(call *transcript.ToolCall, keys ...string) string {
 }
 
 func currentOfTool(call *transcript.ToolCall) activityCurrent {
+	if call == nil {
+		return activityCurrent{}
+	}
+	if _, ws := transcript.WorkstreamTool(call); ws && !transcript.IsReadOnlyWorkstreamTool(call.Use.Name) {
+		_, name := transcript.AgentOf(call)
+		return activityCurrent{kind: curTool, call: call, arg: name}
+	}
 	name := call.Use.Name
 	c := activityCurrent{kind: curTool, tool: name}
 	switch name {
@@ -326,7 +510,7 @@ func currentOfTool(call *transcript.ToolCall) activityCurrent {
 }
 
 func (v *View) currentOfScript(call *transcript.ToolCall) activityCurrent {
-	c := activityCurrent{kind: curScript}
+	c := activityCurrent{kind: curScript, call: call}
 	c.comment = transcript.ScriptSectionComment(call, v.scriptSections(call))
 	if c.comment == "" {
 		c.summary = transcript.ScriptSummary(call)
@@ -337,7 +521,7 @@ func (v *View) currentOfScript(call *transcript.ToolCall) activityCurrent {
 func activityCurrentText(c activityCurrent) (main, mono string) {
 	switch c.kind {
 	case curThinking:
-		return l10n.L("Thinking…"), ""
+		return l10n.L("Thinking"), ""
 	case curScript:
 		main = l10n.L("Running Script")
 		if c.comment != "" {
@@ -347,6 +531,11 @@ func activityCurrentText(c activityCurrent) (main, mono string) {
 		}
 		return main, mono
 	case curTool:
+		if c.call != nil {
+			if tool, ok := transcript.WorkstreamTool(c.call); ok {
+				return transcript.WorkstreamLine(c.call, tool, c.arg), ""
+			}
+		}
 		switch c.tool {
 		case "Read":
 			return l10n.L("Reading %s", c.arg), ""
@@ -397,16 +586,15 @@ const (
 // calls, updating only the calls whose pointers changed instead of rescanning
 // and rebuilding every path set on each frame.
 type scriptActivityState struct {
-	calls      []*transcript.ToolCall
-	kinds      []scriptNestedKind
-	reads      map[string]int
-	edits      map[string]int
-	creates    map[string]int
-	counts     activityCounts
-	failed     int
-	running    int
-	realCalls  int
-	highSignal int
+	calls                                           []*transcript.ToolCall
+	kinds                                           []scriptNestedKind
+	reads, edits, creates                           map[string]int
+	updatedTasks, createdTasks, deletedTasks        map[string]int
+	messagedAgents, spawnedAgents, wroteSharedFiles map[string]int
+	counts                                          activityCounts
+	failed, running, realCalls, metadata, images    int
+	artifacts                                       []thinkingArtifact
+	artifactsDirty                                  bool
 }
 
 func (v *View) scriptActivity(call *transcript.ToolCall) *scriptActivityState {
@@ -416,9 +604,9 @@ func (v *View) scriptActivity(call *transcript.ToolCall) *scriptActivityState {
 	st := v.scriptActivityCache[call.Use.ID]
 	if st == nil {
 		st = &scriptActivityState{
-			reads:   map[string]int{},
-			edits:   map[string]int{},
-			creates: map[string]int{},
+			reads: map[string]int{}, edits: map[string]int{}, creates: map[string]int{},
+			updatedTasks: map[string]int{}, createdTasks: map[string]int{}, deletedTasks: map[string]int{},
+			messagedAgents: map[string]int{}, spawnedAgents: map[string]int{}, wroteSharedFiles: map[string]int{},
 		}
 		v.scriptActivityCache[call.Use.ID] = st
 	}
@@ -451,11 +639,14 @@ func (s *scriptActivityState) sync(nested []*transcript.ToolCall) {
 }
 
 func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
-	if !transcript.IsMetadataTool(call.Use.Name) {
+	if n := len(transcript.ResultImages(call.Result)); n > 0 {
+		s.images += n
+		s.artifactsDirty = true
+	}
+	if transcript.IsMetadataTool(call.Use.Name) {
+		s.metadata++
+	} else {
 		s.realCalls++
-		if activityNestedHighSignal(call) {
-			s.highSignal++
-		}
 	}
 	switch transcript.StateOf(call) {
 	case transcript.CallRunning:
@@ -465,7 +656,13 @@ func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
 		s.failed++
 		return scriptNestedFailed
 	}
-	switch name := call.Use.Name; {
+	s.addCount(call)
+	return scriptNestedCounted
+}
+
+func (s *scriptActivityState) addCount(call *transcript.ToolCall) {
+	name := call.Use.Name
+	switch {
 	case name == "Read":
 		s.reads[activityCallPath(call)]++
 		s.counts.reads = len(s.reads)
@@ -482,20 +679,44 @@ func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
 	case transcript.IsCommandTool(name):
 		s.counts.commands++
 	case transcript.IsMetadataTool(name):
-		// Quiet metadata calls add no count to the summary.
 	default:
-		s.counts.other++
+		switch workstreamKindOf(call) {
+		case wsUpdateTask:
+			s.updatedTasks[activityTaskKey(call)]++
+			s.counts.updatedTasks = len(s.updatedTasks)
+		case wsCreateTask:
+			s.createdTasks[activityTaskKey(call)]++
+			s.counts.createdTasks = len(s.createdTasks)
+		case wsDeleteTask:
+			s.deletedTasks[activityTaskKey(call)]++
+			s.counts.deletedTasks = len(s.deletedTasks)
+		case wsSendMessage:
+			s.messagedAgents[activityAgentKey(call)]++
+			s.counts.messagedAgents = len(s.messagedAgents)
+		case wsSpawnAgent:
+			s.spawnedAgents[activityAgentKey(call)]++
+			s.counts.spawnedAgents = len(s.spawnedAgents)
+		case wsWriteSharedFile:
+			s.wroteSharedFiles[activityStringInput(call, "path")]++
+			s.counts.wroteSharedFiles = len(s.wroteSharedFiles)
+		case wsReport:
+			s.counts.reports++
+		default:
+			s.counts.other++
+		}
 	}
-	return scriptNestedCounted
 }
 
 func (s *scriptActivityState) remove(i int) {
 	call, kind := s.calls[i], s.kinds[i]
-	if !transcript.IsMetadataTool(call.Use.Name) {
+	if n := len(transcript.ResultImages(call.Result)); n > 0 {
+		s.images -= n
+		s.artifactsDirty = true
+	}
+	if transcript.IsMetadataTool(call.Use.Name) {
+		s.metadata--
+	} else {
 		s.realCalls--
-		if activityNestedHighSignal(call) {
-			s.highSignal--
-		}
 	}
 	switch kind {
 	case scriptNestedRunning:
@@ -503,23 +724,51 @@ func (s *scriptActivityState) remove(i int) {
 	case scriptNestedFailed:
 		s.failed--
 	default:
-		switch name := call.Use.Name; {
-		case name == "Read":
-			s.drop(s.reads, activityCallPath(call))
-			s.counts.reads = len(s.reads)
-		case transcript.IsReadOnlyWorkstreamTool(name):
-			s.counts.lookups--
-		case transcript.IsSearchTool(name):
-			s.counts.searches--
-		case transcript.IsEditTool(name):
-			s.drop(s.edits, activityCallPath(call))
-			s.counts.edits = len(s.edits)
-		case transcript.IsCreateTool(name):
-			s.drop(s.creates, activityCallPath(call))
-			s.counts.creates = len(s.creates)
-		case transcript.IsCommandTool(name):
-			s.counts.commands--
-		case transcript.IsMetadataTool(name):
+		s.removeCount(call)
+	}
+}
+
+func (s *scriptActivityState) removeCount(call *transcript.ToolCall) {
+	name := call.Use.Name
+	switch {
+	case name == "Read":
+		s.drop(s.reads, activityCallPath(call))
+		s.counts.reads = len(s.reads)
+	case transcript.IsReadOnlyWorkstreamTool(name):
+		s.counts.lookups--
+	case transcript.IsSearchTool(name):
+		s.counts.searches--
+	case transcript.IsEditTool(name):
+		s.drop(s.edits, activityCallPath(call))
+		s.counts.edits = len(s.edits)
+	case transcript.IsCreateTool(name):
+		s.drop(s.creates, activityCallPath(call))
+		s.counts.creates = len(s.creates)
+	case transcript.IsCommandTool(name):
+		s.counts.commands--
+	case transcript.IsMetadataTool(name):
+	default:
+		switch workstreamKindOf(call) {
+		case wsUpdateTask:
+			s.drop(s.updatedTasks, activityTaskKey(call))
+			s.counts.updatedTasks = len(s.updatedTasks)
+		case wsCreateTask:
+			s.drop(s.createdTasks, activityTaskKey(call))
+			s.counts.createdTasks = len(s.createdTasks)
+		case wsDeleteTask:
+			s.drop(s.deletedTasks, activityTaskKey(call))
+			s.counts.deletedTasks = len(s.deletedTasks)
+		case wsSendMessage:
+			s.drop(s.messagedAgents, activityAgentKey(call))
+			s.counts.messagedAgents = len(s.messagedAgents)
+		case wsSpawnAgent:
+			s.drop(s.spawnedAgents, activityAgentKey(call))
+			s.counts.spawnedAgents = len(s.spawnedAgents)
+		case wsWriteSharedFile:
+			s.drop(s.wroteSharedFiles, activityStringInput(call, "path"))
+			s.counts.wroteSharedFiles = len(s.wroteSharedFiles)
+		case wsReport:
+			s.counts.reports--
 		default:
 			s.counts.other--
 		}
@@ -534,9 +783,86 @@ func (s *scriptActivityState) drop(paths map[string]int, path string) {
 	paths[path]--
 }
 
+func (s *scriptActivityState) mergeInto(sets *activitySets, c *activityCounts) {
+	for p := range s.reads {
+		sets.reads[p] = struct{}{}
+	}
+	for p := range s.edits {
+		sets.edits[p] = struct{}{}
+	}
+	for p := range s.creates {
+		sets.creates[p] = struct{}{}
+	}
+	for p := range s.updatedTasks {
+		sets.updatedTasks[p] = struct{}{}
+	}
+	for p := range s.createdTasks {
+		sets.createdTasks[p] = struct{}{}
+	}
+	for p := range s.deletedTasks {
+		sets.deletedTasks[p] = struct{}{}
+	}
+	for p := range s.messagedAgents {
+		sets.messagedAgents[p] = struct{}{}
+	}
+	for p := range s.spawnedAgents {
+		sets.spawnedAgents[p] = struct{}{}
+	}
+	for p := range s.wroteSharedFiles {
+		sets.wroteSharedFiles[p] = struct{}{}
+	}
+	c.searches += s.counts.searches
+	c.lookups += s.counts.lookups
+	c.commands += s.counts.commands
+	c.other += s.counts.other
+	c.reports += s.counts.reports
+	c.metadata += s.counts.metadata
+}
+
+func scriptNestedArtifacts(st *scriptActivityState) []thinkingArtifact {
+	if st.images == 0 {
+		return nil
+	}
+	if st.artifactsDirty {
+		st.artifacts = st.artifacts[:0]
+		for _, c := range st.calls {
+			st.artifacts = append(st.artifacts, callArtifacts(c)...)
+		}
+		st.artifactsDirty = false
+	}
+	return st.artifacts
+}
+
+func callArtifacts(call *transcript.ToolCall) []thinkingArtifact {
+	if call == nil {
+		return nil
+	}
+	imgs := transcript.ResultImages(call.Result)
+	if len(imgs) == 0 {
+		return nil
+	}
+	out := make([]thinkingArtifact, 0, len(imgs))
+	for i, img := range imgs {
+		out = append(out, thinkingArtifact{id: call.Use.ID + ":" + strconv.Itoa(i), img: img, source: call.Use.Name})
+	}
+	return out
+}
+
+func scriptRunArtifacts(call *transcript.ToolCall, run transcript.ScriptRun) []thinkingArtifact {
+	if call == nil || len(run.Images) == 0 {
+		return nil
+	}
+	out := make([]thinkingArtifact, 0, len(run.Images))
+	for i, img := range run.Images {
+		out = append(out, thinkingArtifact{id: call.Use.ID + ":run:" + strconv.Itoa(i), img: img, source: "Script"})
+	}
+	return out
+}
+
 type activityRunState struct {
 	active   bool
 	atTail   bool
+	waiting  bool
 	doneRuns map[string]bool
 }
 
@@ -563,7 +889,7 @@ func activityItemSpan(it *activityItem) (start, end float64) {
 			blockAt = it.e.Blocks[it.block].CreatedAt
 		}
 	}
-	if it.kind == actThinking {
+	if it.kind == actThinking || it.kind == actCommentary {
 		if start <= 0 {
 			start = blockAt
 			if start <= 0 {
@@ -629,23 +955,59 @@ func activityWaitTerminal(call *transcript.ToolCall, run transcript.ScriptRun) b
 	return run.Status != "running" && run.Status != "stalled"
 }
 
-// buildActivityGroup computes the summary data of a folded run of items.
+func activityWaitHasDetail(run transcript.ScriptRun) bool {
+	return strings.TrimSpace(run.Output) != "" || strings.TrimSpace(run.Value) != "" ||
+		strings.TrimSpace(run.Error) != "" || len(run.Images) > 0 ||
+		strings.TrimSpace(run.Stats) != "" || strings.TrimSpace(run.LogPath) != ""
+}
+
+func activityCallError(call *transcript.ToolCall) string {
+	if call == nil || call.Result == nil {
+		return ""
+	}
+	return strings.TrimSpace(transcript.ResultText(call.Result))
+}
+
+func activityRunError(run transcript.ScriptRun, call *transcript.ToolCall) string {
+	if e := strings.TrimSpace(run.Error); e != "" {
+		return e
+	}
+	return activityCallError(call)
+}
+
+type toolStepAcc struct {
+	step thinkingStep
+	sets *activitySets
+}
+
+// buildActivityGroup computes one turn's Thinking State data: its flat
+// timeline steps, summary counts, timing, failure and waiting state, running
+// action and image artifacts.
 func (v *View) buildActivityGroup(key string, items []activityItem, streamingID string, failedExtra int, turnStartedAt float64, state activityRunState) *activityGroup {
-	g := &activityGroup{key: key, items: items, failed: failedExtra}
+	g := &activityGroup{key: key, items: items, failed: failedExtra, atTail: state.atTail}
 	if len(items) == 0 {
 		return g
 	}
 	var minStart, maxEnd float64
-	singleScript := len(items) == 1 && items[0].kind == actScript
-	var reads, edits, creates map[string]struct{}
-	if !singleScript {
-		reads, edits, creates = map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{}
-	}
-	running := false
 	liveTail := state.liveTail()
+	sets := newActivitySets()
+	singleScript := len(items) == 1 && items[0].kind == actScript
+	running := false
+	askPending := false
+
+	var acc *toolStepAcc
+	flushAcc := func() {
+		if acc == nil {
+			return
+		}
+		acc.sets.apply(&acc.step.counts)
+		g.steps = append(g.steps, acc.step)
+		acc = nil
+	}
+
 	for i := range items {
 		it := &items[i]
-		it.running = false
+		it.running, it.failed = false, false
 		start, end := activityItemSpan(it)
 		if start > 0 && (minStart == 0 || start < minStart) {
 			minStart = start
@@ -655,68 +1017,260 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 		}
 		switch it.kind {
 		case actThinking:
+			flushAcc()
 			g.thoughts++
+			var block transcript.Block
 			if it.e != nil && it.block >= 0 && it.block < len(it.e.Blocks) {
-				b := it.e.Blocks[it.block]
-				if b.DurationMs != nil && *b.DurationMs > 0 {
-					g.thinkingMs += *b.DurationMs
+				block = it.e.Blocks[it.block]
+			}
+			if block.DurationMs != nil && *block.DurationMs > 0 {
+				g.thinkingMs += *block.DurationMs
+			}
+			isRunning := liveTail && block.Streaming && it.e != nil && it.e.ID == streamingID && it.block == len(it.e.Blocks)-1
+			it.running = isRunning
+			dur := activityThinkingMs(it)
+			if dur <= 0 && end > start {
+				dur = end - start
+			}
+			if n := len(g.steps); n > 0 && g.steps[n-1].kind == stepThinking {
+				// Consecutive thinking blocks are one thought: one step, the
+				// summed duration, and every block in its detail.
+				prev := &g.steps[n-1]
+				prev.items = append(prev.items, *it)
+				prev.durationMs += dur
+				if start > 0 && (prev.startedAt == 0 || start < prev.startedAt) {
+					prev.startedAt = start
 				}
-				if liveTail && b.Streaming && it.e.ID == streamingID && it.block == len(it.e.Blocks)-1 {
-					it.running = true
+				if end > prev.endedAt {
+					prev.endedAt = end
+				}
+				if isRunning {
+					prev.status = stepRunningStatus
 					running = true
 				}
+				continue
 			}
-		case actTool:
-			switch transcript.StateOf(it.call) {
-			case transcript.CallRunning:
-				if liveTail {
-					it.running = true
-					running = true
-				}
-			case transcript.CallFailed:
-				g.failed++
-			default:
-				countActivityTool(it.call, reads, edits, creates, &g.counts)
+			st := thinkingStep{id: it.key, kind: stepThinking, e: it.e, block: it.block, items: []activityItem{*it}, startedAt: start, endedAt: end, durationMs: dur}
+			if isRunning {
+				st.status = stepRunningStatus
+				running = true
 			}
+			g.steps = append(g.steps, st)
+		case actCommentary:
+			flushAcc()
+			g.steps = append(g.steps, thinkingStep{id: it.key, kind: stepCommentary, e: it.e, block: it.block, startedAt: start, endedAt: end})
 		case actScript:
+			flushAcc()
 			run := v.scriptRun(it.call)
-			st := v.scriptActivity(it.call)
+			stt := v.scriptActivity(it.call)
 			runID := activityRunID(it.call)
-			scriptRunning := false
-			if liveTail && !state.doneRuns[runID] {
-				if it.call.Result == nil || run.Status == "running" {
-					scriptRunning = true
-				}
+			scriptRunning := liveTail && !state.doneRuns[runID] && (it.call.Result == nil || run.Status == "running")
+			if !scriptRunning && liveTail && !state.doneRuns[runID] && stt.running > 0 {
+				scriptRunning = true
 			}
-			it.running = scriptRunning || (liveTail && !state.doneRuns[runID] && st.running > 0)
-			if it.running {
+			it.running = scriptRunning
+			scriptFailed := !scriptRunning && (callIsError(it.call) || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" || stt.failed > 0)
+			if scriptFailed {
+				it.failed = true
+				g.failed += max(1, stt.failed)
+			}
+			st := thinkingStep{id: it.key, kind: stepScript, call: it.call, startedAt: start, endedAt: end, counts: stt.counts}
+			switch {
+			case scriptFailed:
+				st.status = stepFailedStatus
+				st.error = activityRunError(run, it.call)
+			case scriptRunning:
+				st.status = stepRunningStatus
 				running = true
 			}
-			g.failed += st.failed
+			g.steps = append(g.steps, st)
 			if singleScript {
-				g.counts = st.counts
+				g.counts = stt.counts
 			} else {
-				for p := range st.reads {
-					reads[p] = struct{}{}
-				}
-				for p := range st.edits {
-					edits[p] = struct{}{}
-				}
-				for p := range st.creates {
-					creates[p] = struct{}{}
-				}
-				g.counts.searches += st.counts.searches
-				g.counts.lookups += st.counts.lookups
-				g.counts.commands += st.counts.commands
-				g.counts.other += st.counts.other
+				stt.mergeInto(sets, &g.counts)
 			}
+			g.artifacts = append(g.artifacts, scriptRunArtifacts(it.call, run)...)
+			g.artifacts = append(g.artifacts, scriptNestedArtifacts(stt)...)
 		case actWait:
-			it.running = liveTail && it.call.Result == nil && !state.doneRuns[activityRunID(it.call)]
+			flushAcc()
+			run := v.scriptRun(it.call)
+			waitRunning := liveTail && it.call.Result == nil && !state.doneRuns[activityRunID(it.call)]
+			it.running = waitRunning
+			waitFailed := callIsError(it.call) || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled"
+			if waitFailed {
+				it.failed = true
+				g.failed++
+			}
+			st := thinkingStep{id: it.key, kind: stepWait, call: it.call, startedAt: start, endedAt: end}
+			switch {
+			case waitFailed:
+				st.status = stepFailedStatus
+				st.error = activityRunError(run, it.call)
+			case waitRunning:
+				st.status = stepRunningStatus
+				running = true
+			}
+			g.steps = append(g.steps, st)
+			g.artifacts = append(g.artifacts, scriptRunArtifacts(it.call, run)...)
+		case actWorkstream:
+			flushAcc()
+			kind := workstreamKindOf(it.call)
+			callState := transcript.StateOf(it.call)
+			it.running = liveTail && callState == transcript.CallRunning
+			it.failed = callState == transcript.CallFailed
 			if it.running {
 				running = true
 			}
+			st := thinkingStep{id: it.key, kind: stepWorkstream, call: it.call, items: []activityItem{*it}, startedAt: start, endedAt: end}
+			switch {
+			case it.failed:
+				g.failed++
+				st.status = stepFailedStatus
+				st.error = activityCallError(it.call)
+			case it.running:
+				st.status = stepRunningStatus
+			default:
+				sets.addWorkstream(kind, it.call)
+				if kind == wsReport {
+					g.counts.reports++
+				}
+				if kind == wsOther {
+					g.counts.other++
+				}
+			}
+			g.steps = append(g.steps, st)
+		case actAsk:
+			flushAcc()
+			callState := transcript.StateOf(it.call)
+			// Only a blocking AskUser waits on the user; a queued question
+			// returns at once and the agent keeps working.
+			pending := it.call.Result == nil
+			if pending && state.atTail {
+				askPending = true
+			}
+			it.running = pending && liveTail
+			it.failed = callState == transcript.CallFailed
+			if it.running {
+				running = true
+			}
+			st := thinkingStep{id: it.key, kind: stepAsk, call: it.call, items: []activityItem{*it}, startedAt: start, endedAt: end}
+			switch {
+			case it.failed:
+				g.failed++
+				st.status = stepFailedStatus
+				st.error = activityCallError(it.call)
+			case pending:
+				st.status = stepWaitingStatus
+			}
+			g.steps = append(g.steps, st)
+			g.artifacts = append(g.artifacts, callArtifacts(it.call)...)
+		case actMetadata:
+			flushAcc()
+			callState := transcript.StateOf(it.call)
+			it.running = liveTail && callState == transcript.CallRunning
+			it.failed = callState == transcript.CallFailed
+			if it.running {
+				running = true
+			}
+			if it.failed {
+				g.failed++
+			} else if !it.running {
+				g.counts.metadata++
+			}
+			st := thinkingStep{id: it.key, kind: stepMetadata, call: it.call, items: []activityItem{*it}, startedAt: start, endedAt: end}
+			switch {
+			case it.failed:
+				st.status = stepFailedStatus
+				st.error = activityCallError(it.call)
+			case it.running:
+				st.status = stepRunningStatus
+			}
+			g.steps = append(g.steps, st)
+		case actTool:
+			cat := activityCallCategory(it.call)
+			callState := transcript.StateOf(it.call)
+			failed := callState == transcript.CallFailed
+			toolRunning := liveTail && callState == transcript.CallRunning
+			_, customTool := toolViewOf(it.call.Use.Name)
+			it.running, it.failed = toolRunning, failed
+			if failed {
+				flushAcc()
+				g.failed++
+				g.steps = append(g.steps, thinkingStep{
+					id: it.key, kind: stepTool, cat: cat, status: stepFailedStatus, call: it.call,
+					items: []activityItem{*it}, startedAt: start, endedAt: end, error: activityCallError(it.call),
+				})
+				g.artifacts = append(g.artifacts, callArtifacts(it.call)...)
+				continue
+			}
+			if customTool {
+				// A registered ToolView owns its step so its Open and Icon
+				// always apply, never folded into a plain tool group.
+				flushAcc()
+				st := thinkingStep{id: it.key, kind: stepTool, cat: cat, call: it.call, items: []activityItem{*it}, startedAt: start, endedAt: end}
+				if toolRunning {
+					st.status = stepRunningStatus
+					running = true
+				} else {
+					stepSets := newActivitySets()
+					stepSets.add(cat, it.call)
+					stepSets.apply(&st.counts)
+					sets.add(cat, it.call)
+					switch cat {
+					case catSearch:
+						st.counts.searches++
+						g.counts.searches++
+					case catCommand:
+						st.counts.commands++
+						g.counts.commands++
+					case catLookup:
+						st.counts.lookups++
+						g.counts.lookups++
+					case catOther:
+						st.counts.other++
+						g.counts.other++
+					}
+				}
+				g.steps = append(g.steps, st)
+				g.artifacts = append(g.artifacts, callArtifacts(it.call)...)
+				continue
+			}
+			if acc == nil || acc.step.cat != cat {
+				flushAcc()
+				acc = &toolStepAcc{step: thinkingStep{id: it.key, kind: stepTool, cat: cat, startedAt: start, endedAt: end}, sets: newActivitySets()}
+			}
+			acc.step.items = append(acc.step.items, *it)
+			acc.step.endedAt = end
+			if start > 0 && (acc.step.startedAt == 0 || start < acc.step.startedAt) {
+				acc.step.startedAt = start
+			}
+			if toolRunning {
+				it.running = true
+				acc.step.status = stepRunningStatus
+				acc.step.call = it.call
+				running = true
+				continue
+			}
+			acc.sets.add(cat, it.call)
+			sets.add(cat, it.call)
+			switch cat {
+			case catSearch:
+				acc.step.counts.searches++
+				g.counts.searches++
+			case catCommand:
+				acc.step.counts.commands++
+				g.counts.commands++
+			case catLookup:
+				acc.step.counts.lookups++
+				g.counts.lookups++
+			case catOther:
+				acc.step.counts.other++
+				g.counts.other++
+			}
+			g.artifacts = append(g.artifacts, callArtifacts(it.call)...)
 		}
 	}
+	flushAcc()
 	if minStart > 0 {
 		g.startedAt = minStart
 	} else {
@@ -724,11 +1278,10 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 	}
 	g.endedAt = maxEnd
 	if !singleScript {
-		g.counts.reads = len(reads)
-		g.counts.edits = len(edits)
-		g.counts.creates = len(creates)
+		sets.apply(&g.counts)
 	}
 	g.running = running
+	g.waiting = state.atTail && (state.waiting || askPending)
 	if running {
 		found := false
 		for i := len(items) - 1; i >= 0 && !found; i-- {
@@ -737,7 +1290,7 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				continue
 			}
 			switch it.kind {
-			case actTool:
+			case actTool, actWorkstream:
 				g.current = currentOfTool(it.call)
 				found = true
 			case actScript:
@@ -792,8 +1345,8 @@ func activityDurationMs(g *activityGroup) float64 {
 }
 
 // activityPhrases is the completed summary's semantic phrases, up to three,
-// in priority order: edits, creates, commands, reads, searches, lookups,
-// other tools. Thinking alone reads as how long it thought.
+// in priority order: edits, creates, Workstream actions, commands, reads,
+// searches, lookups, other tools. Thinking alone reads as how long it thought.
 func activityPhrases(g *activityGroup) []string {
 	var out []string
 	add := func(s string) {
@@ -807,6 +1360,27 @@ func activityPhrases(g *activityGroup) []string {
 	}
 	if c.creates > 0 {
 		add(countL(c.creates, l10n.N("Created %d file"), l10n.N("Created %d files")))
+	}
+	if c.updatedTasks > 0 {
+		add(countL(c.updatedTasks, l10n.N("Updated %d task"), l10n.N("Updated %d tasks")))
+	}
+	if c.createdTasks > 0 {
+		add(countL(c.createdTasks, l10n.N("Created %d task"), l10n.N("Created %d tasks")))
+	}
+	if c.deletedTasks > 0 {
+		add(countL(c.deletedTasks, l10n.N("Deleted %d task"), l10n.N("Deleted %d tasks")))
+	}
+	if c.messagedAgents > 0 {
+		add(countL(c.messagedAgents, l10n.N("Messaged %d agent"), l10n.N("Messaged %d agents")))
+	}
+	if c.spawnedAgents > 0 {
+		add(countL(c.spawnedAgents, l10n.N("Spawned %d agent"), l10n.N("Spawned %d agents")))
+	}
+	if c.wroteSharedFiles > 0 {
+		add(countL(c.wroteSharedFiles, l10n.N("Wrote %d shared file"), l10n.N("Wrote %d shared files")))
+	}
+	if c.reports > 0 {
+		add(countL(c.reports, l10n.N("Sent %d report"), l10n.N("Sent %d reports")))
 	}
 	if c.commands > 0 {
 		add(countL(c.commands, l10n.N("Ran %d command"), l10n.N("Ran %d commands")))
@@ -823,10 +1397,21 @@ func activityPhrases(g *activityGroup) []string {
 	if c.other > 0 {
 		add(countL(c.other, l10n.N("Ran %d tool"), l10n.N("Ran %d tools")))
 	}
-	if len(out) == 0 && g.thoughts > 0 {
+	if len(out) == 0 && g.failed == 0 && g.thoughts > 0 {
 		out = append(out, l10n.L("Thought for %s", transcript.FormatDuration(activityThinkingDuration(g))))
 	}
 	return out
+}
+
+// activityFailedFallback names the first failed step of a turn whose only
+// actions failed, so the summary says what failed beside the count.
+func activityFailedFallback(g *activityGroup) string {
+	for i := range g.steps {
+		if g.steps[i].status == stepFailedStatus {
+			return activityStepLabel(&g.steps[i])
+		}
+	}
+	return l10n.L("Failed")
 }
 
 func activityFailedText(n int) string {
@@ -840,8 +1425,73 @@ func joinSpansText(parts []string) string {
 	return strings.Join(parts, " · ")
 }
 
-// activityPlainSummary is the summary without timing, for a running row's
-// second line and for accessible labels.
+type activityPartKind uint8
+
+const (
+	partPhrase activityPartKind = iota
+	partTime
+	partImages
+	partFailed
+)
+
+type activityPart struct {
+	text string
+	kind activityPartKind
+}
+
+// activityCompletedParts is the completed summary's text pieces: phrases,
+// image count, wall-clock duration and failure count.
+func activityCompletedParts(g *activityGroup) []activityPart {
+	var parts []activityPart
+	for _, p := range activityPhrases(g) {
+		parts = append(parts, activityPart{text: p, kind: partPhrase})
+	}
+	if n := len(g.artifacts); n > 0 {
+		parts = append(parts, activityPart{text: countL(n, l10n.N("%d image"), l10n.N("%d images")), kind: partImages})
+	}
+	if len(parts) == 0 {
+		text := activityFallbackPhrase(g)
+		if g.failed > 0 {
+			text = activityFailedFallback(g)
+		}
+		parts = append(parts, activityPart{text: text, kind: partPhrase})
+	}
+	if len(parts) > 0 && !activityOnlyThinking(g) {
+		if d := activityDurationMs(g); d >= 1000 {
+			parts = append(parts, activityPart{text: l10n.L("Took %s", transcript.FormatDuration(d)), kind: partTime})
+		}
+	}
+	if f := activityFailedText(g.failed); f != "" {
+		parts = append(parts, activityPart{text: f, kind: partFailed})
+	}
+	return parts
+}
+
+// activityFallbackPhrase names a turn whose actions add no summary count.
+func activityFallbackPhrase(g *activityGroup) string {
+	for i := range g.steps {
+		step := &g.steps[i]
+		switch step.kind {
+		case stepMetadata:
+			return activityMetadataLabel(step.call)
+		case stepScript:
+			return l10nScript()
+		case stepWait:
+			return l10n.L("Waited for Script")
+		case stepAsk:
+			return activityAskDoneLabel(step.call)
+		case stepCommentary:
+			if text := activityCommentaryText(step); text != "" {
+				return text
+			}
+		}
+	}
+	return l10n.L("Completed")
+}
+
+func l10nScript() string { return l10n.L("Script") }
+
+// activityPlainSummary is the summary without timing, for accessible labels.
 func activityPlainSummary(g *activityGroup) string {
 	parts := activityPhrases(g)
 	if f := activityFailedText(g.failed); f != "" {
@@ -850,29 +1500,28 @@ func activityPlainSummary(g *activityGroup) string {
 	return joinSpansText(parts)
 }
 
-// activityOnlyThinking reports whether a group's only phrase is how long it
+// activityOnlyThinking reports whether a turn's only phrase is how long it
 // thought; that phrase already carries the duration, so Took is not added.
 func activityOnlyThinking(g *activityGroup) bool {
-	c := g.counts
-	return c.edits == 0 && c.creates == 0 && c.commands == 0 && c.reads == 0 && c.searches == 0 && c.lookups == 0 && c.other == 0 && g.thoughts > 0
-}
-
-// activityCompletedLabel is the completed summary as text: phrases, time
-// when at least a second passed, and the failure suffix.
-func activityCompletedLabel(g *activityGroup) string {
-	parts := activityPhrases(g)
-	if len(parts) == 0 && g.failed == 0 {
-		parts = append(parts, l10n.L("Script"))
+	if !g.counts.empty() || g.thoughts == 0 || len(g.artifacts) > 0 || g.failed > 0 {
+		return false
 	}
-	if len(parts) > 0 && !activityOnlyThinking(g) {
-		if d := activityDurationMs(g); d >= 1000 {
-			parts = append(parts, l10n.L("Took %s", transcript.FormatDuration(d)))
+	for i := range g.steps {
+		if g.steps[i].kind != stepThinking {
+			return false
 		}
 	}
-	if f := activityFailedText(g.failed); f != "" {
-		parts = append(parts, f)
+	return true
+}
+
+// activityCompletedLabel is the completed summary as text.
+func activityCompletedLabel(g *activityGroup) string {
+	parts := activityCompletedParts(g)
+	out := make([]string, len(parts))
+	for i, p := range parts {
+		out[i] = p.text
 	}
-	return joinSpansText(parts)
+	return joinSpansText(out)
 }
 
 // scriptSections reads a Script's commented sections once per call id.
@@ -891,8 +1540,8 @@ func (v *View) scriptSections(call *transcript.ToolCall) []transcript.ScriptSect
 	return s
 }
 
-// hasRunningActivity reports whether any Activity Summary row is running
-// with a current action, so the bottom activity row need not repeat it.
+// hasRunningActivity reports whether any Thinking State row is running with a
+// current action, so the bottom activity row need not repeat it.
 func hasRunningActivity(rows []transcriptRow) bool {
 	for _, r := range rows {
 		if r.kind == rowActivitySummary && r.activity != nil && r.activity.running && r.activity.current.kind != curNone {
@@ -902,24 +1551,282 @@ func hasRunningActivity(rows []transcriptRow) bool {
 	return false
 }
 
-func activityPathSet(calls []*transcript.ToolCall) map[string]struct{} {
-	set := map[string]struct{}{}
-	for _, c := range calls {
-		if c.Use.Name == "Read" {
-			set[activityCallPath(c)] = struct{}{}
+// activityMetadataLabel names a metadata call's step.
+func activityMetadataLabel(call *transcript.ToolCall) string {
+	if call == nil {
+		return l10n.L("Completed")
+	}
+	switch call.Use.Name {
+	case "TodoWrite":
+		return l10n.L("Updated todos")
+	case "ToolSearch":
+		return l10n.L("Searched tools")
+	}
+	return l10n.L("Ran %s", call.Use.Name)
+}
+
+// activityCommentaryText is a commentary block's first line, for its one-line
+// timeline step.
+func activityCommentaryText(step *thinkingStep) string {
+	if step == nil || step.e == nil || step.block < 0 || step.block >= len(step.e.Blocks) {
+		return ""
+	}
+	text := strings.TrimSpace(step.e.Blocks[step.block].Text)
+	if i := strings.IndexByte(text, '\n'); i >= 0 {
+		text = strings.TrimSpace(text[:i])
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	if r := []rune(text); len(r) > 160 {
+		text = string(r[:157]) + "…"
+	}
+	return text
+}
+
+// activityWorkstreamName is the agent a Workstream call is about, for its row.
+func activityWorkstreamName(call *transcript.ToolCall) string {
+	_, title := transcript.AgentOf(call)
+	return title
+}
+
+// activityWorkstreamLabel is a Workstream call's action line.
+func activityWorkstreamLabel(call *transcript.ToolCall) string {
+	if call == nil {
+		return l10n.L("Completed")
+	}
+	tool, ok := transcript.WorkstreamTool(call)
+	if !ok {
+		return l10n.L("Completed")
+	}
+	return transcript.WorkstreamLine(call, tool, activityWorkstreamName(call))
+}
+
+// activityWorkstreamRunningLabel is a Workstream call's line while it runs.
+func activityWorkstreamRunningLabel(call *transcript.ToolCall, title string) string {
+	switch workstreamKindOf(call) {
+	case wsUpdateTask:
+		return l10n.L("Updating task")
+	case wsCreateTask:
+		return l10n.L("Creating task")
+	case wsDeleteTask:
+		return l10n.L("Deleting task")
+	case wsSendMessage:
+		if title != "" {
+			return l10n.L("Messaging %s", title)
+		}
+		return l10n.L("Messaging agent")
+	case wsSpawnAgent:
+		if title != "" {
+			return l10n.L("Spawning %s", title)
+		}
+		return l10n.L("Spawning agent")
+	case wsWriteSharedFile:
+		return l10n.L("Writing shared file")
+	case wsReport:
+		return l10n.L("Sending report")
+	}
+	return activityWorkstreamLabel(call)
+}
+
+// activityAskDoneLabel names a finished human-interaction call.
+func activityAskDoneLabel(call *transcript.ToolCall) string {
+	if call == nil {
+		return l10n.L("Completed")
+	}
+	switch call.Use.Name {
+	case transcript.AskUserTool:
+		switch call.Queued {
+		case transcript.QueuedAnswered:
+			return l10n.L("Answered your question")
+		case transcript.QueuedDismissed:
+			return l10n.L("Dismissed your question")
+		case transcript.QueuedWithdrawn:
+			return l10n.L("Question withdrawn")
+		case transcript.QueuedSuperseded:
+			return l10n.L("Question superseded")
+		}
+		return l10n.L("Asked you a question")
+	case transcript.TaskTool:
+		if s := transcript.Summary(call); s != "" {
+			return s
+		}
+		return l10n.L("Task")
+	case transcript.SpecTool:
+		return l10n.L("Shared a plan")
+	}
+	_, name := transcript.ToolName(call.Use.Name)
+	if s := transcript.Summary(call); s != "" {
+		return name + " · " + s
+	}
+	return name
+}
+
+// activityStepDurationMs is a step's real wall-clock duration, live for a
+// running step.
+func activityStepDurationMs(step *thinkingStep, now time.Time) float64 {
+	if step == nil {
+		return 0
+	}
+	if step.kind == stepThinking || step.kind == stepCommentary {
+		if step.durationMs > 0 {
+			return step.durationMs
 		}
 	}
-	return set
-}
-
-func activityUniquePaths(calls []*transcript.ToolCall) map[string]struct{} {
-	set := map[string]struct{}{}
-	for _, c := range calls {
-		set[activityCallPath(c)] = struct{}{}
+	if step.status == stepRunningStatus && step.startedAt > 0 {
+		d := float64(now.UnixMilli()) - step.startedAt
+		if d > 0 {
+			return d
+		}
+		return 0
 	}
-	return set
+	if step.endedAt > step.startedAt && step.startedAt > 0 {
+		return step.endedAt - step.startedAt
+	}
+	return step.durationMs
 }
 
-func callIsFailedResult(call *transcript.ToolCall) bool {
-	return call != nil && call.Result != nil && call.Result.IsError != nil && *call.Result.IsError
+// activityStepLabel is a step's text: present tense while it runs, past tense
+// when done, or what failed.
+func activityStepLabel(step *thinkingStep) string {
+	if step == nil {
+		return ""
+	}
+	switch step.status {
+	case stepRunningStatus:
+		return activityStepRunningLabel(step)
+	case stepFailedStatus:
+		return activityStepFailedLabel(step)
+	case stepWaitingStatus:
+		return activityStepWaitingLabel(step)
+	}
+	return activityStepDoneLabel(step)
+}
+
+func activityStepWaitingLabel(step *thinkingStep) string {
+	if step.kind == stepAsk {
+		return l10n.L("Needs your answer")
+	}
+	return l10n.L("Waiting for you")
+}
+
+func activityStepRunningLabel(step *thinkingStep) string {
+	switch step.kind {
+	case stepThinking:
+		return l10n.L("Thinking")
+	case stepCommentary:
+		return activityCommentaryText(step)
+	case stepScript:
+		label := l10n.L("Running Script")
+		if step.call != nil {
+			if s := transcript.ScriptSummary(step.call); s != "" {
+				label += " · " + s
+			}
+		}
+		return label
+	case stepWait:
+		return l10n.L("Waiting for Script")
+	case stepWorkstream:
+		return activityWorkstreamRunningLabel(step.call, activityWorkstreamName(step.call))
+	case stepAsk:
+		return l10n.L("Needs your answer")
+	case stepMetadata:
+		return activityMetadataLabel(step.call)
+	case stepTool:
+		call := step.call
+		if call == nil {
+			for i := len(step.items) - 1; i >= 0; i-- {
+				if step.items[i].running {
+					call = step.items[i].call
+					break
+				}
+			}
+		}
+		if call == nil && len(step.items) > 0 {
+			call = step.items[len(step.items)-1].call
+		}
+		if call == nil {
+			return l10n.L("Running a tool")
+		}
+		main, _ := activityCurrentText(currentOfTool(call))
+		if main == "" {
+			return l10n.L("Running a tool")
+		}
+		return main
+	}
+	return l10n.L("Running a tool")
+}
+
+func activityStepFailedLabel(step *thinkingStep) string {
+	switch step.kind {
+	case stepScript:
+		return l10n.L("Failed to run %s", l10n.L("Script"))
+	case stepWait:
+		return l10n.L("Failed to run %s", transcript.WaitForScriptTool)
+	case stepWorkstream:
+		return activityWorkstreamLabel(step.call)
+	case stepAsk:
+		if step.call != nil {
+			_, name := transcript.ToolName(step.call.Use.Name)
+			return l10n.L("Failed to run %s", name)
+		}
+		return l10n.L("Failed to run %s", transcript.AskUserTool)
+	case stepMetadata:
+		if step.call != nil {
+			_, name := transcript.ToolName(step.call.Use.Name)
+			return l10n.L("Failed to run %s", name)
+		}
+	case stepTool:
+		if step.call != nil {
+			_, name := transcript.ToolName(step.call.Use.Name)
+			return l10n.L("Failed to run %s", name)
+		}
+		if len(step.items) > 0 && step.items[0].call != nil {
+			_, name := transcript.ToolName(step.items[0].call.Use.Name)
+			return l10n.L("Failed to run %s", name)
+		}
+		return l10n.L("Failed to run %s", countL(len(step.items), l10n.N("%d tool"), l10n.N("%d tools")))
+	}
+	return l10n.L("Failed")
+}
+
+func activityStepDoneLabel(step *thinkingStep) string {
+	switch step.kind {
+	case stepThinking:
+		return l10n.L("Thought")
+	case stepCommentary:
+		return activityCommentaryText(step)
+	case stepScript:
+		label := l10n.L("Script")
+		if step.call != nil {
+			if s := transcript.ScriptSummary(step.call); s != "" {
+				label += " · " + s
+			}
+		}
+		return label
+	case stepWait:
+		return l10n.L("Waited for Script")
+	case stepWorkstream:
+		return activityWorkstreamLabel(step.call)
+	case stepAsk:
+		return activityAskDoneLabel(step.call)
+	case stepMetadata:
+		return activityMetadataLabel(step.call)
+	case stepTool:
+		c := step.counts
+		switch step.cat {
+		case catRead:
+			return countL(c.reads, l10n.N("Read %d file"), l10n.N("Read %d files"))
+		case catSearch:
+			return countL(c.searches, l10n.N("Searched %d time"), l10n.N("Searched %d times"))
+		case catEdit:
+			return countL(c.edits, l10n.N("Edited %d file"), l10n.N("Edited %d files"))
+		case catCreate:
+			return countL(c.creates, l10n.N("Created %d file"), l10n.N("Created %d files"))
+		case catCommand:
+			return countL(c.commands, l10n.N("Ran %d command"), l10n.N("Ran %d commands"))
+		case catLookup:
+			return countL(c.lookups, l10n.N("Looked up %d time"), l10n.N("Looked up %d times"))
+		}
+		return countL(c.other, l10n.N("Ran %d tool"), l10n.N("Ran %d tools"))
+	}
+	return l10n.L("Completed")
 }

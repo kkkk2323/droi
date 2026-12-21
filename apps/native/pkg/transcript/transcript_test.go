@@ -318,6 +318,34 @@ func TestTurnEnds(t *testing.T) {
 	eq(t, TurnEnds(es, false)[es[0].ID], TurnEnd{EndedAt: 2000})
 }
 
+// A user-only system notice merged into an assistant entry is marked, so the
+// transcript view does not take it for the turn's reply.
+func TestUserOnlyNoticeBlocksAreMarked(t *testing.T) {
+	t.Parallel()
+	answer := msg("assistant", `[{"type":"text","text":"The real final answer."}]`, at(1000))
+	notice := msg("system", `[{"type":"text","text":"Model changed to X"}]`, at(21*24*3600*1000), func(m *protocol.FactoryDroidMessage) {
+		m.Visibility = protocol.MessageVisibilityUserOnly
+	})
+	entries := Build([]protocol.FactoryDroidMessage{
+		msg("user", `[{"type":"text","text":"Do it"}]`, at(500)),
+		answer,
+		notice,
+	})
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(entries))
+	}
+	blocks := entries[1].Blocks
+	if len(blocks) != 2 || blocks[0].Notice || blocks[0].Text != "The real final answer." || !blocks[1].Notice || blocks[1].Text != "Model changed to X" {
+		t.Fatalf("blocks = %+v", blocks)
+	}
+	if entries[1].CreatedAt != 1000 {
+		t.Fatalf("the notice moved the entry's time to %v, want 1000", entries[1].CreatedAt)
+	}
+	if got := ReplyText(entries); got != "The real final answer." {
+		t.Fatalf("ReplyText = %q, want only the real reply", got)
+	}
+}
+
 func TestFormat(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 9, 29, 23, 30, 0, 0, time.Local)
@@ -354,7 +382,7 @@ func TestReuseUnchanged(t *testing.T) {
 func TestSameEntryIsDeepEqual(t *testing.T) {
 	t.Parallel()
 	eq(t, reflect.TypeFor[Entry]().NumField(), 5)
-	eq(t, reflect.TypeFor[Block]().NumField(), 11)
+	eq(t, reflect.TypeFor[Block]().NumField(), 12)
 	five, six := 5.0, 6.0
 	c := &ToolCall{Use: protocol.ToolUse{ID: "c", Name: "Read"}, Input: map[string]any{"file_path": "/a"}}
 	sameC := &ToolCall{Use: protocol.ToolUse{ID: "c", Name: "Read"}, Input: map[string]any{"file_path": "/a"}}
@@ -377,6 +405,7 @@ func TestSameEntryIsDeepEqual(t *testing.T) {
 		func(e *Entry) { e.Blocks = e.Blocks[:6] },
 		func(e *Entry) { e.Blocks[0].Text = "ho" },
 		func(e *Entry) { e.Blocks[0].Streaming = true },
+		func(e *Entry) { e.Blocks[0].Notice = true },
 		func(e *Entry) { e.Blocks[0].CreatedAt = 2 },
 		func(e *Entry) { e.Blocks[0].Kind = Thinking },
 		func(e *Entry) { e.Blocks[0].ID = "x" },

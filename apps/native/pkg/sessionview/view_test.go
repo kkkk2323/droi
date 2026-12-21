@@ -235,6 +235,12 @@ func TestAQueuedQuestionSitsAboveThePlainComposer(t *testing.T) {
 		Context: "The region decides the CDN.", Reply: "Building meanwhile."}))
 	h.send("Ship it")
 	h.until("the queued question", func() bool { return h.hasText("Which region?") && h.hasText("Building meanwhile.") })
+	if h.hasText("Waiting for you") || h.hasText("Needs your answer") {
+		t.Errorf("a queued question claimed to wait on the user: %q", h.tt.Texts())
+	}
+	if !h.hasText("Asked you a question") {
+		t.Errorf("the queued AskUser step is missing: %q", h.tt.Texts())
+	}
 	card, ok := h.tt.Find("Droid has a queued question")
 	composer, hasComposer := h.tt.Find("Message")
 	if !ok || !hasComposer || card.Y+card.H > composer.Y {

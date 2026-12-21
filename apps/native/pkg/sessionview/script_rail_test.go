@@ -3,9 +3,6 @@ package sessionview
 import (
 	"bytes"
 	"context"
-	"image/png"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -18,7 +15,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
-func scriptRailShowcaseScenario() fakedaemon.Scenario {
+func thinkingScriptScenario() fakedaemon.Scenario {
 	scriptCode := "const cfg = await tools.Read({ file_path: 'apps/native/pkg/theme/theme.go' });\n" +
 		"await tools.Edit({ file_path: 'apps/native/pkg/sessionview/script_rail.go' });\n" +
 		"await tools.Execute({ command: 'go test ./apps/native/pkg/sessionview' });\n" +
@@ -26,7 +23,7 @@ func scriptRailShowcaseScenario() fakedaemon.Scenario {
 
 	return fakedaemon.Scenario{
 		Sessions: []fakedaemon.SessionSpec{{
-			Title: "Script Activity Rail",
+			Title: "Thinking State Rail",
 			Cwd:   "/Users/dev/droi",
 			Messages: []fakedaemon.Message{
 				{Role: "user", Text: "Upgrade Script mode with an activity rail and compact target chips."},
@@ -66,38 +63,29 @@ func scriptRailShowcaseScenario() fakedaemon.Scenario {
 	}
 }
 
-func TestScriptActivityRailReactiveAndAnimation(t *testing.T) {
-	h := newHarness(t, scriptRailShowcaseScenario())
-	h.until("script rail mounted", func() bool {
-		return h.hasText("4 calls") && h.hasText("theme.go") && h.hasText("Failed") && h.hasText("Running")
+// While a turn runs, its 3×3 mark ripples and the single-line header names the
+// current action; the timeline is open with the running step active.
+func TestThinkingStateMarkAnimatesWhileRunning(t *testing.T) {
+	h := newHarness(t, thinkingScriptScenario())
+	h.markWorking("executing_tool")
+	h.until("the running Thinking State", func() bool {
+		return h.hasText("Running Script") && h.hasText("Steps")
 	})
-
-	// Running dot pulses across frames without causing reactive warnings.
 	before := bytes.Clone(h.tt.Image().Pix)
 	h.clock = h.clock.Add(350 * time.Millisecond)
 	h.tt.Advance(350 * time.Millisecond)
 	after := bytes.Clone(h.tt.Image().Pix)
 	if bytes.Equal(before, after) {
-		t.Fatal("expected pulsing running rail dot to animate pixels across frames")
+		t.Fatal("expected the running 3×3 mark to animate pixels across frames")
 	}
-
-	// Clicking a nested row expands its detail panel while keeping the rail clean.
-	if err := h.tt.Click("Read: apps/native/pkg/theme/theme.go"); err != nil {
-		t.Fatalf("expand nested Read: %v", err)
-	}
-	h.until("nested Read panel opened", func() bool { return h.hasText("Tokens hold design colors.") })
-
-	// Clicking the Script header opens scriptDetail.
-	if err := h.tt.Click("Script: Read · Edit · Execute · Grep"); err != nil {
-		t.Fatalf("expand Script group: %v", err)
-	}
-	h.until("script source opened", func() bool { return h.hasText("SOURCE") })
 }
 
-func TestScriptActivityRailReduceMotion(t *testing.T) {
+// Under Reduce Motion the mark rests as a still grid and no frame keeps
+// mutating pixels.
+func TestThinkingStateReduceMotionStatic(t *testing.T) {
 	ui.TakeTurn(t)
 	theme.RegisterFonts()
-	d := fakedaemon.Start(t, scriptRailShowcaseScenario())
+	d := fakedaemon.Start(t, thinkingScriptScenario())
 	ctl := controller.New(controller.Config{
 		URL:                 d.URL,
 		Credential:          func(context.Context) (*droid.Credential, error) { return &droid.Credential{APIKey: "fk-test"}, nil },
@@ -122,13 +110,16 @@ func TestScriptActivityRailReduceMotion(t *testing.T) {
 		v.Build(nil)
 	}, 860, 640, ui.TesterOptions{Now: start, ReduceMotion: true})
 	t.Cleanup(func() { assertCleanReactive(t, tt) })
+	if err := d.Notify(d.Sessions[0].SessionID, map[string]any{"type": "droid_working_state_changed", "newState": "executing_tool"}); err != nil {
+		t.Fatal(err)
+	}
 
 	deadline := time.Now().Add(8 * time.Second)
 	for {
 		tt.Frame()
 		found := false
 		for _, txt := range tt.Texts() {
-			if txt == "4 calls" {
+			if txt == "Running Script" {
 				found = true
 				break
 			}
@@ -137,105 +128,15 @@ func TestScriptActivityRailReduceMotion(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for reduce-motion rail; texts=%q", tt.Texts())
+			t.Fatalf("timed out waiting for reduce-motion Thinking State; texts=%q", tt.Texts())
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	// Under ReduceMotion, static frames should not keep mutating pixels.
 	snap1 := bytes.Clone(tt.Image().Pix)
 	tt.Advance(400 * time.Millisecond)
 	snap2 := bytes.Clone(tt.Image().Pix)
 	if !bytes.Equal(snap1, snap2) {
 		t.Fatal("expected static pixels under ReduceMotion")
-	}
-}
-
-func TestScriptActivityRailScreenshots(t *testing.T) {
-	dir := os.Getenv("DROI_SCRIPT_RAIL_SHOTS")
-	if dir == "" {
-		t.Skip("set DROI_SCRIPT_RAIL_SHOTS to write rendered screenshots")
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	themes := []struct {
-		name string
-		file string
-	}{
-		{"light", "script-rail-light.png"},
-		{"dark", "script-rail-dark.png"},
-		{"solarized-light", "script-rail-solarized.png"},
-	}
-
-	for _, tc := range themes {
-		t.Run(tc.name, func(t *testing.T) {
-			ui.TakeTurn(t)
-			theme.RegisterFonts()
-			d := fakedaemon.Start(t, scriptRailShowcaseScenario())
-			ctl := controller.New(controller.Config{
-				URL:                 d.URL,
-				Credential:          func(context.Context) (*droid.Credential, error) { return &droid.Credential{APIKey: "fk-test"}, nil },
-				DefaultMessageLimit: LoadedMessageLimit,
-			})
-			defer ctl.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			if err := ctl.Connect(ctx); err != nil {
-				t.Fatal(err)
-			}
-			k := kit.New(theme.Parse(tc.name), theme.FontChoice(""), theme.TextSize(""), 1)
-			v := New(d.Sessions[0].SessionID, Env{
-				Controller: ctl,
-				Ctx:        context.Background(),
-				Kit:        func() *kit.Kit { return k },
-			})
-			v.Open()
-			now := time.Now()
-			tt := ui.NewTesterWith(func() {
-				k.BindTheme()
-				v.Build(nil)
-			}, 780, 620, ui.TesterOptions{Now: now, Dark: tc.name == "dark"})
-
-			deadline := time.Now().Add(8 * time.Second)
-			for {
-				tt.Frame()
-				has := false
-				for _, s := range tt.Texts() {
-					if s == "4 calls" {
-						has = true
-						break
-					}
-				}
-				if has {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("timeout waiting for rail")
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-
-			// Open Edit row to verify rail continuity across an expanded detail card.
-			if err := tt.Click("Edit: apps/native/pkg/sessionview/script_rail.go"); err != nil {
-				t.Fatal(err)
-			}
-			tt.Advance(180 * time.Millisecond)
-			tt.Advance(120 * time.Millisecond)
-
-			out := filepath.Join(dir, tc.file)
-			f, err := os.Create(out)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := png.Encode(f, tt.Image()); err != nil {
-				_ = f.Close()
-				t.Fatal(err)
-			}
-			if err := f.Close(); err != nil {
-				t.Fatal(err)
-			}
-		})
 	}
 }

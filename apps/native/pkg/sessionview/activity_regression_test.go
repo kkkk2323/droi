@@ -12,6 +12,25 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
+func (h *harness) clickPrefix(prefix string) {
+	h.t.Helper()
+	for _, s := range h.tt.Texts() {
+		if strings.HasPrefix(s, prefix) {
+			h.click(s)
+			return
+		}
+	}
+	h.t.Fatalf("no text starting with %q in %q", prefix, h.tt.Texts())
+}
+
+func (h *harness) click(name string) {
+	h.t.Helper()
+	if err := h.tt.Click(name); err != nil {
+		h.t.Fatalf("click %q: %v; texts %q", name, err, h.tt.Texts())
+	}
+	h.frame()
+}
+
 func activityRegressionMsg(t *testing.T, id string, role protocol.MessageRole, at float64, content ...map[string]any) protocol.FactoryDroidMessage {
 	t.Helper()
 	raw, err := json.Marshal(content)
@@ -88,6 +107,16 @@ func TestActivitySummaryUsesRealMergedEntryTimestamps(t *testing.T) {
 	}
 	if got := activityCompletedLabel(g); got != "Read 1 file · Took 5s" {
 		t.Fatalf("completed label = %q, want Read 1 file · Took 5s", got)
+	}
+	// The Task card stays outside the fold, above the final reply.
+	var cards int
+	for _, r := range rows {
+		if r.kind == rowBlock && r.e == e && r.block == 0 {
+			cards++
+		}
+	}
+	if cards != 1 {
+		t.Fatalf("Task card rows = %d, want 1: %+v", cards, rows)
 	}
 }
 
@@ -279,7 +308,7 @@ func TestActivityWaitHasDetail(t *testing.T) {
 	}
 }
 
-func TestMCPWorkstreamWriteStaysStandaloneAndReadOnlyFolds(t *testing.T) {
+func TestMCPWorkstreamWriteFoldsIntoTheThinkingState(t *testing.T) {
 	t.Parallel()
 	read := doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
 	grep := doneCall("g1", "Grep", map[string]any{"pattern": "foo"}, false)
@@ -290,24 +319,24 @@ func TestMCPWorkstreamWriteStaysStandaloneAndReadOnlyFolds(t *testing.T) {
 	}
 	rows := newViewForRows().cachedRows(entries, "", false)
 	groups := activitySummaryRows(rows)
-	if len(groups) != 1 || groups[0].counts.reads != 1 || groups[0].counts.searches != 1 || groups[0].counts.other != 0 {
-		t.Fatalf("summary = %+v, want only the Read and Grep folded", groups)
+	if len(groups) != 1 || groups[0].counts.reads != 1 || groups[0].counts.searches != 1 || groups[0].counts.updatedTasks != 1 {
+		t.Fatalf("summary = %+v, want read, search and the folded Workstream write", groups)
 	}
-	foundWrite := false
+	found := false
 	for _, r := range rows {
-		if r.kind == rowCall && r.call == write && (r.standalone || r.lifted) {
-			foundWrite = true
-		}
 		if r.kind == rowActivitySummary {
 			for _, it := range r.activity.items {
 				if it.call == write {
-					t.Fatal("MCP Workstream write folded into Activity Summary")
+					found = true
 				}
 			}
 		}
+		if r.kind == rowCall {
+			t.Fatalf("a call stayed outside the Thinking State: %+v", r)
+		}
 	}
-	if !foundWrite {
-		t.Fatalf("MCP Workstream write is not a standalone row: %+v", rows)
+	if !found {
+		t.Fatalf("MCP Workstream write did not fold: %+v", rows)
 	}
 }
 
@@ -327,32 +356,25 @@ func TestActivityWaitWithOnlyStatusEnvelopeRendersNoEmptyCard(t *testing.T) {
 		{Role: "assistant", Text: "done"},
 	}
 	h := newHarness(t, fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Empty wait", Cwd: "/repo", Messages: msgs}}})
-	findPrefix := func(prefix string) (string, bool) {
+	var summary string
+	h.until("the folded summary", func() bool {
 		for _, s := range h.tt.Texts() {
-			if strings.HasPrefix(s, prefix) {
-				return s, true
+			if strings.HasPrefix(s, "Read 1 file") {
+				summary = s
+				return true
 			}
 		}
-		return "", false
-	}
-	h.until("the folded summary", func() bool {
-		_, ok := findPrefix("Read 1 file")
-		return ok
+		return false
 	})
-	label, _ := findPrefix("Read 1 file")
-	h.click(label)
-	h.until("the WaitForScript row", func() bool {
-		_, ok := findPrefix("WaitForScript:")
-		return ok
-	})
-	waitLabel, _ := findPrefix("WaitForScript:")
-	h.click(waitLabel)
+	h.click(summary)
+	h.until("the WaitForScript step", func() bool { return h.hasText("Waited for Script") })
+	h.click("Waited for Script")
 	if h.hasText("OUTPUT") || h.hasText("SOURCE") {
 		t.Fatalf("empty WaitForScript rendered a detail card: %q", h.tt.Texts())
 	}
 }
 
-func TestSingleThinkingStaysDirectAndMultipleThinkingFolds(t *testing.T) {
+func TestSingleThinkingUsesThinkingStateAndMultipleThinkingSteps(t *testing.T) {
 	t.Parallel()
 	single := []*transcript.Entry{
 		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
@@ -362,24 +384,29 @@ func TestSingleThinkingStaysDirectAndMultipleThinkingFolds(t *testing.T) {
 		}},
 	}
 	rows := newViewForRows().cachedRows(single, "", false)
-	if len(rows) != 4 || rows[1].kind != rowBlock || rows[1].block != 0 {
+	groups := activitySummaryRows(rows)
+	if len(groups) != 1 || groups[0].steps[0].kind != stepThinking {
 		t.Fatalf("single thinking rows = %+v", rows)
 	}
-	if len(activitySummaryRows(rows)) != 0 {
-		t.Fatalf("single thinking produced a summary: %+v", rows)
+	if rows[1].kind != rowActivitySummary {
+		t.Fatalf("single thinking did not use the Thinking State: %+v", rows)
 	}
 
+	three, two := 3000.0, 2000.0
 	multi := []*transcript.Entry{
 		{ID: "u2", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u2:0", Text: "go"}}},
 		{ID: "a2", CreatedAt: 2000, Blocks: []transcript.Block{
-			{Kind: transcript.Thinking, ID: "a2:0", Text: "one"},
-			{Kind: transcript.Thinking, ID: "a2:1", Text: "two"},
+			{Kind: transcript.Thinking, ID: "a2:0", Text: "one", DurationMs: &three},
+			{Kind: transcript.Thinking, ID: "a2:1", Text: "two", DurationMs: &two},
 			{Kind: transcript.Text, ID: "a2:2", Text: "done"},
 		}},
 	}
 	rows = newViewForRows().cachedRows(multi, "", false)
-	groups := activitySummaryRows(rows)
-	if len(groups) != 1 || groups[0].thoughts != 2 || len(groups[0].items) != 2 {
+	groups = activitySummaryRows(rows)
+	if len(groups) != 1 || groups[0].thoughts != 2 || len(groups[0].steps) != 1 {
 		t.Fatalf("multiple thinking summary = %+v", groups)
+	}
+	if st := groups[0].steps[0]; len(st.items) != 2 || st.durationMs != 5000 {
+		t.Fatalf("consecutive thinking did not merge: %+v", st)
 	}
 }

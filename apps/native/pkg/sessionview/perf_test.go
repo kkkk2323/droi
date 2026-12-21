@@ -239,7 +239,7 @@ func runIncrementalSession(t *testing.T, turns int) incrementalResult {
 			t.Fatalf("turns=%d: unchanged row %d slot pointer replaced on tool_use append", turns, i)
 		}
 	}
-	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "src/incremental_budget.go") {
+	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "incremental_budget.go") {
 		t.Fatalf("turns=%d: appended tool_use missing: %q", turns, tt.Texts())
 	}
 

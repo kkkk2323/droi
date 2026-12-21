@@ -558,6 +558,15 @@ func (jr *JobReader) ReadFrom(messages []protocol.FactoryDroidMessage, knownPref
 	return out
 }
 
+// StartedBackground reports that a call's answer says it started a command
+// in the background, which runs on after the turn that started it.
+func StartedBackground(c *ToolCall) bool {
+	if c == nil || c.Result == nil || c.Result.IsError != nil && *c.Result.IsError {
+		return false
+	}
+	return startedPID.MatchString(strings.TrimSpace(ResultText(c.Result)))
+}
+
 // startedJob is the job an Execute's answer says it started in the
 // background: `Background process started (PID: 97178)`, then the command
 // and the file its output goes to, a line each.

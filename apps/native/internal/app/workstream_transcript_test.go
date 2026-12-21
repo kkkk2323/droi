@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
@@ -45,8 +46,11 @@ func orchestratorTalks() fakedaemon.Scenario {
 func TestTheOrchestratorsToolCallsHaveTheirOwnRows(t *testing.T) {
 	h := workstreamsHarnessOf(t, orchestratorTalks(), &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("the group", func() bool { return h.hasText("Started 2 of 3 agents") })
-	for _, want := range []string{"Docs sweep", "Billing", "Too many", "Failed to start", "Listed available agents", "Messaged gRPC endpoints", "Received message from"} {
+	h.until("the Thinking State", func() bool {
+		_, ok := h.findPrefix("Messaged 1 agent · Spawned 2 agents · Looked up 1 time")
+		return ok
+	})
+	for _, want := range []string{"Docs sweep", "Billing", "Too many", "Failed to start", "Looked up 1 time", "Messaged gRPC endpoints", "Received message from"} {
 		if !h.hasText(want) {
 			t.Errorf("no %q in %q", want, h.tt.Texts())
 		}
@@ -58,25 +62,28 @@ func TestTheOrchestratorsToolCallsHaveTheirOwnRows(t *testing.T) {
 		t.Fatal("the report is open before a click")
 	}
 	h.shot("workstream-transcript")
+	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, -800)
+	h.frame()
+	h.click("Started")
+	h.until("the prompt", func() bool { return h.hasText("Update the docs for the new API.") })
+	h.click("Started")
+	h.until("the prompt hidden", func() bool { return !h.hasText("Update the docs for the new API.") })
+	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 2000)
+	h.frame()
 	h.click("Received message from gRPC endpoints")
 	h.until("the report", func() bool { return h.hasText("Moved the first endpoint.") })
-	h.click("Docs sweep: Started")
-	h.until("the prompt", func() bool { return h.hasText("Update the docs for the new API.") })
 }
 
-// The list_agents row opens the panel that lists them.
 func TestTheListAgentsRowOpensThePanel(t *testing.T) {
 	h := workstreamsHarnessOf(t, orchestratorTalks(), &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("the row", func() bool { return h.finds("Listed available agents") })
+	h.until("the row", func() bool { return h.finds("Looked up 1 time") })
 	h.click("Hide panel")
 	h.until("the panel gone", func() bool { return h.finds("Show panel") })
-	h.click("Listed available agents")
+	h.click("list_agents")
 	h.until("the panel", func() bool { return h.finds("Workstream panel") })
 }
 
-// A Script that starts agents shows them as the same rows, and the group
-// they make heads the cluster.
 func TestAgentsStartedFromAScriptShowAsRows(t *testing.T) {
 	sc := workstreamsScenario()
 	nested := func(id, title string) map[string]any {
@@ -99,19 +106,28 @@ func TestAgentsStartedFromAScriptShowAsRows(t *testing.T) {
 	}
 	h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("the rows", func() bool { return h.hasText("Alpha") && h.hasText("Beta") })
-	if !h.hasText("Started 2 agents") {
-		t.Fatalf("no group in %q", h.tt.Texts())
+	var header string
+	h.until("the summary", func() bool {
+		var ok bool
+		header, ok = h.findPrefix("Spawned 2 agents")
+		return ok
+	})
+	if h.textCount("Alpha") > 0 || h.textCount("Beta") > 1 {
+		t.Fatalf("agent chips showed before expanding: %q", h.tt.Texts())
 	}
-	for _, no := range []string{"Used", "Script"} {
-		if h.hasText(no) {
-			t.Fatalf("a %q row over the agents: %q", no, h.tt.Texts())
-		}
+	h.click(header)
+	h.until("the Script step and chips", func() bool {
+		return h.hasText("Script · spawn_agent") && h.textCount("Alpha") > 0 && h.textCount("Beta") > 1
+	})
+	h.click("Script · spawn_agent")
+	h.until("the nested agent rows", func() bool {
+		return h.hasText("Alpha: Started") && h.hasText("Beta: Started")
+	})
+	if h.hasText("Used") {
+		t.Fatalf("a Used row over the agents: %q", h.tt.Texts())
 	}
 }
 
-// An agent's own report reads as one line with its kind, which opens to
-// what it said.
 func TestAnAgentsReportIsARow(t *testing.T) {
 	sc := workstreamsScenario()
 	sc.Sessions[2].Messages = []fakedaemon.Message{
@@ -123,13 +139,20 @@ func TestAnAgentsReportIsARow(t *testing.T) {
 	h.openOrchestrator()
 	h.until("the row", func() bool { return h.finds("gRPC endpoints, Idle") })
 	h.click("gRPC endpoints, Idle")
-	h.until("the report", func() bool { return h.hasText("Sent report back to the orchestrator") && h.hasText("Blocked") })
+	var header string
+	h.until("the report summary", func() bool {
+		var ok bool
+		header, ok = h.findPrefix("Sent 1 report")
+		return ok
+	})
+	h.click(header)
+	h.until("the report step", func() bool {
+		return h.hasText("Sent report back to the orchestrator") && h.hasText("Blocked")
+	})
 	h.click("Sent report back to the orchestrator")
 	h.until("the message", func() bool { return h.hasText("Need the proto") })
 }
 
-// The row names an agent as the window does, not as a result spells it:
-// a title with a quote is cut in the result.
 func TestARowNamesTheAgentByTheWindowsRecord(t *testing.T) {
 	sc := workstreamsScenario()
 	sc.Sessions[1].Messages = []fakedaemon.Message{
@@ -139,13 +162,17 @@ func TestARowNamesTheAgentByTheWindowsRecord(t *testing.T) {
 	}
 	h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("the row", func() bool { return h.hasText("Messaged gRPC endpoints") })
+	var header string
+	h.until("the summary", func() bool {
+		var ok bool
+		header, ok = h.findPrefix("Messaged 1 agent")
+		return ok
+	})
+	h.click(header)
+	h.until("the step", func() bool { return h.hasText("Messaged gRPC endpoints") })
 }
 
-// What a Script did besides start agents keeps the cluster over its calls,
-// and a Script that failed keeps its row, though all its calls are the
-// Workstream's.
-func TestAScriptWithOtherCallsOrAFailureKeepsItsShell(t *testing.T) {
+func TestAScriptWithOtherCallsOrFailureFoldsWithVisibleError(t *testing.T) {
 	nested := func(id, name string, input map[string]any) map[string]any {
 		use := wsUse(id, name, input)
 		if name == "Read" {
@@ -154,10 +181,10 @@ func TestAScriptWithOtherCallsOrAFailureKeepsItsShell(t *testing.T) {
 		use["scriptExecution"] = map[string]any{"runId": "s1", "outerToolUseId": "s1"}
 		return use
 	}
-	build := func(calls []map[string]any, results []fakedaemon.Message, status string, printed ...string) *harness {
+	build := func(script string, calls []map[string]any, results []fakedaemon.Message, status string, printed ...string) *harness {
 		sc := workstreamsScenario()
 		msgs := []fakedaemon.Message{{Role: "user", Text: "Go on"},
-			{Role: "assistant", Content: append([]map[string]any{{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": "x"}}}, calls...)}}
+			{Role: "assistant", Content: append([]map[string]any{{"type": "tool_use", "id": "s1", "name": "Script", "input": map[string]any{"script": script}}}, calls...)}}
 		msgs = append(msgs, results...)
 		msgs = append(msgs, fakedaemon.Message{Role: "tool", Content: []map[string]any{{"type": "tool_result", "toolUseId": "s1", "content": []map[string]any{
 			{"type": "text", "text": "[Script " + status + " · 2 calls]"},
@@ -172,23 +199,41 @@ func TestAScriptWithOtherCallsOrAFailureKeepsItsShell(t *testing.T) {
 		h.openOrchestrator()
 		return h
 	}
-	mixed := build([]map[string]any{nested("n1", "spawn_agent", map[string]any{"title": "Alpha", "prompt": "a"}), nested("n2", "Read", map[string]any{"file_path": "/x"})},
+	mixed := build("// Run\nawait tools.droi_workstream.spawn_agent({ title: 'Alpha' });\nawait tools.Read({ file_path: '/x' });",
+		[]map[string]any{nested("n1", "spawn_agent", map[string]any{"title": "Alpha", "prompt": "a"}), nested("n2", "Read", map[string]any{"file_path": "/x"})},
 		[]fakedaemon.Message{wsResult("n1", `Started agent "Alpha" (agent-7).`, false), wsResult("n2", "text", false)}, "completed")
-	mixed.until("the Script row and its calls", func() bool {
-		return mixed.hasText("Script") && mixed.hasText("2 calls") && mixed.hasText("Alpha") && mixed.hasText("Read: /x")
+	var header string
+	mixed.until("the summary", func() bool {
+		var ok bool
+		header, ok = mixed.findPrefix("Spawned 1 agent · Read 1 file")
+		return ok
 	})
-	failed := build([]map[string]any{nested("n1", "spawn_agent", map[string]any{"title": "Alpha", "prompt": "a"})},
+	mixed.click(header)
+	mixed.until("the Script step", func() bool { return mixed.hasText("Script · spawn_agent · Read") })
+	mixed.click("Script · spawn_agent · Read")
+	mixed.until("the nested rows", func() bool { return mixed.hasText("Alpha: Started") && mixed.hasText("Read: /x") })
+
+	failed := build("// Run\nawait tools.droi_workstream.spawn_agent({ title: 'Alpha' });",
+		[]map[string]any{nested("n1", "spawn_agent", map[string]any{"title": "Alpha", "prompt": "a"})},
 		[]fakedaemon.Message{wsResult("n1", `Started agent "Alpha" (agent-7).`, false)}, "failed")
-	failed.until("the rows", func() bool { return failed.hasText("Alpha") && failed.hasText("Script") })
-	// What the program printed is not lost with its row.
-	printed := build([]map[string]any{nested("n1", "spawn_agent", map[string]any{"title": "Alpha", "prompt": "a"})},
+	failed.until("the failed step", func() bool {
+		return failed.hasText("1 failed") && failed.hasText("Failed to run Script") && failed.hasText("Alpha: Started")
+	})
+
+	printed := build("// Run\nawait tools.droi_workstream.spawn_agent({ title: 'Alpha' });",
+		[]map[string]any{nested("n1", "spawn_agent", map[string]any{"title": "Alpha", "prompt": "a"})},
 		[]fakedaemon.Message{wsResult("n1", `Started agent "Alpha" (agent-7).`, false)}, "completed", "hello from the script")
-	printed.until("the shell", func() bool { return printed.hasText("Alpha") && printed.hasText("Script") })
+	printed.until("the summary", func() bool {
+		var ok bool
+		header, ok = printed.findPrefix("Spawned 1 agent")
+		return ok
+	})
+	printed.click(header)
+	printed.until("the Script step", func() bool { return printed.hasText("Script · spawn_agent") })
+	printed.click("Script · spawn_agent")
+	printed.until("the printed output", func() bool { return printed.hasText("hello from the script") })
 }
 
-// A Script that creates a task, starts an agent, writes todos and prints
-// text() output keeps its shell with clean Workstream rows beneath and its
-// output in the Script detail.
 func TestWorkstreamScriptWithTodoWriteAndOutputKeepsCleanRows(t *testing.T) {
 	sc := workstreamsScenario()
 	nested := func(id, name string, input map[string]any) map[string]any {
@@ -218,21 +263,27 @@ func TestWorkstreamScriptWithTodoWriteAndOutputKeepsCleanRows(t *testing.T) {
 	}
 	h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("the clean Workstream rows", func() bool {
-		return h.hasText("Audit theme: Created task") && h.hasText("Theme worker: Started") && h.hasText("TodoWrite") && h.hasText("Script")
+	var header string
+	h.until("the summary", func() bool {
+		var ok bool
+		header, ok = h.findPrefix("Created 1 task · Spawned 1 agent")
+		return ok
+	})
+	h.click(header)
+	h.until("the Script step and chips", func() bool {
+		return h.hasText("Script · create_task · spawn_agent · TodoWrite") && h.hasText("Audit theme") && h.hasText("Theme worker")
 	})
 	if h.hasText("droi-workstream") {
 		t.Fatalf("a raw Workstream MCP row leaked: %q", h.tt.Texts())
 	}
-	h.click("Script: create_task · spawn_agent · TodoWrite")
+	h.click("Script · create_task · spawn_agent · TodoWrite")
 	h.until("the Script detail", func() bool {
-		return h.hasText("SOURCE") && h.hasText("Created task and started the worker.")
+		return h.hasText("SOURCE") && h.hasText("Created task and started the worker.") &&
+			h.hasText("Audit theme: Created task") && h.hasText("Theme worker: Started") && h.hasText("TodoWrite")
 	})
 }
 
-// rename_agent shows its dedicated row and group header, and group headers
-// fold and unfold their calls when clicked.
-func TestRenameAgentRowAndGroupFold(t *testing.T) {
+func TestRenameAgentStepsShowTitlesAndFailure(t *testing.T) {
 	sc := workstreamsScenario()
 	sc.Sessions[1].Messages = []fakedaemon.Message{
 		{Role: "user", Text: "Rename them"},
@@ -245,24 +296,22 @@ func TestRenameAgentRowAndGroupFold(t *testing.T) {
 	}
 	h := workstreamsHarnessOf(t, sc, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("the rename group", func() bool {
-		return h.hasText("Renamed 1 of 2 agents") && h.hasText("Renamed gRPC API") && h.hasText("Failed to rename Client switch")
+	h.until("the rename steps", func() bool {
+		return h.hasText("1 failed") && h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch")
 	})
-	h.click("Renamed 1 of 2 agents")
-	h.until("folded", func() bool {
-		return h.hasText("Renamed 1 of 2 agents") && !h.hasText("Renamed gRPC API") && !h.hasText("Failed to rename Client switch")
-	})
-	h.click("Renamed 1 of 2 agents")
-	h.until("expanded", func() bool {
-		return h.hasText("Renamed gRPC API") && h.hasText("Failed to rename Client switch")
-	})
-	h.click("Failed to rename Client switch")
-	h.until("the failure reason", func() bool { return h.hasText("The user renamed agent") })
+	if !h.hasText("The user renamed agent") {
+		t.Fatalf("the failure reason is not visible: %q", h.tt.Texts())
+	}
+	header, ok := h.findPrefix("Ran 1 tool")
+	if !ok {
+		t.Fatalf("no rename header in %q", h.tt.Texts())
+	}
+	h.click(header)
+	h.until("collapsed", func() bool { return !h.hasText("Renamed gRPC API") })
+	h.click(header)
+	h.until("expanded", func() bool { return h.hasText("Renamed gRPC API") && h.hasText("Failed to rename SDK switch") })
 }
 
-// Consecutive thinking and regular tools fold into an Activity segment on the
-// orchestrator's page while Workstream tools and final text stay outside, and
-// an agent's own tab does not fold them.
 func TestOrchestratorTranscriptFoldsConsecutiveActivity(t *testing.T) {
 	sc := workstreamsScenario()
 	sc.Sessions[1].Messages = []fakedaemon.Message{
@@ -293,41 +342,39 @@ func TestOrchestratorTranscriptFoldsConsecutiveActivity(t *testing.T) {
 	var summaryLabel string
 	h.until("activity summary", func() bool {
 		for _, txt := range h.tt.Texts() {
-			if strings.HasPrefix(txt, "Read 1 file") {
+			if strings.HasPrefix(txt, "Spawned 1 agent · Read 1 file") {
 				summaryLabel = txt
 				return true
 			}
 		}
 		return false
 	})
-	if !h.hasText("1 failed") || !h.hasText("Worker") || !h.hasText("Delegated to Worker.") {
+	if summaryLabel == "" || !h.hasText("1 failed") || !h.hasText("Worker") || !h.hasText("Delegated to Worker.") {
 		t.Fatalf("activity summary or rows missing: %q", h.tt.Texts())
 	}
 	if h.hasText("Reasoning") || h.hasText("Read: /a.go") {
-		t.Fatalf("folded activity showed before expanding summary: %q", h.tt.Texts())
+		t.Fatalf("step details showed before clicking: %q", h.tt.Texts())
 	}
-	if !h.hasText("Grep: foo") {
-		t.Fatalf("the failed Grep row should stay visible: %q", h.tt.Texts())
+	if !h.hasText("Failed to run Grep") || !h.hasText("boom") {
+		t.Fatalf("the failed Grep step should auto-open with its error: %q", h.tt.Texts())
 	}
-	h.click(summaryLabel)
-	var thoughtsLabel string
-	h.until("expanded activity", func() bool {
-		for _, txt := range h.tt.Texts() {
-			if strings.HasPrefix(txt, "Thought") {
-				thoughtsLabel = txt
-			}
-		}
-		return h.hasText("Read: /a.go") && thoughtsLabel != ""
-	})
-	h.click(thoughtsLabel)
-	h.until("thinking text", func() bool { return h.hasText("Reasoning") })
+	h.click("Thought")
+	h.until("thinking text", func() bool { return h.hasText("Checking files first.") })
 
-	// An agent tab uses the same Activity Summary syntax.
+	// An agent tab uses the same Thinking State syntax.
 	h.until("the agent's row", func() bool { return h.finds("gRPC endpoints, Idle") })
 	h.click("gRPC endpoints, Idle")
+	var agentHeader string
 	h.until("agent transcript", func() bool {
-		return h.hasText("Read 1 file") && !h.hasText("Used Read") && !h.hasText("Activity ·")
+		var ok bool
+		agentHeader, ok = h.findPrefix("Read 1 file · Took")
+		return ok
 	})
+	if h.hasText("Used Read") || h.hasText("Activity ·") {
+		t.Fatalf("agent tab kept the old summary syntax: %q", h.tt.Texts())
+	}
+	h.click(agentHeader)
+	h.until("agent timeline", func() bool { return h.hasText("Steps") && h.hasText("Read 1 file") && h.hasText("b.go") })
 }
 
 func TestAgentTranscriptRendersFromOrchestratorAsCollapsibleCard(t *testing.T) {
