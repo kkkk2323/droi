@@ -1,14 +1,34 @@
 package sessionview
 
 import (
+	"bytes"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kkkk2323/droid-sdk-go/protocol"
+
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
+
+// resultImages is transcript.ResultImages without unmarshaling results that
+// cannot hold an image: only a JSON array of parts can, and only when it has
+// an "image" string (an escaped word falls through to the full reader).
+func resultImages(r *protocol.ToolResult) []transcript.Image {
+	if r == nil || len(r.Content) == 0 {
+		return nil
+	}
+	c := bytes.TrimSpace(r.Content)
+	if len(c) == 0 || c[0] != '[' {
+		return nil
+	}
+	if !bytes.Contains(c, []byte(`"image"`)) && !bytes.Contains(c, []byte(`\u`)) {
+		return nil
+	}
+	return transcript.ResultImages(r)
+}
 
 // activityItemKind is what one process item of a turn is.
 type activityItemKind uint8
@@ -637,7 +657,7 @@ func (s *scriptActivityState) sync(nested []*transcript.ToolCall) {
 }
 
 func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
-	if n := len(transcript.ResultImages(call.Result)); n > 0 {
+	if n := len(resultImages(call.Result)); n > 0 {
 		s.images += n
 		s.artifactsDirty = true
 	}
@@ -707,7 +727,7 @@ func (s *scriptActivityState) addCount(call *transcript.ToolCall) {
 
 func (s *scriptActivityState) remove(i int) {
 	call, kind := s.calls[i], s.kinds[i]
-	if n := len(transcript.ResultImages(call.Result)); n > 0 {
+	if n := len(resultImages(call.Result)); n > 0 {
 		s.images -= n
 		s.artifactsDirty = true
 	}
@@ -835,7 +855,7 @@ func callArtifacts(call *transcript.ToolCall) []thinkingArtifact {
 	if call == nil {
 		return nil
 	}
-	imgs := transcript.ResultImages(call.Result)
+	imgs := resultImages(call.Result)
 	if len(imgs) == 0 {
 		return nil
 	}

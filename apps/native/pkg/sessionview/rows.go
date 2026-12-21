@@ -174,6 +174,9 @@ func (v *View) cutRows(rc *rowCache, entries []*transcript.Entry, streamingID st
 // cutRowsIncremental updates rc's rows in O(len(entries)-dirtyFrom) time when
 // dirtyFrom >= 0 is supplied by transcript.Builder.BuildWithNoticesDelta.
 func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dirtyFrom int, entriesChanged bool, streamingID string, running bool) ([]transcriptRow, int, bool) {
+	if rows, rowDirtyFrom, ok := v.cutTailText(rc, entries, dirtyFrom, entriesChanged, streamingID, running); ok {
+		return rows, rowDirtyFrom, true
+	}
 	from := 0
 	if rc.gen == v.rowsGen && len(rc.starts) == len(rc.entries) {
 		n := min(len(rc.entries), len(entries))
@@ -271,6 +274,72 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 	}
 	rc.rows, rc.entries, rc.streamingID, rc.running, rc.gen = rows, entries, streamingID, running, v.rowsGen
 	return rows, rowDirtyFrom, true
+}
+
+// cutTailText updates only the streaming final text row when a delta grew
+// the last text block of the last entry and nothing else in the turn
+// changed, so the fold of the turn's process and its Thinking State stay
+// untouched. It reports whether it handled the update.
+func (v *View) cutTailText(rc *rowCache, entries []*transcript.Entry, dirtyFrom int, entriesChanged bool, streamingID string, running bool) ([]transcriptRow, int, bool) {
+	if !entriesChanged || streamingID == "" || !running ||
+		rc.gen != v.rowsGen || rc.streamingID != streamingID || rc.running != running ||
+		len(rc.starts) != len(rc.entries) || len(rc.entries) != len(entries) || len(entries) == 0 {
+		return nil, 0, false
+	}
+	last := len(entries) - 1
+	old, cur := rc.entries[last], entries[last]
+	if old == cur || old == nil || cur == nil || old.ID == "" || old.ID != cur.ID || old.ID != streamingID ||
+		old.User || cur.User || old.IsError != cur.IsError {
+		return nil, 0, false
+	}
+	if dirtyFrom != last {
+		for i := 0; i < last; i++ {
+			if rc.entries[i] != entries[i] {
+				return nil, 0, false
+			}
+		}
+	}
+	nb := len(cur.Blocks)
+	if nb == 0 || len(old.Blocks) != nb {
+		return nil, 0, false
+	}
+	lastB := nb - 1
+	ob, cb := old.Blocks[lastB], cur.Blocks[lastB]
+	if ob.Kind != transcript.Text || cb.Kind != transcript.Text || ob.Notice || cb.Notice ||
+		ob.ID != cb.ID || ob.CreatedAt != cb.CreatedAt || ob.DurationMs != cb.DurationMs ||
+		ob.Call != cb.Call || !slices.Equal(ob.Calls, cb.Calls) || ob.Image != cb.Image {
+		return nil, 0, false
+	}
+	for i := 0; i < lastB; i++ {
+		if !sameBlockData(old.Blocks[i], cur.Blocks[i]) {
+			return nil, 0, false
+		}
+	}
+	if v.promptsWaiting() {
+		return nil, 0, false
+	}
+	idx := -1
+	for i := range rc.rows {
+		r := &rc.rows[i]
+		if r.kind == rowBlock && r.e != nil && r.e.ID == old.ID && r.block == lastB {
+			if idx >= 0 {
+				return nil, 0, false
+			}
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return nil, 0, false
+	}
+	for i := idx + 1; i < len(rc.rows); i++ {
+		if r := &rc.rows[i]; r.e != nil && r.e.ID == old.ID {
+			return nil, 0, false
+		}
+	}
+	rc.rows[idx].e = cur
+	rc.rows[idx].streaming = true
+	rc.entries = entries
+	return rc.rows, idx, true
 }
 
 // cutEntry appends the rows of the assistant's entries[i] to rows; turnStart
@@ -569,7 +638,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				pieces = append(pieces, piece{row: &rr, body: true})
 				bodyTexts = append(bodyTexts, text)
 			}
-		case r.kind == rowCall && r.call != nil && (transcript.StartedBackground(r.call) || subagents.TaskTarget(r.call) != ""):
+		case r.kind == rowCall && r.call != nil && (v.startedBackground(r.call) || subagents.TaskTarget(r.call) != ""):
 			// A command left running in the background and a call about a
 			// subagent stay rows of their own: the first shows its state and
 			// duration after the turn, the second opens the subagent's Session.

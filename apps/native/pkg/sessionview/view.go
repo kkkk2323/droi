@@ -1446,6 +1446,7 @@ type callView struct {
 	result  *transcript.ToolResultView
 	run     *transcript.ScriptRun
 	summary *string
+	started *bool
 }
 
 func (v *View) callView(call *transcript.ToolCall) *callView {
@@ -1458,6 +1459,15 @@ func (v *View) callView(call *transcript.ToolCall) *callView {
 		v.calls[call] = cv
 	}
 	return cv
+}
+
+func (v *View) startedBackground(call *transcript.ToolCall) bool {
+	cv := v.callView(call)
+	if cv.started == nil {
+		b := transcript.StartedBackground(call)
+		cv.started = &b
+	}
+	return *cv.started
 }
 
 func (v *View) result(call *transcript.ToolCall) transcript.ToolResultView {
