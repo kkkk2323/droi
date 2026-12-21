@@ -80,8 +80,12 @@ type msgStamp struct {
 	createdAt float64
 	data0     *byte
 	data1     *byte
+	type0     *byte
+	type1     *byte
 	len0      int32
 	len1      int32
+	typeLen0  int32
+	typeLen1  int32
 	nBlocks   int32
 	flags     uint8
 	typ0      uint8
@@ -99,12 +103,16 @@ func makeMsgStamp(m *protocol.FactoryDroidMessage) msgStamp {
 		b := &m.Content[0]
 		st.data0 = unsafe.SliceData(b.Raw)
 		st.len0 = int32(len(b.Raw))
+		st.type0 = unsafe.StringData(b.Type)
+		st.typeLen0 = int32(len(b.Type))
 		st.typ0 = blockTypeCode(b.Type)
 	}
 	if len(m.Content) >= 2 {
 		b := &m.Content[1]
 		st.data1 = unsafe.SliceData(b.Raw)
 		st.len1 = int32(len(b.Raw))
+		st.type1 = unsafe.StringData(b.Type)
+		st.typeLen1 = int32(len(b.Type))
 		st.typ1 = blockTypeCode(b.Type)
 	}
 	return st
@@ -127,13 +135,13 @@ func stampMatchesFast(st *msgStamp, m *protocol.FactoryDroidMessage) bool {
 	case 1:
 		b0 := &m.Content[0]
 		return unsafe.SliceData(b0.Raw) == st.data0 && int32(len(b0.Raw)) == st.len0 &&
-			st.typ0 != 0 && blockTypeCode(b0.Type) == st.typ0
+			unsafe.StringData(b0.Type) == st.type0 && int32(len(b0.Type)) == st.typeLen0
 	case 2:
 		b0, b1 := &m.Content[0], &m.Content[1]
 		return unsafe.SliceData(b0.Raw) == st.data0 && int32(len(b0.Raw)) == st.len0 &&
+			unsafe.StringData(b0.Type) == st.type0 && int32(len(b0.Type)) == st.typeLen0 &&
 			unsafe.SliceData(b1.Raw) == st.data1 && int32(len(b1.Raw)) == st.len1 &&
-			st.typ0 != 0 && st.typ1 != 0 &&
-			blockTypeCode(b0.Type) == st.typ0 && blockTypeCode(b1.Type) == st.typ1
+			unsafe.StringData(b1.Type) == st.type1 && int32(len(b1.Type)) == st.typeLen1
 	default:
 		return false
 	}

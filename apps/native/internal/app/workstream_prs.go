@@ -845,6 +845,81 @@ func (a *App) prPlanSignature(wsID string, w *gateway.Workstream, listed []sessi
 	return strings.Join(sigParts, "|")
 }
 
+// prRecordSignature is the PR query plan's reactive inputs from the
+// Workstream record, the listed Sessions and the tasks, without reading
+// local Git files. watchWorkstreamPRs watches it so working/waiting
+// activity alone does not rebuild the plan; the refresh timer still probes
+// worktree branches and remotes.
+func (a *App) prRecordSignature(wsID string, w *gateway.Workstream, listed []sessions.Summary) string {
+	if w == nil {
+		return ""
+	}
+	wanted := make(map[string]bool, len(w.Agents)*2)
+	for _, ag := range w.Agents {
+		sid := a.resolve(ag.SessionID)
+		if sid != "" {
+			wanted[sid] = true
+		}
+		if ag.SessionID != "" && ag.SessionID != sid {
+			wanted[ag.SessionID] = true
+		}
+	}
+	artifacts := make(map[string][]sessions.Artifact, len(wanted))
+	for i := range listed {
+		id := listed[i].SessionID
+		if !wanted[id] {
+			continue
+		}
+		for _, art := range listed[i].Artifacts {
+			if art.Kind == string(protocol.SessionArtifactKindPullRequest) {
+				artifacts[id] = append(artifacts[id], art)
+			}
+		}
+	}
+	var b strings.Builder
+	b.WriteString(wsID)
+	b.WriteString("|w:" + w.Workspace)
+	for _, ag := range w.Agents {
+		sid := a.resolve(ag.SessionID)
+		b.WriteString("|a:" + ag.SessionID + ":" + sid + ":" + ag.Title + ":" + ag.ArchivedAt + ":" + ag.LastActivityAt)
+		b.WriteString("|c:" + ag.WorktreePath + ":" + ag.Branch)
+		if ag.LastReport != nil {
+			b.WriteString("|r:" + ag.LastReport.At)
+			for _, u := range extractPRURLs(ag.LastReport.Text) {
+				if norm := normalizePRURL(u); norm != "" {
+					b.WriteString("|ru:" + norm)
+				}
+			}
+		}
+		ids := []string{sid}
+		if ag.SessionID != "" && ag.SessionID != sid {
+			ids = append(ids, ag.SessionID)
+		}
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			for _, art := range artifacts[id] {
+				if norm := normalizePRURL(art.URL); norm != "" {
+					b.WriteString("|u:" + sid + ":" + norm + ":" + art.Title)
+				}
+			}
+		}
+	}
+	for _, tk := range a.prTasks(wsID) {
+		b.WriteString("|t:" + tk.ID)
+		for _, ln := range tk.Links {
+			b.WriteString("|l:" + ln.Type + ":" + ln.Value)
+		}
+		for _, fk := range []string{"owner_agent", "assignee"} {
+			if v, ok := tk.Fields[fk].(string); ok {
+				b.WriteString("|f:" + fk + ":" + v)
+			}
+		}
+	}
+	return b.String()
+}
+
 func (a *App) buildPRQueryPlan(wsID string, w *gateway.Workstream, listed []sessions.Summary) prQueryPlan {
 	return a.buildPRQueryPlanWith(wsID, w, listed, gitRemoteSlugs)
 }
@@ -1101,13 +1176,12 @@ func (a *App) watchWorkstreamPRs(wsID string) {
 
 	ui.Watch(func() string {
 		w := a.workstreamReactive(wsID)
-		a.workstreams.trackActivity()
 		listed := a.allListed()
 		_ = ws.tasksSig.Get()
 		if w == nil {
 			return ""
 		}
-		return a.buildPRQueryPlan(wsID, w, listed).sig
+		return a.prRecordSignature(wsID, w, listed)
 	}, func(sig, _ string) {
 		if cancel != nil {
 			cancel()

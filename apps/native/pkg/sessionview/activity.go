@@ -1,14 +1,34 @@
 package sessionview
 
 import (
+	"bytes"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kkkk2323/droid-sdk-go/protocol"
+
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
+
+// resultImages is transcript.ResultImages without unmarshaling results that
+// cannot hold an image: only a JSON array of parts can, and only when it has
+// an "image" string (an escaped word falls through to the full reader).
+func resultImages(r *protocol.ToolResult) []transcript.Image {
+	if r == nil || len(r.Content) == 0 {
+		return nil
+	}
+	c := bytes.TrimSpace(r.Content)
+	if len(c) == 0 || c[0] != '[' {
+		return nil
+	}
+	if !bytes.Contains(c, []byte(`"image"`)) && !bytes.Contains(c, []byte(`\u`)) {
+		return nil
+	}
+	return transcript.ResultImages(r)
+}
 
 // activityItemKind is what one process item of a turn is.
 type activityItemKind uint8
@@ -395,38 +415,53 @@ type activitySets struct {
 }
 
 func newActivitySets() *activitySets {
-	return &activitySets{
-		reads: map[string]struct{}{}, edits: map[string]struct{}{}, creates: map[string]struct{}{},
-		updatedTasks: map[string]struct{}{}, createdTasks: map[string]struct{}{}, deletedTasks: map[string]struct{}{},
-		messagedAgents: map[string]struct{}{}, spawnedAgents: map[string]struct{}{}, wroteSharedFiles: map[string]struct{}{},
+	return &activitySets{}
+}
+
+func addPath(m *map[string]struct{}, path string) {
+	if *m == nil {
+		*m = map[string]struct{}{}
+	}
+	(*m)[path] = struct{}{}
+}
+
+func mergeCounts(dst *map[string]struct{}, src map[string]int) {
+	if len(src) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = make(map[string]struct{}, len(src))
+	}
+	for p := range src {
+		(*dst)[p] = struct{}{}
 	}
 }
 
 func (s *activitySets) add(cat toolCategory, call *transcript.ToolCall) {
 	switch cat {
 	case catRead:
-		s.reads[activityCallPath(call)] = struct{}{}
+		addPath(&s.reads, activityCallPath(call))
 	case catEdit:
-		s.edits[activityCallPath(call)] = struct{}{}
+		addPath(&s.edits, activityCallPath(call))
 	case catCreate:
-		s.creates[activityCallPath(call)] = struct{}{}
+		addPath(&s.creates, activityCallPath(call))
 	}
 }
 
 func (s *activitySets) addWorkstream(kind workstreamKind, call *transcript.ToolCall) {
 	switch kind {
 	case wsUpdateTask:
-		s.updatedTasks[activityTaskKey(call)] = struct{}{}
+		addPath(&s.updatedTasks, activityTaskKey(call))
 	case wsCreateTask:
-		s.createdTasks[activityTaskKey(call)] = struct{}{}
+		addPath(&s.createdTasks, activityTaskKey(call))
 	case wsDeleteTask:
-		s.deletedTasks[activityTaskKey(call)] = struct{}{}
+		addPath(&s.deletedTasks, activityTaskKey(call))
 	case wsSendMessage:
-		s.messagedAgents[activityAgentKey(call)] = struct{}{}
+		addPath(&s.messagedAgents, activityAgentKey(call))
 	case wsSpawnAgent:
-		s.spawnedAgents[activityAgentKey(call)] = struct{}{}
+		addPath(&s.spawnedAgents, activityAgentKey(call))
 	case wsWriteSharedFile:
-		s.wroteSharedFiles[activityStringInput(call, "path")] = struct{}{}
+		addPath(&s.wroteSharedFiles, activityStringInput(call, "path"))
 	}
 }
 
@@ -601,11 +636,7 @@ func (v *View) scriptActivity(call *transcript.ToolCall) *scriptActivityState {
 	}
 	st := v.scriptActivityCache[call.Use.ID]
 	if st == nil {
-		st = &scriptActivityState{
-			reads: map[string]int{}, edits: map[string]int{}, creates: map[string]int{},
-			updatedTasks: map[string]int{}, createdTasks: map[string]int{}, deletedTasks: map[string]int{},
-			messagedAgents: map[string]int{}, spawnedAgents: map[string]int{}, wroteSharedFiles: map[string]int{},
-		}
+		st = &scriptActivityState{}
 		v.scriptActivityCache[call.Use.ID] = st
 	}
 	st.sync(call.Nested)
@@ -637,7 +668,7 @@ func (s *scriptActivityState) sync(nested []*transcript.ToolCall) {
 }
 
 func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
-	if n := len(transcript.ResultImages(call.Result)); n > 0 {
+	if n := len(resultImages(call.Result)); n > 0 {
 		s.images += n
 		s.artifactsDirty = true
 	}
@@ -662,17 +693,17 @@ func (s *scriptActivityState) addCount(call *transcript.ToolCall) {
 	name := call.Use.Name
 	switch {
 	case name == "Read":
-		s.reads[activityCallPath(call)]++
+		incCount(&s.reads, activityCallPath(call))
 		s.counts.reads = len(s.reads)
 	case transcript.IsReadOnlyWorkstreamTool(name):
 		s.counts.lookups++
 	case transcript.IsSearchTool(name):
 		s.counts.searches++
 	case transcript.IsEditTool(name):
-		s.edits[activityCallPath(call)]++
+		incCount(&s.edits, activityCallPath(call))
 		s.counts.edits = len(s.edits)
 	case transcript.IsCreateTool(name):
-		s.creates[activityCallPath(call)]++
+		incCount(&s.creates, activityCallPath(call))
 		s.counts.creates = len(s.creates)
 	case transcript.IsCommandTool(name):
 		s.counts.commands++
@@ -680,22 +711,22 @@ func (s *scriptActivityState) addCount(call *transcript.ToolCall) {
 	default:
 		switch workstreamKindOf(call) {
 		case wsUpdateTask:
-			s.updatedTasks[activityTaskKey(call)]++
+			incCount(&s.updatedTasks, activityTaskKey(call))
 			s.counts.updatedTasks = len(s.updatedTasks)
 		case wsCreateTask:
-			s.createdTasks[activityTaskKey(call)]++
+			incCount(&s.createdTasks, activityTaskKey(call))
 			s.counts.createdTasks = len(s.createdTasks)
 		case wsDeleteTask:
-			s.deletedTasks[activityTaskKey(call)]++
+			incCount(&s.deletedTasks, activityTaskKey(call))
 			s.counts.deletedTasks = len(s.deletedTasks)
 		case wsSendMessage:
-			s.messagedAgents[activityAgentKey(call)]++
+			incCount(&s.messagedAgents, activityAgentKey(call))
 			s.counts.messagedAgents = len(s.messagedAgents)
 		case wsSpawnAgent:
-			s.spawnedAgents[activityAgentKey(call)]++
+			incCount(&s.spawnedAgents, activityAgentKey(call))
 			s.counts.spawnedAgents = len(s.spawnedAgents)
 		case wsWriteSharedFile:
-			s.wroteSharedFiles[activityStringInput(call, "path")]++
+			incCount(&s.wroteSharedFiles, activityStringInput(call, "path"))
 			s.counts.wroteSharedFiles = len(s.wroteSharedFiles)
 		case wsReport:
 			s.counts.reports++
@@ -707,7 +738,7 @@ func (s *scriptActivityState) addCount(call *transcript.ToolCall) {
 
 func (s *scriptActivityState) remove(i int) {
 	call, kind := s.calls[i], s.kinds[i]
-	if n := len(transcript.ResultImages(call.Result)); n > 0 {
+	if n := len(resultImages(call.Result)); n > 0 {
 		s.images -= n
 		s.artifactsDirty = true
 	}
@@ -773,6 +804,13 @@ func (s *scriptActivityState) removeCount(call *transcript.ToolCall) {
 	}
 }
 
+func incCount(m *map[string]int, path string) {
+	if *m == nil {
+		*m = map[string]int{}
+	}
+	(*m)[path]++
+}
+
 func (s *scriptActivityState) drop(paths map[string]int, path string) {
 	if paths[path] <= 1 {
 		delete(paths, path)
@@ -782,33 +820,15 @@ func (s *scriptActivityState) drop(paths map[string]int, path string) {
 }
 
 func (s *scriptActivityState) mergeInto(sets *activitySets, c *activityCounts) {
-	for p := range s.reads {
-		sets.reads[p] = struct{}{}
-	}
-	for p := range s.edits {
-		sets.edits[p] = struct{}{}
-	}
-	for p := range s.creates {
-		sets.creates[p] = struct{}{}
-	}
-	for p := range s.updatedTasks {
-		sets.updatedTasks[p] = struct{}{}
-	}
-	for p := range s.createdTasks {
-		sets.createdTasks[p] = struct{}{}
-	}
-	for p := range s.deletedTasks {
-		sets.deletedTasks[p] = struct{}{}
-	}
-	for p := range s.messagedAgents {
-		sets.messagedAgents[p] = struct{}{}
-	}
-	for p := range s.spawnedAgents {
-		sets.spawnedAgents[p] = struct{}{}
-	}
-	for p := range s.wroteSharedFiles {
-		sets.wroteSharedFiles[p] = struct{}{}
-	}
+	mergeCounts(&sets.reads, s.reads)
+	mergeCounts(&sets.edits, s.edits)
+	mergeCounts(&sets.creates, s.creates)
+	mergeCounts(&sets.updatedTasks, s.updatedTasks)
+	mergeCounts(&sets.createdTasks, s.createdTasks)
+	mergeCounts(&sets.deletedTasks, s.deletedTasks)
+	mergeCounts(&sets.messagedAgents, s.messagedAgents)
+	mergeCounts(&sets.spawnedAgents, s.spawnedAgents)
+	mergeCounts(&sets.wroteSharedFiles, s.wroteSharedFiles)
 	c.searches += s.counts.searches
 	c.lookups += s.counts.lookups
 	c.commands += s.counts.commands
@@ -835,7 +855,7 @@ func callArtifacts(call *transcript.ToolCall) []thinkingArtifact {
 	if call == nil {
 		return nil
 	}
-	imgs := transcript.ResultImages(call.Result)
+	imgs := resultImages(call.Result)
 	if len(imgs) == 0 {
 		return nil
 	}
@@ -991,8 +1011,11 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 	}
 	var minStart, maxEnd float64
 	liveTail := state.liveTail()
-	sets := newActivitySets()
 	singleScript := len(items) == 1 && items[0].kind == actScript
+	var sets *activitySets
+	if !singleScript {
+		sets = newActivitySets()
+	}
 	running := false
 	askPending := false
 

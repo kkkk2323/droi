@@ -404,6 +404,49 @@ func (a *App) automationSidebarRuns() (live, unread, all []sessions.Summary) {
 	return live, unread, all
 }
 
+// automationRuns is the sidebar's Automation run lists, cached so an activity
+// change outside the runs does not rebuild the sidebar items.
+type automationRuns struct {
+	live, unread, all []sessions.Summary
+}
+
+func (a *App) automationRunsSnapshot() automationRuns {
+	live, unread, all := a.automationSidebarRuns()
+	return automationRuns{live: live, unread: unread, all: all}
+}
+
+func sameAutomationRuns(a, b automationRuns) bool {
+	return sameSummaryList(a.live, b.live) && sameSummaryList(a.unread, b.unread) && sameSummaryList(a.all, b.all)
+}
+
+func sameSummaryList(a, b []sessions.Summary) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !sameSummaryFull(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameSummaryFull(a, b sessions.Summary) bool {
+	if !sameSummary(a, b) || a.RepoRoot != b.RepoRoot ||
+		a.CallingToolUseID != b.CallingToolUseID || a.OrganizationID != b.OrganizationID {
+		return false
+	}
+	if !slices.Equal(a.Artifacts, b.Artifacts) || len(a.Tags) != len(b.Tags) {
+		return false
+	}
+	for i := range a.Tags {
+		if a.Tags[i].Name != b.Tags[i].Name || !maps.Equal(a.Tags[i].Metadata, b.Tags[i].Metadata) {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) liftedActivity() map[string]activity.Activity {
 	base := a.currentActivity()
 	out := maps.Clone(base)
@@ -443,6 +486,17 @@ func (a *App) sortOrder(busy map[string]activity.Activity, held map[string]sessi
 	return o
 }
 
+// sameOrder reports whether two Orders place the sidebar's Sessions alike.
+func sameOrder(a, b sessions.Order) bool {
+	return a.Workspaces == b.Workspaces && a.Sessions == b.Sessions &&
+		slices.Equal(a.Manual, b.Manual) &&
+		maps.Equal(a.FirstSeen, b.FirstSeen) &&
+		maps.Equal(a.Times, b.Times) &&
+		maps.Equal(a.Busy, b.Busy) &&
+		maps.Equal(a.Unread, b.Unread) &&
+		maps.Equal(a.Held, b.Held)
+}
+
 func (a *App) pins() sessions.Pins {
 	_ = a.prefsRevSig.Get()
 	return sessions.Pins{
@@ -451,18 +505,19 @@ func (a *App) pins() sessions.Pins {
 	}
 }
 
-func (a *App) workspaceGroups(listed []sessions.Summary, pins sessions.Pins, order sessions.Order) []sessions.Group {
-	return sessions.GroupByWorkspace(
-		sessions.FoldContinued(sessions.WithoutAutomationRuns(sessions.WithoutWorkstreamSessions(sessions.MainSessions(listed)))),
-		pins, order, true,
-	)
+// mainListed is the listed Sessions the sidebar's workspace and time views
+// show: the main Sessions, not Automation runs or Workstream Sessions, with
+// continuations folded into the newest of their chain.
+func mainListed(listed []sessions.Summary) []sessions.Summary {
+	return sessions.FoldContinued(sessions.WithoutAutomationRuns(sessions.WithoutWorkstreamSessions(sessions.MainSessions(listed))))
 }
 
-func (a *App) timeGroups(listed []sessions.Summary, pins sessions.Pins, order sessions.Order, now time.Time) []sessions.Group {
-	return sessions.GroupByTime(
-		sessions.FoldContinued(sessions.WithoutAutomationRuns(sessions.WithoutWorkstreamSessions(sessions.MainSessions(listed)))),
-		pins, order, now,
-	)
+func (a *App) workspaceGroups(main []sessions.Summary, pins sessions.Pins, order sessions.Order) []sessions.Group {
+	return sessions.GroupByWorkspace(main, pins, order, true)
+}
+
+func (a *App) timeGroups(main []sessions.Summary, pins sessions.Pins, order sessions.Order, now time.Time) []sessions.Group {
+	return sessions.GroupByTime(main, pins, order, now)
 }
 
 // recentWorkspaces returns the recently used workspaces for the New session picker.
@@ -503,6 +558,7 @@ func (a *App) numberedSessions() []string {
 	busy := a.liftedActivity()
 	pins := a.pins()
 	order := a.sortOrder(busy, a.sidebar.heldSig.Get())
+	main := mainListed(listed)
 	revealed := a.sidebar.revealedSig.Get()
 	now := a.cfg.Now()
 	selected := ""
@@ -537,7 +593,7 @@ func (a *App) numberedSessions() []string {
 	}
 	byTime := sessions.View(prefs.SessionView.Get(a.prefs)) == sessions.ViewTime
 	if byTime {
-		for _, g := range a.timeGroups(listed, pins, order, now) {
+		for _, g := range a.timeGroups(main, pins, order, now) {
 			if a.foldedWorkspaces().Has(a.prefs, g.Key) {
 				continue
 			}
@@ -554,7 +610,7 @@ func (a *App) numberedSessions() []string {
 		}
 		return out
 	}
-	groups := a.workspaceGroups(listed, pins, order)
+	groups := a.workspaceGroups(main, pins, order)
 	var recents, loose *sessions.Group
 	var pinned, rest []sessions.Group
 	for i := range groups {
@@ -685,16 +741,48 @@ func (a *App) sidebarView() {
 	renamingSel := ui.NewSelector(a.sidebar.renamingSig)
 
 	liftedBusyMemo := ui.NewMemoFunc(a.liftedActivity, maps.Equal)
-	orderMemo := ui.NewMemoFunc(func() sessions.Order {
-		return a.sortOrder(liftedBusyMemo.Get(), a.sidebar.heldSig.Get())
-	}, nil)
 	pinsMemo := ui.NewMemoFunc(a.pins, nil)
+	mainMemo := ui.NewMemoFunc(func() []sessions.Summary {
+		return mainListed(a.allListed())
+	}, nil)
+	mainIDsMemo := ui.NewMemoFunc(func() map[string]bool {
+		main := mainMemo.Get()
+		ids := make(map[string]bool, len(main))
+		for _, s := range main {
+			ids[s.SessionID] = true
+		}
+		return ids
+	}, nil)
+	// Only Sessions in the main list can move or change rank in the sidebar's
+	// workspace and time groups; activity elsewhere must not invalidate them.
+	mainBusyMemo := ui.NewMemoFunc(func() map[string]activity.Activity {
+		busy := liftedBusyMemo.Get()
+		if len(busy) == 0 {
+			return nil
+		}
+		ids := mainIDsMemo.Get()
+		var out map[string]activity.Activity
+		for id, doing := range busy {
+			if doing == "" || !ids[id] {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]activity.Activity, len(busy))
+			}
+			out[id] = doing
+		}
+		return out
+	}, maps.Equal)
+	orderMemo := ui.NewMemoFunc(func() sessions.Order {
+		return a.sortOrder(mainBusyMemo.Get(), a.sidebar.heldSig.Get())
+	}, sameOrder)
+	runsMemo := ui.NewMemoFunc(a.automationRunsSnapshot, sameAutomationRuns)
 	wsGroupsMemo := ui.NewMemoFunc(func() []sessions.Group {
-		return a.workspaceGroups(a.allListed(), pinsMemo.Get(), orderMemo.Get())
+		return a.workspaceGroups(mainMemo.Get(), pinsMemo.Get(), orderMemo.Get())
 	}, nil)
 	timeGroupsMemo := ui.NewMemoFunc(func() []sessions.Group {
 		_ = dayKeyMemo.Get()
-		return a.timeGroups(a.allListed(), pinsMemo.Get(), orderMemo.Get(), a.cfg.Now())
+		return a.timeGroups(mainMemo.Get(), pinsMemo.Get(), orderMemo.Get(), a.cfg.Now())
 	}, nil)
 	// workstreamLeads is shared by the sidebar's shortcut numbering and the
 	// Workstreams section so both list the same orchestrators.
@@ -750,18 +838,18 @@ func (a *App) sidebarView() {
 
 		// Automation runs: live working or waiting runs, then unread
 		// finished runs that stay clickable until seen.
-		if _, unread, runs := a.automationSidebarRuns(); len(runs) > 0 {
+		if autoRuns := runsMemo.Get(); len(autoRuns.all) > 0 {
 			open := !a.foldedWorkspaces().Has(a.prefs, liveRunsSectionKey)
 			label := L("Running automations")
-			if len(unread) > 0 {
+			if len(autoRuns.unread) > 0 {
 				label = L("Automation runs")
 			}
 			items = append(items, sidebarItem{
 				key: "hdr:" + liveRunsSectionKey, kind: sbSectionHeader,
-				label: label, foldKey: liveRunsSectionKey, open: open, busyList: runs,
+				label: label, foldKey: liveRunsSectionKey, open: open, busyList: autoRuns.all,
 			})
 			if open {
-				for _, x := range runs {
+				for _, x := range autoRuns.all {
 					items = append(items, sidebarItem{
 						key: "live:" + x.SessionID, kind: sbSession,
 						session: x, flat: true,
