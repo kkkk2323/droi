@@ -1,3 +1,14 @@
+## 1.106.8 - 2026-12-21
+
+### Changed
+
+- Activity Summary: fold consecutive execution steps (`Execute`, `Edit`, `Create`, MCP calls, exploration `Script` runs, and adjacent `WaitForScript` polls) into one semantic summary line while keeping failures, images, prompts, subagent/spec cards, and write Workstream actions standalone, with full diffs, command output, and script details preserved when expanded; compute per-group wall-clock durations from actual block and tool timestamps, prevent historical `WaitForScript` and background `Script` calls from staying in a running state, keep single Thinking blocks as direct one-click rows, and refine lookup copy and empty Wait detail cards (#394).
+- Workstreams: recognize double-underscore MCP tool names and mixed `mcp__` prefixes emitted inside `Script` runs so nested Workstream actions render as compact Workstream rows, and fold read-only Workstream lookups (`list_agents`, `list_tasks`, `read_task`) into the Activity Summary (#394).
+
+### Fixed
+
+- Stabilized session view trim tests by waiting for the asynchronous session load before asserting store state, avoiding nil-pointer panics on slower CI runners (#395).
+
 ## 1.106.7 - 2026-12-20
 
 ### Changed
