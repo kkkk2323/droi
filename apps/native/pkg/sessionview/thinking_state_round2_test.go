@@ -241,21 +241,36 @@ func TestThinkingStateUIStepManualCloseSurvivesUpdate(t *testing.T) {
 
 // A user-only notice merged into an assistant entry (a model change or a
 // compaction record, here 21 days later) is not the turn's reply: the real
-// reply stays outside the process and the duration stays the turn's own.
+// reply stays outside the process, the duration stays the turn's own, and
+// neither the Thinking State nor the TurnEnd footer moves to the notice time.
 func TestActivityNoticeBlocksStayOutOfTheTurn(t *testing.T) {
 	base := 1_700_000_000_000.0
 	day := 24 * 3600 * 1000.0
-	read := doneCall("r1", "Read", map[string]any{"file_path": "a.go"}, false)
-	read.StartedAt, read.EndedAt = base+1000, base+3000
-	entries := []*transcript.Entry{
-		{ID: "u1", User: true, CreatedAt: base, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "Do it", CreatedAt: base}}},
-		{ID: "a1", CreatedAt: base + 21*day, Blocks: []transcript.Block{
-			{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{read}, CreatedAt: base + 1000},
-			{Kind: transcript.Text, ID: "a1:1", Text: "The real final answer.", CreatedAt: base + 3000},
-			{Kind: transcript.Text, ID: "a1:2", Text: "Model changed to X", Notice: true, CreatedAt: base + 21*day},
-			{Kind: transcript.Text, ID: "a1:3", Text: "Conversation history has been compacted", Notice: true, CreatedAt: base + 21*day},
-		}},
+	block := func(m map[string]any) protocol.ContentBlock {
+		b, err := protocol.NewContentBlock(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
 	}
+	entries := transcript.Build([]protocol.FactoryDroidMessage{
+		{ID: "u1", Role: protocol.MessageRoleUser, Visibility: protocol.MessageVisibilityBoth, Content: []protocol.ContentBlock{
+			block(map[string]any{"type": "text", "text": "Do it"}),
+		}, CreatedAt: base, UpdatedAt: base},
+		{ID: "a1", ParentID: "u1", Role: protocol.MessageRoleAssistant, Visibility: protocol.MessageVisibilityBoth, Content: []protocol.ContentBlock{
+			block(map[string]any{"type": "tool_use", "id": "r1", "name": "Read", "input": map[string]any{"file_path": "a.go"}}),
+			block(map[string]any{"type": "text", "text": "The real final answer."}),
+		}, CreatedAt: base + 1000, UpdatedAt: base + 1000},
+		{ID: "t1", ParentID: "a1", Role: protocol.MessageRoleTool, Visibility: protocol.MessageVisibilityBoth, Content: []protocol.ContentBlock{
+			block(map[string]any{"type": "tool_result", "toolUseId": "r1", "content": "package a"}),
+		}, CreatedAt: base + 3000, UpdatedAt: base + 3000},
+		{ID: "n1", ParentID: "t1", Role: protocol.MessageRoleSystem, Visibility: protocol.MessageVisibilityUserOnly, Content: []protocol.ContentBlock{
+			block(map[string]any{"type": "text", "text": "Model changed to X"}),
+		}, CreatedAt: base + 21*day, UpdatedAt: base + 21*day},
+		{ID: "n2", ParentID: "n1", Role: protocol.MessageRoleSystem, Visibility: protocol.MessageVisibilityUserOnly, Content: []protocol.ContentBlock{
+			block(map[string]any{"type": "text", "text": "Conversation history has been compacted"}),
+		}, CreatedAt: base + 21*day + 1, UpdatedAt: base + 21*day + 1},
+	})
 	rows := newViewForRows().cachedRows(entries, "", false)
 	groups := activitySummaryRows(rows)
 	if len(groups) != 1 {
@@ -289,6 +304,118 @@ func TestActivityNoticeBlocksStayOutOfTheTurn(t *testing.T) {
 	want := []string{"The real final answer.", "Model changed to X", "Conversation history has been compacted"}
 	if strings.Join(blocks, "|") != strings.Join(want, "|") {
 		t.Fatalf("outside blocks = %q, want %q", blocks, want)
+	}
+	var endRow *transcriptRow
+	for i := range rows {
+		if rows[i].kind == rowTurnEnd {
+			endRow = &rows[i]
+		}
+	}
+	if endRow == nil {
+		t.Fatal("no turn end row")
+	}
+	if endRow.end.EndedAt != base+1000 || endRow.end.EndedAt-endRow.end.StartedAt != 1000 {
+		t.Fatalf("the turn end moved with the notice: %+v", endRow.end)
+	}
+	if got := transcript.ReplyText(endRow.turn); got != "The real final answer." {
+		t.Fatalf("Copy reply = %q, want only the real reply", got)
+	}
+}
+
+// File chips keep different paths apart and disambiguate their labels; page
+// chips keep different URLs on one host apart; a repeated search term stays
+// one chip.
+func TestStepChipsKeepTargetsApartAndDisambiguateFiles(t *testing.T) {
+	build := func(calls ...*transcript.ToolCall) *activityGroup {
+		entries := []*transcript.Entry{
+			{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+			{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: calls}}},
+		}
+		groups := activitySummaryRows(newViewForRows().cachedRows(entries, "", false))
+		if len(groups) != 1 || len(groups[0].steps) != 1 {
+			t.Fatalf("groups = %+v", groups)
+		}
+		return groups[0]
+	}
+	v := newViewForRows()
+
+	files := build(
+		doneCall("f1", "Read", map[string]any{"file_path": "/repo/a/index.ts"}, false),
+		doneCall("f2", "Read", map[string]any{"file_path": "/repo/b/index.ts"}, false),
+		doneCall("f3", "Read", map[string]any{"file_path": "/repo/a/index.ts"}, false),
+	)
+	chips, total := v.stepChips(files, &files.steps[0], 10)
+	if total != 2 || len(chips) != 2 {
+		t.Fatalf("same-name files = %d of %d, want 2 of 2: %+v", len(chips), total, chips)
+	}
+	if chips[0].label != "a/index.ts" || chips[0].open != "/repo/a/index.ts" ||
+		chips[1].label != "b/index.ts" || chips[1].open != "/repo/b/index.ts" {
+		t.Fatalf("file chips = %+v", chips)
+	}
+
+	pages := build(
+		doneCall("u1", "WebFetch", map[string]any{"url": "https://example.com/docs/a"}, false),
+		doneCall("u2", "WebFetch", map[string]any{"url": "https://example.com/docs/b"}, false),
+	)
+	chips, total = v.stepChips(pages, &pages.steps[0], 10)
+	if total != 2 || len(chips) != 2 || chips[0].kind != chipWeb || chips[1].kind != chipWeb ||
+		chips[0].open != "https://example.com/docs/a" || chips[1].open != "https://example.com/docs/b" {
+		t.Fatalf("same-host pages = %d of %d: %+v", len(chips), total, chips)
+	}
+
+	searches := build(
+		doneCall("g1", "Grep", map[string]any{"pattern": "droi-phone"}, false),
+		doneCall("g2", "Grep", map[string]any{"pattern": "droi-phone"}, false),
+	)
+	chips, total = v.stepChips(searches, &searches.steps[0], 10)
+	if total != 1 || len(chips) != 1 || chips[0].label != "droi-phone" {
+		t.Fatalf("repeated search = %d of %d: %+v", len(chips), total, chips)
+	}
+}
+
+// A registered ToolView call stands alone even after a plain tool of the same
+// category, so Open and Icon always apply.
+func TestARegisteredToolViewStandsAloneAfterAPlainTool(t *testing.T) {
+	const customName = "corp-db___second"
+	RegisterToolView(customName, ToolView{Icon: "list-filter", Open: true, Detail: func(tc ToolContext) {
+		tc.Kit.Text("Second tool panel", 13, 20)
+	}})
+	t.Cleanup(func() {
+		extendMu.Lock()
+		delete(toolViews, customName)
+		extendMu.Unlock()
+	})
+	msgs := []fakedaemon.Message{
+		{Role: "user", Text: "Run both"},
+		{Role: "assistant", Content: []map[string]any{
+			thinkingToolUse("o1", "corp-db___first", map[string]any{"sql": "select 1"}),
+			thinkingToolUse("c1", customName, map[string]any{"sql": "select 2"}),
+		}},
+		{Role: "tool", Content: []map[string]any{
+			{"type": "tool_result", "toolUseId": "o1", "content": "one"},
+			{"type": "tool_result", "toolUseId": "c1", "content": "two"},
+		}},
+		{Role: "assistant", Text: "Done."},
+	}
+	h := newHarness(t, thinkingScenario(msgs...))
+	h.until("the summary", func() bool { return h.hasText("Ran 2 tools") })
+	h.clickPrefix("Ran 2 tools")
+	h.until("the custom panel open by itself", func() bool { return h.hasText("Second tool panel") })
+	var g *activityGroup
+	for i := range h.v.rowCache.rows {
+		r := &h.v.rowCache.rows[i]
+		if r.kind == rowActivitySummary && r.activity != nil {
+			g = r.activity
+		}
+	}
+	if g == nil || len(g.steps) != 2 {
+		t.Fatalf("the custom tool folded into the plain step: %+v", g)
+	}
+	if g.steps[0].items[0].call.Use.Name != "corp-db___first" || g.steps[1].items[0].call.Use.Name != customName {
+		t.Fatalf("step calls = %+v", g.steps)
+	}
+	if h.v.stepIcon(&g.steps[1]) != "list-filter" || !h.v.stepAutoOpen(&g.steps[1]) || h.v.stepAutoOpen(&g.steps[0]) {
+		t.Fatalf("custom step open/icon = %v/%q", h.v.stepAutoOpen(&g.steps[1]), h.v.stepIcon(&g.steps[1]))
 	}
 }
 

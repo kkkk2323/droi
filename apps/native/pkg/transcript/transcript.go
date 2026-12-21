@@ -537,7 +537,7 @@ func ReplyText(entries []*Entry) string {
 			continue
 		}
 		for _, b := range e.Blocks {
-			if s := strings.TrimSpace(b.Text); b.Kind == Text && s != "" {
+			if s := strings.TrimSpace(b.Text); b.Kind == Text && !b.Notice && s != "" {
 				parts = append(parts, s)
 			}
 		}

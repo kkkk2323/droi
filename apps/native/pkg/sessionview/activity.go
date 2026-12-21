@@ -1191,6 +1191,7 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 			callState := transcript.StateOf(it.call)
 			failed := callState == transcript.CallFailed
 			toolRunning := liveTail && callState == transcript.CallRunning
+			_, customTool := toolViewOf(it.call.Use.Name)
 			it.running, it.failed = toolRunning, failed
 			if failed {
 				flushAcc()
@@ -1199,6 +1200,38 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 					id: it.key, kind: stepTool, cat: cat, status: stepFailedStatus, call: it.call,
 					items: []activityItem{*it}, startedAt: start, endedAt: end, error: activityCallError(it.call),
 				})
+				g.artifacts = append(g.artifacts, callArtifacts(it.call)...)
+				continue
+			}
+			if customTool {
+				// A registered ToolView owns its step so its Open and Icon
+				// always apply, never folded into a plain tool group.
+				flushAcc()
+				st := thinkingStep{id: it.key, kind: stepTool, cat: cat, call: it.call, items: []activityItem{*it}, startedAt: start, endedAt: end}
+				if toolRunning {
+					st.status = stepRunningStatus
+					running = true
+				} else {
+					stepSets := newActivitySets()
+					stepSets.add(cat, it.call)
+					stepSets.apply(&st.counts)
+					sets.add(cat, it.call)
+					switch cat {
+					case catSearch:
+						st.counts.searches++
+						g.counts.searches++
+					case catCommand:
+						st.counts.commands++
+						g.counts.commands++
+					case catLookup:
+						st.counts.lookups++
+						g.counts.lookups++
+					case catOther:
+						st.counts.other++
+						g.counts.other++
+					}
+				}
+				g.steps = append(g.steps, st)
 				g.artifacts = append(g.artifacts, callArtifacts(it.call)...)
 				continue
 			}

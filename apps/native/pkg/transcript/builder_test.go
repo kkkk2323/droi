@@ -154,7 +154,9 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 					prev.Blocks = append(prev.Blocks, b)
 				}
 			}
-			prev.CreatedAt = m.CreatedAt
+			if !notice {
+				prev.CreatedAt = m.CreatedAt
+			}
 			prev.IsError = prev.IsError || isError
 			continue
 		}

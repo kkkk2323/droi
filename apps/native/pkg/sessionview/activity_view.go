@@ -2,6 +2,7 @@ package sessionview
 
 import (
 	"math"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -870,8 +871,31 @@ type thinkingChip struct {
 	tooltip string
 }
 
-func fileChip(path string) thinkingChip {
-	label := activityShortPath(path)
+// activityCleanPath normalizes a file path for a chip's identity: forward
+// slashes and no . or .. segments, so the same file is one chip.
+func activityCleanPath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if p == "" {
+		return ""
+	}
+	if cleaned := path.Clean(p); cleaned != "" {
+		return cleaned
+	}
+	return p
+}
+
+// pathTail is the last depth segments of a slash-separated path.
+func pathTail(p string, depth int) string {
+	segs := strings.Split(strings.Trim(p, "/"), "/")
+	if len(segs) <= depth {
+		return strings.Join(segs, "/")
+	}
+	return strings.Join(segs[len(segs)-depth:], "/")
+}
+
+func fileChip(p string) thinkingChip {
+	p = activityCleanPath(p)
+	label := activityShortPath(p)
 	badge := "{ }"
 	if i := strings.LastIndexByte(label, '.'); i >= 0 && i+1 < len(label) {
 		ext := strings.ToLower(label[i+1:])
@@ -880,11 +904,27 @@ func fileChip(path string) thinkingChip {
 		}
 		badge = ext
 	}
-	return thinkingChip{kind: chipFile, id: path, label: label, badge: badge, open: path, tooltip: path}
+	return thinkingChip{kind: chipFile, id: p, label: label, badge: badge, open: p, tooltip: p}
 }
 
+// chipKey identifies a chip by its target: two files with the same name in
+// different folders, or two pages on one host, are different chips. Only a
+// search term without a target dedupes by its label.
 func chipKey(c thinkingChip) string {
-	return strconv.Itoa(int(c.kind)) + ":" + c.label
+	target := ""
+	switch c.kind {
+	case chipFile, chipWeb:
+		target = c.open
+	case chipTask, chipAgent:
+		target = c.id
+	case chipQuery:
+		target = c.open
+	}
+	prefix := strconv.Itoa(int(c.kind))
+	if target != "" {
+		return prefix + ":target:" + target
+	}
+	return prefix + ":label:" + c.label
 }
 
 // addCallChip turns one call into its resource chip, if it has one; it returns
@@ -949,8 +989,8 @@ func addCallChip(call *transcript.ToolCall, add func(thinkingChip) bool) bool {
 		}
 		return add(fileChip(p))
 	case catSearch:
-		if u := firstActivityInput(call, "url", "uri"); u != "" {
-			return add(thinkingChip{kind: chipWeb, id: call.Use.ID, label: activityURLHost(u), icon: "globe", open: u, tooltip: u})
+		if u := strings.TrimSpace(firstActivityInput(call, "url", "uri")); u != "" {
+			return add(thinkingChip{kind: chipWeb, id: u, label: activityURLHost(u), icon: "globe", open: u, tooltip: u})
 		}
 		label := firstActivityInput(call, "path", "pattern", "query", "q")
 		if label == "" {
@@ -965,11 +1005,10 @@ func addCallChip(call *transcript.ToolCall, add func(thinkingChip) bool) bool {
 			return add(fileChip(p))
 		}
 		if q := firstActivityInput(call, "query", "url", "pattern"); q != "" {
-			label, icon, open := q, "search", ""
 			if strings.HasPrefix(q, "http://") || strings.HasPrefix(q, "https://") {
-				label, icon, open = activityURLHost(q), "globe", q
+				return add(thinkingChip{kind: chipWeb, id: q, label: activityURLHost(q), icon: "globe", open: q, tooltip: q})
 			}
-			return add(thinkingChip{kind: chipQuery, id: call.Use.ID, label: label, icon: icon, open: open, tooltip: q})
+			return add(thinkingChip{kind: chipQuery, id: call.Use.ID, label: q, icon: "search", tooltip: q})
 		}
 		_, name := transcript.ToolName(call.Use.Name)
 		return add(thinkingChip{kind: chipQuery, id: call.Use.ID, label: name, icon: "wrench", tooltip: name})
@@ -977,10 +1016,10 @@ func addCallChip(call *transcript.ToolCall, add func(thinkingChip) bool) bool {
 	return true
 }
 
-// stepChips derives a step's resource chips lazily: at most limit unique
-// chips are built, so a Script with hundreds of nested reads never mounts
-// more than the page shown. The total is the number of unique chips the step
-// has in all, so "+N more" matches what expanding reveals.
+// stepChips derives a step's unique resource chips and mounts at most limit
+// of them, so a Script with hundreds of nested reads never mounts more than
+// the page shown. The total is the number of unique chips the step has in
+// all, so "+N more" matches what expanding reveals.
 func (v *View) stepChips(g *activityGroup, step *thinkingStep, limit int) ([]thinkingChip, int) {
 	if step == nil || limit <= 0 {
 		return nil, 0
@@ -1003,12 +1042,10 @@ func (v *View) stepChips(g *activityGroup, step *thinkingStep, limit int) ([]thi
 		for i := range step.items {
 			addCallChip(step.items[i].call, add)
 		}
-		return out, len(seen)
 	case stepTool:
 		for i := range step.items {
 			addCallChip(step.items[i].call, add)
 		}
-		return out, len(seen)
 	case stepScript:
 		if step.call == nil {
 			return nil, 0
@@ -1016,9 +1053,98 @@ func (v *View) stepChips(g *activityGroup, step *thinkingStep, limit int) ([]thi
 		for _, nested := range step.call.Nested {
 			addCallChip(nested, add)
 		}
-		return out, len(seen)
+	default:
+		return nil, 0
 	}
-	return nil, 0
+	if hasDuplicateFileLabels(out) {
+		disambiguateFileChips(step, out)
+	}
+	return out, len(seen)
+}
+
+func hasDuplicateFileLabels(chips []thinkingChip) bool {
+	if len(chips) < 2 {
+		return false
+	}
+	seen := map[string]struct{}{}
+	for i := range chips {
+		if chips[i].kind != chipFile {
+			continue
+		}
+		if _, ok := seen[chips[i].label]; ok {
+			return true
+		}
+		seen[chips[i].label] = struct{}{}
+	}
+	return false
+}
+
+// disambiguateFileChips expands the labels of visible file chips whose base
+// name repeats in the step, so /repo/a/index.ts and /repo/b/index.ts read
+// a/index.ts and b/index.ts. It runs only when a visible label collides.
+func disambiguateFileChips(step *thinkingStep, chips []thinkingChip) {
+	need := map[string]bool{}
+	counts := map[string]int{}
+	for i := range chips {
+		if chips[i].kind == chipFile {
+			counts[chips[i].label]++
+		}
+	}
+	for label, n := range counts {
+		if n > 1 {
+			need[label] = true
+		}
+	}
+	paths := map[string][]string{}
+	seen := map[string]struct{}{}
+	collect := func(chip thinkingChip) bool {
+		if chip.kind != chipFile || !need[chip.label] {
+			return true
+		}
+		key := chipKey(chip)
+		if _, ok := seen[key]; ok {
+			return true
+		}
+		seen[key] = struct{}{}
+		paths[chip.label] = append(paths[chip.label], chip.open)
+		return true
+	}
+	switch step.kind {
+	case stepWorkstream, stepMetadata:
+		for i := range step.items {
+			addCallChip(step.items[i].call, collect)
+		}
+	case stepTool:
+		for i := range step.items {
+			addCallChip(step.items[i].call, collect)
+		}
+	case stepScript:
+		if step.call != nil {
+			for _, nested := range step.call.Nested {
+				addCallChip(nested, collect)
+			}
+		}
+	}
+	for i := range chips {
+		if chips[i].kind != chipFile || !need[chips[i].label] {
+			continue
+		}
+		list := paths[chips[i].label]
+		for depth := 2; depth <= 32; depth++ {
+			lab := pathTail(chips[i].open, depth)
+			unique := true
+			for _, p := range list {
+				if p != chips[i].open && pathTail(p, depth) == lab {
+					unique = false
+					break
+				}
+			}
+			if unique {
+				chips[i].label = lab
+				break
+			}
+		}
+	}
 }
 
 func (v *View) thinkingChips(g *activityGroup, step *thinkingStep) {

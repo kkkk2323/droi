@@ -1303,7 +1303,9 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 			firstToolsCallOffset = len(old.Blocks[lastOld].Calls)
 			if u != nil {
 				e := *old
-				e.CreatedAt = m.CreatedAt
+				if !notice {
+					e.CreatedAt = m.CreatedAt
+				}
 				e.IsError = e.IsError || isError
 				needCalls := firstToolsCallOffset + len(newBlocks[0].Calls)
 				var mergedCalls []*ToolCall
@@ -1340,14 +1342,18 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 			} else {
 				old.Blocks[lastOld].Calls = append(old.Blocks[lastOld].Calls, newBlocks[0].Calls...)
 				old.Blocks = append(old.Blocks, newBlocks[1:]...)
-				old.CreatedAt = m.CreatedAt
+				if !notice {
+					old.CreatedAt = m.CreatedAt
+				}
 				old.IsError = old.IsError || isError
 			}
 		} else {
 			blockOffset = len(old.Blocks)
 			if u != nil {
 				e := *old
-				e.CreatedAt = m.CreatedAt
+				if !notice {
+					e.CreatedAt = m.CreatedAt
+				}
 				e.IsError = e.IsError || isError
 				needBlocks := len(old.Blocks) + len(newBlocks)
 				var mergedBlocks []Block
@@ -1366,7 +1372,9 @@ func (bl *Builder) processMessageBlocks(m *protocol.FactoryDroidMessage, i int, 
 				}
 			} else {
 				old.Blocks = append(old.Blocks, newBlocks...)
-				old.CreatedAt = m.CreatedAt
+				if !notice {
+					old.CreatedAt = m.CreatedAt
+				}
 				old.IsError = old.IsError || isError
 			}
 		}

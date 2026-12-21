@@ -338,6 +338,12 @@ func TestUserOnlyNoticeBlocksAreMarked(t *testing.T) {
 	if len(blocks) != 2 || blocks[0].Notice || blocks[0].Text != "The real final answer." || !blocks[1].Notice || blocks[1].Text != "Model changed to X" {
 		t.Fatalf("blocks = %+v", blocks)
 	}
+	if entries[1].CreatedAt != 1000 {
+		t.Fatalf("the notice moved the entry's time to %v, want 1000", entries[1].CreatedAt)
+	}
+	if got := ReplyText(entries); got != "The real final answer." {
+		t.Fatalf("ReplyText = %q, want only the real reply", got)
+	}
 }
 
 func TestFormat(t *testing.T) {
