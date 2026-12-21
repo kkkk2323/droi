@@ -33,13 +33,14 @@ const (
 )
 
 type sidebarState struct {
-	querySig      *ui.Signal[string]
-	search        searchState
-	revealedSig   *ui.Signal[map[string]int]
-	renamingSig   *ui.Signal[string]
-	renameSig     *ui.Signal[string]
-	staleShownSig *ui.Signal[bool]
-	draftsRevSig  *ui.Signal[uint64]
+	querySig         *ui.Signal[string]
+	search           searchState
+	revealedSig      *ui.Signal[map[string]int]
+	renamingSig      *ui.Signal[string]
+	renameSig        *ui.Signal[string]
+	staleShownSig    *ui.Signal[bool]
+	draftsRevSig     *ui.Signal[uint64]
+	shortcutIndexSig *ui.Signal[map[string]int]
 	// searchBox is the search's text field, for the composer to leave the focus in.
 	searchBox ui.Element
 	// heldSig holds row sort keys while the pointer hovers the list so rows
@@ -70,6 +71,9 @@ func (st *sidebarState) init() {
 	}
 	if st.draftsRevSig == nil {
 		st.draftsRevSig = ui.NewSignal[uint64](0)
+	}
+	if st.shortcutIndexSig == nil {
+		st.shortcutIndexSig = ui.NewSignalFunc[map[string]int](nil, maps.Equal)
 	}
 	if st.heldSig == nil {
 		st.heldSig = ui.NewSignalFunc[map[string]sessions.Key](nil, nil)
@@ -126,6 +130,21 @@ type sidebarSlot struct {
 	key  string
 	kind sidebarItemKind
 	data *ui.Signal[sidebarItem]
+}
+
+// sidebarModel is what computeItems returns: the flattened rows and the
+// ⌘1…⌘9 shortcut numbers of the first nine visible Sessions.
+type sidebarModel struct {
+	items     []sidebarItem
+	shortcuts map[string]int
+}
+
+func shortcutMap(ids []string) map[string]int {
+	out := make(map[string]int, len(ids))
+	for i, id := range ids {
+		out[id] = i + 1
+	}
+	return out
 }
 
 func sameSidebarItem(a, b sidebarItem) bool {
@@ -600,12 +619,8 @@ func (a *App) numberedSessions() []string {
 // sessionShortcutIndex returns 1..9 if id is among the first 9 visible sidebar
 // sessions (for ⌘1…⌘9), or 0 otherwise.
 func (a *App) sessionShortcutIndex(id string) int {
-	for i, x := range a.numberedSessions() {
-		if x == id {
-			return i + 1
-		}
-	}
-	return 0
+	a.sidebar.init()
+	return a.sidebar.shortcutIndexSig.Get()[id]
 }
 
 // sidebarView is the web Client's SessionSidebar.
@@ -625,6 +640,7 @@ func (a *App) sidebarView() {
 	// before the Automations page was opened; load what is missing from its
 	// Watch apply, never from a memo or during render.
 	a.automations.init()
+	a.workstreams.ensure()
 	ui.WatchFunc(func() []string {
 		unread := a.unreadAutomationRuns()
 		if len(unread) == 0 {
@@ -680,6 +696,11 @@ func (a *App) sidebarView() {
 		_ = dayKeyMemo.Get()
 		return a.timeGroups(a.allListed(), pinsMemo.Get(), orderMemo.Get(), a.cfg.Now())
 	}, nil)
+	// workstreamLeads is shared by the sidebar's shortcut numbering and the
+	// Workstreams section so both list the same orchestrators.
+	workstreamLeads := ui.NewMemoFunc(func() []sessions.Summary {
+		return a.sortedByUse(a.liveOrchestrators(a.allListed()))
+	}, nil)
 
 	// Share the workspace order with paired phones whenever it changes.
 	ui.WatchFunc(wsGroupsMemo.Get, func(groups, _ []sessions.Group) {
@@ -692,7 +713,7 @@ func (a *App) sidebarView() {
 	// Slot signals are reconciled in WatchFunc's apply callback (never inside a
 	// Memo) so MyGo's OwnedWrites invariant stays strictly zero.
 	slotsSig := ui.NewSignalFunc[[]*sidebarSlot](nil, nil)
-	computeItems := func() []sidebarItem {
+	computeItems := func() sidebarModel {
 		listErr := a.listErrSig.Get()
 		listDone := a.listDoneSig.Get()
 		pins := pinsMemo.Get()
@@ -711,6 +732,12 @@ func (a *App) sidebarView() {
 		}
 
 		var items []sidebarItem
+		var shortcutIDs []string
+		addShortcut := func(id string) {
+			if len(shortcutIDs) < 9 {
+				shortcutIDs = append(shortcutIDs, id)
+			}
+		}
 		if listErr != "" {
 			items = append(items, sidebarItem{key: "err", kind: sbErr, label: listErr})
 		}
@@ -739,12 +766,18 @@ func (a *App) sidebarView() {
 						key: "live:" + x.SessionID, kind: sbSession,
 						session: x, flat: true,
 					})
+					addShortcut(x.SessionID)
 				}
 			}
 		}
 
 		// Workstreams section (mounted via workstream_sidebar.go)
 		items = append(items, sidebarItem{key: "workstreams-block", kind: sbWorkstreams})
+		if prefs.ShowWorkstreams.Get(a.prefs) && !a.foldedWorkspaces().Has(a.prefs, workstreamsSectionKey) {
+			for _, x := range workstreamLeads.Get() {
+				addShortcut(x.SessionID)
+			}
+		}
 
 		if byTime {
 			for _, g := range groups {
@@ -766,6 +799,7 @@ func (a *App) sidebarView() {
 						key: "session:" + x.SessionID, kind: sbSession,
 						session: x, flat: true, pinned: pins.Sessions[x.SessionID], place: g.Places[x.SessionID],
 					})
+					addShortcut(x.SessionID)
 				}
 				if hidden > 0 {
 					items = append(items, sidebarItem{
@@ -774,7 +808,7 @@ func (a *App) sidebarView() {
 					})
 				}
 			}
-			return items
+			return sidebarModel{items: items, shortcuts: shortcutMap(shortcutIDs)}
 		}
 
 		// Workspace view
@@ -832,6 +866,7 @@ func (a *App) sidebarView() {
 					key: "session:" + x.SessionID, kind: sbSession,
 					session: x, flat: flat, pinned: pins.Sessions[x.SessionID],
 				})
+				addShortcut(x.SessionID)
 			}
 			if hidden > 0 {
 				items = append(items, sidebarItem{
@@ -902,10 +937,11 @@ func (a *App) sidebarView() {
 		if recents != nil {
 			appendWorkspace(*recents)
 		}
-		return items
+		return sidebarModel{items: items, shortcuts: shortcutMap(shortcutIDs)}
 	}
-	ui.WatchFunc(computeItems, func(items, _ []sidebarItem) {
-		slotsSig.Set(a.reconcileSidebarSlots(items))
+	ui.WatchFunc(computeItems, func(m, _ sidebarModel) {
+		slotsSig.Set(a.reconcileSidebarSlots(m.items))
+		a.sidebar.shortcutIndexSig.Set(m.shortcuts)
 	}, nil)
 
 	ui.Column().Role(ui.RoleGroup).Label(L("Sessions")).Style(
@@ -985,7 +1021,7 @@ func (a *App) sidebarView() {
 			})
 		}, func() {
 			ui.List(slotsSig, func(sl *sidebarSlot) string { return sl.key }, func(sl *sidebarSlot, _ ui.ListRow) {
-				a.renderSidebarSlot(sl, selectedSel, renamingSel, liftedBusyMemo.Get)
+				a.renderSidebarSlot(sl, selectedSel, renamingSel, liftedBusyMemo.Get, workstreamLeads)
 			}).
 				EstimatedRowHeight(k.Px(44)).
 				Overscan(6).
@@ -1024,6 +1060,7 @@ func (a *App) renderSidebarSlot(
 	selectedSel *ui.Selector[string],
 	renamingSel *ui.Selector[string],
 	liftedBusy func() map[string]activity.Activity,
+	workstreamLeads *ui.Memo[[]sessions.Summary],
 ) {
 	k, t := a.kit, a.kit.T
 	switch sl.kind {
@@ -1040,7 +1077,7 @@ func (a *App) renderSidebarSlot(
 			s.Padding(k.Px(4), k.Px(8)),
 		)
 	case sbWorkstreams:
-		a.workstreamsSection()
+		a.workstreamsSection(workstreamLeads)
 	case sbSectionHeader:
 		a.renderSectionHeaderSlot(sl, liftedBusy)
 	case sbWorkspaceHeader:
@@ -1541,18 +1578,15 @@ func (a *App) sessionRowElement(itemSig *ui.Signal[sidebarItem], selectedSel *ui
 			})
 
 			ui.Spacer()
-			showShortcut := func() bool {
-				return c.Modifiers() == ui.Cmd && a.sessionShortcutIndex(id) > 0
-			}
 			kit.TextOf(k, func() string {
-				if showShortcut() {
-					return shortcut(sessionCommand(a.sessionShortcutIndex(id)))
+				if n := a.sessionShortcutIndex(id); n > 0 && c.Modifiers() == ui.Cmd {
+					return shortcut(sessionCommand(n))
 				}
 				times, _ := a.sessionTimes()
 				return relativeTime(time.UnixMilli(sessions.UsedAt(itemSig.Get().session, times)), a.now())
 			}, k.Dense(10, 11), k.Dense(15, 16.5)).Style(
 				s.TextColor(func() s.Color {
-					if showShortcut() {
+					if a.sessionShortcutIndex(id) > 0 && c.Modifiers() == ui.Cmd {
 						return t.Foreground
 					}
 					return t.SidebarMutedForeground

@@ -23,13 +23,9 @@ const workstreamsSectionKey = "droi:workstreams"
 // workstreamsSection is the sidebar's Workstreams: one row for each, which is
 // its orchestrator's Session, under a title that folds them and starts a
 // new one. Their agents are in the page of the Workstream.
-func (a *App) workstreamsSection() {
+func (a *App) workstreamsSection(sorted *ui.Memo[[]sessions.Summary]) {
 	a.workstreams.ensure()
 	k := a.kit
-
-	sorted := ui.NewMemoFunc(func() []sessions.Summary {
-		return a.sortedByUse(a.liveOrchestrators(a.allListed()))
-	}, nil)
 
 	visible := ui.NewMemo(func() bool {
 		a.prefsRev()
@@ -284,24 +280,22 @@ func (a *App) workstreamRow(sessionID string, initial sessions.Summary) {
 						ui.Show(unreadFn, func() {
 							kit.Dot(k.Px(6), t.Info).Role(ui.RoleImage).Label(L("Unread"))
 						})
-						showShortcut := func() bool {
-							n := a.sessionShortcutIndex(sessionID)
-							return n > 0 && n <= 9 && c.Modifiers() == ui.Cmd
-						}
-						ui.Show(showShortcut, func() {
-							kit.TextOf(k, func() string {
-								n := a.sessionShortcutIndex(sessionID)
-								if n <= 0 || n > 9 {
-									return ""
-								}
+						kit.TextOf(k, func() string {
+							if n := a.sessionShortcutIndex(sessionID); n > 0 && c.Modifiers() == ui.Cmd {
 								return shortcut(sessionCommand(n))
-							}, 11, k.Dense(15, 16.5)).Style(s.TextColor(t.Foreground), s.FontFeatures("tnum"), s.NoShrink(true))
-						}, func() {
-							kit.TextOf(k, func() string {
-								times, _ := a.sessionTimes()
-								return relativeTime(time.UnixMilli(sessions.UsedAt(sumMemo.Get(), times)), a.now())
-							}, k.Dense(10, 11), k.Dense(15, 16.5)).Style(s.TextColor(t.SidebarMutedForeground), s.FontFeatures("tnum"), s.NoShrink(true))
-						})
+							}
+							times, _ := a.sessionTimes()
+							return relativeTime(time.UnixMilli(sessions.UsedAt(sumMemo.Get(), times)), a.now())
+						}, k.Dense(10, 11), k.Dense(15, 16.5)).Style(
+							s.TextColor(func() s.Color {
+								if a.sessionShortcutIndex(sessionID) > 0 && c.Modifiers() == ui.Cmd {
+									return t.Foreground
+								}
+								return t.SidebarMutedForeground
+							}),
+							s.FontFeatures("tnum"),
+							s.NoShrink(true),
+						)
 					})
 					a.rowStatus(sessionID, 8)
 				})
