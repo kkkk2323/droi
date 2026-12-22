@@ -99,7 +99,7 @@ func TestWakeInThinkingStateScreenshot(t *testing.T) {
 	h.clickPrefix(header)
 	h.until("the wake step in the timeline", func() bool {
 		return h.hasText(l10n.L("Steps")) && h.hasText(l10n.L("Background Script finished")) &&
-			h.hasText("Execute") && h.hasText("Script · Execute · Grep")
+			h.hasText(l10n.L("Ran script"))
 	})
 	h.frame()
 	expanded := h.tt.Image()

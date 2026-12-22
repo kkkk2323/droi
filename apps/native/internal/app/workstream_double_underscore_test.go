@@ -105,14 +105,14 @@ func TestDoubleUnderscoreWorkstreamScriptsAndReadOnlyFolding(t *testing.T) {
 	}
 	h.click(header)
 	h.until("the Script steps and chips", func() bool {
-		return h.finds("Script · list_agents") && h.hasText("Script · update_task · write_shared_file") &&
+		return h.finds("Looked up 1 time") && h.hasText("Updated 1 task, wrote 1 shared file") &&
 			h.hasText("TASK-7") && h.hasText("TASK-8") && h.hasText("Audit theme") && h.hasText("plan.md") &&
 			h.hasText("gRPC endpoints")
 	})
 	if h.hasText("droi-workstream__") {
 		t.Fatalf("a raw double-underscore Workstream name leaked after expanding: %q", h.tt.Texts())
 	}
-	updateScript, ok := h.findPrefix("Script · update_task · create_task")
+	updateScript, ok := h.findPrefix("Updated 1 task, created 1 task")
 	if !ok {
 		t.Fatalf("no update Script step in %q", h.tt.Texts())
 	}
@@ -124,7 +124,7 @@ func TestDoubleUnderscoreWorkstreamScriptsAndReadOnlyFolding(t *testing.T) {
 	if h.hasText("droi-workstream__") {
 		t.Fatalf("a raw double-underscore Workstream name leaked in the detail: %q", h.tt.Texts())
 	}
-	h.click("Script · list_agents")
+	h.click("Looked up 1 time")
 	h.until("the read-only Script detail and output", func() bool {
 		return h.hasText("SOURCE") && h.hasText("Available agents: gRPC endpoints, Client switch")
 	})

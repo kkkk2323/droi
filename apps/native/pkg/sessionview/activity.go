@@ -76,7 +76,6 @@ type activityCurrent struct {
 	tool    string
 	arg     string
 	comment string
-	summary string
 	call    *transcript.ToolCall
 }
 
@@ -595,12 +594,7 @@ func currentOfTool(call *transcript.ToolCall) activityCurrent {
 }
 
 func (v *View) currentOfScript(call *transcript.ToolCall) activityCurrent {
-	c := activityCurrent{kind: curScript, call: call}
-	c.comment = transcript.ScriptSectionComment(call, v.scriptSections(call))
-	if c.comment == "" {
-		c.summary = transcript.ScriptSummary(call)
-	}
-	return c
+	return activityCurrent{kind: curScript, call: call, comment: transcript.ScriptSectionComment(call, v.scriptSections(call))}
 }
 
 func activityCurrentText(c activityCurrent) (main, mono string) {
@@ -608,12 +602,8 @@ func activityCurrentText(c activityCurrent) (main, mono string) {
 	case curThinking:
 		return l10n.L("Thinking"), ""
 	case curScript:
-		main = l10n.L("Running Script")
-		if c.comment != "" {
-			mono = c.comment
-		} else if c.summary != "" {
-			mono = "· " + c.summary
-		}
+		main = l10n.L("Running script")
+		mono = c.comment
 		return main, mono
 	case curTool:
 		if c.call != nil {
@@ -735,6 +725,7 @@ func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
 		return scriptNestedRunning
 	case transcript.CallFailed:
 		s.failed++
+		s.addCount(call)
 		return scriptNestedFailed
 	}
 	s.addCount(call)
@@ -804,6 +795,7 @@ func (s *scriptActivityState) remove(i int) {
 		s.running--
 	case scriptNestedFailed:
 		s.failed--
+		s.removeCount(call)
 	default:
 		s.removeCount(call)
 	}
@@ -1155,14 +1147,15 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				scriptRunning = true
 			}
 			it.running = scriptRunning
-			scriptFailed := !scriptRunning && (callIsError(it.call) || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled" || stt.failed > 0)
-			if scriptFailed {
+			scriptRunFailed := !scriptRunning && (callIsError(it.call) || run.Status == "failed" || run.Status == "cancelled" || run.Status == "stalled")
+			nestedFailed := !scriptRunning && stt.failed > 0
+			if scriptRunFailed || nestedFailed {
 				it.failed = true
 				g.failed += max(1, stt.failed)
 			}
 			st := thinkingStep{id: it.key, kind: stepScript, call: it.call, startedAt: start, endedAt: end, counts: stt.counts}
 			switch {
-			case scriptFailed:
+			case scriptRunFailed:
 				st.status = stepFailedStatus
 				st.error = activityRunError(run, it.call)
 			case scriptRunning:
@@ -1597,6 +1590,88 @@ func activityPhrases(g *activityGroup) []string {
 	return out
 }
 
+// scriptParentPhrases names a Script step's actions in natural language, in
+// priority order: files, commands, Workstream actions, reads, searches and
+// other tools. It keeps the two most important phrases for the parent row.
+func scriptParentPhrases(c activityCounts) []string {
+	out := make([]string, 0, 2)
+	add := func(text string) {
+		if len(out) < 2 {
+			out = append(out, text)
+		}
+	}
+	switch {
+	case c.edits > 0 && c.creates > 0:
+		add(countL(c.edits+c.creates, l10n.N("Changed %d file"), l10n.N("Changed %d files")))
+	case c.edits > 0:
+		add(countL(c.edits, l10n.N("Edited %d file"), l10n.N("Edited %d files")))
+	case c.creates > 0:
+		add(countL(c.creates, l10n.N("Created %d file"), l10n.N("Created %d files")))
+	}
+	if c.commands > 0 {
+		add(countL(c.commands, l10n.N("Ran %d command"), l10n.N("Ran %d commands")))
+	}
+	if c.updatedTasks > 0 {
+		add(countL(c.updatedTasks, l10n.N("Updated %d task"), l10n.N("Updated %d tasks")))
+	}
+	if c.createdTasks > 0 {
+		add(countL(c.createdTasks, l10n.N("Created %d task"), l10n.N("Created %d tasks")))
+	}
+	if c.deletedTasks > 0 {
+		add(countL(c.deletedTasks, l10n.N("Deleted %d task"), l10n.N("Deleted %d tasks")))
+	}
+	if c.messagedAgents > 0 {
+		add(countL(c.messagedAgents, l10n.N("Messaged %d agent"), l10n.N("Messaged %d agents")))
+	}
+	if c.spawnedAgents > 0 {
+		add(countL(c.spawnedAgents, l10n.N("Spawned %d agent"), l10n.N("Spawned %d agents")))
+	}
+	if c.wroteSharedFiles > 0 {
+		add(countL(c.wroteSharedFiles, l10n.N("Wrote %d shared file"), l10n.N("Wrote %d shared files")))
+	}
+	if c.reports > 0 {
+		add(countL(c.reports, l10n.N("Sent %d report"), l10n.N("Sent %d reports")))
+	}
+	if c.reads > 0 {
+		add(countL(c.reads, l10n.N("Read %d file"), l10n.N("Read %d files")))
+	}
+	if c.searches > 0 {
+		add(countL(c.searches, l10n.N("Searched %d time"), l10n.N("Searched %d times")))
+	}
+	if c.lookups > 0 {
+		add(countL(c.lookups, l10n.N("Looked up %d time"), l10n.N("Looked up %d times")))
+	}
+	if c.other > 0 {
+		add(countL(c.other, l10n.N("Ran %d tool"), l10n.N("Ran %d tools")))
+	}
+	return out
+}
+
+// scriptParentLabel joins a Script step's semantic phrases as one sentence:
+// the second phrase starts lowercase in English and the locale's comma
+// separates them.
+func scriptParentLabel(c activityCounts) string {
+	phrases := scriptParentPhrases(c)
+	switch len(phrases) {
+	case 0:
+		return ""
+	case 1:
+		return phrases[0]
+	}
+	return l10n.L("%s, %s", phrases[0], lowerPhraseStart(phrases[1]))
+}
+
+func lowerPhraseStart(text string) string {
+	if text == "" {
+		return text
+	}
+	r := []rune(text)
+	if r[0] >= 'A' && r[0] <= 'Z' {
+		r[0] += 'a' - 'A'
+	}
+	return string(r)
+}
+
 // activityFailedFallback names the first failed step of a turn whose only
 // actions failed, so the summary says what failed beside the count.
 func activityFailedFallback(g *activityGroup) string {
@@ -1676,7 +1751,7 @@ func activityFallbackPhrase(g *activityGroup) string {
 		case stepMetadata:
 			return activityMetadataLabel(step.call)
 		case stepScript:
-			return l10nScript()
+			return l10n.L("Ran script")
 		case stepWait:
 			return l10n.L("Waited for Script")
 		case stepAsk:
@@ -1688,8 +1763,6 @@ func activityFallbackPhrase(g *activityGroup) string {
 	}
 	return l10n.L("Completed")
 }
-
-func l10nScript() string { return l10n.L("Script") }
 
 // activityPlainSummary is the summary without timing, for accessible labels.
 func activityPlainSummary(g *activityGroup) string {
@@ -1908,13 +1981,7 @@ func activityStepRunningLabel(step *thinkingStep) string {
 	case stepWake:
 		return activityWakeStepLabel(step)
 	case stepScript:
-		label := l10n.L("Running Script")
-		if step.call != nil {
-			if s := transcript.ScriptSummary(step.call); s != "" {
-				label += " · " + s
-			}
-		}
-		return label
+		return l10n.L("Running script")
 	case stepWait:
 		return l10n.L("Waiting for Script")
 	case stepWorkstream:
@@ -1953,7 +2020,10 @@ func activityStepFailedLabel(step *thinkingStep) string {
 	case stepWake:
 		return activityWakeStepLabel(step)
 	case stepScript:
-		return l10n.L("Failed to run %s", l10n.L("Script"))
+		if label := scriptParentLabel(step.counts); label != "" {
+			return label
+		}
+		return l10n.L("Failed to run script")
 	case stepWait:
 		return l10n.L("Failed to run %s", transcript.WaitForScriptTool)
 	case stepWorkstream:
@@ -1990,13 +2060,10 @@ func activityStepDoneLabel(step *thinkingStep) string {
 	case stepWake:
 		return activityWakeStepLabel(step)
 	case stepScript:
-		label := l10n.L("Script")
-		if step.call != nil {
-			if s := transcript.ScriptSummary(step.call); s != "" {
-				label += " · " + s
-			}
+		if label := scriptParentLabel(step.counts); label != "" {
+			return label
 		}
-		return label
+		return l10n.L("Ran script")
 	case stepWait:
 		return l10n.L("Waited for Script")
 	case stepWorkstream:

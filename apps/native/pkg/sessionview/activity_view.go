@@ -872,11 +872,26 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 		dur := func() float64 {
 			return activityStepDurationMs(activityStepAt(slot, step.id, &step), now())
 		}
-		ui.Show(func() bool { return dur() > 0 }, func() {
-			kit.TextOf(k, func() string { return transcript.FormatDuration(dur()) }, 11.5, 20).AccessHidden(true).Style(
-				s.TextColor(t.MutedForeground.Alpha(0.65)), s.FontFeatures("tnum"), s.NoShrink(true),
-			)
-		})
+		trailing := func() {
+			if step.kind == stepScript {
+				k.Icon("code", 12, t.MutedForeground.Alpha(0.5)).AccessHidden(true).Style(
+					s.NoShrink(true),
+					s.Opacity(func() float32 { return 0 }),
+					s.GroupHover(s.Opacity(1)),
+					s.GroupFocusWithin(s.Opacity(1)),
+				)
+			}
+			ui.Show(func() bool { return dur() > 0 }, func() {
+				kit.TextOf(k, func() string { return transcript.FormatDuration(dur()) }, 11.5, 20).AccessHidden(true).Style(
+					s.TextColor(t.MutedForeground.Alpha(scriptTimeAlpha(t))), s.FontFeatures("tnum"), s.NoShrink(true),
+				)
+			})
+		}
+		if step.kind == stepScript {
+			ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(8)), s.NoShrink(true)).Children(trailing)
+		} else {
+			trailing()
+		}
 	}
 	ui.Row().Style(s.Align(s.Start), s.Gap(k.Px(10))).Children(func() {
 		v.thinkingGutter(k, t, step, first, last)
@@ -907,6 +922,9 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 			)
 			p.Trigger.Children(content)
 			v.thinkingChips(slot, &step)
+			if step.kind == stepScript {
+				v.thinkingScriptSubsteps(slot, &step, now)
+			}
 			p.Panel(func(panel ui.Element) {
 				panel.Style(s.PaddingTop(k.Px(6)), s.PaddingBottom(k.Px(2)))
 				ui.DynamicOn(func() *activityGroup { return slot.data.Get().activity }, func(cur *activityGroup) {

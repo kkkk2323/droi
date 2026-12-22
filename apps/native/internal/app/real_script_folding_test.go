@@ -125,12 +125,12 @@ func TestZeroNestedScriptFoldsIntoThinkingStateAndShowsOutput(t *testing.T) {
 	var header string
 	h.until("the Thinking State header", func() bool {
 		var ok bool
-		header, ok = h.findPrefix("Script · ")
+		header, ok = h.findPrefix("Ran script")
 		return ok
 	})
 	h.click(header)
-	h.until("the Script step", func() bool { return h.hasText("Script") })
-	h.click("Script")
+	h.until("the Script step", func() bool { return h.textCount("Ran script") > 0 })
+	h.click("Ran script")
 	h.until("the Script output", func() bool { return h.hasText("printed output") })
 }
 
@@ -197,21 +197,21 @@ func TestRealScriptsWithTextOutputFoldIntoOneActivitySummary(t *testing.T) {
 	h.click(summaryLabel)
 	h.until("the flat timeline", func() bool {
 		return h.hasText("Steps") &&
-			h.hasText("Script · web_search_exa · Read · Glob · Grep") &&
-			h.hasText("Script · web_fetch_exa · Read · Grep") &&
+			h.hasText("Read 3 files, searched 3 times") &&
+			h.hasText("Read 4 files, searched 2 times") &&
 			h.textCount("Thought") == 4 && h.hasText("Edited 1 file")
 	})
 	if !h.hasText("theme.go") || !h.hasText("tokens.go") {
 		t.Fatalf("resource chips missing: %q", h.tt.Texts())
 	}
-	h.click("Script · web_search_exa · Read · Glob · Grep")
+	h.click("Read 3 files, searched 3 times")
 	h.until("the first Script output", func() bool {
 		return h.hasText("Search found 2 theme references.") && h.hasText("SOURCE") && h.hasText("INPUTS.NOTES") &&
 			h.hasText("theme notes") && h.hasText("6 calls") && h.hasText("/tmp/droi-script-s1.log")
 	})
 	h.tt.Scroll(ui.Point{X: 450, Y: 320}, 0, 2600)
 	h.frame()
-	h.click("Script · web_fetch_exa · Read · Grep")
+	h.click("Read 4 files, searched 2 times")
 	h.until("the second Script output", func() bool {
 		return h.hasText("Fetched the theme docs and found 4 contrast mentions.") && h.hasText("/tmp/droi-script-s2.log")
 	})
