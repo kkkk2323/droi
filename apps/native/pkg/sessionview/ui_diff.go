@@ -2,6 +2,8 @@ package sessionview
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -95,6 +97,7 @@ func (m *Markdown) diffCard(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], b 
 		}
 		return layout.Get()
 	})
+	collapsedFiles := ui.NewSignalFunc(map[int]bool{}, maps.Equal)
 	root := ui.Column().Role(ui.RoleGroup).Label(l10n.L("Diff")).Style(
 		theme.Surface(t.Card, t.Border, k.Px(10)), s.Overflow(s.Clip), s.MinWidth(0), s.AlignSelf(s.Stretch),
 	)
@@ -123,22 +126,36 @@ func (m *Markdown) diffCard(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], b 
 			}
 			return true
 		})
+		// Slots depend only on how many files there are, so appending hunks
+		// never remakes a file section or loses its fold state.
+		slotsMemo := ui.NewMemoFunc(func() []diffFileSlot {
+			files := dataMemo.Get().Files
+			slots := make([]diffFileSlot, len(files))
+			for i := range files {
+				slots[i] = diffFileSlot{Index: i}
+			}
+			return slots
+		}, slices.Equal)
 		ui.Show(func() bool { return len(filesMemo.Get()) == 0 }, func() {
-			diffEmptyBody(k, dataMemo)
+			diffEmptyBody(k, nil)
 		})
-		ui.For(filesMemo, func(f mdblocks.DiffFile) string { return strconv.Itoa(f.Index) }, func(f mdblocks.DiffFile) {
-			idx := f.Index
+		ui.For(slotsMemo, func(sl diffFileSlot) string { return strconv.Itoa(sl.Index) }, func(sl diffFileSlot) {
+			idx := sl.Index
 			fileAt := func() mdblocks.DiffFile {
-				files := filesMemo.Get()
+				files := dataMemo.Get().Files
 				if idx >= 0 && idx < len(files) {
 					return files[idx]
 				}
-				return f
+				return mdblocks.DiffFile{Index: idx}
 			}
-			diffFileSection(k, filesMemo, idx, fileAt, effectiveLayout, lang)
+			diffFileSection(k, filesMemo, idx, fileAt, effectiveLayout, lang, collapsedFiles)
 		})
 	})
 }
+
+// diffFileSlot is the stable ui.For item of a diff file: only its index,
+// never its changing hunks, so streaming updates keep the section mounted.
+type diffFileSlot struct{ Index int }
 
 func diffHeader(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], layout *ui.Signal[int], narrow *ui.Signal[bool], copyPatch func()) {
 	t := k.T
@@ -189,12 +206,11 @@ func diffHeader(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], layout *ui.Sig
 	})
 }
 
-func diffEmptyBody(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData]) {
+func diffEmptyBody(k *kit.Kit, file func() mdblocks.DiffFile) {
 	t := k.T
 	ui.Row().Style(s.Padding(k.Px(10), k.Px(12))).Children(func() {
 		kit.TextOf(k, func() string {
-			d := dataMemo.Get()
-			if len(d.Files) > 0 && d.Files[0].Binary {
+			if file != nil && file().Binary {
 				return l10n.L("Binary file")
 			}
 			return l10n.L("No textual changes")
@@ -202,9 +218,23 @@ func diffEmptyBody(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData]) {
 	})
 }
 
-func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx int, fileAt func() mdblocks.DiffFile, effectiveLayout *ui.Memo[int], lang string) {
+func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx int, fileAt func() mdblocks.DiffFile, effectiveLayout *ui.Memo[int], lang string, collapsedFiles *ui.Signal[map[int]bool]) {
 	t := k.T
-	collapsed := ui.NewSignal(false)
+	isCollapsed := func() bool {
+		return collapsedFiles.Get()[idx]
+	}
+	setCollapsed := func(c bool) {
+		next := maps.Clone(collapsedFiles.Peek())
+		if next == nil {
+			next = map[int]bool{}
+		}
+		if c {
+			next[idx] = true
+		} else {
+			delete(next, idx)
+		}
+		collapsedFiles.Set(next)
+	}
 	state := &editor.DiffState{
 		Layout:          editor.DiffUnified,
 		FitContent:      true,
@@ -220,19 +250,18 @@ func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx in
 		if key == "" {
 			return
 		}
-		state.SetPatch(toEditorPatch(fileAt()))
-		if lang != "" {
-			if l := editor.LanguageFor(lang); l != nil {
-				state.Old.SetLanguage(l)
-				state.New.SetLanguage(l)
-			}
+		f := fileAt()
+		state.SetPatch(toEditorPatch(f))
+		if l := diffLanguage(lang, f); l != nil {
+			state.Old.SetLanguage(l)
+			state.New.SetLanguage(l)
 		}
 	})
 	ui.Show(func() bool { return len(filesMemo.Get()) > 1 }, func() {
 		sub := ui.ButtonBase().Role(ui.RoleButton).Label(func() string {
 			return l10n.L("Toggle %s", fileAt().DisplayName())
-		}).Expanded(func() bool { return !collapsed.Get() }).OnClick(func() {
-			collapsed.Set(!collapsed.Peek())
+		}).Expanded(func() bool { return !isCollapsed() }).OnClick(func() {
+			setCollapsed(!isCollapsed())
 		})
 		sub.Style(
 			s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(k.Px(6)),
@@ -244,7 +273,7 @@ func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx in
 			sub.Style(s.BorderWidth(1, 0, 0, 0), s.BorderColor(t.Border))
 		}
 		sub.Children(func() {
-			ui.DynamicOn(collapsed.Get, func(c bool) {
+			ui.DynamicOn(isCollapsed, func(c bool) {
 				name := "chevron-down"
 				if c {
 					name = "chevron-right"
@@ -263,16 +292,44 @@ func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx in
 			ui.Spacer()
 		})
 	})
-	ui.Show(func() bool { return !collapsed.Get() }, func() {
-		ui.DynamicOn(effectiveLayout.Get, func(layout int) {
-			if layout == 0 {
-				state.Layout = editor.DiffUnified
-			} else {
-				state.Layout = editor.DiffSplit
-			}
-			editor.DiffView(state).Style(s.Width(s.Fill), s.Background(t.Card), s.MinWidth(0))
+	ui.Show(func() bool { return !isCollapsed() }, func() {
+		ui.Show(func() bool { return len(fileAt().Hunks) > 0 }, func() {
+			ui.DynamicOn(effectiveLayout.Get, func(layout int) {
+				if layout == 0 {
+					state.Layout = editor.DiffUnified
+				} else {
+					state.Layout = editor.DiffSplit
+				}
+				editor.DiffView(state).Style(s.Width(s.Fill), s.Background(t.Card), s.MinWidth(0))
+			})
+		}, func() {
+			diffEmptyBody(k, fileAt)
 		})
 	})
+}
+
+// diffLanguage picks the syntax language: the lang meta when given, else
+// the file name's extension.
+func diffLanguage(kind string, f mdblocks.DiffFile) *editor.Language {
+	if kind != "" {
+		if l := editor.LanguageNamed(kind); l != nil {
+			return l
+		}
+		if l := editor.LanguageFor(kind); l != nil {
+			return l
+		}
+	}
+	name := f.NewName
+	if name == "" {
+		name = f.OldName
+	}
+	if name == "" {
+		name = f.FallbackName
+	}
+	if name == "" {
+		return nil
+	}
+	return editor.LanguageFor(name)
 }
 
 func toEditorPatch(f mdblocks.DiffFile) editor.FilePatch {

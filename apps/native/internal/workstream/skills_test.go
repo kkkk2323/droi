@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
+	"github.com/kkkk2323/droi/apps/native/pkg/jsonrender"
+	"github.com/kkkk2323/droi/apps/native/pkg/mdblocks"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 )
 
@@ -213,5 +215,86 @@ func TestTheResearchStarterBriefsTheOrchestratorBeforeTheGoal(t *testing.T) {
 	}
 	if n := len(f.requests("daemon.initialize_session")); n != before {
 		t.Fatalf("a refused starter started %d Sessions", n-before)
+	}
+}
+
+// extractSkillFence reads the first fence starting with marker (such as
+// "```plot") from text, returning its info string and body.
+func extractSkillFence(t *testing.T, text, marker string) (info, body string) {
+	t.Helper()
+	start := strings.Index(text, marker)
+	if start < 0 {
+		t.Fatalf("no %s fence", marker)
+	}
+	lineEnd := strings.IndexByte(text[start:], '\n')
+	if lineEnd < 0 {
+		t.Fatalf("unclosed %s opener", marker)
+	}
+	line := text[start : start+lineEnd]
+	n := 0
+	for n < len(line) && line[n] == '`' {
+		n++
+	}
+	info = strings.TrimSpace(line[n:])
+	bodyStart := start + lineEnd + 1
+	closeMarker := "\n" + strings.Repeat("`", n)
+	end := strings.Index(text[bodyStart:], closeMarker)
+	if end < 0 {
+		t.Fatalf("unclosed %s fence", marker)
+	}
+	return info, text[bodyStart : bodyStart+end]
+}
+
+func TestTheGenerativeUISkillExamplesParse(t *testing.T) {
+	text := BuiltinSkills()[SkillGenerativeUI]
+	if text == "" {
+		t.Fatal("no generative-ui skill")
+	}
+
+	info, body := extractSkillFence(t, text, "```plot")
+	plot := mdblocks.ParsePlot(info, body+"\n")
+	if !plot.HasData() || plot.Type != "line" || plot.Title != "API latency" || plot.Unit != "ms" || len(plot.Series) != 2 || plot.Series[0].Name != "p50" || plot.Series[1].Name != "p95" {
+		t.Fatalf("plot example = %+v", plot)
+	}
+
+	info, body = extractSkillFence(t, text, "```diff")
+	diff := mdblocks.ParseDiff(info, body+"\n")
+	if !diff.Recognized || len(diff.Files) != 1 || diff.Files[0].DisplayName() != "src/auth.ts" || diff.Added != 2 || diff.Deleted != 1 || diff.Title != "Refresh token" {
+		t.Fatalf("diff example = %+v", diff)
+	}
+
+	info, body = extractSkillFence(t, text, "```metrics")
+	metrics := mdblocks.ParseMetrics(info, body+"\n")
+	if metrics.Title != "Release health" || len(metrics.Items) != 3 || metrics.Items[0].Label != "Requests" || metrics.Items[1].Delta != "-32ms" {
+		t.Fatalf("metrics example = %+v", metrics)
+	}
+
+	// The tabs example sits in a 4-backtick fence, so the outer fence is
+	// literal Markdown, and its inner content parses as three tabs.
+	start := strings.Index(text, "````markdown")
+	if start < 0 {
+		t.Fatal("no tabs example fence")
+	}
+	end := strings.Index(text[start:], "\n````")
+	if end < 0 {
+		t.Fatal("unclosed tabs example fence")
+	}
+	rawFence := text[start : start+end+len("\n````")]
+	if segs := jsonrender.SplitReply(rawFence); len(segs) != 1 || segs[0].Kind != jsonrender.Markdown {
+		t.Fatalf("tabs example fence was parsed as blocks: %+v", segs)
+	}
+	_, tabsBody := extractSkillFence(t, text, "````markdown")
+	segs := jsonrender.SplitReply(tabsBody)
+	if len(segs) != 1 || segs[0].Kind != jsonrender.Tabs || segs[0].Tabs == nil || len(segs[0].Tabs.Tabs) != 3 {
+		t.Fatalf("tabs example = %+v", segs)
+	}
+	labels := []string{segs[0].Tabs.Tabs[0].Label, segs[0].Tabs.Tabs[1].Label, segs[0].Tabs.Tabs[2].Label}
+	if !slices.Equal(labels, []string{"Summary", "Chart", "Notes"}) {
+		t.Fatalf("tab labels = %v", labels)
+	}
+	chart := segs[0].Tabs.Tabs[1].Content
+	pinfo, pbody := extractSkillFence(t, chart, "```plot")
+	if p := mdblocks.ParsePlot(pinfo, pbody+"\n"); !p.HasData() || p.Title != "Latency" {
+		t.Fatalf("plot inside tabs example = %+v", p)
 	}
 }

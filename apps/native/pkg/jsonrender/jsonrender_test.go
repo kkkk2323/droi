@@ -281,3 +281,97 @@ func TestHasUIBlocksAndNeedsSplit(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitReplyCommonMarkFences(t *testing.T) {
+	t.Run("four-backtick fence hides plot and tabs", func(t *testing.T) {
+		text := "````markdown\n```plot\n:::tabs\n:::tab[Fake]\nbody\n:::\n```\n````"
+		if got := SplitReply(text); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: text}}) {
+			t.Fatalf("got %+v", got)
+		}
+		if HasUIBlocks(text) || NeedsSplit(text) {
+			t.Errorf("a 4-backtick example was detected as UI: HasUIBlocks=%v NeedsSplit=%v", HasUIBlocks(text), NeedsSplit(text))
+		}
+	})
+	t.Run("three-backtick fence with info does not close on inner plot fence", func(t *testing.T) {
+		text := "```markdown\n```plot\n:::tabs\n:::tab[Fake]\nbody\n:::\n```"
+		if got := SplitReply(text); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: text}}) {
+			t.Fatalf("got %+v", got)
+		}
+		if HasUIBlocks(text) || NeedsSplit(text) {
+			t.Errorf("inner plot fence was detected: %v %v", HasUIBlocks(text), NeedsSplit(text))
+		}
+	})
+	t.Run("four-backtick fence hides render tags", func(t *testing.T) {
+		text := "````markdown\n```html\n<json-render>{\"root\":\"x\",\"elements\":{}}</json-render>\n```\n````"
+		if got := SplitReply(text); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: text}}) {
+			t.Fatalf("got %+v", got)
+		}
+		if HasUIBlocks(text) || NeedsSplit(text) {
+			t.Errorf("render tag in fence was detected")
+		}
+	})
+	t.Run("four-backtick fence inside tab content stays literal recursively", func(t *testing.T) {
+		reply := ":::tabs\n:::tab[A]\n````markdown\n```plot\n:::tabs\n:::tab[Fake]\nbody\n:::\n```\n````\n:::"
+		segs := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Tabs}) || len(segs[0].Tabs.Tabs) != 1 {
+			t.Fatalf("outer = %+v", segs)
+		}
+		content := segs[0].Tabs.Tabs[0].Content
+		if got := SplitReply(content); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: content}}) {
+			t.Fatalf("recursive content = %+v", got)
+		}
+		if HasUIBlocks(content) {
+			t.Errorf("recursive content reported UI blocks")
+		}
+	})
+	t.Run("closing fence must have no info string", func(t *testing.T) {
+		text := "```markdown\n:::tabs\n```plot\n:::tab[Fake]\nbody\n:::\n```"
+		if got := SplitReply(text); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: text}}) {
+			t.Fatalf("got %+v", got)
+		}
+	})
+	t.Run("tilde fence length is respected", func(t *testing.T) {
+		text := "~~~~\n```plot\n:::tabs\n:::tab[Fake]\nbody\n:::\n~~~\n~~~~"
+		if got := SplitReply(text); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: text}}) {
+			t.Fatalf("got %+v", got)
+		}
+		if HasUIBlocks(text) || NeedsSplit(text) {
+			t.Errorf("tilde example was detected")
+		}
+	})
+	t.Run("four-backtick plot fence itself is a UI block", func(t *testing.T) {
+		text := "````plot\n[1,2]\n````"
+		if !HasUIBlocks(text) {
+			t.Error("4-backtick plot fence not detected")
+		}
+		if NeedsSplit(text) {
+			t.Error("plot fence should not need splitting")
+		}
+	})
+}
+
+func TestStripVisualizationTagsKeepsTabs(t *testing.T) {
+	vis := "<droid-visualization><div>x</div></droid-visualization>"
+	tabs := ":::tabs\n:::tab[A]\nhello\n:::"
+	if got := StripVisualizationTags(tabs); got != tabs {
+		t.Fatalf("tabs without visualization changed: %q", got)
+	}
+	got := StripVisualizationTags(tabs + "\n\n" + vis)
+	if !strings.Contains(got, tabs) || strings.Contains(got, "droid-visualization") {
+		t.Fatalf("tabs plus visualization = %q", got)
+	}
+	mixed := StripVisualizationTags("Before\n\n" + tabs + "\n\n" + vis + "\n\nAfter")
+	for _, want := range []string{"Before", tabs, "After"} {
+		if !strings.Contains(mixed, want) {
+			t.Errorf("mixed lost %q: %q", want, mixed)
+		}
+	}
+	if strings.Contains(mixed, "droid-visualization") {
+		t.Errorf("mixed kept visualization: %q", mixed)
+	}
+	inner := ":::tabs\n:::tab[A]\nhello\n" + vis + "\nworld\n:::"
+	gotInner := StripVisualizationTags(inner)
+	if !strings.Contains(gotInner, ":::tabs") || !strings.Contains(gotInner, "hello") || !strings.Contains(gotInner, "world") || strings.Contains(gotInner, "droid-visualization") {
+		t.Errorf("visualization inside tab = %q", gotInner)
+	}
+}

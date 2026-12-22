@@ -5,6 +5,7 @@
 package mdblocks
 
 import (
+	"math"
 	"strconv"
 	"strings"
 )
@@ -109,7 +110,7 @@ func MetaFloat(meta map[string]string, key string, def float32) float32 {
 		return def
 	}
 	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-	if err != nil {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return def
 	}
 	return float32(f)

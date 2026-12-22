@@ -237,9 +237,20 @@ func (p *PlotData) readJSONObjectOrLines(text string) {
 }
 
 func isStructuredPlot(m map[string]any) bool {
-	for _, k := range []string{"series", "datasets", "x", "labels", "categories", "data", "rows"} {
-		if _, ok := m[k]; ok {
+	for _, k := range []string{"x", "labels", "categories", "series", "datasets"} {
+		if _, ok := m[k].([]any); ok {
 			return true
+		}
+	}
+	// data and rows are structured only when they hold row objects; a
+	// single row may have a scalar field of either name.
+	for _, k := range []string{"data", "rows"} {
+		if arr, ok := m[k].([]any); ok {
+			for _, v := range arr {
+				if _, ok := v.(map[string]any); ok {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -285,9 +296,11 @@ func (p *PlotData) readStructured(m map[string]any) {
 				return
 			}
 			if len(arr) == 1 {
-				if rows := objectsOf(arr[0].([]any)); len(rows) > 0 {
-					p.readRows(rows)
-					return
+				if nested, ok := arr[0].([]any); ok {
+					if rows := objectsOf(nested); len(rows) > 0 {
+						p.readRows(rows)
+						return
+					}
 				}
 			}
 		}

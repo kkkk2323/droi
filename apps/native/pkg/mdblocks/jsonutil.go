@@ -281,7 +281,10 @@ func extractNumber(s, key string) (float64, bool) {
 		end++
 	}
 	f, err := strconv.ParseFloat(s[at:end], 64)
-	return f, err == nil
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
 }
 
 // extractArray returns the complete elements of a top-level array field.

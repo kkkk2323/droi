@@ -33,7 +33,7 @@ Do not wrap a native block in `<json-render>` or `<droid-visualization>`. Do not
 ```diff file=src/auth.ts title="Refresh token"
 --- a/src/auth.ts
 +++ b/src/auth.ts
-@@ -10,4 +10,5 @@ export async function refresh() {
+@@ -10,3 +10,4 @@ export async function refresh() {
 -  const token = readToken()
 +  const token = await readToken()
 +  if (!token) throw new Error("missing token")

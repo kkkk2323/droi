@@ -64,7 +64,11 @@ func ParseDiff(info, code string) DiffData {
 		d.Key = diffKey(d)
 		return d
 	}
-	lines := strings.Split(strings.ReplaceAll(code, "\r\n", "\n"), "\n")
+	normalized := strings.ReplaceAll(code, "\r\n", "\n")
+	// A fenced block's Code() ends every line with a newline; the empty
+	// string after the last newline is not a context line of the diff.
+	normalized = strings.TrimSuffix(normalized, "\n")
+	lines := strings.Split(normalized, "\n")
 	var files []DiffFile
 	var cur *DiffFile
 	startFile := func() *DiffFile {
@@ -118,32 +122,85 @@ func ParseDiff(info, code string) DiffData {
 			if !ok {
 				continue
 			}
+			oldLeft, newLeft := h.OldLines, h.NewLines
+		hunkLoop:
 			for i+1 < len(lines) {
 				next := strings.TrimSuffix(lines[i+1], "\r")
-				if diffBoundary(lines, i+1) {
-					break
-				}
-				if next == "" {
-					h.Lines = append(h.Lines, " ")
+				if strings.HasPrefix(next, "\\") {
+					h.Lines = append(h.Lines, next)
 					i++
 					continue
 				}
+				if oldLeft <= 0 && newLeft <= 0 {
+					break
+				}
+				// These headers are unambiguous inside a hunk; --- and +++
+				// can be deleted/added line content and are consumed by count.
+				if strings.HasPrefix(next, "diff --git ") || strings.HasPrefix(next, "@@ ") {
+					break
+				}
+				if next == "" {
+					if oldLeft > 0 && newLeft > 0 {
+						h.Lines = append(h.Lines, " ")
+						oldLeft--
+						newLeft--
+						i++
+						continue
+					}
+					break
+				}
 				switch next[0] {
-				case ' ', '+', '-', '\\':
+				case '+':
+					if newLeft <= 0 {
+						break hunkLoop
+					}
 					h.Lines = append(h.Lines, next)
+					newLeft--
+					i++
+				case '-':
+					if oldLeft <= 0 {
+						break hunkLoop
+					}
+					h.Lines = append(h.Lines, next)
+					oldLeft--
+					i++
+				case ' ':
+					if oldLeft <= 0 || newLeft <= 0 {
+						break hunkLoop
+					}
+					h.Lines = append(h.Lines, next)
+					oldLeft--
+					newLeft--
 					i++
 				default:
-					goto hunkDone
+					break hunkLoop
 				}
 			}
-		hunkDone:
 			cur.Hunks = append(cur.Hunks, h)
 		}
 	}
-	if len(files) == 0 {
-		if f, ok := simpleDiff(lines, fallback); ok {
-			files = append(files, f)
+	if len(files) > 0 {
+		hasHunks := false
+		for i := range files {
+			if len(files[i].Hunks) > 0 {
+				hasHunks = true
+				break
+			}
 		}
+		// File headers with simple +/- lines and no @@ hunks are a valid
+		// simplified diff; attach those lines to the file.
+		if !hasHunks {
+			if h, ok := simpleHunk(lines); ok {
+				for i := len(files) - 1; i >= 0; i-- {
+					if !files[i].Binary {
+						files[i].Hunks = append(files[i].Hunks, h)
+						break
+					}
+				}
+			}
+		}
+	} else if f, ok := simpleDiff(lines, fallback); ok {
+		files = append(files, f)
 	}
 	if len(files) == 0 {
 		d.Key = diffKey(d)
@@ -161,17 +218,6 @@ func ParseDiff(info, code string) DiffData {
 	d.Recognized = true
 	d.Key = diffKey(d)
 	return d
-}
-
-func diffBoundary(lines []string, i int) bool {
-	line := strings.TrimSuffix(lines[i], "\r")
-	if strings.HasPrefix(line, "diff --git ") || strings.HasPrefix(line, "@@ ") {
-		return true
-	}
-	if strings.HasPrefix(line, "--- ") && i+1 < len(lines) && strings.HasPrefix(strings.TrimSuffix(lines[i+1], "\r"), "+++ ") {
-		return true
-	}
-	return false
 }
 
 func parseHunkHeader(line string) (DiffHunk, bool) {
@@ -214,14 +260,23 @@ func hunkRange(s string) (start, count int, ok bool) {
 }
 
 func simpleDiff(lines []string, fallback string) (DiffFile, bool) {
+	h, ok := simpleHunk(lines)
+	if !ok {
+		return DiffFile{}, false
+	}
+	return DiffFile{FallbackName: fallback, Hunks: []DiffHunk{h}}, true
+}
+
+func simpleHunk(lines []string) (DiffHunk, bool) {
 	var hunkLines []string
 	plus, minus := 0, 0
-	for _, raw := range lines {
-		line := strings.TrimSuffix(raw, "\r")
-		if line == "" {
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSuffix(lines[i], "\r")
+		if strings.HasPrefix(line, "--- ") && i+1 < len(lines) && strings.HasPrefix(strings.TrimSuffix(lines[i+1], "\r"), "+++ ") {
+			i++
 			continue
 		}
-		if strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") {
+		if line == "" {
 			continue
 		}
 		switch line[0] {
@@ -238,9 +293,8 @@ func simpleDiff(lines []string, fallback string) (DiffFile, bool) {
 		}
 	}
 	if plus == 0 || (minus == 0 && plus < 2) {
-		return DiffFile{}, false
+		return DiffHunk{}, false
 	}
-	oldStart, newStart := 1, 1
 	oldLines, newLines := 0, 0
 	for _, l := range hunkLines {
 		switch l[0] {
@@ -253,15 +307,11 @@ func simpleDiff(lines []string, fallback string) (DiffFile, bool) {
 			newLines++
 		}
 	}
-	f := DiffFile{
-		FallbackName: fallback,
-		Hunks: []DiffHunk{{
-			OldStart: oldStart, OldLines: oldLines,
-			NewStart: newStart, NewLines: newLines,
-			Lines: hunkLines,
-		}},
-	}
-	return f, true
+	return DiffHunk{
+		OldStart: 1, OldLines: oldLines,
+		NewStart: 1, NewLines: newLines,
+		Lines: hunkLines,
+	}, true
 }
 
 func countFile(f DiffFile) (added, deleted int) {

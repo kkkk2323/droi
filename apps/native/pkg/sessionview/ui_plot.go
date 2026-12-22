@@ -25,6 +25,8 @@ func (m *Markdown) plotBlock(k *kit.Kit, b *markdown.CodeBlockView) {
 		return mdblocks.ParsePlot(info, b.Code())
 	}, mdblocks.EqualPlot)
 	hidden := ui.NewSignalFunc(map[string]bool{}, maps.Equal)
+	width := ui.NewSignal(float32(0))
+	c := ui.Current()
 	toggle := func(key string) {
 		next := maps.Clone(hidden.Peek())
 		if next == nil {
@@ -40,25 +42,73 @@ func (m *Markdown) plotBlock(k *kit.Kit, b *markdown.CodeBlockView) {
 	ui.Dynamic(func() {
 		data := dataMemo.Get()
 		open := b.Open()
-		renderPlot(k, data, hidden.Get(), open, toggle)
+		renderPlot(k, c, data, hidden.Get(), open, toggle, width)
 	})
 }
 
-func renderPlot(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool, open bool, toggle func(string)) {
+func renderPlot(k *kit.Kit, c *ui.Context, data mdblocks.PlotData, hidden map[string]bool, open bool, toggle func(string), width *ui.Signal[float32]) {
+	seriesKeys := plotSeriesKeys(data)
+	pieKeys := plotPieKeys(data)
 	card := ui.Column().Style(plotCardStyle(k), s.Padding(k.Px(12)), s.Gap(k.Px(10)), s.MinWidth(0), s.AlignSelf(s.Stretch))
 	card.Role(ui.RoleGroup).Label(l10n.L("Plot: %s", plotTitle(data)))
+	card.Draw(func(_ *ui.Painter, r ui.Rect) {
+		if r.W > 0 && r.W != width.Peek() {
+			w := r.W
+			c.Post(func() { width.Set(w) })
+		}
+	})
 	card.Children(func() {
-		plotHeader(k, data, hidden, toggle)
+		plotHeader(k, data, hidden, toggle, seriesKeys, pieKeys)
 		if !data.HasData() {
 			plotPlaceholder(k, data, open)
 			return
 		}
 		if data.Type == "pie" {
-			plotPie(k, data, hidden)
+			plotPie(k, data, hidden, pieKeys)
 			return
 		}
-		plotAxes(k, data, hidden)
+		plotAxes(k, data, hidden, seriesKeys, width.Get())
 	})
+}
+
+// plotSeriesKeys names each series for its legend toggle: the series name,
+// with an ordinal when two series share a name. A stream that adds a series
+// ahead of others therefore keeps the existing toggles attached to their
+// series.
+func plotSeriesKeys(data mdblocks.PlotData) []string {
+	keys := make([]string, len(data.Series))
+	seen := map[string]int{}
+	for i, ser := range data.Series {
+		base := strings.TrimSpace(ser.Name)
+		if base == "" {
+			base = fmt.Sprintf("series:%d", i+1)
+		}
+		seen[base]++
+		if seen[base] > 1 {
+			keys[i] = fmt.Sprintf("%s#%d", base, seen[base])
+		} else {
+			keys[i] = base
+		}
+	}
+	return keys
+}
+
+func plotPieKeys(data mdblocks.PlotData) []string {
+	keys := make([]string, len(data.Labels))
+	seen := map[string]int{}
+	for i, label := range data.Labels {
+		base := strings.TrimSpace(label)
+		if base == "" {
+			base = fmt.Sprintf("slice:%d", i+1)
+		}
+		seen[base]++
+		if seen[base] > 1 {
+			keys[i] = fmt.Sprintf("%s#%d", base, seen[base])
+		} else {
+			keys[i] = base
+		}
+	}
+	return keys
 }
 
 func plotTitle(data mdblocks.PlotData) string {
@@ -68,7 +118,7 @@ func plotTitle(data mdblocks.PlotData) string {
 	return l10n.L("Chart")
 }
 
-func plotHeader(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool, toggle func(string)) {
+func plotHeader(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool, toggle func(string), seriesKeys, pieKeys []string) {
 	t := k.T
 	ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(k.Px(10)), s.Wrap(true), s.MinWidth(0)).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(8)), s.Wrap(true), s.MinWidth(0)).Children(func() {
@@ -88,13 +138,13 @@ func plotHeader(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool, togg
 					if len(data.Series) == 0 {
 						break
 					}
-					key := fmt.Sprintf("p:%d", i)
+					key := pieKeys[i]
 					plotLegendPill(k, label, plotColor(k, i), !hidden[key], func() { toggle(key) })
 				}
 				return
 			}
 			for i, ser := range data.Series {
-				key := fmt.Sprintf("s:%d", i)
+				key := seriesKeys[i]
 				plotLegendPill(k, ser.Name, plotColor(k, i), !hidden[key], func() { toggle(key) })
 			}
 		})
@@ -144,7 +194,7 @@ func plotPlaceholder(k *kit.Kit, data mdblocks.PlotData, open bool) {
 	})
 }
 
-func plotAxes(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool) {
+func plotAxes(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool, seriesKeys []string, width float32) {
 	t := k.T
 	n := len(data.Labels)
 	if n == 0 {
@@ -153,7 +203,7 @@ func plotAxes(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool) {
 	}
 	visible := make([]int, 0, len(data.Series))
 	for i := range data.Series {
-		if !hidden[fmt.Sprintf("s:%d", i)] {
+		if !hidden[seriesKeys[i]] {
 			visible = append(visible, i)
 		}
 	}
@@ -202,7 +252,7 @@ func plotAxes(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool) {
 			xFrac[i] = float32(i) / float32(n-1)
 		}
 	}
-	bottom := plotBottomTicks(data.Labels, xFrac)
+	bottom := plotBottomTicks(data.Labels, xFrac, width)
 	label := func(_ chart.Side, tick chart.Tick) {
 		k.Text(tick.Label, 10, 14).Style(s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoWrap(true))
 	}
@@ -275,24 +325,48 @@ func plotAxes(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool) {
 	}).Label(l10n.L("Plot: %s", plotTitle(data))).Style(s.Height(k.Px(data.Height)), s.Width(s.Fill))
 }
 
-func plotBottomTicks(labels []string, xs []float32) []chart.Tick {
+// plotBottomTicks chooses the labels along the x axis: all of them while
+// they fit the plot's width (a week shows every day), else a uniform stride
+// so the remaining labels are evenly spaced and never overlap.
+func plotBottomTicks(labels []string, xs []float32, width float32) []chart.Tick {
 	n := len(labels)
 	if n == 0 {
 		return nil
 	}
+	maxTicks := n
+	if width > 0 {
+		avail := width - 70 // card padding and the left axis
+		if avail < 60 {
+			avail = 60
+		}
+		var sum float32
+		for _, label := range labels {
+			r := []rune(truncateRunes(label, 9))
+			sum += float32(len(r))*6.2 + 14
+		}
+		avg := sum / float32(n)
+		if avg > 0 {
+			maxTicks = int(avail / avg)
+		}
+		if maxTicks < 2 {
+			maxTicks = 2
+		}
+		if maxTicks > n {
+			maxTicks = n
+		}
+	}
 	var idx []int
-	if n <= 6 {
+	if n <= maxTicks {
 		for i := range labels {
 			idx = append(idx, i)
 		}
 	} else {
-		last := -1
-		for i := 0; i < 5; i++ {
-			at := int(math.Round(float64(i) * float64(n-1) / 4))
-			if at != last {
-				idx = append(idx, at)
-				last = at
-			}
+		step := int(math.Ceil(float64(n-1) / float64(maxTicks-1)))
+		if step < 1 {
+			step = 1
+		}
+		for i := 0; i < n; i += step {
+			idx = append(idx, i)
 		}
 	}
 	out := make([]chart.Tick, len(idx))
@@ -302,7 +376,7 @@ func plotBottomTicks(labels []string, xs []float32) []chart.Tick {
 	return out
 }
 
-func plotPie(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool) {
+func plotPie(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool, pieKeys []string) {
 	if len(data.Series) == 0 {
 		plotPlaceholder(k, data, false)
 		return
@@ -318,7 +392,7 @@ func plotPie(k *kit.Kit, data mdblocks.PlotData, hidden map[string]bool) {
 	shown := make([]float64, len(vals))
 	total := 0.0
 	for i, v := range vals {
-		if hidden[fmt.Sprintf("p:%d", i)] || math.IsNaN(v) || v <= 0 {
+		if i < len(pieKeys) && hidden[pieKeys[i]] || math.IsNaN(v) || v <= 0 {
 			continue
 		}
 		shown[i] = v

@@ -14,6 +14,7 @@ import (
 
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
+	"github.com/kkkk2323/droi/apps/native/pkg/mdblocks"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
@@ -552,5 +553,150 @@ func TestDiffNonDiffFallsBackToCode(t *testing.T) {
 	}
 	if _, ok := tt.AccessByRole(ui.RoleButton, "Copy patch"); ok {
 		t.Fatalf("non-diff text became a diff card: %v", tt.Texts())
+	}
+}
+
+func TestDiffStreamingKeepsCollapsedState(t *testing.T) {
+	prev := l10n.Code()
+	l10n.Set(string(l10n.English), "")
+	defer l10n.Set(string(prev), "")
+	base := "```diff\n" +
+		"diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,2 @@\n-old\n+new\n keep\n" +
+		"diff --git a/b.go b/b.go\n--- a/b.go\n+++ b/b.go\n@@ -10,1 +10,3 @@\n one\n+two"
+	src := ui.NewSignal(base)
+	streaming := ui.NewSignal(true)
+	tt := renderUIBlockReactive(t, theme.Light, src, streaming, 900, 600)
+	tt.Advance(time.Second)
+	tt.Frame()
+	tt.Frame()
+	if !tt.HasText("@@ -10,1 +10,3 @@") {
+		t.Fatalf("second file hunk missing: %v", tt.Texts())
+	}
+	if err := tt.Click("Toggle b.go"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if tt.HasText("@@ -10,1 +10,3 @@") {
+		t.Fatalf("b.go did not collapse: %v", tt.Texts())
+	}
+	// Stream the next line of b.go; the section must stay collapsed.
+	src.Set(base + "\n+three\n```")
+	tt.Advance(time.Second)
+	tt.Frame()
+	tt.Frame()
+	if tt.HasText("@@ -10,1 +10,3 @@") {
+		t.Fatalf("streaming reopened collapsed b.go: %v", tt.Texts())
+	}
+	if !tt.HasText("@@ -1,2 +1,2 @@") {
+		t.Fatalf("collapsing b.go hid a.go: %v", tt.Texts())
+	}
+	if !tt.HasText("+3") {
+		t.Fatalf("streamed stats did not update: %v", tt.Texts())
+	}
+	if err := tt.Click("Toggle b.go"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("@@ -10,1 +10,3 @@") {
+		t.Fatalf("expanding b.go did not show its hunk: %v", tt.Texts())
+	}
+}
+
+func TestDiffBinaryAndEmptyFileBodies(t *testing.T) {
+	prev := l10n.Code()
+	l10n.Set(string(l10n.English), "")
+	defer l10n.Set(string(prev), "")
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"binary", "```diff\ndiff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n```", "Binary file"},
+		{"mode only", "```diff\ndiff --git a/x.sh b/x.sh\nold mode 100644\nnew mode 100755\n```", "No textual changes"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := ui.NewSignal(tc.src)
+			streaming := ui.NewSignal(false)
+			tt := renderUIBlockReactive(t, theme.Light, src, streaming, 900, 360)
+			if !tt.HasText(tc.want) {
+				t.Fatalf("missing %q: %v", tc.want, tt.Texts())
+			}
+			if tc.want == "Binary file" && tt.HasText("No textual changes") {
+				t.Errorf("binary file also showed no changes: %v", tt.Texts())
+			}
+		})
+	}
+}
+
+func TestPlotBottomTicks(t *testing.T) {
+	labels := []string{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+	xs := []float32{0, 1, 2, 3, 4, 5, 6}
+	wide := plotBottomTicks(labels, xs, 900)
+	if len(wide) != len(labels) {
+		t.Fatalf("wide week ticks = %+v, want all 7 labels", wide)
+	}
+	for i, tick := range wide {
+		if tick.Label != labels[i] {
+			t.Errorf("wide tick %d = %q, want %q", i, tick.Label, labels[i])
+		}
+	}
+	narrow := plotBottomTicks(labels, xs, 180)
+	if len(narrow) >= len(labels) || len(narrow) < 2 {
+		t.Fatalf("narrow week ticks = %+v, want sparse labels", narrow)
+	}
+	var prevStep int
+	for i := 1; i < len(narrow); i++ {
+		step := int(narrow[i].Value) - int(narrow[i-1].Value)
+		if step <= 0 {
+			t.Fatalf("narrow ticks are not increasing: %+v", narrow)
+		}
+		if i > 1 && step != prevStep {
+			t.Fatalf("narrow ticks are not evenly spaced: %+v", narrow)
+		}
+		prevStep = step
+	}
+}
+
+func TestPlotLegendStableWhenSeriesArrive(t *testing.T) {
+	prev := l10n.Code()
+	l10n.Set(string(l10n.English), "")
+	defer l10n.Set(string(prev), "")
+	src := ui.NewSignal("```plot\n[{\"x\":\"Mon\",\"b\":1},{\"x\":\"Tue\",\"b\":2}]")
+	streaming := ui.NewSignal(true)
+	tt := renderUIBlockReactive(t, theme.Light, src, streaming, 900, 420)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if err := tt.Click("Toggle b"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if tt.Checked("Toggle b") {
+		t.Fatal("b stayed checked after click")
+	}
+	src.Set("```plot\n[{\"x\":\"Mon\",\"a\":3,\"b\":1},{\"x\":\"Tue\",\"a\":4,\"b\":2}]")
+	tt.Advance(time.Second)
+	tt.Frame()
+	tt.Frame()
+	if tt.Checked("Toggle b") {
+		t.Errorf("b toggle lost its hidden state after a arrived: %v", tt.Texts())
+	}
+	if !tt.Checked("Toggle a") {
+		t.Errorf("new series a should start visible: %v", tt.Texts())
+	}
+}
+
+func TestDiffLanguageInference(t *testing.T) {
+	if l := diffLanguage("", mdblocks.DiffFile{NewName: "src/app.go"}); l == nil || l.Name != "Go" {
+		t.Errorf("inferred from .go = %+v", l)
+	}
+	if l := diffLanguage("", mdblocks.DiffFile{FallbackName: "notes.md"}); l == nil || l.Name != "Markdown" {
+		t.Errorf("inferred from fallback .md = %+v", l)
+	}
+	if l := diffLanguage("python", mdblocks.DiffFile{NewName: "src/app.go"}); l == nil || l.Name != "Python" {
+		t.Errorf("lang meta = %+v", l)
+	}
+	if l := diffLanguage("", mdblocks.DiffFile{NewName: "no-extension"}); l != nil {
+		t.Errorf("unknown name gave %+v", l)
 	}
 }

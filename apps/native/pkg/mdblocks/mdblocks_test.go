@@ -167,3 +167,104 @@ func TestParseDiff(t *testing.T) {
 		t.Error("LooksLikeDiff")
 	}
 }
+
+func TestParsePlotMalformedStructuredDoesNotPanic(t *testing.T) {
+	cases := []string{
+		`{"data":[1]}`,
+		`{"rows":[1]}`,
+		`{"data":["x"]}`,
+		`{"rows":[true]}`,
+		`{"data":[[1,2]]}`,
+		`{"rows":[[]]}`,
+		`{"data":[null]}`,
+		`{"rows":[{"x":"Mon","a":1}]}`,
+		`{"data":[{"x":"Mon","a":1},2]}`,
+		`{"data":[]}`,
+		`{"rows":[]}`,
+	}
+	for _, code := range cases {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("ParsePlot(%s) panicked: %v", code, r)
+				}
+			}()
+			_ = ParsePlot("plot", code)
+		}()
+	}
+	if p := ParsePlot("plot", `{"rows":[{"x":"Mon","a":1}]}`); !p.HasData() || p.Series[0].Name != "a" || p.Series[0].Values[0] != 1 {
+		t.Errorf("rows of objects = %+v", p)
+	}
+	if p := ParsePlot("plot", `{"data":[{"x":"Mon","a":1},2]}`); !p.HasData() || p.Labels[0] != "Mon" {
+		t.Errorf("mixed data = %+v", p)
+	}
+}
+
+func TestParsePlotSingleLineRowWithX(t *testing.T) {
+	p := ParsePlot("plot", `{"x":"Mon","a":1}`)
+	if !reflect.DeepEqual(p.Labels, []string{"Mon"}) || len(p.Series) != 1 || p.Series[0].Name != "a" || p.Series[0].Values[0] != 1 {
+		t.Fatalf("single-line row = %+v", p)
+	}
+	p = ParsePlot("plot", "{\"x\":\"Mon\",\"a\":1}\n{\"x\":\"Tue\",\"a\":2}")
+	if !reflect.DeepEqual(p.Labels, []string{"Mon", "Tue"}) || p.Series[0].Values[1] != 2 {
+		t.Fatalf("two-line NDJSON = %+v", p)
+	}
+}
+
+func TestMetaFloatRejectsNonFinite(t *testing.T) {
+	meta := map[string]string{"height": "NaN", "a": "Inf", "b": "-Inf", "ok": "240"}
+	if got := MetaFloat(meta, "height", 220); got != 220 {
+		t.Errorf("NaN height = %v", got)
+	}
+	if got := MetaFloat(meta, "a", 220); got != 220 {
+		t.Errorf("Inf height = %v", got)
+	}
+	if got := MetaFloat(meta, "b", 220); got != 220 {
+		t.Errorf("-Inf height = %v", got)
+	}
+	if got := MetaFloat(meta, "ok", 220); got != 240 {
+		t.Errorf("finite height = %v", got)
+	}
+	if p := ParsePlot("plot height=NaN", `[{"x":"A","v":1}]`); p.Height != 220 || math.IsNaN(float64(p.Height)) {
+		t.Errorf("plot height = %v", p.Height)
+	}
+}
+
+func TestParseDiffHunkCountsAndHeaders(t *testing.T) {
+	t.Run("trailing newline is not a context line", func(t *testing.T) {
+		d := ParseDiff("diff", "--- a/x.go\n+++ b/x.go\n@@ -1,2 +1,2 @@\n-old\n+new\n")
+		if len(d.Files) != 1 || len(d.Files[0].Hunks) != 1 {
+			t.Fatalf("diff = %+v", d)
+		}
+		h := d.Files[0].Hunks[0]
+		if !reflect.DeepEqual(h.Lines, []string{"-old", "+new"}) || d.Added != 1 || d.Deleted != 1 {
+			t.Fatalf("hunk = %+v, stats +%d -%d", h, d.Added, d.Deleted)
+		}
+	})
+	t.Run("blank context line and trailing context", func(t *testing.T) {
+		d := ParseDiff("diff", "--- a/x.go\n+++ b/x.go\n@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n")
+		h := d.Files[0].Hunks[0]
+		if !reflect.DeepEqual(h.Lines, []string{" a", " ", "-b", "+c"}) || d.Added != 1 || d.Deleted != 1 {
+			t.Fatalf("hunk = %+v", h)
+		}
+	})
+	t.Run("hunk content starting with --- and +++ stays one file", func(t *testing.T) {
+		d := ParseDiff("diff", "--- a/x.go\n+++ b/x.go\n@@ -1,3 +1,3 @@\n keep\n--- old comment\n+++ new comment\n end\n")
+		if len(d.Files) != 1 || d.Files[0].DisplayName() != "x.go" || len(d.Files[0].Hunks) != 1 {
+			t.Fatalf("diff = %+v", d)
+		}
+		h := d.Files[0].Hunks[0]
+		if !reflect.DeepEqual(h.Lines, []string{" keep", "--- old comment", "+++ new comment", " end"}) || d.Added != 1 || d.Deleted != 1 {
+			t.Fatalf("hunk = %+v stats +%d -%d", h, d.Added, d.Deleted)
+		}
+	})
+	t.Run("file headers with simple +/- and no hunk", func(t *testing.T) {
+		d := ParseDiff("diff", "--- a/x.txt\n+++ b/x.txt\n-old\n+new\n")
+		if !d.Recognized || len(d.Files) != 1 || len(d.Files[0].Hunks) != 1 || d.Added != 1 || d.Deleted != 1 {
+			t.Fatalf("simple header diff = %+v", d)
+		}
+		if d.Files[0].DisplayName() != "x.txt" {
+			t.Errorf("name = %q", d.Files[0].DisplayName())
+		}
+	})
+}
