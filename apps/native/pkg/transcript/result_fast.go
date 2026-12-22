@@ -297,18 +297,18 @@ func fastResultParse(content []byte, wantText, wantImages bool) (fastResult, boo
 // fastResultMayHaveMarker reports whether a content array has a text span
 // that can hold a job marker, or whether the scan cannot tell. A false
 // result means the array is valid and no text part holds either literal
-// marker or a unicode escape.
+// marker, a unicode escape, or a possible run answer prefix.
 func fastResultMayHaveMarker(content []byte) bool {
 	fr, ok := fastResultParseMode(content, false, false, true)
 	return !ok || fr.marker
 }
 
-func fastResultParseMode(content []byte, wantText, wantImages, collectRaw bool) (fastResult, bool) {
+func fastResultParseMode(content []byte, wantText, wantImages, scanMarkers bool) (fastResult, bool) {
 	pos := skipJSONWS(content, 0)
 	if pos >= len(content) || content[pos] != '[' {
 		return fastResult{}, false
 	}
-	fr, end, ok := fastResultArray(content, pos, wantText, wantImages, collectRaw)
+	fr, end, ok := fastResultArray(content, pos, wantText, wantImages, scanMarkers)
 	if !ok {
 		return fastResult{}, false
 	}
@@ -318,7 +318,7 @@ func fastResultParseMode(content []byte, wantText, wantImages, collectRaw bool) 
 	return fr, true
 }
 
-func fastResultArray(b []byte, pos int, wantText, wantImages, collectRaw bool) (fastResult, int, bool) {
+func fastResultArray(b []byte, pos int, wantText, wantImages, scanMarkers bool) (fastResult, int, bool) {
 	var fr fastResult
 	pos = skipJSONWS(b, pos+1)
 	if pos < len(b) && b[pos] == ']' {
@@ -329,7 +329,7 @@ func fastResultArray(b []byte, pos int, wantText, wantImages, collectRaw bool) (
 		if pos >= len(b) || b[pos] != '{' {
 			return fastResult{}, 0, false
 		}
-		part, next, ok := fastResultPart(b, pos, wantText, wantImages, collectRaw)
+		part, next, ok := fastResultPart(b, pos, wantText, wantImages, scanMarkers)
 		if !ok {
 			return fastResult{}, 0, false
 		}
@@ -341,7 +341,9 @@ func fastResultArray(b []byte, pos int, wantText, wantImages, collectRaw bool) (
 		}
 		if part.marker {
 			fr.marker = true
-			if collectRaw {
+			// Once a marker is possible the caller only falls through to the
+			// full reader, so the rest of the array need not be validated.
+			if scanMarkers {
 				return fr, len(b), true
 			}
 		}
@@ -360,7 +362,7 @@ func fastResultArray(b []byte, pos int, wantText, wantImages, collectRaw bool) (
 	}
 }
 
-func fastResultPart(b []byte, pos int, wantText, wantImages, collectRaw bool) (fastPart, int, bool) {
+func fastResultPart(b []byte, pos int, wantText, wantImages, scanMarkers bool) (fastPart, int, bool) {
 	var part fastPart
 	var typ, text string
 	var source *fastSource
@@ -392,11 +394,12 @@ func fastResultPart(b []byte, pos int, wantText, wantImages, collectRaw bool) (f
 				return fastPart{}, 0, false
 			}
 			seenText = true
-			if collectRaw {
+			if scanMarkers {
 				var raw []byte
-				raw, pos, ok = fastTextRawOrNull(b, pos)
+				raw, pos, ok = fastTextMarkerSpan(b, pos)
 				if ok && len(raw) > 0 && (bytes.Contains(raw, backgroundStartedBytes) ||
-					bytes.Contains(raw, toolCallIDBytes) || bytes.Contains(raw, rawUnicodeBytes)) {
+					bytes.Contains(raw, toolCallIDBytes) || bytes.Contains(raw, rawUnicodeBytes) ||
+					textMayHoldRun(raw)) {
 					part.marker = true
 				}
 			} else {
@@ -458,7 +461,20 @@ func fastStringOrNull(b []byte, pos int) (string, int, bool) {
 	return "", 0, false
 }
 
-func fastTextRawOrNull(b []byte, pos int) ([]byte, int, bool) {
+// textMayHoldRun reports whether a JSON string's decoded text can start with
+// "{" after trimming space. runStatus only accepts such a text, so a leading
+// brace, escape, whitespace or non-ASCII byte counts as a possible run answer.
+func textMayHoldRun(raw []byte) bool {
+	if len(raw) < 3 || raw[0] != '"' {
+		return false
+	}
+	c := raw[1]
+	return c == '{' || c == '\\' || c <= ' ' || c >= 0x80
+}
+
+// fastTextMarkerSpan reads a text field's raw JSON string span for marker
+// scanning, without decoding it.
+func fastTextMarkerSpan(b []byte, pos int) ([]byte, int, bool) {
 	if pos >= len(b) {
 		return nil, 0, false
 	}
@@ -677,7 +693,7 @@ func decodeToolResultFast(raw []byte) (protocol.ToolResult, bool) {
 				ID:           f.ID,
 				Type:         f.Type,
 				ToolUseID:    f.ToolUseID,
-				Content:      json.RawMessage(raw[contentStart:contentEnd]),
+				Content:      json.RawMessage(raw[contentStart:contentEnd:contentEnd]),
 				Elided:       f.Elided,
 				IsError:      f.IsError,
 				ModelContent: f.ModelContent,
@@ -697,6 +713,9 @@ func decodeToolResultSlow(raw []byte) (protocol.ToolResult, bool) {
 	content := f.Content.b
 	if content != nil && !inBytes(raw, content) {
 		content = append([]byte(nil), content...)
+	}
+	if content != nil {
+		content = content[:len(content):len(content)]
 	}
 	return protocol.ToolResult{
 		ID:           f.ID,

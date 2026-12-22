@@ -248,3 +248,34 @@ func TestDecodeBlockTopLevelShapesExpectedValues(t *testing.T) {
 		}
 	}
 }
+
+func TestToolResultContentCapacityCapped(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"fast-array", `{"type":"tool_result","toolUseId":"u1","content":[{"type":"text","text":"hi"}]}`},
+		{"fast-string", `{"type":"tool_result","toolUseId":"u1","content":"hello"}`},
+		{"slow-duplicate-content", `{"type":"tool_result","toolUseId":"u1","content":[{"type":"text","text":"a"}],"content":[{"type":"text","text":"b"}]}`},
+		{"slow-escaped-content-key", `{"type":"tool_result","toolUseId":"u1","con\u0074ent":[{"type":"text","text":"hi"}]}`},
+	}
+	for _, tc := range cases {
+		raw := []byte(tc.raw)
+		got, ok := decodeToolResult(raw)
+		if !ok {
+			t.Fatalf("%s: decodeToolResult failed", tc.name)
+		}
+		if cap(got.Content) != len(got.Content) {
+			t.Errorf("%s: cap(Content) = %d, want len %d", tc.name, cap(got.Content), len(got.Content))
+		}
+		before := append([]byte(nil), raw...)
+		got.Content = append(got.Content, 'X')
+		if !reflect.DeepEqual(raw, before) {
+			t.Errorf("%s: append to Content changed the block raw bytes", tc.name)
+		}
+	}
+	if sub := within([]byte(`{"a":"hi"}`), []byte(`"hi"`)); cap(sub) != len(sub) {
+		t.Errorf("within: cap = %d, want len %d", cap(sub), len(sub))
+	}
+}

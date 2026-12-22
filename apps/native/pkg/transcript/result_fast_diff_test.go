@@ -270,6 +270,10 @@ func TestReadJobMessageMatchesReference(t *testing.T) {
 		{"large-marker-in-data-run", `{"type":"tool_result","toolUseId":"run-1","content":[` + text(runEnvEscaped) + "," + imageWith("Background process started (PID: 123) "+bigData) + "]}", wantRun, "run-1", "completed", "run-1", 0, "", ""},
 		{"large-toolcallid-in-data-escaped-env", `{"type":"tool_result","toolUseId":"run-1","content":[` + text(runEnvEscaped) + "," + imageWith("toolCallId "+bigData) + "]}", wantRun, "run-1", "completed", "run-1", 0, "", ""},
 		{"large-bg", `{"type":"tool_result","toolUseId":"job-1","content":` + strconv.Quote("Background process started (PID: 123)\nCommand: sleep 1\nOutput: /tmp/o\n"+strings.Repeat("x", 70*1024)) + "}", wantStarted, "", "", "job-1", 123, "sleep 1", "/tmp/o"},
+		{"large-upper-key-model-marker", `{"type":"tool_result","toolUseId":"run-1","modelContent":"toolCallId","content":[` + text(runEnvUpper) + "," + bigImage + "]}", wantRun, "run-1", "completed", "run-1", 0, "", ""},
+		{"large-mixed-key-model-marker", `{"type":"tool_result","toolUseId":"run-1","modelContent":"toolCallId","content":[` + text(`{"ToolCallID":"run-1","STATUS":"completed"}`) + "," + bigImage + "]}", wantRun, "run-1", "completed", "run-1", 0, "", ""},
+		{"large-upper-key-data-marker", `{"type":"tool_result","toolUseId":"run-1","content":[` + text(runEnvUpper) + "," + imageWith("toolCallId "+bigData) + "]}", wantRun, "run-1", "completed", "run-1", 0, "", ""},
+		{"large-lower-key-model-marker", `{"type":"tool_result","toolUseId":"run-1","modelContent":"toolCallId","content":[` + text(runEnv) + "," + bigImage + "]}", wantRun, "run-1", "completed", "run-1", 0, "", ""},
 	}
 	for _, tc := range cases {
 		m := toolResultMessage(tc.raw, false)
@@ -349,15 +353,27 @@ func FuzzReadJobMessageMatchesReference(f *testing.F) {
 	}
 	bigData := strings.Repeat("A", 70*1024)
 	f.Add([]byte(`{"type":"tool_result","toolUseId":"run-1","content":` + strconv.Quote(runEnv) + "}"))
-	f.Add([]byte(`{"type":"tool_result","toolUseId":"run-1","content":[` + text(runEnv) + "," + bigImage(bigData) + "]}"))
-	f.Add([]byte(`{"type":"tool_result","toolUseId":"run-1","content":[` + text(runEnv) + "," + bigImage("Background process started (PID: 123) "+bigData) + "]}"))
-	f.Add([]byte(`{"type":"tool_result","toolUseId":"run-1","content":[` + bigImage(bigData) + "]}"))
+	f.Add([]byte(`{"type":"tool_result","toolUseId":"run-1","content":[` + text(runEnv) + "," + bigImage(bigData) + `]}`))
+	f.Add([]byte(`{"type":"tool_result","toolUseId":"run-1","content":[` + text(runEnv) + "," + bigImage("Background process started (PID: 123) "+bigData) + `]}`))
+	f.Add([]byte(`{"type":"tool_result","toolUseId":"run-1","content":[` + bigImage(bigData) + `]}`))
+	f.Add([]byte(`{"type":"tool_result","toolUseId":"run-1","modelContent":"toolCallId","content":[` + text(`{"TOOLCALLID":"run-1","STATUS":"completed"}`) + "," + bigImage(bigData) + `]}`))
+	f.Add([]byte(`{"type":"tool_result","toolUseId":"run-1","content":[` + text(`{"TOOLCALLID":"run-1","STATUS":"completed"}`) + "," + bigImage("toolCallId "+bigData) + `]}`))
+	f.Add([]byte(`{"type":"tool_result","toolUseId":"run-1","modelContent":"toolCallId","content":[` + text(`{"ToolCallID":"run-1","STATUS":"completed"}`) + "," + bigImage(bigData) + `]}`))
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		m := toolResultMessage(string(raw), false)
-		got := readJobMessage(&m)
-		want := refReadJobMessage(&m)
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("got %#v, want %#v for %q", got, want, raw)
+		check := func(block []byte) {
+			m := toolResultMessage(string(block), false)
+			got := readJobMessage(&m)
+			want := refReadJobMessage(&m)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %#v, want %#v for %q", got, want, block)
+			}
 		}
+		check(raw)
+		// Build large blocks from small fuzz inputs so the 64 KB marker scan
+		// sees mutated text with a marker elsewhere in the block.
+		quoted := strconv.Quote(string(raw))
+		pad := strings.Repeat("A", 64*1024)
+		check([]byte(`{"type":"tool_result","toolUseId":"run-1","modelContent":"toolCallId","content":[{"type":"text","text":` + quoted + `},{"type":"image","source":{"type":"base64","mediaType":"image/jpeg","data":"` + pad + `"}}]}`))
+		check([]byte(`{"type":"tool_result","toolUseId":"run-1","content":[{"type":"text","text":` + quoted + `},{"type":"image","source":{"type":"base64","mediaType":"image/jpeg","data":"toolCallId ` + pad + `"}}]}`))
 	})
 }
