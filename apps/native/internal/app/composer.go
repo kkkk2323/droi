@@ -90,6 +90,7 @@ func (v *sessionView) composerArea() {
 	a := v.a
 	k := a.kit
 	v.composer.init("", nil, nil)
+	v.watchTodoFallback()
 
 	// Send any message handed over from the New session page once loaded.
 	ui.Watch(v.loaded, func(loaded, _ bool) {
@@ -1372,9 +1373,11 @@ func (v *sessionView) shelf() {
 	todosFn := func() []session.TodoItem {
 		_ = v.todosRevSig.Get()
 		if sess := v.Session(); sess != nil {
-			return sess.Todos()
+			if todos := sess.Todos(); len(todos) > 0 {
+				return todos
+			}
 		}
-		return nil
+		return v.fallbackTodosSig.Get()
 	}
 	showTodos := func() bool {
 		todos := todosFn()
