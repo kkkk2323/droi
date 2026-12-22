@@ -178,63 +178,82 @@ func scriptMoreCommandsLabel(hidden int) string {
 	return l10n.L("+%d more", hidden)
 }
 
-var scriptExitPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?m)\[Process exited with code (-?\d+)\]`),
-	regexp.MustCompile(`(?m)\bProcess exited with code (-?\d+)\b`),
-	regexp.MustCompile(`(?m)\bexit status (\d+)\b`),
-	regexp.MustCompile(`(?m)\bexit code (\d+)\b`),
-	regexp.MustCompile(`(?m)\bexited with code (-?\d+)\b`),
-}
+var scriptBracketExit = regexp.MustCompile(`\[Process exited with code (-?\d+)\]`)
+var scriptPlainExit = regexp.MustCompile(`\bProcess exited with code (-?\d+)\b`)
 
 var scriptExitLine = regexp.MustCompile(`(?m)^\s*\[Process exited with code -?\d+\]\s*$`)
 
-func scriptExitCodeFromJSON(text string) (int, bool) {
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "{") || (!strings.Contains(line, `"exitCode"`) && !strings.Contains(line, `"exit_code"`)) {
-			continue
-		}
-		var obj struct {
-			ExitCode      *int `json:"exitCode"`
-			ExitCodeSnake *int `json:"exit_code"`
-		}
-		if json.Unmarshal([]byte(line), &obj) != nil {
-			continue
-		}
-		if obj.ExitCode != nil && *obj.ExitCode != 0 {
-			return *obj.ExitCode, true
-		}
-		if obj.ExitCodeSnake != nil && *obj.ExitCodeSnake != 0 {
-			return *obj.ExitCodeSnake, true
-		}
+var scriptFallbackExitPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?m)^[ \t]*exit status (-?\d+)[ \t]*[.)]?[ \t]*$`),
+	regexp.MustCompile(`(?m)^[ \t]*exit code (-?\d+)[ \t]*[.)]?[ \t]*$`),
+	regexp.MustCompile(`(?m)^[ \t]*exited with code (-?\d+)[ \t]*[.)]?[ \t]*$`),
+	regexp.MustCompile(`(?m)\(exit status (-?\d+)\)[ \t]*$`),
+	regexp.MustCompile(`(?m)\(exit code (-?\d+)\)[ \t]*$`),
+}
+
+func lastScriptExitCode(re *regexp.Regexp, text string) (int, bool) {
+	matches := re.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return 0, false
+	}
+	m := matches[len(matches)-1]
+	code, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+func scriptJSONExitCode(text string) (int, bool) {
+	text = strings.TrimSpace(text)
+	if text == "" || text[0] != '{' {
+		return 0, false
+	}
+	var obj struct {
+		ExitCode      *int `json:"exitCode"`
+		ExitCodeSnake *int `json:"exit_code"`
+	}
+	if json.Unmarshal([]byte(text), &obj) != nil {
+		return 0, false
+	}
+	if obj.ExitCode != nil {
+		return *obj.ExitCode, true
+	}
+	if obj.ExitCodeSnake != nil {
+		return *obj.ExitCodeSnake, true
 	}
 	return 0, false
 }
 
-// scriptSubstepExitCode reads a command's non-zero exit code from its result
-// text or a structured result object.
+// scriptSubstepExitCode reads a command's non-zero exit code. Explicit
+// process exit markers win (the last one, including a trailing zero); failed
+// calls then try a structured JSON object and only finally line-anchored
+// fallbacks, so log text cannot masquerade as the command's status.
 func scriptSubstepExitCode(call *transcript.ToolCall) (int, bool) {
 	if call == nil || call.Result == nil {
 		return 0, false
 	}
 	text := transcript.ResultText(call.Result)
-	if code, ok := scriptExitCodeFromJSON(text); ok {
-		return code, true
+	if code, ok := lastScriptExitCode(scriptBracketExit, text); ok {
+		return code, code != 0
+	}
+	if code, ok := lastScriptExitCode(scriptPlainExit, text); ok {
+		return code, code != 0
+	}
+	if !callIsError(call) {
+		return 0, false
 	}
 	raw := strings.TrimSpace(string(call.Result.Content))
-	if strings.HasPrefix(raw, `"`) {
-		var unquoted string
-		if json.Unmarshal([]byte(raw), &unquoted) == nil {
-			raw = unquoted
+	for _, candidate := range []string{text, raw} {
+		if code, ok := scriptJSONExitCode(candidate); ok {
+			return code, code != 0
 		}
 	}
-	if code, ok := scriptExitCodeFromJSON(raw); ok {
-		return code, true
-	}
-	for _, re := range scriptExitPatterns {
+	for _, re := range scriptFallbackExitPatterns {
 		if m := re.FindStringSubmatch(text); m != nil {
-			if code, err := strconv.Atoi(m[1]); err == nil && code != 0 {
-				return code, true
+			code, err := strconv.Atoi(m[1])
+			if err == nil {
+				return code, code != 0
 			}
 		}
 	}
@@ -309,6 +328,12 @@ func scriptSubstepTextOf(call *transcript.ToolCall) scriptSubstepLabel {
 				return scriptSubstepLabel{main: s, mainMono: true, accessible: s}
 			}
 			text := l10n.L("Running a command")
+			switch transcript.StateOf(call) {
+			case transcript.CallDone:
+				text = l10n.L("Ran a command")
+			case transcript.CallFailed:
+				text = l10n.L("Command failed")
+			}
 			return scriptSubstepLabel{main: text, accessible: text}
 		case summary == "" || summary == command:
 			return scriptSubstepLabel{main: command, mainMono: true, accessible: command}

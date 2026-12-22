@@ -2,6 +2,7 @@ package sessionview
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"strings"
 	"testing"
@@ -421,5 +422,51 @@ func TestScriptSubstepsUIThemesAndDensities(t *testing.T) {
 				t.Fatalf("missing exit or durations: %q", h.tt.Texts())
 			}
 		})
+	}
+}
+
+func TestNestedFailureScriptStaysVisibleBeyondStepLimit(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	calls := make([]*transcript.ToolCall, 0, 51)
+	for i := 0; i < 25; i++ {
+		calls = append(calls,
+			doneCall(fmt.Sprintf("r%d", i), "Read", map[string]any{"file_path": fmt.Sprintf("/repo/r%d.go", i)}, false),
+			doneCall(fmt.Sprintf("g%d", i), "Grep", map[string]any{"pattern": fmt.Sprintf("p%d", i)}, false),
+		)
+	}
+	bad := scriptResultCall("bad", "Execute", map[string]any{"summary": "Run vet", "command": "go vet ./..."}, "boom\n\n[Process exited with code 1]", true)
+	script := substepShotScript("s1", 1000, 2000, bad)
+	calls = append(calls, script)
+
+	rows := newViewForRows().cachedRows(substepUIEntries(calls...), "", false)
+	groups := activitySummaryRows(rows)
+	if len(groups) != 1 {
+		t.Fatalf("groups = %d, want 1", len(groups))
+	}
+	g := groups[0]
+	if len(g.steps) != 51 {
+		t.Fatalf("steps = %d, want 51", len(g.steps))
+	}
+	last := &g.steps[len(g.steps)-1]
+	if last.kind != stepScript || last.status != stepDoneStatus || !last.hasNestedFailure {
+		t.Fatalf("last step = kind %v status %v nestedFailure %v", last.kind, last.status, last.hasNestedFailure)
+	}
+	if !thinkingStepHighSignal(last) {
+		t.Fatal("a Script with a nested failure is not high signal")
+	}
+	visible := visibleSteps(g.steps, thinkingStepsDefault)
+	if len(visible) != 51 || visible[len(visible)-1] != 50 {
+		t.Fatalf("visible steps = %v, want 51 steps including the failed Script", visible)
+	}
+
+	h := newSubstepUI(t, substepUIEntries(calls...), kit.Appearance{})
+	if _, ok := h.disclosure("Ran 1 command"); !ok {
+		t.Fatalf("failed Script parent not mounted: %+v", h.disclosures())
+	}
+	if _, ok := h.disclosure("Run vet go vet ./..."); !ok {
+		t.Fatalf("failed Script substep not mounted: %+v", h.disclosures())
+	}
+	if h.hasText("Show 1 more step") {
+		t.Fatal("the failed Script was folded behind Show more")
 	}
 }

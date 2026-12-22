@@ -258,58 +258,115 @@ func (v *View) syncThinkingOpenRows(from int, prune bool) {
 			}
 		}
 	}
-	if len(v.stepOpen) == 0 && len(v.stepUser) == 0 {
-		return
-	}
-	liveSteps := 0
-	for i := first; i < len(rows); i++ {
-		r := &rows[i]
-		if r.kind != rowActivitySummary || r.activity == nil {
-			continue
-		}
-		for j := range r.activity.steps {
-			st := &r.activity.steps[j]
-			sig := v.stepOpen[st.id]
-			if sig == nil {
-				continue
-			}
-			liveSteps++
-			if _, chosen := v.stepUser[st.id]; chosen {
-				continue
-			}
-			want := v.stepAutoOpen(st)
-			if sig.Peek() != want {
-				sig.Set(want)
-			}
-		}
-	}
-	if !prune {
-		return
-	}
-	if liveSteps != len(v.stepOpen) {
-		live := v.stepLive
-		if live == nil {
-			live = make(map[string]struct{}, len(v.stepOpen))
-			v.stepLive = live
-		} else {
-			clear(live)
-		}
-		for i := range rows {
+	if len(v.stepOpen) != 0 || len(v.stepUser) != 0 {
+		liveSteps := 0
+		for i := first; i < len(rows); i++ {
 			r := &rows[i]
 			if r.kind != rowActivitySummary || r.activity == nil {
 				continue
 			}
 			for j := range r.activity.steps {
-				live[r.activity.steps[j].id] = struct{}{}
+				st := &r.activity.steps[j]
+				sig := v.stepOpen[st.id]
+				if sig == nil {
+					continue
+				}
+				liveSteps++
+				if _, chosen := v.stepUser[st.id]; chosen {
+					continue
+				}
+				want := v.stepAutoOpen(st)
+				if sig.Peek() != want {
+					sig.Set(want)
+				}
 			}
 		}
-		for id := range v.stepOpen {
-			if _, ok := live[id]; !ok {
-				delete(v.stepOpen, id)
-				delete(v.stepUser, id)
+		if prune && liveSteps != len(v.stepOpen) {
+			live := v.stepLive
+			if live == nil {
+				live = make(map[string]struct{}, len(v.stepOpen))
+				v.stepLive = live
+			} else {
+				clear(live)
+			}
+			for i := range rows {
+				r := &rows[i]
+				if r.kind != rowActivitySummary || r.activity == nil {
+					continue
+				}
+				for j := range r.activity.steps {
+					live[r.activity.steps[j].id] = struct{}{}
+				}
+			}
+			for id := range v.stepOpen {
+				if _, ok := live[id]; !ok {
+					delete(v.stepOpen, id)
+					delete(v.stepUser, id)
+				}
 			}
 		}
 	}
+	if prune {
+		v.pruneActivityCaches(rows)
+	}
+}
+
+// pruneActivityCaches drops per-step substep caches, pagination signals and
+// substep open flags whose steps or groups left the transcript.
+func (v *View) pruneActivityCaches(rows []transcriptRow) {
+	if len(v.substepCaches) == 0 && len(v.activityPages) == 0 && len(v.flags) == 0 {
+		return
+	}
+	liveGroups := make(map[string]struct{})
+	liveSteps := make(map[string]struct{})
+	for i := range rows {
+		r := &rows[i]
+		if r.kind != rowActivitySummary || r.activity == nil {
+			continue
+		}
+		liveGroups[r.activity.key] = struct{}{}
+		for j := range r.activity.steps {
+			liveSteps[r.activity.steps[j].id] = struct{}{}
+		}
+	}
+	for id := range v.substepCaches {
+		if _, ok := liveSteps[id]; !ok {
+			delete(v.substepCaches, id)
+		}
+	}
+	for key := range v.activityPages {
+		if !activityPageLive(key, liveGroups, liveSteps) {
+			delete(v.activityPages, key)
+		}
+	}
+	for key := range v.flags {
+		if rest, ok := strings.CutPrefix(key, "substep:"); ok && !substepFlagLive(rest, liveSteps) {
+			delete(v.flags, key)
+		}
+	}
+}
+
+func activityPageLive(key string, liveGroups, liveSteps map[string]struct{}) bool {
+	if id, ok := strings.CutPrefix(key, "steps:"); ok {
+		_, live := liveGroups[id]
+		return live
+	}
+	for _, prefix := range []string{"chips:", "nested:", "substeps:"} {
+		if id, ok := strings.CutPrefix(key, prefix); ok {
+			_, live := liveSteps[id]
+			return live
+		}
+	}
+	return true
+}
+
+func substepFlagLive(rest string, liveSteps map[string]struct{}) bool {
+	for id := range liveSteps {
+		if strings.HasPrefix(rest, id+":") {
+			return true
+		}
+	}
+	return false
 }
 
 // activitySummaryRow draws one turn's Unified Thinking State: a quiet header
@@ -648,7 +705,7 @@ func (v *View) thinkingArtifacts(k *kit.Kit, g *activityGroup) {
 }
 
 func thinkingStepHighSignal(st *thinkingStep) bool {
-	return st.status == stepFailedStatus || st.status == stepWaitingStatus || st.status == stepRunningStatus
+	return st.status == stepFailedStatus || st.status == stepWaitingStatus || st.status == stepRunningStatus || st.hasNestedFailure
 }
 
 // visibleSteps picks the steps a page shows: the first limit in order, plus
@@ -730,6 +787,9 @@ func activityTimelineKey(g *activityGroup) string {
 		b.WriteByte(',')
 		b.WriteString(strconv.Itoa(int(st.status)))
 		b.WriteByte(',')
+		if st.hasNestedFailure {
+			b.WriteByte('!')
+		}
 		b.WriteString(strconv.Itoa(int(st.cat)))
 		b.WriteByte(',')
 		if st.call != nil {

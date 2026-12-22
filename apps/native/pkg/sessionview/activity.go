@@ -146,20 +146,21 @@ const (
 // a Workstream action, a human-interaction call, a metadata call, or a
 // background wake.
 type thinkingStep struct {
-	id         string
-	kind       thinkingStepKind
-	status     stepStatus
-	startedAt  float64
-	endedAt    float64
-	durationMs float64
-	cat        toolCategory
-	counts     activityCounts
-	e          *transcript.Entry
-	block      int
-	call       *transcript.ToolCall
-	items      []activityItem
-	error      string
-	wakeSig    uint64
+	id               string
+	kind             thinkingStepKind
+	status           stepStatus
+	startedAt        float64
+	endedAt          float64
+	durationMs       float64
+	cat              toolCategory
+	counts           activityCounts
+	e                *transcript.Entry
+	block            int
+	call             *transcript.ToolCall
+	items            []activityItem
+	error            string
+	wakeSig          uint64
+	hasNestedFailure bool
 }
 
 // thinkingArtifact is a picture a turn's tools or Scripts produced.
@@ -223,7 +224,7 @@ func sameActivityStep(x, y thinkingStep) bool {
 	if x.id != y.id || x.kind != y.kind || x.status != y.status || x.startedAt != y.startedAt ||
 		x.endedAt != y.endedAt || x.durationMs != y.durationMs || x.cat != y.cat || x.counts != y.counts ||
 		x.e != y.e || x.block != y.block || x.call != y.call || x.error != y.error ||
-		x.wakeSig != y.wakeSig || len(x.items) != len(y.items) {
+		x.wakeSig != y.wakeSig || x.hasNestedFailure != y.hasNestedFailure || len(x.items) != len(y.items) {
 		return false
 	}
 	if x.kind == stepWake && !sameWakeBlockData(stepWakeBlock(&x), stepWakeBlock(&y)) {
@@ -725,7 +726,11 @@ func (s *scriptActivityState) add(call *transcript.ToolCall) scriptNestedKind {
 		return scriptNestedRunning
 	case transcript.CallFailed:
 		s.failed++
-		s.addCount(call)
+		// A failed command is still an attempted command, while failed file
+		// and Workstream calls must not read as successful actions.
+		if transcript.IsCommandTool(call.Use.Name) {
+			s.addCount(call)
+		}
 		return scriptNestedFailed
 	}
 	s.addCount(call)
@@ -795,7 +800,9 @@ func (s *scriptActivityState) remove(i int) {
 		s.running--
 	case scriptNestedFailed:
 		s.failed--
-		s.removeCount(call)
+		if transcript.IsCommandTool(call.Use.Name) {
+			s.removeCount(call)
+		}
 	default:
 		s.removeCount(call)
 	}
@@ -1153,7 +1160,7 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				it.failed = true
 				g.failed += max(1, stt.failed)
 			}
-			st := thinkingStep{id: it.key, kind: stepScript, call: it.call, startedAt: start, endedAt: end, counts: stt.counts}
+			st := thinkingStep{id: it.key, kind: stepScript, call: it.call, startedAt: start, endedAt: end, counts: stt.counts, hasNestedFailure: nestedFailed}
 			switch {
 			case scriptRunFailed:
 				st.status = stepFailedStatus
@@ -1676,7 +1683,7 @@ func lowerPhraseStart(text string) string {
 // actions failed, so the summary says what failed beside the count.
 func activityFailedFallback(g *activityGroup) string {
 	for i := range g.steps {
-		if g.steps[i].status == stepFailedStatus {
+		if g.steps[i].status == stepFailedStatus || g.steps[i].hasNestedFailure {
 			return activityStepLabel(&g.steps[i])
 		}
 	}
@@ -2062,6 +2069,9 @@ func activityStepDoneLabel(step *thinkingStep) string {
 	case stepScript:
 		if label := scriptParentLabel(step.counts); label != "" {
 			return label
+		}
+		if step.hasNestedFailure {
+			return l10n.L("Failed to run script")
 		}
 		return l10n.L("Ran script")
 	case stepWait:

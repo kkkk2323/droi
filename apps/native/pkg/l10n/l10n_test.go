@@ -228,6 +228,8 @@ func TestChineseSummaryWordingIsConcise(t *testing.T) {
 		"Ran script":           "运行脚本",
 		"Running script":       "正在运行脚本",
 		"Failed to run script": "脚本运行失败",
+		"Ran a command":        "运行一条命令",
+		"Command failed":       "命令失败",
 		"+%d commands":         "+%d 条命令",
 		"Read %d file":         "读取 %d 个文件",
 		"Ran %d command":       "运行 %d 条命令",

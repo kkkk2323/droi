@@ -1747,6 +1747,8 @@ var zh = map[string]string{
 	"Ran script":                          "运行脚本",
 	"Ran a tool":                          "运行了工具",
 	"Failed to run script":                "脚本运行失败",
+	"Ran a command":                       "运行一条命令",
+	"Command failed":                      "命令失败",
 	"Read %d file":                        "读取 %d 个文件",
 	"Read %d files":                       "读取 %d 个文件",
 	"Searched %d time":                    "搜索 %d 次",

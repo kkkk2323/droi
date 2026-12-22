@@ -267,3 +267,224 @@ func TestScriptSubstepsCacheUpdatesRelevantCallsOnly(t *testing.T) {
 		t.Fatalf("after truncation calls = %v, want none", calls)
 	}
 }
+
+func TestScriptSubstepExitCodeMatrix(t *testing.T) {
+	cases := []struct {
+		name  string
+		text  string
+		isErr bool
+		want  int
+		ok    bool
+	}{
+		{"success ignores exit code in body", "ok\n\nexit code 1 is expected\n\n[Process exited with code 0]", false, 0, false},
+		{"success ignores exit status in body", "ok\n\nexit status 1\n\n[Process exited with code 0]", false, 0, false},
+		{"success ignores exited with code in prose", "the docs say exited with code 1\n\n[Process exited with code 0]", false, 0, false},
+		{"success ignores JSON body with zero marker", "{\"exitCode\": 1}\n\n[Process exited with code 0]", false, 0, false},
+		{"success ignores JSON body", "{\"exitCode\": 1}", false, 0, false},
+		{"failed takes last explicit marker", "[Process exited with code 0]\n[Process exited with code 1]", true, 1, true},
+		{"failed takes trailing zero marker", "[Process exited with code 1]\n[Process exited with code 0]", true, 0, false},
+		{"failed parses pretty JSON", "{\n  \"exitCode\": 7\n}", true, 7, true},
+		{"failed parses pretty snake JSON", "{\n  \"exit_code\": 8\n}", true, 8, true},
+		{"failed explicit marker", "bad\n\n[Process exited with code 2]", true, 2, true},
+		{"failed parenthesized fallback", "FAIL: test (exit status 1)", true, 1, true},
+		{"failed line fallback", "exit status 1", true, 1, true},
+		{"failed bracketed negative", "[Process exited with code -3]", true, -3, true},
+		{"failed plain negative", "Process exited with code -3", true, -3, true},
+		{"explicit bracketed nonzero without error", "bad\n\n[Process exited with code 2]", false, 2, true},
+		{"failed ignores prose fallback", "exit code 1 is expected", true, 0, false},
+		{"failed ignores prose exited with", "the docs say exited with code 1", true, 0, false},
+		{"failed JSON zero", "{\n  \"exitCode\": 0\n}", true, 0, false},
+		{"failed without code", "no code here", true, 0, false},
+		{"failed zero marker beats body", "{\"exitCode\": 1}\n\n[Process exited with code 0]", true, 0, false},
+	}
+	for _, c := range cases {
+		call := scriptResultCall("x", "Execute", map[string]any{"command": "cmd"}, c.text, c.isErr)
+		got, ok := scriptSubstepExitCode(call)
+		if got != c.want || ok != c.ok {
+			t.Errorf("%s: exit code of %q (isErr=%v) = (%d, %v), want (%d, %v)", c.name, c.text, c.isErr, got, ok, c.want, c.ok)
+		}
+	}
+	errFlag := true
+	raw := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "raw", Name: "Execute"},
+		Input:  map[string]any{"command": "cmd"},
+		Result: &protocol.ToolResult{IsError: &errFlag, Content: json.RawMessage("{\n  \"exit_code\": 9\n}")},
+	}
+	if got, ok := scriptSubstepExitCode(raw); got != 9 || !ok {
+		t.Errorf("raw JSON object = (%d, %v), want (9, true)", got, ok)
+	}
+}
+
+func TestScriptSubstepNoInputCommandWording(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	done := doneCall("d", "Execute", map[string]any{}, false)
+	failed := scriptResultCall("f", "Execute", map[string]any{}, "boom", true)
+	running := &transcript.ToolCall{Use: protocol.ToolUse{ID: "r", Name: "Execute"}, Input: map[string]any{}}
+	for _, c := range []struct {
+		name string
+		call *transcript.ToolCall
+		want string
+	}{
+		{"done", done, "Ran a command"},
+		{"failed", failed, "Command failed"},
+		{"running", running, "Running a command"},
+	} {
+		got := scriptSubstepTextOf(c.call)
+		if got.main != c.want || got.accessible != c.want {
+			t.Errorf("en %s = %+v, want %q", c.name, got, c.want)
+		}
+	}
+	withLanguage(t, "zh-Hans", "zh-CN")
+	for _, c := range []struct {
+		name string
+		call *transcript.ToolCall
+		want string
+	}{
+		{"done", done, "运行一条命令"},
+		{"failed", failed, "命令失败"},
+		{"running", running, "正在运行命令"},
+	} {
+		got := scriptSubstepTextOf(c.call)
+		if got.main != c.want || got.accessible != c.want {
+			t.Errorf("zh %s = %+v, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestScriptNestedFailuresDoNotCountSuccessfulActions(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	build := func(nested ...*transcript.ToolCall) *activityGroup {
+		script := scriptTestCall("s1", "// x", nested, scriptCompletedContent("s1", "completed"))
+		rows := newViewForRows().cachedRows(substepUIEntries(script), "", false)
+		groups := activitySummaryRows(rows)
+		if len(groups) != 1 {
+			t.Fatalf("groups = %d, want 1", len(groups))
+		}
+		return groups[0]
+	}
+	failedRead := scriptResultCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, "denied", true)
+	g := build(failedRead)
+	if g.counts.reads != 0 || g.failed != 1 {
+		t.Fatalf("failed Read counts = %+v failed=%d", g.counts, g.failed)
+	}
+	if got := activityStepDoneLabel(&g.steps[0]); got != "Failed to run script" {
+		t.Fatalf("failed Read parent label = %q", got)
+	}
+	if got := activityCompletedLabel(g); got != "Failed to run script · 1 failed" {
+		t.Fatalf("failed Read summary = %q", got)
+	}
+	for _, c := range []struct {
+		name string
+		call *transcript.ToolCall
+	}{
+		{"failed Edit", scriptResultCall("e1", "Edit", map[string]any{"file_path": "/repo/a.go"}, "denied", true)},
+		{"failed Create", scriptResultCall("c1", "Create", map[string]any{"file_path": "/repo/b.go"}, "denied", true)},
+		{"failed metadata", doneCall("m1", "TodoWrite", map[string]any{"todos": []any{}}, true)},
+	} {
+		g := build(c.call)
+		if g.counts != (activityCounts{}) {
+			t.Errorf("%s counts = %+v, want none", c.name, g.counts)
+		}
+		if got := activityStepDoneLabel(&g.steps[0]); got != "Failed to run script" {
+			t.Errorf("%s parent label = %q, want Failed to run script", c.name, got)
+		}
+		if got := activityCompletedLabel(g); got != "Failed to run script · 1 failed" {
+			t.Errorf("%s summary = %q", c.name, got)
+		}
+	}
+	failedCommand := scriptResultCall("x1", "Execute", map[string]any{"summary": "Run tests", "command": "go test"}, "boom\n\n[Process exited with code 1]", true)
+	g = build(failedCommand)
+	if g.counts.commands != 1 || g.failed != 1 {
+		t.Fatalf("failed command counts = %+v failed=%d", g.counts, g.failed)
+	}
+	if got := activityStepDoneLabel(&g.steps[0]); got != "Ran 1 command" {
+		t.Fatalf("failed command parent label = %q, want Ran 1 command", got)
+	}
+	withLanguage(t, "zh-Hans", "zh-CN")
+	g = build(failedRead)
+	if got := activityStepDoneLabel(&g.steps[0]); got != "脚本运行失败" {
+		t.Errorf("zh failed Read parent label = %q", got)
+	}
+	if got := activityCompletedLabel(g); got != "脚本运行失败 · 1 个失败" {
+		t.Errorf("zh failed Read summary = %q", got)
+	}
+}
+
+func TestScriptSubstepStatePrunesRemovedSteps(t *testing.T) {
+	v := newViewForRows()
+	turn := func(prefix string, start float64) []*transcript.Entry {
+		cmd := scriptResultCall(prefix+"-cmd", "Execute", map[string]any{"summary": "Run tests", "command": "go test"}, "ok\n\n[Process exited with code 0]", false)
+		script := substepShotScript(prefix+"-script", start, start+1000, cmd)
+		return []*transcript.Entry{
+			{ID: prefix + "-u", User: true, CreatedAt: start, Blocks: []transcript.Block{{Kind: transcript.Text, ID: prefix + "-u:0", Text: "go"}}},
+			{ID: prefix + "-a", CreatedAt: start + 1, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: prefix + "-a:0", Calls: []*transcript.ToolCall{script}}}},
+		}
+	}
+	entries := append(turn("one", 1000), turn("two", 5000)...)
+	rows := v.cachedRows(entries, "", false)
+	groups := activitySummaryRows(rows)
+	if len(groups) != 2 {
+		t.Fatalf("groups = %d, want 2", len(groups))
+	}
+	type state struct{ group, step, call string }
+	states := make([]state, 0, 2)
+	for _, g := range groups {
+		if len(g.steps) != 1 || g.steps[0].call == nil || len(g.steps[0].call.Nested) != 1 {
+			t.Fatalf("group %q steps = %+v", g.key, g.steps)
+		}
+		step := &g.steps[0]
+		call := step.call.Nested[0]
+		states = append(states, state{g.key, step.id, call.Use.ID})
+		v.scriptSubstepsFor(step)
+		v.activityPage("steps:" + g.key)
+		v.activityPage("chips:" + step.id)
+		v.activityPage("nested:" + step.id)
+		v.activityPage("substeps:" + step.id)
+		v.stepOpenFor(step)
+		v.flag("substep:"+step.id+":"+call.Use.ID, false).Set(true)
+	}
+	v.activityPage("custom:keep")
+	v.flag("thinking:keep", false)
+	if len(v.substepCaches) != 2 {
+		t.Fatalf("substepCaches = %d, want 2", len(v.substepCaches))
+	}
+	keep, gone := states[0], states[1]
+	v.cachedRows(entries[:2], "", false)
+	v.syncThinkingOpen()
+	if _, ok := v.substepCaches[keep.step]; !ok {
+		t.Fatalf("live step cache %q pruned: %v", keep.step, v.substepCaches)
+	}
+	if _, ok := v.substepCaches[gone.step]; ok {
+		t.Fatalf("removed step cache %q kept", gone.step)
+	}
+	for _, key := range []string{
+		"steps:" + keep.group,
+		"chips:" + keep.step,
+		"nested:" + keep.step,
+		"substeps:" + keep.step,
+		"custom:keep",
+	} {
+		if v.activityPages[key] == nil {
+			t.Errorf("live activity page %q pruned", key)
+		}
+	}
+	for _, key := range []string{
+		"steps:" + gone.group,
+		"chips:" + gone.step,
+		"nested:" + gone.step,
+		"substeps:" + gone.step,
+	} {
+		if v.activityPages[key] != nil {
+			t.Errorf("removed activity page %q kept", key)
+		}
+	}
+	if v.flags["substep:"+keep.step+":"+keep.call] == nil {
+		t.Errorf("live substep flag pruned: %v", v.flags)
+	}
+	if v.flags["substep:"+gone.step+":"+gone.call] != nil {
+		t.Errorf("removed substep flag kept: %v", v.flags)
+	}
+	if v.flags["thinking:keep"] == nil {
+		t.Error("unrelated flag pruned")
+	}
+}
