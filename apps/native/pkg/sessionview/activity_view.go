@@ -493,7 +493,7 @@ func (v *View) thinkingRunningHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot,
 		if g == nil {
 			return ""
 		}
-		elapsed := float64(nowSig.Get().UnixMilli()) - g.startedAt
+		elapsed := activityElapsedMs(g, nowSig.Get())
 		if elapsed < 0 {
 			elapsed = 0
 		}
@@ -513,7 +513,7 @@ func (v *View) thinkingWaitingHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot,
 		if g == nil {
 			return ""
 		}
-		elapsed := float64(nowSig.Get().UnixMilli()) - g.startedAt
+		elapsed := activityElapsedMs(g, nowSig.Get())
 		if elapsed < 0 {
 			elapsed = 0
 		}
@@ -715,6 +715,8 @@ func activityTimelineKey(g *activityGroup) string {
 		b.WriteByte('/')
 		b.WriteString(strconv.FormatFloat(g.endedAt, 'g', -1, 64))
 		b.WriteByte('/')
+		b.WriteString(strconv.FormatFloat(g.activeMs, 'g', -1, 64))
+		b.WriteByte('/')
 		b.WriteString(strconv.FormatFloat(g.thinkingMs, 'g', -1, 64))
 		b.WriteByte('/')
 		b.WriteString(strconv.Itoa(g.failed))
@@ -735,7 +737,11 @@ func activityTimelineKey(g *activityGroup) string {
 			b.WriteByte(':')
 			b.WriteString(st.call.Use.Name)
 		}
-		if st.kind != stepScript {
+		if st.kind == stepWake {
+			b.WriteString(";wake:")
+			b.WriteString(strconv.FormatUint(wakeBlockSignature(stepWakeBlock(st)), 16))
+		}
+		if st.kind != stepScript && st.kind != stepWake {
 			c := st.counts
 			b.WriteByte(';')
 			b.WriteString(strconv.Itoa(c.reads))
@@ -811,11 +817,81 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 	k, t := v.look()
 	open := v.stepOpenFor(&step)
 	custom, hasCustom := v.stepCustom(&step)
+	staticWake := step.kind == stepWake && !wakeHasDetail(stepWakeBlock(&step))
+	content := func() {
+		if hasCustom && custom.Icon != "" {
+			iconColor := t.MutedForeground
+			switch step.status {
+			case stepFailedStatus:
+				iconColor = t.DestructiveForeground
+			case stepWaitingStatus:
+				iconColor = t.AttentionForeground
+			}
+			k.Icon(custom.Icon, 13, iconColor)
+		}
+		labelStyle := s.Of(
+			s.FontSize(k.Px(13)), s.FixedLineHeight(k.Px(20)), s.SingleLine(true),
+			s.Shrink(1), s.MinWidth(0),
+			s.TextColor(t.MutedForeground), s.GroupHover(s.TextColor(t.Foreground)),
+		)
+		if step.kind != stepWake {
+			labelStyle = s.Of(labelStyle, s.Grow(1))
+		}
+		switch step.status {
+		case stepFailedStatus:
+			labelStyle = s.Of(labelStyle, s.FontWeight(s.Medium), s.TextColor(t.DestructiveForeground))
+		case stepWaitingStatus:
+			labelStyle = s.Of(labelStyle, s.FontWeight(s.Medium), s.TextColor(t.AttentionForeground))
+		}
+		kit.TextOf(k, func() string { return v.stepLabel(activityStepAt(slot, step.id, &step)) }, 13, 20).Style(labelStyle)
+		if step.kind == stepWake {
+			detail := func() string {
+				_, d := transcript.WakeLabel(stepWakeBlock(activityStepAt(slot, step.id, &step)))
+				return d
+			}
+			ui.Show(func() bool { return detail() != "" }, func() {
+				kit.TextOf(k, func() string { return "· " + detail() }, 11.5, 20).Style(
+					s.Font(k.Mono), s.TextColor(t.MutedForeground.Alpha(0.8)),
+					s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+				)
+			})
+			ui.Box().Style(s.Grow(1))
+		}
+		if step.kind == stepWorkstream && step.call != nil && step.status != stepFailedStatus {
+			if kind, _ := step.call.Input["kind"].(string); kind != "" {
+				if badge, color := v.reportKind(kind); badge != "" {
+					ui.Row().Style(
+						s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.NoShrink(true),
+						theme.Border(t.Border), s.Radius(k.Px(4)),
+					).Children(func() {
+						k.Text(badge, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(color()))
+					})
+				}
+			}
+		}
+		dur := func() float64 {
+			return activityStepDurationMs(activityStepAt(slot, step.id, &step), now())
+		}
+		ui.Show(func() bool { return dur() > 0 }, func() {
+			kit.TextOf(k, func() string { return transcript.FormatDuration(dur()) }, 11.5, 20).AccessHidden(true).Style(
+				s.TextColor(t.MutedForeground.Alpha(0.65)), s.FontFeatures("tnum"), s.NoShrink(true),
+			)
+		})
+	}
 	ui.Row().Style(s.Align(s.Start), s.Gap(k.Px(10))).Children(func() {
 		v.thinkingGutter(k, t, step, first, last)
 		ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.PaddingBottom(k.Px(12))).Children(func() {
+			if staticWake {
+				ui.Row().Style(
+					s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
+					s.Height(k.Px(20)), s.Gap(k.Px(10)),
+				).Children(content)
+				return
+			}
 			p := ui.CollapsibleBase(open)
-			p.Trigger.Group().Label(func() string { return v.stepLabel(activityStepAt(slot, step.id, &step)) }).OnChange(func() {
+			p.Trigger.Group().Label(func() string {
+				return v.stepTriggerLabel(activityStepAt(slot, step.id, &step))
+			}).OnChange(func() {
 				if v.stepUser == nil {
 					v.stepUser = map[string]int8{}
 				}
@@ -829,50 +905,7 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 				s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill),
 				s.Height(k.Px(20)), s.Gap(k.Px(10)), s.Cursor(s.CursorPointer),
 			)
-			p.Trigger.Children(func() {
-				if hasCustom && custom.Icon != "" {
-					iconColor := t.MutedForeground
-					switch step.status {
-					case stepFailedStatus:
-						iconColor = t.DestructiveForeground
-					case stepWaitingStatus:
-						iconColor = t.AttentionForeground
-					}
-					k.Icon(custom.Icon, 13, iconColor)
-				}
-				labelStyle := s.Of(
-					s.FontSize(k.Px(13)), s.FixedLineHeight(k.Px(20)), s.SingleLine(true),
-					s.Grow(1), s.Shrink(1), s.MinWidth(0),
-					s.TextColor(t.MutedForeground), s.GroupHover(s.TextColor(t.Foreground)),
-				)
-				switch step.status {
-				case stepFailedStatus:
-					labelStyle = s.Of(labelStyle, s.FontWeight(s.Medium), s.TextColor(t.DestructiveForeground))
-				case stepWaitingStatus:
-					labelStyle = s.Of(labelStyle, s.FontWeight(s.Medium), s.TextColor(t.AttentionForeground))
-				}
-				kit.TextOf(k, func() string { return v.stepLabel(activityStepAt(slot, step.id, &step)) }, 13, 20).Style(labelStyle)
-				if step.kind == stepWorkstream && step.call != nil && step.status != stepFailedStatus {
-					if kind, _ := step.call.Input["kind"].(string); kind != "" {
-						if badge, color := v.reportKind(kind); badge != "" {
-							ui.Row().Style(
-								s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.NoShrink(true),
-								theme.Border(t.Border), s.Radius(k.Px(4)),
-							).Children(func() {
-								k.Text(badge, 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(color()))
-							})
-						}
-					}
-				}
-				dur := func() float64 {
-					return activityStepDurationMs(activityStepAt(slot, step.id, &step), now())
-				}
-				ui.Show(func() bool { return dur() > 0 }, func() {
-					kit.TextOf(k, func() string { return transcript.FormatDuration(dur()) }, 11.5, 20).AccessHidden(true).Style(
-						s.TextColor(t.MutedForeground.Alpha(0.65)), s.FontFeatures("tnum"), s.NoShrink(true),
-					)
-				})
-			})
+			p.Trigger.Children(content)
 			v.thinkingChips(slot, &step)
 			p.Panel(func(panel ui.Element) {
 				panel.Style(s.PaddingTop(k.Px(6)), s.PaddingBottom(k.Px(2)))
@@ -944,6 +977,18 @@ func (v *View) stepOpenFor(step *thinkingStep) *ui.Signal[bool] {
 		v.stepOpen[step.id] = sig
 	}
 	return sig
+}
+
+// stepTriggerLabel is a step's accessible name; a wake with work also names
+// what it was about.
+func (v *View) stepTriggerLabel(step *thinkingStep) string {
+	label := v.stepLabel(step)
+	if step != nil && step.kind == stepWake {
+		if _, detail := transcript.WakeLabel(stepWakeBlock(step)); detail != "" {
+			return label + ": " + detail
+		}
+	}
+	return label
 }
 
 // stepLabel names a step, using the app's agent title for Workstream calls.
@@ -1621,6 +1666,8 @@ func (v *View) thinkingStepDetail(g *activityGroup, step thinkingStep) {
 				v.scriptDetail(step.call, v.scriptRun(step.call))
 				v.thinkingNestedCalls(step)
 			}
+		case stepWake:
+			v.wakeDetail(stepWakeBlock(&step))
 		}
 	})
 }

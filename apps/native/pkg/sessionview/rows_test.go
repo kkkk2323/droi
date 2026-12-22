@@ -351,7 +351,7 @@ func TestCachedRowsAreAFreshCutWhenFoldingActivity(t *testing.T) {
 	}
 }
 
-func TestWakeAdjacentEntriesKeepTightSpacing(t *testing.T) {
+func TestWakeFoldsIntoThinkingState(t *testing.T) {
 	wake := &transcript.Entry{ID: "w1", User: true, CreatedAt: 2000, Blocks: []transcript.Block{{
 		Kind:    transcript.Wake,
 		ID:      "wake:w1",
@@ -368,21 +368,28 @@ func TestWakeAdjacentEntriesKeepTightSpacing(t *testing.T) {
 	}
 	v := &View{flags: map[string]*ui.Signal[bool]{}}
 	rows := v.cachedRows(entries, "", false)
-	// rows: [0]=u1, [1]=a1 Execute, [2]=w1, [3]=a2 thinking, [4]=a2 text, [5]=a2 turnEnd
-	if len(rows) != 6 {
-		t.Fatalf("got %d rows, want 6: %+v", len(rows), rows)
+	// rows: [0]=u1, [1]=one Thinking State (Execute, wake, thinking), [2]=a2 text, [3]=turnEnd
+	if len(rows) != 4 {
+		t.Fatalf("got %d rows, want 4: %+v", len(rows), rows)
 	}
-	if rows[1].top != 8 {
-		t.Fatalf("entry after normal user bubble top = %v, want 8", rows[1].top)
+	users := 0
+	for _, r := range rows {
+		if r.kind == rowUser {
+			users++
+		}
 	}
-	if rows[1].bottom != 2 {
-		t.Fatalf("entry before wake bottom = %v, want 2", rows[1].bottom)
+	if users != 1 {
+		t.Fatalf("row users = %d, want only u1 (wake has no row of its own): %+v", users, rows)
 	}
-	if rows[3].top != 4 {
-		t.Fatalf("entry after wake top = %v, want 4", rows[3].top)
+	if rows[1].kind != rowActivitySummary || rows[1].activity == nil {
+		t.Fatalf("row 1 = %+v, want a Thinking State", rows[1])
 	}
-	if rows[5].bottom != 12 {
-		t.Fatalf("closing entry bottom = %v, want 12", rows[5].bottom)
+	g := rows[1].activity
+	if len(g.steps) != 3 || g.steps[0].kind != stepTool || g.steps[1].kind != stepWake || g.steps[2].kind != stepThinking {
+		t.Fatalf("steps = %+v, want Execute, wake, thinking", g.steps)
+	}
+	if rows[1].top != 8 || rows[2].kind != rowBlock || rows[2].top != 6 {
+		t.Fatalf("spacing after wake fold = %+v, want summary top 8 and body top 6", rows)
 	}
 }
 

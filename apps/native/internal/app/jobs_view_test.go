@@ -136,6 +136,10 @@ func TestABackgroundScriptShowsAndWakesTheSession(t *testing.T) {
 	h.until("the Script's end", func() bool {
 		return h.hasText("Background Script finished") && h.hasText("The background Script finished.") && !h.hasText("1 background task")
 	})
+	h.click("Background Script sent a notification")
+	h.until("the wake Thinking State", func() bool {
+		return h.hasText("Steps") && h.hasText("Background Script sent a notification")
+	})
 	h.click("Background Script sent a notification: Execute")
 	h.until("what it told and the call it made", func() bool { return h.hasText("04:05Z 2.0 pages/s") && h.hasText("ocr-status") })
 	h.assertClean()

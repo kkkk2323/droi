@@ -41,12 +41,13 @@ const (
 	actWorkstream
 	actAsk
 	actMetadata
+	actWake
 )
 
 // activityItem is one process item folded into a turn's Thinking State: a
 // thinking block, a tool call, a Script run, a WaitForScript poll, a Workstream
-// action, a human-interaction call, or a quiet metadata call
-// (ToolSearch/TodoWrite) that adds no count.
+// action, a human-interaction call, a quiet metadata call (ToolSearch/TodoWrite),
+// or a background wake.
 type activityItem struct {
 	kind      activityItemKind
 	e         *transcript.Entry
@@ -57,6 +58,7 @@ type activityItem struct {
 	running   bool
 	failed    bool
 	key       string
+	wakeSig   uint64
 }
 
 type activityCurrentKind uint8
@@ -127,6 +129,7 @@ const (
 	stepWorkstream
 	stepAsk
 	stepMetadata
+	stepWake
 )
 
 // stepStatus is how far a step went.
@@ -141,7 +144,8 @@ const (
 
 // thinkingStep is one row of the expanded timeline: one thinking block, one
 // commentary line, a run of same-kind tool calls, a Script, a WaitForScript,
-// a Workstream action, a human-interaction call, or a metadata call.
+// a Workstream action, a human-interaction call, a metadata call, or a
+// background wake.
 type thinkingStep struct {
 	id         string
 	kind       thinkingStepKind
@@ -156,6 +160,7 @@ type thinkingStep struct {
 	call       *transcript.ToolCall
 	items      []activityItem
 	error      string
+	wakeSig    uint64
 }
 
 // thinkingArtifact is a picture a turn's tools or Scripts produced.
@@ -169,20 +174,26 @@ type thinkingArtifact struct {
 // completed semantic counts, timing, failure and waiting state, running action
 // and image artifacts.
 type activityGroup struct {
-	key        string
-	items      []activityItem
-	steps      []thinkingStep
-	startedAt  float64
-	endedAt    float64
-	running    bool
-	waiting    bool
-	atTail     bool
-	counts     activityCounts
-	failed     int
-	thoughts   int
-	thinkingMs float64
-	current    activityCurrent
-	artifacts  []thinkingArtifact
+	key       string
+	items     []activityItem
+	steps     []thinkingStep
+	startedAt float64
+	endedAt   float64
+	// activeMs is the completed active wall time across non-wake spans;
+	// live adds the current span from liveStart to the current clock.
+	activeMs    float64
+	activeKnown bool
+	live        bool
+	liveStart   float64
+	running     bool
+	waiting     bool
+	atTail      bool
+	counts      activityCounts
+	failed      int
+	thoughts    int
+	thinkingMs  float64
+	current     activityCurrent
+	artifacts   []thinkingArtifact
 }
 
 func (g *activityGroup) stepByID(id string) *thinkingStep {
@@ -197,6 +208,59 @@ func (g *activityGroup) stepByID(id string) *thinkingStep {
 	return nil
 }
 
+func sameActivityItem(x, y activityItem) bool {
+	if x.kind != y.kind || x.e != y.e || x.block != y.block || x.call != y.call ||
+		x.startedAt != y.startedAt || x.endedAt != y.endedAt || x.running != y.running ||
+		x.failed != y.failed || x.key != y.key || x.wakeSig != y.wakeSig {
+		return false
+	}
+	if x.kind == actWake {
+		return sameWakeBlockData(activityWakeBlock(x.e, x.block), activityWakeBlock(y.e, y.block))
+	}
+	return true
+}
+
+func sameActivityStep(x, y thinkingStep) bool {
+	if x.id != y.id || x.kind != y.kind || x.status != y.status || x.startedAt != y.startedAt ||
+		x.endedAt != y.endedAt || x.durationMs != y.durationMs || x.cat != y.cat || x.counts != y.counts ||
+		x.e != y.e || x.block != y.block || x.call != y.call || x.error != y.error ||
+		x.wakeSig != y.wakeSig || len(x.items) != len(y.items) {
+		return false
+	}
+	if x.kind == stepWake && !sameWakeBlockData(stepWakeBlock(&x), stepWakeBlock(&y)) {
+		return false
+	}
+	for i := range x.items {
+		if !sameActivityItem(x.items[i], y.items[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// replaceActivityEntry points a folded group at a streaming entry's new
+// pointer without rebuilding the group.
+func replaceActivityEntry(g *activityGroup, old, cur *transcript.Entry) {
+	if g == nil || old == nil || cur == nil {
+		return
+	}
+	for i := range g.items {
+		if g.items[i].e == old {
+			g.items[i].e = cur
+		}
+	}
+	for i := range g.steps {
+		if g.steps[i].e == old {
+			g.steps[i].e = cur
+		}
+		for j := range g.steps[i].items {
+			if g.steps[i].items[j].e == old {
+				g.steps[i].items[j].e = cur
+			}
+		}
+	}
+}
+
 func sameActivityGroup(a, b *activityGroup) bool {
 	if a == b {
 		return true
@@ -204,33 +268,21 @@ func sameActivityGroup(a, b *activityGroup) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.key != b.key || a.startedAt != b.startedAt || a.endedAt != b.endedAt || a.running != b.running ||
-		a.waiting != b.waiting || a.atTail != b.atTail || a.counts != b.counts || a.failed != b.failed ||
-		a.thoughts != b.thoughts || a.thinkingMs != b.thinkingMs || a.current != b.current ||
-		len(a.items) != len(b.items) || len(a.steps) != len(b.steps) || len(a.artifacts) != len(b.artifacts) {
+	if a.key != b.key || a.startedAt != b.startedAt || a.endedAt != b.endedAt ||
+		a.activeMs != b.activeMs || a.activeKnown != b.activeKnown || a.live != b.live || a.liveStart != b.liveStart ||
+		a.running != b.running || a.waiting != b.waiting || a.atTail != b.atTail ||
+		a.counts != b.counts || a.failed != b.failed || a.thoughts != b.thoughts || a.thinkingMs != b.thinkingMs ||
+		a.current != b.current || len(a.items) != len(b.items) || len(a.steps) != len(b.steps) || len(a.artifacts) != len(b.artifacts) {
 		return false
 	}
 	for i := range a.items {
-		x, y := a.items[i], b.items[i]
-		if x.kind != y.kind || x.e != y.e || x.block != y.block || x.call != y.call ||
-			x.startedAt != y.startedAt || x.endedAt != y.endedAt || x.running != y.running ||
-			x.failed != y.failed || x.key != y.key {
+		if !sameActivityItem(a.items[i], b.items[i]) {
 			return false
 		}
 	}
 	for i := range a.steps {
-		x, y := a.steps[i], b.steps[i]
-		if x.id != y.id || x.kind != y.kind || x.status != y.status || x.startedAt != y.startedAt ||
-			x.endedAt != y.endedAt || x.durationMs != y.durationMs || x.cat != y.cat || x.counts != y.counts ||
-			x.e != y.e || x.block != y.block || x.call != y.call || x.error != y.error ||
-			len(x.items) != len(y.items) {
+		if !sameActivityStep(a.steps[i], b.steps[i]) {
 			return false
-		}
-		for j := range x.items {
-			if x.items[j].key != y.items[j].key || x.items[j].running != y.items[j].running ||
-				x.items[j].failed != y.items[j].failed || x.items[j].call != y.items[j].call {
-				return false
-			}
 		}
 	}
 	for i := range a.artifacts {
@@ -910,6 +962,9 @@ func activityItemSpan(it *activityItem) (start, end float64) {
 			blockAt = it.e.Blocks[it.block].CreatedAt
 		}
 	}
+	if it.kind == actWake {
+		return entryAt, entryAt
+	}
 	if it.kind == actThinking {
 		if start <= 0 {
 			start = blockAt
@@ -1009,7 +1064,6 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 	if len(items) == 0 {
 		return g
 	}
-	var minStart, maxEnd float64
 	liveTail := state.liveTail()
 	singleScript := len(items) == 1 && items[0].kind == actScript
 	var sets *activitySets
@@ -1033,13 +1087,24 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 		it := &items[i]
 		it.running, it.failed = false, false
 		start, end := activityItemSpan(it)
-		if start > 0 && (minStart == 0 || start < minStart) {
-			minStart = start
-		}
-		if end > maxEnd {
-			maxEnd = end
-		}
 		switch it.kind {
+		case actWake:
+			flushAcc()
+			block := activityWakeBlock(it.e, it.block)
+			it.wakeSig = wakeBlockSignature(block)
+			wakeFailed := transcript.WakeFailed(block)
+			it.failed = wakeFailed
+			if wakeFailed {
+				g.failed++
+			}
+			st := thinkingStep{
+				id: it.key, kind: stepWake, e: it.e, block: it.block,
+				items: []activityItem{*it}, startedAt: start, endedAt: end, wakeSig: it.wakeSig,
+			}
+			if wakeFailed {
+				st.status = stepFailedStatus
+			}
+			g.steps = append(g.steps, st)
 		case actThinking:
 			flushAcc()
 			g.thoughts++
@@ -1292,12 +1357,6 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 		}
 	}
 	flushAcc()
-	if minStart > 0 {
-		g.startedAt = minStart
-	} else {
-		g.startedAt = turnStartedAt
-	}
-	g.endedAt = maxEnd
 	if !singleScript {
 		sets.apply(&g.counts)
 	}
@@ -1307,6 +1366,89 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 	// reply sits outside, the process is done while that reply streams.
 	g.running = running || (liveTail && !state.waiting && !askPending && !state.replyOutside)
 	g.waiting = state.atTail && (state.waiting || askPending)
+
+	// A Wake is a boundary between active spans, not activity itself: time
+	// spent waiting for a background Script or command to wake the Session
+	// must not stretch this Thinking State's duration.
+	type activeSpan struct {
+		minStart, maxEnd float64
+		running          bool
+	}
+	var spans []activeSpan
+	var curSpan *activeSpan
+	trailingWake := false
+	for i := range items {
+		it := &items[i]
+		if it.kind == actWake {
+			if curSpan != nil {
+				spans = append(spans, *curSpan)
+				curSpan = nil
+			}
+			trailingWake = true
+			continue
+		}
+		trailingWake = false
+		start, end := activityItemSpan(it)
+		if start <= 0 && end <= 0 {
+			continue
+		}
+		if start <= 0 {
+			start = end
+		}
+		if end <= 0 {
+			end = start
+		}
+		if curSpan == nil {
+			curSpan = &activeSpan{minStart: start, maxEnd: end, running: it.running}
+			continue
+		}
+		if start > 0 && (curSpan.minStart == 0 || start < curSpan.minStart) {
+			curSpan.minStart = start
+		}
+		if end > curSpan.maxEnd {
+			curSpan.maxEnd = end
+		}
+		curSpan.running = curSpan.running || it.running
+	}
+	if curSpan != nil {
+		spans = append(spans, *curSpan)
+	}
+	var minStart, maxEnd float64
+	for _, span := range spans {
+		if span.minStart > 0 && (minStart == 0 || span.minStart < minStart) {
+			minStart = span.minStart
+		}
+		if span.maxEnd > maxEnd {
+			maxEnd = span.maxEnd
+		}
+	}
+	var activeMs float64
+	if len(spans) > 0 {
+		last := len(spans) - 1
+		live := !trailingWake && (spans[last].running || g.running || g.waiting)
+		for i := range spans {
+			if live && i == last {
+				g.live = true
+				g.liveStart = spans[i].minStart
+				continue
+			}
+			if spans[i].maxEnd > spans[i].minStart {
+				activeMs += spans[i].maxEnd - spans[i].minStart
+			}
+		}
+	}
+	g.activeMs = activeMs
+	g.activeKnown = true
+	if minStart > 0 {
+		g.startedAt = minStart
+	} else {
+		g.startedAt = turnStartedAt
+	}
+	if maxEnd > 0 {
+		g.endedAt = maxEnd
+	} else {
+		g.endedAt = g.startedAt
+	}
 	if running {
 		found := false
 		for i := len(items) - 1; i >= 0 && !found; i-- {
@@ -1352,21 +1494,48 @@ func activityThinkingDuration(g *activityGroup) float64 {
 	if g.thinkingMs > 0 {
 		return g.thinkingMs
 	}
-	if g.endedAt > g.startedAt {
-		return g.endedAt - g.startedAt
-	}
-	return 0
+	return activityDurationMs(g)
 }
 
 func activityDurationMs(g *activityGroup) float64 {
 	var wall float64
-	if g.endedAt > g.startedAt {
+	switch {
+	case g.activeKnown:
+		wall = g.activeMs
+		if g.live && g.endedAt > g.liveStart {
+			wall += g.endedAt - g.liveStart
+		}
+	case g.endedAt > g.startedAt:
 		wall = g.endedAt - g.startedAt
 	}
 	if g.thinkingMs > wall {
 		return g.thinkingMs
 	}
 	return wall
+}
+
+// activityElapsedMs is the active time a running or waiting Thinking State
+// shows: completed spans plus the live span up to now.
+func activityElapsedMs(g *activityGroup, now time.Time) float64 {
+	if g == nil {
+		return 0
+	}
+	if g.live {
+		elapsed := g.activeMs
+		if g.liveStart > 0 {
+			if d := float64(now.UnixMilli()) - g.liveStart; d > 0 {
+				elapsed += d
+			}
+		}
+		return elapsed
+	}
+	if g.activeKnown {
+		return g.activeMs
+	}
+	if g.endedAt > g.startedAt {
+		return g.endedAt - g.startedAt
+	}
+	return 0
 }
 
 // activityPhrases is the completed summary's semantic phrases, up to three,
@@ -1494,8 +1663,15 @@ func activityCompletedParts(g *activityGroup) []activityPart {
 
 // activityFallbackPhrase names a turn whose actions add no summary count.
 func activityFallbackPhrase(g *activityGroup) string {
+	var wake *thinkingStep
 	for i := range g.steps {
 		step := &g.steps[i]
+		if step.kind == stepWake {
+			if wake == nil {
+				wake = step
+			}
+			continue
+		}
 		switch step.kind {
 		case stepMetadata:
 			return activityMetadataLabel(step.call)
@@ -1506,6 +1682,9 @@ func activityFallbackPhrase(g *activityGroup) string {
 		case stepAsk:
 			return activityAskDoneLabel(step.call)
 		}
+	}
+	if wake != nil {
+		return activityWakeStepLabel(wake)
 	}
 	return l10n.L("Completed")
 }
@@ -1523,12 +1702,13 @@ func activityPlainSummary(g *activityGroup) string {
 
 // activityOnlyThinking reports whether a turn's only phrase is how long it
 // thought; that phrase already carries the duration, so Took is not added.
+// Quiet wake milestones do not change that.
 func activityOnlyThinking(g *activityGroup) bool {
 	if !g.counts.empty() || g.thoughts == 0 || len(g.artifacts) > 0 || g.failed > 0 {
 		return false
 	}
 	for i := range g.steps {
-		if g.steps[i].kind != stepThinking {
+		if g.steps[i].kind != stepThinking && g.steps[i].kind != stepWake {
 			return false
 		}
 	}
@@ -1713,10 +1893,20 @@ func activityStepWaitingLabel(step *thinkingStep) string {
 	return l10n.L("Waiting for you")
 }
 
+func activityWakeStepLabel(step *thinkingStep) string {
+	if step == nil {
+		return ""
+	}
+	label, _ := transcript.WakeLabel(stepWakeBlock(step))
+	return label
+}
+
 func activityStepRunningLabel(step *thinkingStep) string {
 	switch step.kind {
 	case stepThinking:
 		return l10n.L("Thinking")
+	case stepWake:
+		return activityWakeStepLabel(step)
 	case stepScript:
 		label := l10n.L("Running Script")
 		if step.call != nil {
@@ -1760,6 +1950,8 @@ func activityStepRunningLabel(step *thinkingStep) string {
 
 func activityStepFailedLabel(step *thinkingStep) string {
 	switch step.kind {
+	case stepWake:
+		return activityWakeStepLabel(step)
 	case stepScript:
 		return l10n.L("Failed to run %s", l10n.L("Script"))
 	case stepWait:
@@ -1795,6 +1987,8 @@ func activityStepDoneLabel(step *thinkingStep) string {
 	switch step.kind {
 	case stepThinking:
 		return l10n.L("Thought")
+	case stepWake:
+		return activityWakeStepLabel(step)
 	case stepScript:
 		label := l10n.L("Script")
 		if step.call != nil {

@@ -1,6 +1,11 @@
 package sessionview
 
 import (
+	"encoding/json"
+	"hash"
+	"hash/fnv"
+	"strconv"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -9,55 +14,129 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
-// wakeEntry is what woke the Session while no one spoke to it, where it
-// woke: one quiet row saying what woke it, which opens to what the Daemon
-// told Droid and the calls a background Script made meanwhile.
-func (v *View) wakeEntry(e *transcript.Entry) {
-	k, t := v.look()
-	b := e.Blocks[0]
+func activityWakeBlock(e *transcript.Entry, block int) transcript.Block {
+	if e == nil || block < 0 || block >= len(e.Blocks) {
+		return transcript.Block{}
+	}
+	return e.Blocks[block]
+}
+
+func stepWakeBlock(step *thinkingStep) transcript.Block {
+	if step == nil {
+		return transcript.Block{}
+	}
+	return activityWakeBlock(step.e, step.block)
+}
+
+// sameWakeBlockData compares what a Wake step renders: its notices, calls,
+// failure state and label/detail, so a streamed notice or call updates it.
+func sameWakeBlockData(a, b transcript.Block) bool {
+	if a.Kind != transcript.Wake || b.Kind != transcript.Wake ||
+		len(a.Notices) != len(b.Notices) || len(a.Calls) != len(b.Calls) {
+		return false
+	}
+	for i := range a.Notices {
+		x, y := a.Notices[i], b.Notices[i]
+		if x.ID != y.ID || x.Kind != y.Kind || x.Run != y.Run || x.Text != y.Text ||
+			x.Status != y.Status || x.CreatedAt != y.CreatedAt || x.Summary != y.Summary {
+			return false
+		}
+		if (x.ExitCode == nil) != (y.ExitCode == nil) || (x.ExitCode != nil && *x.ExitCode != *y.ExitCode) {
+			return false
+		}
+	}
+	for i := range a.Calls {
+		if !sameWakeCall(a.Calls[i], b.Calls[i]) {
+			return false
+		}
+	}
+	al, ad := transcript.WakeLabel(a)
+	bl, bd := transcript.WakeLabel(b)
+	return al == bl && ad == bd && transcript.WakeFailed(a) == transcript.WakeFailed(b)
+}
+
+func writeWakeString(h hash.Hash64, s string) {
+	_, _ = h.Write([]byte(s))
+	_, _ = h.Write([]byte{0})
+}
+
+func hashWakeCall(h hash.Hash64, c *transcript.ToolCall, depth int) {
+	if c == nil {
+		writeWakeString(h, "-")
+		return
+	}
+	writeWakeString(h, c.Use.ID)
+	writeWakeString(h, c.Use.Name)
+	if raw, err := json.Marshal(c.Input); err == nil {
+		writeWakeString(h, string(raw))
+	} else {
+		writeWakeString(h, "!input")
+	}
+	writeWakeString(h, transcript.Summary(c))
+	writeWakeString(h, strconv.Itoa(int(transcript.StateOf(c))))
+	writeWakeString(h, strconv.FormatFloat(c.StartedAt, 'g', -1, 64))
+	writeWakeString(h, strconv.FormatFloat(c.EndedAt, 'g', -1, 64))
+	writeWakeString(h, strconv.FormatBool(c.Lifecycle))
+	writeWakeString(h, strconv.Itoa(int(c.Queued)))
+	if c.Result != nil {
+		writeWakeString(h, string(c.Result.Content))
+		if c.Result.IsError != nil {
+			writeWakeString(h, strconv.FormatBool(*c.Result.IsError))
+		}
+	} else {
+		writeWakeString(h, "-")
+	}
+	writeWakeString(h, strconv.Itoa(len(c.Nested)))
+	if depth >= 16 {
+		writeWakeString(h, "deep")
+		return
+	}
+	for _, nested := range c.Nested {
+		hashWakeCall(h, nested, depth+1)
+	}
+}
+
+func wakeCallSignature(c *transcript.ToolCall) uint64 {
+	h := fnv.New64a()
+	hashWakeCall(h, c, 0)
+	return h.Sum64()
+}
+
+func sameWakeCall(a, b *transcript.ToolCall) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return wakeCallSignature(a) == wakeCallSignature(b)
+}
+
+// wakeBlockSignature fingerprints what a Wake step shows, including notices
+// and calls, so an in-place wake update still changes the activity group.
+func wakeBlockSignature(b transcript.Block) uint64 {
+	h := fnv.New64a()
 	label, detail := transcript.WakeLabel(b)
-	icon := "braces"
-	if n := len(b.Notices); n > 0 {
-		icon = "bell"
-		if b.Notices[n-1].Kind == transcript.CommandEnded {
-			icon = "terminal"
-		}
-	}
-	fg := t.MutedForeground
+	writeWakeString(h, label)
+	writeWakeString(h, detail)
 	if transcript.WakeFailed(b) {
-		fg = t.DestructiveForeground
+		writeWakeString(h, "failed")
 	}
-	when := transcript.FormatTimestamp(e.CreatedAt, v.env.Now())
-	line := func(chevron func()) {
-		k.Icon(icon, 14, fg)
-		k.Text(label, 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(fg), s.NoShrink(true))
-		k.Text(detail, 11.5, 17.25).Style(
-			s.Font(k.Mono), s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-		)
-		k.Text(when, 11, 16.5).Style(s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true))
-		if chevron != nil {
-			chevron()
+	for _, n := range b.Notices {
+		writeWakeString(h, n.ID)
+		writeWakeString(h, strconv.Itoa(int(n.Kind)))
+		writeWakeString(h, n.Run)
+		writeWakeString(h, n.Text)
+		writeWakeString(h, n.Status)
+		writeWakeString(h, strconv.FormatFloat(n.CreatedAt, 'g', -1, 64))
+		writeWakeString(h, n.Summary)
+		if n.ExitCode != nil {
+			writeWakeString(h, strconv.Itoa(*n.ExitCode))
+		} else {
+			writeWakeString(h, "-")
 		}
 	}
-	v.column().Role(ui.RoleGroup).Label(label).Style(s.PaddingX(k.Px(24))).Children(func() {
-		if !wakeHasDetail(b) {
-			ui.Row().Style(
-				s.Width(s.Fill), s.Height(k.Px(28)), s.Gap(k.Px(8)),
-				s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)), s.Align(s.Center),
-			).Children(func() { line(nil) })
-			return
-		}
-		open := v.flag("wake:"+e.ID, false)
-		name := label
-		if detail != "" {
-			name += ": " + detail
-		}
-		p := v.rowTrigger(open, name)
-		p.Trigger.Children(func() {
-			line(func() { v.quietChevron(open, 14) })
-		})
-		p.Panel(func(ui.Element) { v.wakeDetail(b) })
-	})
+	for _, c := range b.Calls {
+		hashWakeCall(h, c, 0)
+	}
+	return h.Sum64()
 }
 
 func wakeHasDetail(b transcript.Block) bool {
