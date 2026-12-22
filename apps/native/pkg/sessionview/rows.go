@@ -83,6 +83,47 @@ func isRealUser(e *transcript.Entry) bool {
 	return e != nil && e.User && !transcript.IsWake(e)
 }
 
+func toolCallActiveEnd(c *transcript.ToolCall) float64 {
+	if c == nil {
+		return 0
+	}
+	end := max(c.StartedAt, c.EndedAt)
+	for _, nested := range c.Nested {
+		if t := toolCallActiveEnd(nested); t > end {
+			end = t
+		}
+	}
+	return end
+}
+
+// entryActiveEnd is the last moment an entry's work was active, for measuring
+// the idle gap a Wake leaves before the turn resumes.
+func entryActiveEnd(e *transcript.Entry) float64 {
+	if e == nil {
+		return 0
+	}
+	end := e.CreatedAt
+	for _, b := range e.Blocks {
+		if b.CreatedAt > end {
+			end = b.CreatedAt
+		}
+		if b.DurationMs != nil && *b.DurationMs > 0 && b.CreatedAt > 0 {
+			if t := b.CreatedAt + *b.DurationMs; t > end {
+				end = t
+			}
+		}
+		if t := toolCallActiveEnd(b.Call); t > end {
+			end = t
+		}
+		for _, c := range b.Calls {
+			if t := toolCallActiveEnd(c); t > end {
+				end = t
+			}
+		}
+	}
+	return end
+}
+
 func sameBlockData(a, b transcript.Block) bool {
 	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Streaming != b.Streaming || a.Notice != b.Notice || a.CreatedAt != b.CreatedAt ||
 		a.DurationMs != b.DurationMs || a.Call != b.Call || a.Image != b.Image {
@@ -170,6 +211,8 @@ type turnState struct {
 	// end came, as TurnEnds reads it.
 	startedAt float64
 	hasStart  bool
+	// lastActiveEnd is the last moment before a Wake when work was active.
+	lastActiveEnd float64
 }
 
 // cachedRows are the transcript's rows for entries, cut again only from
@@ -259,9 +302,8 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 			}
 			rc.starts = append(rc.starts, len(rows))
 			rc.turns = append(rc.turns, st)
-			if !st.hasStart {
-				st.startedAt, st.hasStart = e.CreatedAt, true
-			}
+			st.startedAt, st.hasStart = e.CreatedAt, true
+			st.lastActiveEnd = entryActiveEnd(e)
 			st.first = i
 			rows = append(rows, transcriptRow{kind: rowUser, key: e.ID, e: e})
 			turnRowStart = len(rows)
@@ -269,13 +311,23 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		}
 		rc.starts = append(rc.starts, len(rows))
 		rc.turns = append(rc.turns, st)
-		if transcript.IsWake(e) && !st.hasStart {
-			st.startedAt, st.hasStart = e.CreatedAt, true
+		wake := transcript.IsWake(e)
+		if wake {
+			if st.hasStart {
+				if gap := e.CreatedAt - st.lastActiveEnd; st.lastActiveEnd > 0 && gap > 0 {
+					st.startedAt += gap
+				}
+			} else {
+				st.startedAt, st.hasStart = e.CreatedAt, true
+			}
+			if e.CreatedAt > st.lastActiveEnd {
+				st.lastActiveEnd = e.CreatedAt
+			}
 		}
 		replied := len(e.Blocks) > 0 && e.Blocks[len(e.Blocks)-1].Kind == transcript.Text
 		closes := !running
 		if i+1 < len(entries) {
-			closes = isRealUser(entries[i+1]) && replied
+			closes = entries[i+1].User && replied
 		}
 		var end transcript.TurnEnd
 		if closes {
@@ -283,6 +335,11 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 			st.hasStart = false
 		}
 		rows = v.cutEntry(rows, prevRows, entries, i, st.first, streamingID, end, closes)
+		if !wake {
+			if activeEnd := entryActiveEnd(e); activeEnd > st.lastActiveEnd {
+				st.lastActiveEnd = activeEnd
+			}
+		}
 	}
 	if turnRowStart < len(rows) {
 		rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, running, true, waiting)
@@ -364,6 +421,11 @@ func (v *View) cutTailText(rc *rowCache, entries []*transcript.Entry, dirtyFrom 
 			r.e = cur
 		} else if r.e != nil && r.e.ID == old.ID {
 			return nil, 0, false
+		}
+	}
+	for i := range rc.rows {
+		if g := rc.rows[i].activity; g != nil {
+			replaceActivityEntry(g, old, cur)
 		}
 	}
 	rc.rows[idx].streaming = true
@@ -620,11 +682,11 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		row *transcriptRow
 		// body: a visible non-notice assistant text block.
 		body bool
+		text string
 	}
 	var pieces []piece
 	var segments []*segment
 	var cur *segment
-	var bodyTexts []string
 	flush := func() { cur = nil }
 	addItem := func(kind activityItemKind, r transcriptRow, call *transcript.ToolCall) {
 		if cur == nil {
@@ -659,8 +721,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 			default:
 				flush()
 				rr := r
-				pieces = append(pieces, piece{row: &rr, body: true})
-				bodyTexts = append(bodyTexts, text)
+				pieces = append(pieces, piece{row: &rr, body: true, text: text})
 			}
 		case r.kind == rowCall && r.call != nil && (v.startedBackground(r.call) || subagents.TaskTarget(r.call) != ""):
 			// A command left running in the background and a call about a
@@ -699,8 +760,8 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		}
 		return false
 	}
-	reply := strings.Join(bodyTexts, "\n\n")
 	lastSummary := -1
+	var turnBodies []string
 	for pi := range pieces {
 		p := &pieces[pi]
 		if p.seg != nil {
@@ -731,17 +792,20 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		r := *p.row
 		switch {
 		case r.kind == rowTurnEnd:
-			if len(bodyTexts) == 0 {
-				// No visible reply outside the Thinking State: a lone footer
-				// with a copy button would be empty and repeat the duration.
+			if len(turnBodies) == 0 {
+				// No visible reply outside the Thinking State since the last
+				// turn end: a lone footer with a copy button would be empty
+				// and repeat the duration.
 				continue
 			}
 			if lastSummary == len(out)-1 && lastSummary >= 0 {
 				out[lastSummary].bottom = 0
 			}
 			r.top = 4
-			r.reply = reply
+			r.reply = strings.Join(turnBodies, "\n\n")
+			turnBodies = nil
 		case p.body:
+			turnBodies = append(turnBodies, p.text)
 			if lastSummary == len(out)-1 && lastSummary >= 0 {
 				out[lastSummary].bottom = 0
 				r.top = 6

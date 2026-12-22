@@ -493,7 +493,7 @@ func (v *View) thinkingRunningHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot,
 		if g == nil {
 			return ""
 		}
-		elapsed := float64(nowSig.Get().UnixMilli()) - g.startedAt
+		elapsed := activityElapsedMs(g, nowSig.Get())
 		if elapsed < 0 {
 			elapsed = 0
 		}
@@ -513,7 +513,7 @@ func (v *View) thinkingWaitingHeader(k *kit.Kit, t *theme.Tokens, slot *rowSlot,
 		if g == nil {
 			return ""
 		}
-		elapsed := float64(nowSig.Get().UnixMilli()) - g.startedAt
+		elapsed := activityElapsedMs(g, nowSig.Get())
 		if elapsed < 0 {
 			elapsed = 0
 		}
@@ -714,6 +714,8 @@ func activityTimelineKey(g *activityGroup) string {
 		b.WriteString(strconv.FormatFloat(g.startedAt, 'g', -1, 64))
 		b.WriteByte('/')
 		b.WriteString(strconv.FormatFloat(g.endedAt, 'g', -1, 64))
+		b.WriteByte('/')
+		b.WriteString(strconv.FormatFloat(g.activeMs, 'g', -1, 64))
 		b.WriteByte('/')
 		b.WriteString(strconv.FormatFloat(g.thinkingMs, 'g', -1, 64))
 		b.WriteByte('/')

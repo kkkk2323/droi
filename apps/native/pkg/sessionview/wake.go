@@ -1,6 +1,8 @@
 package sessionview
 
 import (
+	"encoding/json"
+	"hash"
 	"hash/fnv"
 	"strconv"
 
@@ -44,11 +46,7 @@ func sameWakeBlockData(a, b transcript.Block) bool {
 		}
 	}
 	for i := range a.Calls {
-		x, y := a.Calls[i], b.Calls[i]
-		if x == y {
-			continue
-		}
-		if x == nil || y == nil || x.Use.ID != y.Use.ID || x.Use.Name != y.Use.Name || x.Result != y.Result {
+		if !sameWakeCall(a.Calls[i], b.Calls[i]) {
 			return false
 		}
 	}
@@ -57,49 +55,86 @@ func sameWakeBlockData(a, b transcript.Block) bool {
 	return al == bl && ad == bd && transcript.WakeFailed(a) == transcript.WakeFailed(b)
 }
 
+func writeWakeString(h hash.Hash64, s string) {
+	_, _ = h.Write([]byte(s))
+	_, _ = h.Write([]byte{0})
+}
+
+func hashWakeCall(h hash.Hash64, c *transcript.ToolCall, depth int) {
+	if c == nil {
+		writeWakeString(h, "-")
+		return
+	}
+	writeWakeString(h, c.Use.ID)
+	writeWakeString(h, c.Use.Name)
+	if raw, err := json.Marshal(c.Input); err == nil {
+		writeWakeString(h, string(raw))
+	} else {
+		writeWakeString(h, "!input")
+	}
+	writeWakeString(h, transcript.Summary(c))
+	writeWakeString(h, strconv.Itoa(int(transcript.StateOf(c))))
+	writeWakeString(h, strconv.FormatFloat(c.StartedAt, 'g', -1, 64))
+	writeWakeString(h, strconv.FormatFloat(c.EndedAt, 'g', -1, 64))
+	writeWakeString(h, strconv.FormatBool(c.Lifecycle))
+	writeWakeString(h, strconv.Itoa(int(c.Queued)))
+	if c.Result != nil {
+		writeWakeString(h, string(c.Result.Content))
+		if c.Result.IsError != nil {
+			writeWakeString(h, strconv.FormatBool(*c.Result.IsError))
+		}
+	} else {
+		writeWakeString(h, "-")
+	}
+	writeWakeString(h, strconv.Itoa(len(c.Nested)))
+	if depth >= 16 {
+		writeWakeString(h, "deep")
+		return
+	}
+	for _, nested := range c.Nested {
+		hashWakeCall(h, nested, depth+1)
+	}
+}
+
+func wakeCallSignature(c *transcript.ToolCall) uint64 {
+	h := fnv.New64a()
+	hashWakeCall(h, c, 0)
+	return h.Sum64()
+}
+
+func sameWakeCall(a, b *transcript.ToolCall) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return wakeCallSignature(a) == wakeCallSignature(b)
+}
+
 // wakeBlockSignature fingerprints what a Wake step shows, including notices
 // and calls, so an in-place wake update still changes the activity group.
 func wakeBlockSignature(b transcript.Block) uint64 {
 	h := fnv.New64a()
-	write := func(s string) {
-		_, _ = h.Write([]byte(s))
-		_, _ = h.Write([]byte{0})
-	}
 	label, detail := transcript.WakeLabel(b)
-	write(label)
-	write(detail)
+	writeWakeString(h, label)
+	writeWakeString(h, detail)
 	if transcript.WakeFailed(b) {
-		write("failed")
+		writeWakeString(h, "failed")
 	}
 	for _, n := range b.Notices {
-		write(n.ID)
-		write(strconv.Itoa(int(n.Kind)))
-		write(n.Run)
-		write(n.Text)
-		write(n.Status)
-		write(strconv.FormatFloat(n.CreatedAt, 'g', -1, 64))
-		write(n.Summary)
+		writeWakeString(h, n.ID)
+		writeWakeString(h, strconv.Itoa(int(n.Kind)))
+		writeWakeString(h, n.Run)
+		writeWakeString(h, n.Text)
+		writeWakeString(h, n.Status)
+		writeWakeString(h, strconv.FormatFloat(n.CreatedAt, 'g', -1, 64))
+		writeWakeString(h, n.Summary)
 		if n.ExitCode != nil {
-			write(strconv.Itoa(*n.ExitCode))
+			writeWakeString(h, strconv.Itoa(*n.ExitCode))
 		} else {
-			write("-")
+			writeWakeString(h, "-")
 		}
 	}
 	for _, c := range b.Calls {
-		if c == nil {
-			write("-")
-			continue
-		}
-		write(c.Use.ID)
-		write(c.Use.Name)
-		write(transcript.Summary(c))
-		write(strconv.Itoa(int(transcript.StateOf(c))))
-		if callIsError(c) {
-			write("error")
-		}
-		if c.Result != nil {
-			write(string(c.Result.Content))
-		}
+		hashWakeCall(h, c, 0)
 	}
 	return h.Sum64()
 }

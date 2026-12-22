@@ -174,20 +174,26 @@ type thinkingArtifact struct {
 // completed semantic counts, timing, failure and waiting state, running action
 // and image artifacts.
 type activityGroup struct {
-	key        string
-	items      []activityItem
-	steps      []thinkingStep
-	startedAt  float64
-	endedAt    float64
-	running    bool
-	waiting    bool
-	atTail     bool
-	counts     activityCounts
-	failed     int
-	thoughts   int
-	thinkingMs float64
-	current    activityCurrent
-	artifacts  []thinkingArtifact
+	key       string
+	items     []activityItem
+	steps     []thinkingStep
+	startedAt float64
+	endedAt   float64
+	// activeMs is the completed active wall time across non-wake spans;
+	// live adds the current span from liveStart to the current clock.
+	activeMs    float64
+	activeKnown bool
+	live        bool
+	liveStart   float64
+	running     bool
+	waiting     bool
+	atTail      bool
+	counts      activityCounts
+	failed      int
+	thoughts    int
+	thinkingMs  float64
+	current     activityCurrent
+	artifacts   []thinkingArtifact
 }
 
 func (g *activityGroup) stepByID(id string) *thinkingStep {
@@ -232,6 +238,29 @@ func sameActivityStep(x, y thinkingStep) bool {
 	return true
 }
 
+// replaceActivityEntry points a folded group at a streaming entry's new
+// pointer without rebuilding the group.
+func replaceActivityEntry(g *activityGroup, old, cur *transcript.Entry) {
+	if g == nil || old == nil || cur == nil {
+		return
+	}
+	for i := range g.items {
+		if g.items[i].e == old {
+			g.items[i].e = cur
+		}
+	}
+	for i := range g.steps {
+		if g.steps[i].e == old {
+			g.steps[i].e = cur
+		}
+		for j := range g.steps[i].items {
+			if g.steps[i].items[j].e == old {
+				g.steps[i].items[j].e = cur
+			}
+		}
+	}
+}
+
 func sameActivityGroup(a, b *activityGroup) bool {
 	if a == b {
 		return true
@@ -239,10 +268,11 @@ func sameActivityGroup(a, b *activityGroup) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.key != b.key || a.startedAt != b.startedAt || a.endedAt != b.endedAt || a.running != b.running ||
-		a.waiting != b.waiting || a.atTail != b.atTail || a.counts != b.counts || a.failed != b.failed ||
-		a.thoughts != b.thoughts || a.thinkingMs != b.thinkingMs || a.current != b.current ||
-		len(a.items) != len(b.items) || len(a.steps) != len(b.steps) || len(a.artifacts) != len(b.artifacts) {
+	if a.key != b.key || a.startedAt != b.startedAt || a.endedAt != b.endedAt ||
+		a.activeMs != b.activeMs || a.activeKnown != b.activeKnown || a.live != b.live || a.liveStart != b.liveStart ||
+		a.running != b.running || a.waiting != b.waiting || a.atTail != b.atTail ||
+		a.counts != b.counts || a.failed != b.failed || a.thoughts != b.thoughts || a.thinkingMs != b.thinkingMs ||
+		a.current != b.current || len(a.items) != len(b.items) || len(a.steps) != len(b.steps) || len(a.artifacts) != len(b.artifacts) {
 		return false
 	}
 	for i := range a.items {
@@ -1034,7 +1064,6 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 	if len(items) == 0 {
 		return g
 	}
-	var minStart, maxEnd float64
 	liveTail := state.liveTail()
 	singleScript := len(items) == 1 && items[0].kind == actScript
 	var sets *activitySets
@@ -1058,12 +1087,6 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 		it := &items[i]
 		it.running, it.failed = false, false
 		start, end := activityItemSpan(it)
-		if start > 0 && (minStart == 0 || start < minStart) {
-			minStart = start
-		}
-		if end > maxEnd {
-			maxEnd = end
-		}
 		switch it.kind {
 		case actWake:
 			flushAcc()
@@ -1334,12 +1357,6 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 		}
 	}
 	flushAcc()
-	if minStart > 0 {
-		g.startedAt = minStart
-	} else {
-		g.startedAt = turnStartedAt
-	}
-	g.endedAt = maxEnd
 	if !singleScript {
 		sets.apply(&g.counts)
 	}
@@ -1349,6 +1366,89 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 	// reply sits outside, the process is done while that reply streams.
 	g.running = running || (liveTail && !state.waiting && !askPending && !state.replyOutside)
 	g.waiting = state.atTail && (state.waiting || askPending)
+
+	// A Wake is a boundary between active spans, not activity itself: time
+	// spent waiting for a background Script or command to wake the Session
+	// must not stretch this Thinking State's duration.
+	type activeSpan struct {
+		minStart, maxEnd float64
+		running          bool
+	}
+	var spans []activeSpan
+	var curSpan *activeSpan
+	trailingWake := false
+	for i := range items {
+		it := &items[i]
+		if it.kind == actWake {
+			if curSpan != nil {
+				spans = append(spans, *curSpan)
+				curSpan = nil
+			}
+			trailingWake = true
+			continue
+		}
+		trailingWake = false
+		start, end := activityItemSpan(it)
+		if start <= 0 && end <= 0 {
+			continue
+		}
+		if start <= 0 {
+			start = end
+		}
+		if end <= 0 {
+			end = start
+		}
+		if curSpan == nil {
+			curSpan = &activeSpan{minStart: start, maxEnd: end, running: it.running}
+			continue
+		}
+		if start > 0 && (curSpan.minStart == 0 || start < curSpan.minStart) {
+			curSpan.minStart = start
+		}
+		if end > curSpan.maxEnd {
+			curSpan.maxEnd = end
+		}
+		curSpan.running = curSpan.running || it.running
+	}
+	if curSpan != nil {
+		spans = append(spans, *curSpan)
+	}
+	var minStart, maxEnd float64
+	for _, span := range spans {
+		if span.minStart > 0 && (minStart == 0 || span.minStart < minStart) {
+			minStart = span.minStart
+		}
+		if span.maxEnd > maxEnd {
+			maxEnd = span.maxEnd
+		}
+	}
+	var activeMs float64
+	if len(spans) > 0 {
+		last := len(spans) - 1
+		live := !trailingWake && (spans[last].running || g.running || g.waiting)
+		for i := range spans {
+			if live && i == last {
+				g.live = true
+				g.liveStart = spans[i].minStart
+				continue
+			}
+			if spans[i].maxEnd > spans[i].minStart {
+				activeMs += spans[i].maxEnd - spans[i].minStart
+			}
+		}
+	}
+	g.activeMs = activeMs
+	g.activeKnown = true
+	if minStart > 0 {
+		g.startedAt = minStart
+	} else {
+		g.startedAt = turnStartedAt
+	}
+	if maxEnd > 0 {
+		g.endedAt = maxEnd
+	} else {
+		g.endedAt = g.startedAt
+	}
 	if running {
 		found := false
 		for i := len(items) - 1; i >= 0 && !found; i-- {
@@ -1394,21 +1494,48 @@ func activityThinkingDuration(g *activityGroup) float64 {
 	if g.thinkingMs > 0 {
 		return g.thinkingMs
 	}
-	if g.endedAt > g.startedAt {
-		return g.endedAt - g.startedAt
-	}
-	return 0
+	return activityDurationMs(g)
 }
 
 func activityDurationMs(g *activityGroup) float64 {
 	var wall float64
-	if g.endedAt > g.startedAt {
+	switch {
+	case g.activeKnown:
+		wall = g.activeMs
+		if g.live && g.endedAt > g.liveStart {
+			wall += g.endedAt - g.liveStart
+		}
+	case g.endedAt > g.startedAt:
 		wall = g.endedAt - g.startedAt
 	}
 	if g.thinkingMs > wall {
 		return g.thinkingMs
 	}
 	return wall
+}
+
+// activityElapsedMs is the active time a running or waiting Thinking State
+// shows: completed spans plus the live span up to now.
+func activityElapsedMs(g *activityGroup, now time.Time) float64 {
+	if g == nil {
+		return 0
+	}
+	if g.live {
+		elapsed := g.activeMs
+		if g.liveStart > 0 {
+			if d := float64(now.UnixMilli()) - g.liveStart; d > 0 {
+				elapsed += d
+			}
+		}
+		return elapsed
+	}
+	if g.activeKnown {
+		return g.activeMs
+	}
+	if g.endedAt > g.startedAt {
+		return g.endedAt - g.startedAt
+	}
+	return 0
 }
 
 // activityPhrases is the completed summary's semantic phrases, up to three,

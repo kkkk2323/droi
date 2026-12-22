@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
@@ -253,6 +254,31 @@ func TestWakeBlockEqualityDetectsStreamedChanges(t *testing.T) {
 	if sameBlockData(b, changedDetail) {
 		t.Fatal("changed wake detail compared equal")
 	}
+	cloneCall := func(c *transcript.ToolCall) *transcript.ToolCall {
+		cp := *c
+		return &cp
+	}
+	changedInput := b
+	changedInput.Calls = slices.Clone(b.Calls)
+	changedInput.Calls[0] = cloneCall(b.Calls[0])
+	changedInput.Calls[0].Input = map[string]any{"command": "different"}
+	if sameBlockData(b, changedInput) {
+		t.Fatal("changed call input compared equal")
+	}
+	changedTimes := b
+	changedTimes.Calls = slices.Clone(b.Calls)
+	changedTimes.Calls[0] = cloneCall(b.Calls[0])
+	changedTimes.Calls[0].StartedAt, changedTimes.Calls[0].EndedAt = 10, 20
+	if sameBlockData(b, changedTimes) {
+		t.Fatal("changed call timestamps compared equal")
+	}
+	changedNested := b
+	changedNested.Calls = slices.Clone(b.Calls)
+	changedNested.Calls[0] = cloneCall(b.Calls[0])
+	changedNested.Calls[0].Nested = []*transcript.ToolCall{wakeTestCall("nested-1", "Grep")}
+	if sameBlockData(b, changedNested) {
+		t.Fatal("changed nested calls compared equal")
+	}
 
 	// A wake without output or calls is static.
 	static := wakeTestEntry("wake:static", 1000, []transcript.Notice{{
@@ -342,4 +368,342 @@ func TestWakeIncrementalRowsMatchFullCut(t *testing.T) {
 	check("running")
 	running = false
 	check("stopped")
+}
+
+func wakeTurnEnds(rows []transcriptRow) []transcriptRow {
+	var out []transcriptRow
+	for _, r := range rows {
+		if r.kind == rowTurnEnd {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestWakeAfterReplyKeepsBothTurnEndsAndCopyReplies(t *testing.T) {
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "first"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "a1:0", Text: "First answer."}}},
+		wakeTestEntry("wake:cmd", 600000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+		{ID: "u2", User: true, CreatedAt: 700000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u2:0", Text: "second"}}},
+		{ID: "a2", CreatedAt: 701000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "a2:0", Text: "Second answer."}}},
+	}
+	rows := newViewForRows().cachedRows(entries, "", false)
+	ends := wakeTurnEnds(rows)
+	if len(ends) != 2 {
+		t.Fatalf("turn ends = %d, want 2: %+v", len(ends), rows)
+	}
+	if ends[0].reply != "First answer." || ends[1].reply != "Second answer." {
+		t.Fatalf("copy replies = %q, %q; want First answer. / Second answer.", ends[0].reply, ends[1].reply)
+	}
+	if d := ends[0].end.EndedAt - ends[0].end.StartedAt; d != 1000 {
+		t.Fatalf("first turn took %v, want 1000ms: %+v", d, ends[0].end)
+	}
+	if d := ends[1].end.EndedAt - ends[1].end.StartedAt; d != 1000 {
+		t.Fatalf("second turn took %v, want 1000ms: %+v", d, ends[1].end)
+	}
+	groups := activitySummaryRows(rows)
+	if len(groups) != 1 || len(groups[0].steps) != 1 || groups[0].steps[0].kind != stepWake {
+		t.Fatalf("groups = %+v, want the isolated wake Thinking State", groups)
+	}
+	if got := activityCompletedLabel(groups[0]); got != "Background Script finished" {
+		t.Fatalf("wake header = %q", got)
+	}
+}
+
+func TestWakeAfterReplyThenProcessKeepsTwoSegmentsAndTwoTurnEnds(t *testing.T) {
+	read1 := doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+	read1.StartedAt, read1.EndedAt = 1500, 1600
+	read2 := doneCall("r2", "Read", map[string]any{"file_path": "/repo/b.go"}, false)
+	read2.StartedAt, read2.EndedAt = 600500, 601500
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "first"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{
+			{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{read1}},
+			{Kind: transcript.Text, ID: "a1:1", Text: "First answer."},
+		}},
+		wakeTestEntry("wake:cmd", 600000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+		{ID: "a2", CreatedAt: 602000, Blocks: []transcript.Block{
+			{Kind: transcript.Tools, ID: "a2:0", Calls: []*transcript.ToolCall{read2}},
+			{Kind: transcript.Text, ID: "a2:1", Text: "Second answer."},
+		}},
+	}
+	rows := newViewForRows().cachedRows(entries, "", false)
+	ends := wakeTurnEnds(rows)
+	if len(ends) != 2 {
+		t.Fatalf("turn ends = %d, want 2: %+v", len(ends), rows)
+	}
+	if ends[0].reply != "First answer." || ends[1].reply != "Second answer." {
+		t.Fatalf("copy replies = %q, %q", ends[0].reply, ends[1].reply)
+	}
+	if d := ends[0].end.EndedAt - ends[0].end.StartedAt; d != 1000 {
+		t.Fatalf("first turn took %v, want 1000ms", d)
+	}
+	if d := ends[1].end.EndedAt - ends[1].end.StartedAt; d != 2000 {
+		t.Fatalf("second turn took %v, want 2000ms from the wake", d)
+	}
+	groups := activitySummaryRows(rows)
+	if len(groups) != 2 {
+		t.Fatalf("Thinking States = %d, want 2: %+v", len(groups), rows)
+	}
+	if len(groups[0].steps) != 1 || groups[0].steps[0].kind != stepTool {
+		t.Fatalf("first Thinking State steps = %+v, want one Read", groups[0].steps)
+	}
+	if len(groups[1].steps) != 2 || groups[1].steps[0].kind != stepWake || groups[1].steps[1].kind != stepTool {
+		t.Fatalf("second Thinking State steps = %+v, want wake + Read", groups[1].steps)
+	}
+	if groups[1].activeMs != 1000 || groups[1].live {
+		t.Fatalf("second Thinking State active = %v live=%v, want 1000ms", groups[1].activeMs, groups[1].live)
+	}
+	if got := activityCompletedLabel(groups[1]); !strings.HasPrefix(got, "Read 1 file") || strings.Contains(got, "m ") || strings.Contains(got, "10m") {
+		t.Fatalf("second Thinking State header = %q", got)
+	}
+}
+
+func TestWakeIdleGapExcludedFromThinkingStateAndTurnEnd(t *testing.T) {
+	read1 := doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+	read1.StartedAt, read1.EndedAt = 1500, 1600
+	read2 := doneCall("r2", "Read", map[string]any{"file_path": "/repo/b.go"}, false)
+	read2.StartedAt, read2.EndedAt = 600500, 601500
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 1600, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{read1}}}},
+		wakeTestEntry("wake:cmd", 600000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+		{ID: "a2", CreatedAt: 602000, Blocks: []transcript.Block{
+			{Kind: transcript.Tools, ID: "a2:0", Calls: []*transcript.ToolCall{read2}},
+			{Kind: transcript.Text, ID: "a2:1", Text: "Done."},
+		}},
+	}
+	rows := newViewForRows().cachedRows(entries, "", false)
+	groups := activitySummaryRows(rows)
+	if len(groups) != 1 {
+		t.Fatalf("Thinking States = %d, want 1: %+v", len(groups), rows)
+	}
+	g := groups[0]
+	if g.activeMs != 1100 || activityDurationMs(g) != 1100 {
+		t.Fatalf("active = %v duration = %v, want 1100ms", g.activeMs, activityDurationMs(g))
+	}
+	if got := activityCompletedLabel(g); got != "Read 2 files · 1s" {
+		t.Fatalf("header = %q, want Read 2 files · 1s", got)
+	}
+	ends := wakeTurnEnds(rows)
+	if len(ends) != 1 {
+		t.Fatalf("turn ends = %d, want 1: %+v", len(ends), rows)
+	}
+	if d := ends[0].end.EndedAt - ends[0].end.StartedAt; d != 2600 {
+		t.Fatalf("turn end took %v, want 2600ms without the wake idle gap: %+v", d, ends[0].end)
+	}
+	if ends[0].reply != "Done." {
+		t.Fatalf("copy reply = %q, want Done.", ends[0].reply)
+	}
+}
+
+func TestWakeIdleGapExcludedWhenReplyFollowsWake(t *testing.T) {
+	read := doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+	read.StartedAt, read.EndedAt = 1500, 1600
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 1600, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{read}}}},
+		wakeTestEntry("wake:cmd", 600000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+		{ID: "a2", CreatedAt: 600500, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "a2:0", Text: "Done."}}},
+	}
+	rows := newViewForRows().cachedRows(entries, "", false)
+	groups := activitySummaryRows(rows)
+	if len(groups) != 1 {
+		t.Fatalf("Thinking States = %d, want 1: %+v", len(groups), rows)
+	}
+	g := groups[0]
+	if g.activeMs != 100 || activityDurationMs(g) != 100 {
+		t.Fatalf("active = %v duration = %v, want 100ms", g.activeMs, activityDurationMs(g))
+	}
+	if got := activityCompletedLabel(g); got != "Read 1 file" {
+		t.Fatalf("header = %q, want Read 1 file without a 10m duration", got)
+	}
+	ends := wakeTurnEnds(rows)
+	if len(ends) != 1 {
+		t.Fatalf("turn ends = %d, want 1: %+v", len(ends), rows)
+	}
+	if d := ends[0].end.EndedAt - ends[0].end.StartedAt; d != 1100 {
+		t.Fatalf("turn end took %v, want 1100ms without the wake idle gap: %+v", d, ends[0].end)
+	}
+}
+
+func TestLeadingWakeDoesNotLeakIntoUserTurnEnd(t *testing.T) {
+	entries := []*transcript.Entry{
+		wakeTestEntry("wake:lead", 1000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+		{ID: "u1", User: true, CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 3000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "a1:0", Text: "Done."}}},
+	}
+	rows := newViewForRows().cachedRows(entries, "", false)
+	ends := wakeTurnEnds(rows)
+	if len(ends) != 1 {
+		t.Fatalf("turn ends = %d, want 1: %+v", len(ends), rows)
+	}
+	if ends[0].end.StartedAt != 2000 || ends[0].end.EndedAt != 3000 {
+		t.Fatalf("turn end = %+v, want 2000..3000", ends[0].end)
+	}
+	if d := ends[0].end.EndedAt - ends[0].end.StartedAt; d != 1000 {
+		t.Fatalf("turn took %v, want 1000ms", d)
+	}
+}
+
+func TestWakeTurnEndIncrementalRowsMatchFullCut(t *testing.T) {
+	read := func(id string, start, end float64) *transcript.ToolCall {
+		c := doneCall(id, "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+		c.StartedAt, c.EndedAt = start, end
+		return c
+	}
+	scenarios := []struct {
+		name  string
+		build func() []*transcript.Entry
+	}{
+		{
+			name: "reply wake new user reply",
+			build: func() []*transcript.Entry {
+				return []*transcript.Entry{
+					{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "first"}}},
+					{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "a1:0", Text: "First answer."}}},
+					wakeTestEntry("wake:cmd", 600000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+					{ID: "u2", User: true, CreatedAt: 700000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u2:0", Text: "second"}}},
+					{ID: "a2", CreatedAt: 701000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "a2:0", Text: "Second answer."}}},
+				}
+			},
+		},
+		{
+			name: "reply wake process reply",
+			build: func() []*transcript.Entry {
+				return []*transcript.Entry{
+					{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "first"}}},
+					{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{
+						{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{read("r1", 1500, 1600)}},
+						{Kind: transcript.Text, ID: "a1:1", Text: "First answer."},
+					}},
+					wakeTestEntry("wake:cmd", 600000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+					{ID: "a2", CreatedAt: 602000, Blocks: []transcript.Block{
+						{Kind: transcript.Tools, ID: "a2:0", Calls: []*transcript.ToolCall{read("r2", 600500, 601500)}},
+						{Kind: transcript.Text, ID: "a2:1", Text: "Second answer."},
+					}},
+				}
+			},
+		},
+		{
+			name: "read wake read reply",
+			build: func() []*transcript.Entry {
+				return []*transcript.Entry{
+					{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+					{ID: "a1", CreatedAt: 1600, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{read("r1", 1500, 1600)}}}},
+					wakeTestEntry("wake:cmd", 600000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+					{ID: "a2", CreatedAt: 602000, Blocks: []transcript.Block{
+						{Kind: transcript.Tools, ID: "a2:0", Calls: []*transcript.ToolCall{read("r2", 600500, 601500)}},
+						{Kind: transcript.Text, ID: "a2:1", Text: "Done."},
+					}},
+				}
+			},
+		},
+		{
+			name: "leading wake then user",
+			build: func() []*transcript.Entry {
+				return []*transcript.Entry{
+					wakeTestEntry("wake:lead", 1000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+					{ID: "u1", User: true, CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+					{ID: "a1", CreatedAt: 3000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "a1:0", Text: "Done."}}},
+				}
+			},
+		},
+	}
+	equalRows := func(t *testing.T, what string, got, want []transcriptRow) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: %d rows, fresh cut has %d\ngot:  %+v\nwant: %+v", what, len(got), len(want), got, want)
+		}
+		for i := range want {
+			g, w := got[i], want[i]
+			if g.kind != w.kind || g.key != w.key || g.e != w.e || g.block != w.block || g.call != w.call ||
+				g.top != w.top || g.bottom != w.bottom || g.streaming != w.streaming || g.end != w.end ||
+				g.reply != w.reply || !sameActivityGroup(g.activity, w.activity) || len(g.turn) != len(w.turn) ||
+				len(g.turn) > 0 && (g.turn[0] != w.turn[0] || g.turn[len(g.turn)-1] != w.turn[len(w.turn)-1]) {
+				t.Fatalf("%s row %d: %+v, fresh cut has %+v", what, i, g, w)
+			}
+		}
+	}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			v := newViewForRows()
+			full := sc.build()
+			var cur []*transcript.Entry
+			for i := range full {
+				cur = append(slices.Clone(cur), full[i])
+				got := v.cachedRows(cur, "", false)
+				want := v.cutRows(&rowCache{}, cur, "", false)
+				equalRows(t, "prefix", got, want)
+			}
+			// Stream a text delta on the final entry and compare again.
+			streamed := slices.Clone(cur)
+			last := *streamed[len(streamed)-1]
+			last.Blocks = slices.Clone(last.Blocks)
+			lastBlock := len(last.Blocks) - 1
+			last.Blocks[lastBlock].Text = "Second answer, streaming"
+			streamed[len(streamed)-1] = &last
+			streamingID := last.ID
+			got := v.cachedRows(streamed, streamingID, true)
+			want := v.cutRows(&rowCache{}, streamed, streamingID, true)
+			equalRows(t, "stream start", got, want)
+			more := slices.Clone(streamed)
+			next := *more[len(more)-1]
+			next.Blocks = slices.Clone(next.Blocks)
+			next.Blocks[lastBlock].Text = "Second answer, streaming more"
+			more[len(more)-1] = &next
+			got = v.cachedRows(more, streamingID, true)
+			want = v.cutRows(&rowCache{}, more, streamingID, true)
+			equalRows(t, "stream delta", got, want)
+		})
+	}
+}
+
+func TestWakeAfterFinalReplyDoesNotAddEmptyTurnEnd(t *testing.T) {
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 2000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "a1:0", Text: "Done."}}},
+		wakeTestEntry("wake:cmd", 600000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+	}
+	rows := newViewForRows().cachedRows(entries, "", false)
+	ends := wakeTurnEnds(rows)
+	if len(ends) != 1 {
+		t.Fatalf("turn ends = %d, want 1: %+v", len(ends), rows)
+	}
+	if ends[0].reply != "Done." || ends[0].end.EndedAt-ends[0].end.StartedAt != 1000 {
+		t.Fatalf("turn end = %+v reply %q, want Done. over 1000ms", ends[0].end, ends[0].reply)
+	}
+	groups := activitySummaryRows(rows)
+	if len(groups) != 1 || len(groups[0].steps) != 1 || groups[0].steps[0].kind != stepWake {
+		t.Fatalf("groups = %+v, want one isolated wake Thinking State", groups)
+	}
+	if groups[0].activeMs != 0 || activityDurationMs(groups[0]) != 0 {
+		t.Fatalf("wake Thinking State active = %v duration = %v, want 0", groups[0].activeMs, activityDurationMs(groups[0]))
+	}
+}
+
+func TestWakeRunningElapsedAddsOnlyActiveSpans(t *testing.T) {
+	read1 := doneCall("r1", "Read", map[string]any{"file_path": "/repo/a.go"}, false)
+	read1.StartedAt, read1.EndedAt = 1500, 1600
+	read2 := doneCall("r2", "Read", map[string]any{"file_path": "/repo/b.go"}, false)
+	read2.Result = nil
+	read2.StartedAt = 600500
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 1600, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{read1}}}},
+		wakeTestEntry("wake:cmd", 600000, []transcript.Notice{{ID: "n1", Kind: transcript.ScriptEnded, Run: "bg", Status: "completed", Summary: "Execute"}}, nil),
+		{ID: "a2", CreatedAt: 600500, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a2:0", Calls: []*transcript.ToolCall{read2}}}},
+	}
+	groups := activitySummaryRows(newViewForRows().cachedRows(entries, "", true))
+	if len(groups) != 1 {
+		t.Fatalf("groups = %d, want 1", len(groups))
+	}
+	g := groups[0]
+	if !g.running || !g.live || g.liveStart != 600500 || g.activeMs != 100 {
+		t.Fatalf("live group = %+v, want active 100ms live from 600500", g)
+	}
+	if got := activityElapsedMs(g, time.UnixMilli(601000)); got != 600 {
+		t.Fatalf("elapsed = %v, want 600ms (100ms before wake + 500ms after)", got)
+	}
 }
