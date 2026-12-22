@@ -379,9 +379,10 @@ type ToolResultView struct {
 }
 
 func ReadResult(c *ToolCall) ToolResultView {
+	texts, images := parseResult(c.Result)
 	v := ToolResultView{
-		Text:    ResultText(c.Result),
-		Images:  ResultImages(c.Result),
+		Text:    strings.Join(texts, "\n"),
+		Images:  images,
 		Pending: c.Result == nil,
 		IsError: c.Result != nil && c.Result.IsError != nil && *c.Result.IsError,
 	}
@@ -436,8 +437,8 @@ var (
 )
 
 func ReadScriptRun(c *ToolCall) ScriptRun {
-	run := ScriptRun{Images: ResultImages(c.Result)}
-	parts := textParts(c.Result)
+	parts, images := parseResult(c.Result)
+	run := ScriptRun{Images: images}
 	if len(parts) == 0 {
 		return run
 	}
@@ -512,20 +513,7 @@ func readClosingLine(line string) (stats, logPath string) {
 }
 
 func textParts(r *protocol.ToolResult) []string {
-	s, parts, isString := resultParts(r)
-	if isString {
-		if s == "" {
-			return nil
-		}
-		return []string{s}
-	}
-	var out []string
-	for _, p := range parts {
-		if p.Type == "text" {
-			out = append(out, p.Text)
-		}
-	}
-	return out
+	return resultTextParts(r)
 }
 
 type ScriptInput struct{ Name, Text string }
