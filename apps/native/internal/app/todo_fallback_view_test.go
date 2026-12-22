@@ -6,6 +6,8 @@ import (
 	"image/color"
 	"image/draw"
 	"os"
+	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -187,6 +189,141 @@ func TestTodoFallbackRemoteFollowingDoesNotReadLocalFile(t *testing.T) {
 	}
 	if n := reads.Load(); n != 0 {
 		t.Fatalf("following a remote computer looked up its transcript %d times", n)
+	}
+	if v := h.a.views[todoFallbackTestSessionID]; v == nil || v.todoFallback.attempted {
+		t.Fatalf("remote session marked fallback attempted: %+v", v)
+	}
+	h.assertClean()
+}
+
+func TestTodoFallbackReloadShortClearsFallback(t *testing.T) {
+	file := writeTodoStateTestFile(t,
+		`{"type":"todo_state","todos":{"todos":[{"id":"1","status":"completed","content":"Check login","priority":"high"},{"id":"2","status":"in_progress","content":"Fix it","priority":"high"},{"id":"3","status":"pending","content":"Run tests","priority":"high"},{"id":"4","status":"pending","content":"Ship it","priority":"high"}]}}`,
+	)
+	h, reads := todoFallbackHarness(t, longTodoScenario(longTodoMessages(405)), file)
+	h.a.Go(Route{Name: "session", SessionID: todoFallbackTestSessionID})
+	h.until("fallback tasks shelf", func() bool { return h.hasText("Tasks, 1 of 4 done") })
+	h.until("fallback stored", func() bool {
+		v := h.a.views[todoFallbackTestSessionID]
+		return v != nil && len(v.fallbackTodosSig.Peek()) == 4
+	})
+	sess := h.a.ctl.Store().Session(todoFallbackTestSessionID)
+	msgs := sess.Messages()
+	short := append(msgs[:0:0], msgs[len(msgs)-2:]...)
+	h.a.ctl.Store().MarkAllNotLoaded()
+	h.frame()
+	h.a.ctl.Store().LoadSession(todoFallbackTestSessionID, short, session.LoadOptions{
+		HasOlderMessages: false, LoadedMessageLimit: LoadedMessageLimit,
+	})
+	h.until("short reload clears fallback", func() bool {
+		s := h.a.ctl.Store().Session(todoFallbackTestSessionID)
+		v := h.a.views[todoFallbackTestSessionID]
+		return s != nil && s.LoadState() == session.Loaded && !s.HasOlderMessages() &&
+			v != nil && len(v.fallbackTodosSig.Peek()) == 0 && !h.hasText("Tasks,")
+	})
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("short reload read the transcript %d times, want 1", n)
+	}
+	h.assertClean()
+}
+
+func TestTodoFallbackInflightReadDroppedAfterShortReload(t *testing.T) {
+	file := writeTodoStateTestFile(t,
+		`{"type":"todo_state","todos":{"todos":[{"id":"1","status":"completed","content":"Check login","priority":"high"},{"id":"2","status":"in_progress","content":"Fix it","priority":"high"},{"id":"3","status":"pending","content":"Run tests","priority":"high"},{"id":"4","status":"pending","content":"Ship it","priority":"high"}]}}`,
+	)
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	defer release()
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	var reads atomic.Int32
+	h := startHarnessGateway(t, longTodoScenario(longTodoMessages(405)), "", "", func(o *gateway.Options) {
+		prev := o.FindSessionFile
+		o.FindSessionFile = func(id string) string {
+			reads.Add(1)
+			if id == todoFallbackTestSessionID {
+				startedOnce.Do(func() { close(started) })
+				<-releaseCh
+			}
+			return prev(id)
+		}
+	}, nil)
+	h.mu.Lock()
+	h.transcripts[todoFallbackTestSessionID] = file
+	h.mu.Unlock()
+	h.a.Go(Route{Name: "session", SessionID: todoFallbackTestSessionID})
+	h.until("fallback lookup started", func() bool {
+		select {
+		case <-started:
+			return true
+		default:
+			return false
+		}
+	})
+	sess := h.a.ctl.Store().Session(todoFallbackTestSessionID)
+	msgs := sess.Messages()
+	short := append(msgs[:0:0], msgs[len(msgs)-2:]...)
+	h.a.ctl.Store().MarkAllNotLoaded()
+	h.frame()
+	h.a.ctl.Store().LoadSession(todoFallbackTestSessionID, short, session.LoadOptions{
+		HasOlderMessages: false, LoadedMessageLimit: LoadedMessageLimit,
+	})
+	h.until("short reload while fallback read is in flight", func() bool {
+		s := h.a.ctl.Store().Session(todoFallbackTestSessionID)
+		v := h.a.views[todoFallbackTestSessionID]
+		return s != nil && s.LoadState() == session.Loaded && !s.HasOlderMessages() &&
+			v != nil && len(v.fallbackTodosSig.Peek()) == 0
+	})
+	release()
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		h.frame()
+		time.Sleep(10 * time.Millisecond)
+	}
+	v := h.a.views[todoFallbackTestSessionID]
+	if len(v.fallbackTodosSig.Peek()) != 0 {
+		t.Fatalf("in-flight read wrote stale fallback after short reload: %+v", v.fallbackTodosSig.Peek())
+	}
+	if h.hasText("Tasks,") {
+		t.Fatalf("stale tasks shelf shown after short reload: %q", h.tt.Texts())
+	}
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("transcript lookups = %d, want 1", n)
+	}
+	h.assertClean()
+}
+
+func TestTodoFallbackReloadReadErrorClearsStale(t *testing.T) {
+	file := writeTodoStateTestFile(t,
+		`{"type":"todo_state","todos":{"todos":[{"id":"1","status":"completed","content":"Check login","priority":"high"},{"id":"2","status":"in_progress","content":"Fix it","priority":"high"},{"id":"3","status":"pending","content":"Run tests","priority":"high"},{"id":"4","status":"pending","content":"Ship it","priority":"high"}]}}`,
+	)
+	h, reads := todoFallbackHarness(t, longTodoScenario(longTodoMessages(405)), file)
+	h.a.Go(Route{Name: "session", SessionID: todoFallbackTestSessionID})
+	h.until("fallback tasks shelf", func() bool { return h.hasText("Tasks, 1 of 4 done") })
+	h.until("fallback stored", func() bool {
+		v := h.a.views[todoFallbackTestSessionID]
+		return v != nil && len(v.fallbackTodosSig.Peek()) == 4
+	})
+	sess := h.a.ctl.Store().Session(todoFallbackTestSessionID)
+	msgs := sess.Messages()
+	h.mu.Lock()
+	h.transcripts[todoFallbackTestSessionID] = filepath.Join(t.TempDir(), "missing.jsonl")
+	h.mu.Unlock()
+	h.a.ctl.Store().MarkAllNotLoaded()
+	h.frame()
+	h.a.ctl.Store().LoadSession(todoFallbackTestSessionID, msgs, session.LoadOptions{
+		HasOlderMessages: true, LoadedMessageLimit: LoadedMessageLimit,
+	})
+	h.until("reload read error clears stale fallback", func() bool {
+		s := h.a.ctl.Store().Session(todoFallbackTestSessionID)
+		v := h.a.views[todoFallbackTestSessionID]
+		return s != nil && s.LoadState() == session.Loaded && s.HasOlderMessages() && len(s.Todos()) == 0 &&
+			v != nil && reads.Load() == 2 && len(v.fallbackTodosSig.Peek()) == 0 && !h.hasText("Tasks,")
+	})
+	h.settle()
+	if h.hasText("Tasks,") {
+		t.Fatalf("stale tasks shelf survived read error: %q", h.tt.Texts())
 	}
 	h.assertClean()
 }

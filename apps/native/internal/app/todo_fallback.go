@@ -52,6 +52,7 @@ func (v *sessionView) watchTodoFallback() {
 
 func (v *sessionView) syncTodoFallback(key todoFallbackKey) {
 	if key.sess == nil || !key.loaded {
+		v.clearTodoFallback()
 		v.todoFallback.attempted = false
 		return
 	}
@@ -60,13 +61,18 @@ func (v *sessionView) syncTodoFallback(key todoFallbackKey) {
 		v.todoFallback.attempted = true
 		return
 	}
-	if !key.hasOlder || v.todoFallback.attempted {
+	if !key.hasOlder {
+		v.clearTodoFallback()
+		return
+	}
+	if v.todoFallback.attempted {
+		return
+	}
+	if v.a.following() || v.a.cfg.Gateway == nil {
+		v.clearTodoFallback()
 		return
 	}
 	v.todoFallback.attempted = true
-	if v.a.following() || v.a.cfg.Gateway == nil {
-		return
-	}
 	v.requestTodoFallback()
 }
 
@@ -83,24 +89,34 @@ func (v *sessionView) requestTodoFallback() {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	v.todoFallback.gen++
+	v.clearTodoFallback()
 	gen := v.todoFallback.gen
 	id := v.id
+	clearStale := func() {
+		a.post(func() {
+			if ctx.Err() == nil && v.todoFallback.gen == gen {
+				v.fallbackTodosSig.Set(nil)
+			}
+		})
+	}
 	go func() {
 		path, err := a.cfg.Gateway.SessionFile(ctx, id)
 		if err != nil || path == "" || ctx.Err() != nil {
+			clearStale()
 			return
 		}
 		todos, err := readLatestTodoStateContext(ctx, path)
 		if err != nil || ctx.Err() != nil {
+			clearStale()
 			return
 		}
 		a.post(func() {
 			if ctx.Err() != nil || v.todoFallback.gen != gen {
 				return
 			}
-			if sess := v.Session(); sess != nil && len(sess.Todos()) > 0 {
-				v.fallbackTodosSig.Set(nil)
+			sess := v.Session()
+			if sess == nil || sess.LoadState() != session.Loaded || len(sess.Todos()) > 0 || !sess.HasOlderMessages() {
+				v.clearTodoFallback()
 				return
 			}
 			v.fallbackTodosSig.Set(todos)
@@ -185,7 +201,7 @@ func (s *reverseTodoStateScanner) finish(seg []byte) ([]session.TodoItem, bool) 
 }
 
 func hasTodoStateMarker(seg, suffix []byte) bool {
-	if bytes.Contains(seg, todoStateMarker) || bytes.Contains(suffix, todoStateMarker) {
+	if bytes.Contains(seg, todoStateMarker) {
 		return true
 	}
 	for k := 1; k < len(todoStateMarker); k++ {
@@ -292,6 +308,9 @@ func unwrapTodoItems(raw json.RawMessage, depth int) ([]json.RawMessage, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, false
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, true
 	}
 	switch trimmed[0] {
 	case '[':

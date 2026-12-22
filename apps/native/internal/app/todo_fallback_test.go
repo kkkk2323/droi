@@ -55,6 +55,31 @@ func TestTodoStateReverseReaderEmptyLatestStops(t *testing.T) {
 	}
 }
 
+func TestTodoStateReverseReaderNullLatestStops(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		latest string
+	}{
+		{name: "top-level null", latest: `{"type":"todo_state","todos":null}`},
+		{name: "nested null", latest: `{"type":"todo_state","todos":{"todos":null}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeTodoStateTestFile(t,
+				`{"type":"todo_state","todos":{"todos":[{"id":"1","status":"pending","content":"不应回退的旧任务"}]}}`,
+				tc.latest,
+				`{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"之后的消息"}]}}`,
+			)
+			got, err := readLatestTodoState(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("latest null todo_state fell back to older items: %+v", got)
+			}
+		})
+	}
+}
+
 func TestTodoStateReverseReaderSkipsHugeAndBrokenLines(t *testing.T) {
 	huge := strings.Repeat("A", 3<<20)
 	longButUnderCap := strings.Repeat("B", 1<<20+4096)
