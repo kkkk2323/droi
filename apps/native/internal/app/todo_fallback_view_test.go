@@ -59,6 +59,17 @@ func todoFallbackHarness(t *testing.T, sc fakedaemon.Scenario, file string) (*ha
 	return h, &reads
 }
 
+// waitTodoFallbackLoadSettled waits for the long Session's automatic top-up:
+// if it finishes after a short reload, it sets HasOlderMessages again and the
+// fallback read starts over.
+func waitTodoFallbackLoadSettled(t *testing.T, h *harness) {
+	t.Helper()
+	h.until("Session load and top-up settled", func() bool {
+		v := h.a.views[todoFallbackTestSessionID]
+		return v != nil && !v.Busy()
+	})
+}
+
 func notifyTodoWrite(t *testing.T, h *harness, id, useID, todos string) {
 	t.Helper()
 	now := float64(time.Now().UnixMilli())
@@ -207,6 +218,7 @@ func TestTodoFallbackReloadShortClearsFallback(t *testing.T) {
 		v := h.a.views[todoFallbackTestSessionID]
 		return v != nil && len(v.fallbackTodosSig.Peek()) == 4
 	})
+	waitTodoFallbackLoadSettled(t, h)
 	sess := h.a.ctl.Store().Session(todoFallbackTestSessionID)
 	msgs := sess.Messages()
 	short := append(msgs[:0:0], msgs[len(msgs)-2:]...)
@@ -261,6 +273,7 @@ func TestTodoFallbackInflightReadDroppedAfterShortReload(t *testing.T) {
 			return false
 		}
 	})
+	waitTodoFallbackLoadSettled(t, h)
 	sess := h.a.ctl.Store().Session(todoFallbackTestSessionID)
 	msgs := sess.Messages()
 	short := append(msgs[:0:0], msgs[len(msgs)-2:]...)
@@ -305,6 +318,7 @@ func TestTodoFallbackReloadReadErrorClearsStale(t *testing.T) {
 		v := h.a.views[todoFallbackTestSessionID]
 		return v != nil && len(v.fallbackTodosSig.Peek()) == 4
 	})
+	waitTodoFallbackLoadSettled(t, h)
 	sess := h.a.ctl.Store().Session(todoFallbackTestSessionID)
 	msgs := sess.Messages()
 	h.mu.Lock()

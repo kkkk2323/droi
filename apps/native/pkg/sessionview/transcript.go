@@ -274,29 +274,31 @@ func (v *View) picture(id string, img transcript.Image, maxH float32, label stri
 		s.Width(float32(w)*scale), s.Height(s.Auto), s.MaxWidth(s.Percent(100)), s.AspectRatio(float32(w)/float32(h)),
 		s.Shrink(1), s.MinWidth(0), theme.Border(k.T.Border), s.Radius(k.Px(12)), s.Cursor(s.CursorPointer),
 	).OnClick(func() {
-		v.zoomImgSig.Set(zoomState{bm: bm, label: label})
-		v.zoomOpenSig.Set(true)
+		v.showZoom(zoomState{bm: bm, label: label})
 	})
 }
 
 // zoomView shows the picture clicked in the transcript at the size the
 // window holds; a click or Escape closes it.
 func (v *View) zoomView() {
+	v.resumeZoomDecode()
 	ui.Watch(v.zoomOpenSig.Get, func(open, _ bool) {
 		if !open {
-			v.zoomImgSig.Set(zoomState{})
+			v.closeZoom()
 		}
 	})
 	ui.DialogBase(v.zoomOpenSig, func(backdrop, panel ui.Element) {
 		k := v.kit()
-		st := v.zoomImgSig.Peek()
-		if st.bm == nil {
-			return
-		}
-		bm := st.bm
-		w, h := bm.Size()
 		sz := ui.Current().Size()
 		dim := ui.NewMemo(func() [2]float32 {
+			st := v.zoomImgSig.Get()
+			w, h := st.origW, st.origH
+			if w <= 0 || h <= 0 {
+				if st.bm == nil {
+					return [2]float32{1, 1}
+				}
+				w, h = st.bm.Size()
+			}
 			win := sz.Get()
 			maxW, maxH := max(win.Width-k.Px(64), 1), max(win.Height-k.Px(64), 1)
 			scale := min(float32(1), maxW/float32(w), maxH/float32(h))
@@ -308,7 +310,12 @@ func (v *View) zoomView() {
 			s.Height(func() s.Length { return s.Px(dim.Get()[1]) }),
 			s.Radius(k.Px(8)), s.Overflow(s.Clip), s.Cursor(s.CursorPointer),
 		).OnClick(func() { v.zoomOpenSig.Set(false) })
-		ui.Image(bm).Fit(ui.Contain).Label(st.label).Style(s.Width(s.Fill), s.Height(s.Fill))
+		ui.DynamicOn(func() zoomState { return v.zoomImgSig.Get() }, func(st zoomState) {
+			if st.bm == nil {
+				return
+			}
+			ui.Image(st.bm).Fit(ui.Contain).Label(st.label).Style(s.Width(s.Fill), s.Height(s.Fill))
+		})
 	})
 }
 

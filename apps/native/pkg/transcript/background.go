@@ -397,21 +397,29 @@ func readJobMessage(m *protocol.FactoryDroidMessage) *jobMessage {
 				steps = append(steps, jobStep{isUse: true, raw: b.Raw, useID: id, useName: name})
 			}
 		case protocol.ContentBlockTypeToolResult:
-			hasStarted := bytes.Contains(b.Raw, []byte(backgroundStarted))
-			if !hasStarted && !bytes.Contains(b.Raw, []byte("toolCallId")) {
-				continue
-			}
-			r, ok := decode[protocol.ToolResult](b)
-			if !ok {
-				continue
-			}
-			if hasStarted {
-				if j := startedJob(&r, protocol.ToolUse{}, m.CreatedAt); j != nil {
-					steps = append(steps, jobStep{toolUseID: r.ToolUseID, started: j})
+			hasToolCall := bytes.Contains(b.Raw, toolCallIDBytes)
+			hasStarted := false
+			if !hasToolCall {
+				hasStarted = bytes.Contains(b.Raw, backgroundStartedBytes)
+				if !hasStarted {
 					continue
 				}
 			}
-			if run, status := runAnswer(&r); run != "" {
+			r, ok := decodeToolResult(b.Raw)
+			if !ok {
+				continue
+			}
+			if len(b.Raw) >= 64*1024 && resultLead(r.Content) == '[' && !fastResultMayHaveMarker(r.Content) {
+				continue
+			}
+			texts := resultTextParts(&r)
+			text := strings.Join(texts, "\n")
+			if j := startedJobFromText(&r, strings.TrimSpace(text), protocol.ToolUse{}, m.CreatedAt); j != nil &&
+				(hasStarted || bytes.Contains(b.Raw, backgroundStartedBytes)) {
+				steps = append(steps, jobStep{toolUseID: r.ToolUseID, started: j})
+				continue
+			}
+			if run, status := runAnswerFromTexts(texts); run != "" {
 				steps = append(steps, jobStep{toolUseID: r.ToolUseID, run: run, status: status})
 			}
 		}
@@ -685,7 +693,10 @@ func StartedBackground(c *ToolCall) bool {
 // background: `Background process started (PID: 97178)`, then the command
 // and the file its output goes to, a line each.
 func startedJob(r *protocol.ToolResult, use protocol.ToolUse, at float64) *Job {
-	text := strings.TrimSpace(ResultText(r))
+	return startedJobFromText(r, strings.TrimSpace(ResultText(r)), use, at)
+}
+
+func startedJobFromText(r *protocol.ToolResult, text string, use protocol.ToolUse, at float64) *Job {
 	m := startedPID.FindStringSubmatch(text)
 	if m == nil {
 		return nil
@@ -719,7 +730,10 @@ func (j *Job) withUse(use protocol.ToolUse) {
 // runAnswer is the run a Script or WaitForScript answer is about and the
 // status it gave, from its closing JSON.
 func runAnswer(r *protocol.ToolResult) (run, status string) {
-	parts := textParts(r)
+	return runAnswerFromTexts(textParts(r))
+}
+
+func runAnswerFromTexts(parts []string) (run, status string) {
 	if len(parts) == 0 {
 		return "", ""
 	}

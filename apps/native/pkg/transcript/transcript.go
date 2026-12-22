@@ -7,6 +7,7 @@ package transcript
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"slices"
 	"strings"
@@ -312,8 +313,7 @@ func decodeBlock(b protocol.ContentBlock, id string) *decodedBlock {
 		}
 	case protocol.ContentBlockTypeToolResult:
 		var r protocol.ToolResult
-		r, d.ok = decode[protocol.ToolResult](b)
-		r.Content = within(b.Raw, r.Content)
+		r, d.ok = decodeToolResult(b.Raw)
 		d.result = &r
 	}
 	return d
@@ -412,54 +412,188 @@ func sameBlock(a, b *Block) bool {
 
 func sameCall(a, b *ToolCall) bool { return a == b || a != nil && b != nil && reflect.DeepEqual(a, b) }
 
+type resultSource struct {
+	Type      string    `json:"type"`
+	MediaType string    `json:"mediaType"`
+	Data      rawString `json:"data"`
+}
+
 type resultPart struct {
+	Type   string        `json:"type"`
+	Text   string        `json:"text"`
+	Source *resultSource `json:"source"`
+}
+
+// skipJSONString validates a JSON string (or null) without keeping its
+// contents, so a reader that does not need a picture's base64 data does not
+// copy or decode it.
+type skipJSONString struct{}
+
+var errSkipJSONString = errors.New("transcript: not a JSON string")
+
+func (*skipJSONString) UnmarshalJSON(b []byte) error {
+	t := bytes.TrimSpace(b)
+	if bytes.Equal(t, []byte("null")) || len(t) >= 2 && t[0] == '"' && t[len(t)-1] == '"' {
+		return nil
+	}
+	return errSkipJSONString
+}
+
+type resultTextPart struct {
 	Type   string `json:"type"`
 	Text   string `json:"text"`
 	Source *struct {
-		Type      string `json:"type"`
-		MediaType string `json:"mediaType"`
-		Data      string `json:"data"`
+		Type      skipJSONString `json:"type"`
+		MediaType skipJSONString `json:"mediaType"`
+		Data      skipJSONString `json:"data"`
 	} `json:"source"`
 }
 
-func resultParts(r *protocol.ToolResult) (string, []resultPart, bool) {
+type resultImagePart struct {
+	Type   string         `json:"type"`
+	Text   skipJSONString `json:"text"`
+	Source *resultSource  `json:"source"`
+}
+
+// resultLead is the first non-whitespace byte of content, or 0 when there is
+// none. Only a JSON string or array can carry text or pictures: null and
+// invalid values read as empty.
+func resultLead(content []byte) byte {
+	for _, c := range content {
+		switch c {
+		case ' ', '\t', '\n', '\r':
+		default:
+			return c
+		}
+	}
+	return 0
+}
+
+// resultTextParts is textParts without decoding picture data.
+func resultTextParts(r *protocol.ToolResult) []string {
 	if r == nil || len(r.Content) == 0 {
-		return "", nil, false
+		return nil
 	}
-	var s string
-	if json.Unmarshal(r.Content, &s) == nil {
-		return s, nil, true
+	if fr, ok := fastResultParse(r.Content, true, false); ok {
+		return fr.texts
 	}
-	var parts []resultPart
-	if json.Unmarshal(r.Content, &parts) == nil {
-		return "", parts, false
+	return resultTextPartsSlow(r)
+}
+
+func resultTextPartsSlow(r *protocol.ToolResult) []string {
+	switch resultLead(r.Content) {
+	case '"':
+		var s string
+		if json.Unmarshal(r.Content, &s) != nil || s == "" {
+			return nil
+		}
+		return []string{s}
+	case '[':
+		var parts []resultTextPart
+		if json.Unmarshal(r.Content, &parts) != nil {
+			return nil
+		}
+		var out []string
+		for _, p := range parts {
+			if p.Type == "text" {
+				out = append(out, p.Text)
+			}
+		}
+		return out
 	}
-	return "", nil, false
+	return nil
+}
+
+// parseResult reads a result's text parts and pictures in one pass.
+func parseResult(r *protocol.ToolResult) (texts []string, images []Image) {
+	if r == nil || len(r.Content) == 0 {
+		return nil, nil
+	}
+	if fr, ok := fastResultParse(r.Content, true, true); ok {
+		return fr.texts, fr.images
+	}
+	return parseResultSlow(r)
+}
+
+func parseResultSlow(r *protocol.ToolResult) (texts []string, images []Image) {
+	switch resultLead(r.Content) {
+	case '"':
+		var s string
+		if json.Unmarshal(r.Content, &s) == nil && s != "" {
+			texts = []string{s}
+		}
+	case '[':
+		var parts []resultPart
+		if json.Unmarshal(r.Content, &parts) != nil {
+			return nil, nil
+		}
+		for _, p := range parts {
+			if p.Type == "text" {
+				texts = append(texts, p.Text)
+			}
+			if p.Type == "image" && p.Source != nil && p.Source.Type == "base64" {
+				images = append(images, Image{p.Source.MediaType, p.Source.Data.value(r.Content)})
+			}
+		}
+	}
+	return texts, images
 }
 
 // ResultText is a tool result's text, its text parts joined by newlines.
 func ResultText(r *protocol.ToolResult) string {
-	s, parts, isString := resultParts(r)
-	if isString {
-		return s
+	if r == nil || len(r.Content) == 0 {
+		return ""
 	}
-	var texts []string
-	for _, p := range parts {
-		if p.Type == "text" {
-			texts = append(texts, p.Text)
+	if fr, ok := fastResultParse(r.Content, true, false); ok {
+		return strings.Join(fr.texts, "\n")
+	}
+	return resultTextSlow(r)
+}
+
+func resultTextSlow(r *protocol.ToolResult) string {
+	switch resultLead(r.Content) {
+	case '"':
+		var s string
+		if json.Unmarshal(r.Content, &s) == nil {
+			return s
 		}
+	case '[':
+		var parts []resultTextPart
+		if json.Unmarshal(r.Content, &parts) != nil {
+			return ""
+		}
+		var texts []string
+		for _, p := range parts {
+			if p.Type == "text" {
+				texts = append(texts, p.Text)
+			}
+		}
+		return strings.Join(texts, "\n")
 	}
-	return strings.Join(texts, "\n")
+	return ""
 }
 
 // ResultImages are the pictures a tool handed back (a Read of an image file,
 // a screenshot).
 func ResultImages(r *protocol.ToolResult) []Image {
-	_, parts, _ := resultParts(r)
+	if r == nil || len(r.Content) == 0 || resultLead(r.Content) != '[' {
+		return nil
+	}
+	if fr, ok := fastResultParse(r.Content, false, true); ok {
+		return fr.images
+	}
+	return resultImagesSlow(r)
+}
+
+func resultImagesSlow(r *protocol.ToolResult) []Image {
+	var parts []resultImagePart
+	if json.Unmarshal(r.Content, &parts) != nil {
+		return nil
+	}
 	var out []Image
 	for _, p := range parts {
 		if p.Type == "image" && p.Source != nil && p.Source.Type == "base64" {
-			out = append(out, Image{p.Source.MediaType, p.Source.Data})
+			out = append(out, Image{p.Source.MediaType, p.Source.Data.value(r.Content)})
 		}
 	}
 	return out

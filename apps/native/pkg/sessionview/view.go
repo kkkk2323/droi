@@ -200,6 +200,8 @@ type loadStatus struct {
 type zoomState struct {
 	bm    *ui.Bitmap
 	label string
+	origW int
+	origH int
 }
 
 // View is the state of one Session's page, kept while its app shows it so
@@ -318,6 +320,20 @@ type View struct {
 	// images caches decoded bitmaps by block/call id until Release(); an
 	// entry whose picture content changed is decoded again.
 	images map[string]cachedBitmap
+	// imageMu guards results delivered from background decode workers.
+	imageMu      sync.Mutex
+	imageEpoch   uint64
+	imageResults []imageResult
+	imageFlush   bool
+	// thumbCache holds the artifact strip's background-decoded thumbnails by
+	// artifact id; fullJobs dedupes full-resolution enlargements.
+	thumbCache  map[string]*artifactThumbEntry
+	fullJobs    map[string]*fullDecodeJob
+	zoomGen     uint64
+	zoomJob     *fullDecodeJob
+	zoomSrc     *zoomSource
+	zoomSettled bool
+	zoomPending *zoomPendingOpen
 	// subagentSigs holds per-subagent reactive revision signals.
 	subagentMu   sync.Mutex
 	subagentSigs map[string]*ui.Signal[int64]
@@ -381,6 +397,8 @@ func New(id string, env Env) *View {
 		flags:              map[string]*ui.Signal[bool]{},
 		calls:              map[*transcript.ToolCall]*callView{},
 		images:             map[string]cachedBitmap{},
+		thumbCache:         map[string]*artifactThumbEntry{},
+		fullJobs:           map[string]*fullDecodeJob{},
 		subagentSigs:       map[string]*ui.Signal[int64]{},
 		plain:              plainComposer{text: ui.NewSignal("")},
 	}
@@ -411,8 +429,7 @@ func New(id string, env Env) *View {
 	v.md.Task = env.Task
 	v.md.WorkstreamRev = env.WorkstreamRev
 	v.md.Enlarge = func(bm *ui.Bitmap, label string) {
-		v.zoomImgSig.Set(zoomState{bm: bm, label: label})
-		v.zoomOpenSig.Set(true)
+		v.showZoom(zoomState{bm: bm, label: label})
 	}
 	v.syncAll()
 	return v
@@ -654,6 +671,7 @@ func (v *View) ensureMounted() {
 			v.postMu.Lock()
 			v.postFn = nil
 			v.postMu.Unlock()
+			v.stopImageWork(false)
 			for _, u := range unsubs {
 				if u != nil {
 					u()
@@ -1312,6 +1330,7 @@ func (v *View) Release() {
 	clear(v.thinkingLive)
 	clear(v.stepLive)
 	clear(v.images)
+	v.stopImageWork(true)
 	v.jobs.reader, v.jobs.byID, v.jobs.list, v.jobs.syncedWithNotice = transcript.JobReader{}, nil, nil, false
 	v.jobsSig.Set(nil)
 	v.bgWorkSig.Set(bgWorkState{})
