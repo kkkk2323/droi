@@ -77,10 +77,19 @@ type transcriptRow struct {
 
 func entryIsError(e *transcript.Entry) bool { return e != nil && e.IsError }
 
+// isRealUser is a user entry that starts a turn, not a background wake that
+// joins the turn already under way.
+func isRealUser(e *transcript.Entry) bool {
+	return e != nil && e.User && !transcript.IsWake(e)
+}
+
 func sameBlockData(a, b transcript.Block) bool {
 	if a.Kind != b.Kind || a.ID != b.ID || a.Text != b.Text || a.Streaming != b.Streaming || a.Notice != b.Notice || a.CreatedAt != b.CreatedAt ||
 		a.DurationMs != b.DurationMs || a.Call != b.Call || a.Image != b.Image {
 		return false
+	}
+	if a.Kind == transcript.Wake || b.Kind == transcript.Wake {
+		return a.Kind == b.Kind && sameWakeBlockData(a, b)
 	}
 	if !slices.Equal(a.Calls, b.Calls) {
 		return false
@@ -213,7 +222,7 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 			rc.waiting = waiting
 			return rc.rows, len(rc.rows), false, false
 		}
-		if from > 0 && from < len(rc.turns) && (from >= len(entries) || !entries[from].User) {
+		if from > 0 && from < len(rc.turns) && (from >= len(entries) || !isRealUser(entries[from])) {
 			from = rc.turns[from].first
 		}
 	}
@@ -244,14 +253,9 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		if e.ID == streamingID {
 			rc.streamingAt = i
 		}
-		if e.User {
+		if isRealUser(e) {
 			if turnRowStart < len(rows) {
 				rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, false, false, waiting)
-			}
-			if transcript.IsWake(e) && len(rows) > 0 {
-				// A wake line is a 28px line: the row before it sits at the
-				// tool row's 2px gap.
-				rows[len(rows)-1].bottom = 2
 			}
 			rc.starts = append(rc.starts, len(rows))
 			rc.turns = append(rc.turns, st)
@@ -265,10 +269,13 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		}
 		rc.starts = append(rc.starts, len(rows))
 		rc.turns = append(rc.turns, st)
+		if transcript.IsWake(e) && !st.hasStart {
+			st.startedAt, st.hasStart = e.CreatedAt, true
+		}
 		replied := len(e.Blocks) > 0 && e.Blocks[len(e.Blocks)-1].Kind == transcript.Text
 		closes := !running
 		if i+1 < len(entries) {
-			closes = entries[i+1].User && replied
+			closes = isRealUser(entries[i+1]) && replied
 		}
 		var end transcript.TurnEnd
 		if closes {
@@ -401,6 +408,8 @@ func (v *View) cutEntry(rows, prevRows []transcriptRow, entries []*transcript.En
 		case transcript.Text:
 			last := e.ID == streamingID && bi == len(e.Blocks)-1
 			add(transcriptRow{kind: rowBlock, key: blockKey(), block: bi, streaming: last}, 8, 8)
+		case transcript.Wake:
+			add(transcriptRow{kind: rowBlock, key: e.ID, block: bi}, 8, 8)
 		case transcript.Tools:
 			// Every call becomes a row for foldActivityTurn to collect into the
 			// turn's one Thinking State; a Script's nested calls render from the
@@ -444,18 +453,8 @@ func (v *View) cutEntry(rows, prevRows []transcriptRow, entries []*transcript.En
 		rows = append(rows, transcriptRow{kind: rowBlock, key: e.ID, e: e, block: -1})
 		pending = 0
 	}
-	// A wake row is a 28px line rather than a user bubble, so the entries
-	// around it sit at a tool row's 2px gap instead of a full turn's gap.
-	if i > 0 && transcript.IsWake(entries[i-1]) {
-		rows[start].top = 2
-	} else {
-		rows[start].top += 12
-	}
-	if i+1 < len(entries) && transcript.IsWake(entries[i+1]) {
-		rows[len(rows)-1].bottom = 2
-	} else {
-		rows[len(rows)-1].bottom = pending + 12
-	}
+	rows[start].top += 12
+	rows[len(rows)-1].bottom = pending + 12
 	return rows
 }
 
@@ -596,9 +595,9 @@ func (v *View) callSlotRow(slot *rowSlot) {
 
 // foldActivityTurn folds the execution process of one turn into a single
 // Thinking State row: thinking, intermediate commentary, tools, Scripts,
-// WaitForScript polls, Workstream actions and metadata all become steps of one
-// flat timeline. Only the final reply text, rich cards (Task, Spec, pictures),
-// notices and the turn end stay outside.
+// WaitForScript polls, Workstream actions, background wakes and metadata all
+// become steps of one flat timeline. Only the final reply text, rich cards
+// (Task, Spec, pictures), notices and the turn end stay outside.
 func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64, running, lastTurn, waiting bool) []transcriptRow {
 	turn := slices.Clone(rows[start:])
 	out := rows[:start]
@@ -642,6 +641,8 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		switch {
 		case r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Thinking:
 			addItem(actThinking, r, nil)
+		case r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Wake:
+			addItem(actWake, r, nil)
 		case r.kind == rowBlock && r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) && r.e.Blocks[r.block].Kind == transcript.Text:
 			b := r.e.Blocks[r.block]
 			text := strings.TrimSpace(b.Text)
@@ -772,14 +773,11 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 }
 
 // activitySummaryTopAfterUser is the room above a Thinking State that follows
-// a user entry: tight under the host's message cards and wake lines, and a
-// small gap under the user's own bubble.
+// a user entry: tight under the host's message cards, and a small gap under
+// the user's own bubble.
 func activitySummaryTopAfterUser(e *transcript.Entry) float32 {
 	if e == nil {
 		return 8
-	}
-	if transcript.IsWake(e) {
-		return 4
 	}
 	var parts []string
 	for _, b := range e.Blocks {
@@ -800,14 +798,10 @@ func activitySummaryTopAfterUser(e *transcript.Entry) float32 {
 	return 8
 }
 
-// userEntry mounts the user's bubble (or wake / queued / handoff / agent card).
+// userEntry mounts the user's bubble (or queued / handoff / agent card).
 func (v *View) userEntry(slot *rowSlot) {
 	ui.DynamicOn(func() *transcript.Entry { return slot.data.Get().e }, func(e *transcript.Entry) {
 		if e == nil {
-			return
-		}
-		if transcript.IsWake(e) {
-			v.wakeEntry(e)
 			return
 		}
 		k, t := v.look()

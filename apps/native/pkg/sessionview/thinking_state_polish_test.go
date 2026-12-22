@@ -200,8 +200,8 @@ func TestActivitySegmentsCollapseEarlierAndOpenTheRunningTail(t *testing.T) {
 	}
 }
 
-// Spacing around Thinking States is tight: cards and wake lines 4px, user
-// bubbles 8px, bodies 6px under a summary and 8px elsewhere, turn end 4px.
+// Spacing around Thinking States is tight: cards 4px, user bubbles 8px,
+// bodies 6px under a summary and 8px elsewhere, turn end 4px.
 func TestActivitySummarySpacingIsTight(t *testing.T) {
 	read := doneCall("r1", "Read", map[string]any{"file_path": "a.go"}, false)
 	read.StartedAt, read.EndedAt = 2000, 3000

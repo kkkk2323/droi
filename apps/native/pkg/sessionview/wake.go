@@ -1,6 +1,9 @@
 package sessionview
 
 import (
+	"hash/fnv"
+	"strconv"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -9,55 +12,96 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
 
-// wakeEntry is what woke the Session while no one spoke to it, where it
-// woke: one quiet row saying what woke it, which opens to what the Daemon
-// told Droid and the calls a background Script made meanwhile.
-func (v *View) wakeEntry(e *transcript.Entry) {
-	k, t := v.look()
-	b := e.Blocks[0]
+func activityWakeBlock(e *transcript.Entry, block int) transcript.Block {
+	if e == nil || block < 0 || block >= len(e.Blocks) {
+		return transcript.Block{}
+	}
+	return e.Blocks[block]
+}
+
+func stepWakeBlock(step *thinkingStep) transcript.Block {
+	if step == nil {
+		return transcript.Block{}
+	}
+	return activityWakeBlock(step.e, step.block)
+}
+
+// sameWakeBlockData compares what a Wake step renders: its notices, calls,
+// failure state and label/detail, so a streamed notice or call updates it.
+func sameWakeBlockData(a, b transcript.Block) bool {
+	if a.Kind != transcript.Wake || b.Kind != transcript.Wake ||
+		len(a.Notices) != len(b.Notices) || len(a.Calls) != len(b.Calls) {
+		return false
+	}
+	for i := range a.Notices {
+		x, y := a.Notices[i], b.Notices[i]
+		if x.ID != y.ID || x.Kind != y.Kind || x.Run != y.Run || x.Text != y.Text ||
+			x.Status != y.Status || x.CreatedAt != y.CreatedAt || x.Summary != y.Summary {
+			return false
+		}
+		if (x.ExitCode == nil) != (y.ExitCode == nil) || (x.ExitCode != nil && *x.ExitCode != *y.ExitCode) {
+			return false
+		}
+	}
+	for i := range a.Calls {
+		x, y := a.Calls[i], b.Calls[i]
+		if x == y {
+			continue
+		}
+		if x == nil || y == nil || x.Use.ID != y.Use.ID || x.Use.Name != y.Use.Name || x.Result != y.Result {
+			return false
+		}
+	}
+	al, ad := transcript.WakeLabel(a)
+	bl, bd := transcript.WakeLabel(b)
+	return al == bl && ad == bd && transcript.WakeFailed(a) == transcript.WakeFailed(b)
+}
+
+// wakeBlockSignature fingerprints what a Wake step shows, including notices
+// and calls, so an in-place wake update still changes the activity group.
+func wakeBlockSignature(b transcript.Block) uint64 {
+	h := fnv.New64a()
+	write := func(s string) {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{0})
+	}
 	label, detail := transcript.WakeLabel(b)
-	icon := "braces"
-	if n := len(b.Notices); n > 0 {
-		icon = "bell"
-		if b.Notices[n-1].Kind == transcript.CommandEnded {
-			icon = "terminal"
-		}
-	}
-	fg := t.MutedForeground
+	write(label)
+	write(detail)
 	if transcript.WakeFailed(b) {
-		fg = t.DestructiveForeground
+		write("failed")
 	}
-	when := transcript.FormatTimestamp(e.CreatedAt, v.env.Now())
-	line := func(chevron func()) {
-		k.Icon(icon, 14, fg)
-		k.Text(label, 12.5, 18.75).Style(s.FontWeight(s.Medium), s.TextColor(fg), s.NoShrink(true))
-		k.Text(detail, 11.5, 17.25).Style(
-			s.Font(k.Mono), s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-		)
-		k.Text(when, 11, 16.5).Style(s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true))
-		if chevron != nil {
-			chevron()
+	for _, n := range b.Notices {
+		write(n.ID)
+		write(strconv.Itoa(int(n.Kind)))
+		write(n.Run)
+		write(n.Text)
+		write(n.Status)
+		write(strconv.FormatFloat(n.CreatedAt, 'g', -1, 64))
+		write(n.Summary)
+		if n.ExitCode != nil {
+			write(strconv.Itoa(*n.ExitCode))
+		} else {
+			write("-")
 		}
 	}
-	v.column().Role(ui.RoleGroup).Label(label).Style(s.PaddingX(k.Px(24))).Children(func() {
-		if !wakeHasDetail(b) {
-			ui.Row().Style(
-				s.Width(s.Fill), s.Height(k.Px(28)), s.Gap(k.Px(8)),
-				s.PaddingX(k.Px(6)), s.MarginLeft(-k.Px(6)), s.Align(s.Center),
-			).Children(func() { line(nil) })
-			return
+	for _, c := range b.Calls {
+		if c == nil {
+			write("-")
+			continue
 		}
-		open := v.flag("wake:"+e.ID, false)
-		name := label
-		if detail != "" {
-			name += ": " + detail
+		write(c.Use.ID)
+		write(c.Use.Name)
+		write(transcript.Summary(c))
+		write(strconv.Itoa(int(transcript.StateOf(c))))
+		if callIsError(c) {
+			write("error")
 		}
-		p := v.rowTrigger(open, name)
-		p.Trigger.Children(func() {
-			line(func() { v.quietChevron(open, 14) })
-		})
-		p.Panel(func(ui.Element) { v.wakeDetail(b) })
-	})
+		if c.Result != nil {
+			write(string(c.Result.Content))
+		}
+	}
+	return h.Sum64()
 }
 
 func wakeHasDetail(b transcript.Block) bool {
