@@ -34,15 +34,17 @@ type sessionView struct {
 	// attached are the composer's pictures, decoded.
 	attached map[string]*ui.Bitmap
 
-	metaRevSig     *ui.Signal[uint64]
-	settingsRevSig *ui.Signal[uint64]
-	statsRevSig    *ui.Signal[uint64]
-	todosRevSig    *ui.Signal[uint64]
-	queuedRevSig   *ui.Signal[uint64]
-	renamingSig    *ui.Signal[bool]
-	renameSig      *ui.Signal[string]
-	openInSig      *ui.Signal[bool]
-	actionsOpenSig *ui.Signal[bool]
+	metaRevSig       *ui.Signal[uint64]
+	settingsRevSig   *ui.Signal[uint64]
+	statsRevSig      *ui.Signal[uint64]
+	todosRevSig      *ui.Signal[uint64]
+	fallbackTodosSig *ui.Signal[[]session.TodoItem]
+	todoFallback     todoFallbackState
+	queuedRevSig     *ui.Signal[uint64]
+	renamingSig      *ui.Signal[bool]
+	renameSig        *ui.Signal[string]
+	openInSig        *ui.Signal[bool]
+	actionsOpenSig   *ui.Signal[bool]
 
 	composer composerState
 	tools    toolsState
@@ -76,26 +78,27 @@ func (a *App) view(id string) *sessionView {
 	if v == nil {
 		sel := findSummary(a.listedNow(), id)
 		v = &sessionView{
-			a:              a,
-			id:             id,
-			attached:       map[string]*ui.Bitmap{},
-			metaRevSig:     ui.NewSignal[uint64](0),
-			settingsRevSig: ui.NewSignal[uint64](0),
-			statsRevSig:    ui.NewSignal[uint64](0),
-			todosRevSig:    ui.NewSignal[uint64](0),
-			queuedRevSig:   ui.NewSignal[uint64](0),
-			renamingSig:    ui.NewSignal(false),
-			renameSig:      ui.NewSignal(""),
-			openInSig:      ui.NewSignal(false),
-			actionsOpenSig: ui.NewSignal(false),
-			subOpenSig:     ui.NewSignal(false),
-			trailOpenSig:   ui.NewSignal(false),
-			speedOpenSig:   ui.NewSignal(false),
-			creditsOpenSig: ui.NewSignal(false),
-			turnCreditsSig: ui.NewSignalFunc(observedTurnCredits{}, nil),
-			loggedSig:      ui.NewSignalFunc(loggedCredits{}, nil),
-			focusReqSig:    ui.NewSignal[uint64](0),
-			wsSig:          ui.NewSignalFunc[*wsContext](nil, nil),
+			a:                a,
+			id:               id,
+			attached:         map[string]*ui.Bitmap{},
+			metaRevSig:       ui.NewSignal[uint64](0),
+			settingsRevSig:   ui.NewSignal[uint64](0),
+			statsRevSig:      ui.NewSignal[uint64](0),
+			todosRevSig:      ui.NewSignal[uint64](0),
+			fallbackTodosSig: ui.NewSignalFunc[[]session.TodoItem](nil, nil),
+			queuedRevSig:     ui.NewSignal[uint64](0),
+			renamingSig:      ui.NewSignal(false),
+			renameSig:        ui.NewSignal(""),
+			openInSig:        ui.NewSignal(false),
+			actionsOpenSig:   ui.NewSignal(false),
+			subOpenSig:       ui.NewSignal(false),
+			trailOpenSig:     ui.NewSignal(false),
+			speedOpenSig:     ui.NewSignal(false),
+			creditsOpenSig:   ui.NewSignal(false),
+			turnCreditsSig:   ui.NewSignalFunc(observedTurnCredits{}, nil),
+			loggedSig:        ui.NewSignalFunc(loggedCredits{}, nil),
+			focusReqSig:      ui.NewSignal[uint64](0),
+			wsSig:            ui.NewSignalFunc[*wsContext](nil, nil),
 		}
 		v.rail.init()
 		v.View = sessionview.New(id, sessionview.Env{
