@@ -3,13 +3,63 @@ package sessionview
 import (
 	"bytes"
 	"encoding/json"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 )
 
-// Reference copy of the previous startedBackground reader.
+var refStartedPID = regexp.MustCompile(`^Background process started \(PID: (\d+)\)`)
+
+type refStartedResultPart struct {
+	Type   string `json:"type"`
+	Text   string `json:"text"`
+	Source *struct {
+		Type      string `json:"type"`
+		MediaType string `json:"mediaType"`
+		Data      string `json:"data"`
+	} `json:"source"`
+}
+
+func refStartedResultParts(r *protocol.ToolResult) (string, []refStartedResultPart, bool) {
+	if r == nil || len(r.Content) == 0 {
+		return "", nil, false
+	}
+	var s string
+	if json.Unmarshal(r.Content, &s) == nil {
+		return s, nil, true
+	}
+	var parts []refStartedResultPart
+	if json.Unmarshal(r.Content, &parts) == nil {
+		return "", parts, false
+	}
+	return "", nil, false
+}
+
+func refStartedResultText(r *protocol.ToolResult) string {
+	s, parts, isString := refStartedResultParts(r)
+	if isString {
+		return s
+	}
+	var texts []string
+	for _, p := range parts {
+		if p.Type == "text" {
+			texts = append(texts, p.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
+func refTranscriptStartedBackground(c *transcript.ToolCall) bool {
+	if c == nil || c.Result == nil || c.Result.IsError != nil && *c.Result.IsError {
+		return false
+	}
+	return refStartedPID.MatchString(strings.TrimSpace(refStartedResultText(c.Result)))
+}
+
+// Reference copy of the previous startedBackground reader at 2e0fcc83.
 func refStartedBackground(v *View, call *transcript.ToolCall) bool {
 	if call == nil {
 		return false
@@ -19,7 +69,7 @@ func refStartedBackground(v *View, call *transcript.ToolCall) bool {
 		b := false
 		if r := call.Result; r != nil && (r.IsError == nil || !*r.IsError) &&
 			bytes.Contains(r.Content, backgroundStartedNeedle) {
-			b = transcript.StartedBackground(call)
+			b = refTranscriptStartedBackground(call)
 		}
 		cv.started = &b
 	}
