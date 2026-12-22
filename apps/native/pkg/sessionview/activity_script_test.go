@@ -8,6 +8,7 @@ import (
 
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
 )
@@ -296,7 +297,16 @@ func TestScriptSubstepExitCodeMatrix(t *testing.T) {
 		{"failed JSON zero", "{\n  \"exitCode\": 0\n}", true, 0, false},
 		{"failed without code", "no code here", true, 0, false},
 		{"failed zero marker beats body", "{\"exitCode\": 1}\n\n[Process exited with code 0]", true, 0, false},
-	}
+		{"failed zero then exit code", "exit status 0\nexit code 1", true, 1, true},
+		{"failed zero then exited with code", "exit status 0\nexited with code 1", true, 1, true},
+		{"failed nonzero then zero", "exit status 1\nexit code 0", true, 0, false},
+		{"failed last same pattern wins", "exit status 1\nexit status 2", true, 2, true},
+		{"failed parenthesized trailing text", "FAIL: x (exit status 2) trailing", true, 2, true},
+		{"failed CRLF line", "exit status 1\r\n", true, 1, true},
+		{"failed CRLF parenthesized", "FAIL: x (exit status 2)\r\n", true, 2, true},
+		{"failed CRLF explicit", "bad\r\n\r\n[Process exited with code 2]\r\n", true, 2, true},
+		{"failed CRLF pretty JSON", "{\r\n  \"exitCode\": 7\r\n}", true, 7, true},
+		{"success CRLF ignores body", "exit status 1\r\n[Process exited with code 0]\r\n", false, 0, false}}
 	for _, c := range cases {
 		call := scriptResultCall("x", "Execute", map[string]any{"command": "cmd"}, c.text, c.isErr)
 		got, ok := scriptSubstepExitCode(call)
@@ -412,36 +422,46 @@ func TestScriptNestedFailuresDoNotCountSuccessfulActions(t *testing.T) {
 
 func TestScriptSubstepStatePrunesRemovedSteps(t *testing.T) {
 	v := newViewForRows()
-	turn := func(prefix string, start float64) []*transcript.Entry {
-		cmd := scriptResultCall(prefix+"-cmd", "Execute", map[string]any{"summary": "Run tests", "command": "go test"}, "ok\n\n[Process exited with code 0]", false)
-		script := substepShotScript(prefix+"-script", start, start+1000, cmd)
+	turn := func(prefix string, start float64, cmdIDs ...string) []*transcript.Entry {
+		nested := make([]*transcript.ToolCall, len(cmdIDs))
+		for i, id := range cmdIDs {
+			nested[i] = scriptResultCall(id, "Execute", map[string]any{"summary": "Run tests", "command": "go test"}, "ok\n\n[Process exited with code 0]", false)
+		}
+		script := substepShotScript(prefix+"-script", start, start+1000, nested...)
 		return []*transcript.Entry{
 			{ID: prefix + "-u", User: true, CreatedAt: start, Blocks: []transcript.Block{{Kind: transcript.Text, ID: prefix + "-u:0", Text: "go"}}},
 			{ID: prefix + "-a", CreatedAt: start + 1, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: prefix + "-a:0", Calls: []*transcript.ToolCall{script}}}},
 		}
 	}
-	entries := append(turn("one", 1000), turn("two", 5000)...)
+	entries := append(turn("one", 1000, "keep-1", "keep-2"), turn("two", 5000, "gone-1")...)
 	rows := v.cachedRows(entries, "", false)
 	groups := activitySummaryRows(rows)
 	if len(groups) != 2 {
 		t.Fatalf("groups = %d, want 2", len(groups))
 	}
-	type state struct{ group, step, call string }
+	type state struct {
+		group string
+		step  string
+		calls []string
+	}
 	states := make([]state, 0, 2)
 	for _, g := range groups {
-		if len(g.steps) != 1 || g.steps[0].call == nil || len(g.steps[0].call.Nested) != 1 {
+		if len(g.steps) != 1 || g.steps[0].call == nil || len(g.steps[0].call.Nested) == 0 {
 			t.Fatalf("group %q steps = %+v", g.key, g.steps)
 		}
 		step := &g.steps[0]
-		call := step.call.Nested[0]
-		states = append(states, state{g.key, step.id, call.Use.ID})
+		st := state{group: g.key, step: step.id}
 		v.scriptSubstepsFor(step)
 		v.activityPage("steps:" + g.key)
 		v.activityPage("chips:" + step.id)
 		v.activityPage("nested:" + step.id)
 		v.activityPage("substeps:" + step.id)
 		v.stepOpenFor(step)
-		v.flag("substep:"+step.id+":"+call.Use.ID, false).Set(true)
+		for _, call := range step.call.Nested {
+			st.calls = append(st.calls, call.Use.ID)
+			v.flag("substep:"+step.id+":"+call.Use.ID, false).Set(true)
+		}
+		states = append(states, st)
 	}
 	v.activityPage("custom:keep")
 	v.flag("thinking:keep", false)
@@ -449,7 +469,11 @@ func TestScriptSubstepStatePrunesRemovedSteps(t *testing.T) {
 		t.Fatalf("substepCaches = %d, want 2", len(v.substepCaches))
 	}
 	keep, gone := states[0], states[1]
-	v.cachedRows(entries[:2], "", false)
+	if len(keep.calls) != 2 {
+		t.Fatalf("keep calls = %v, want 2", keep.calls)
+	}
+	// Drop the second turn and one nested call inside the surviving step.
+	v.cachedRows(turn("one", 1000, "keep-1"), "", false)
 	v.syncThinkingOpen()
 	if _, ok := v.substepCaches[keep.step]; !ok {
 		t.Fatalf("live step cache %q pruned: %v", keep.step, v.substepCaches)
@@ -478,13 +502,43 @@ func TestScriptSubstepStatePrunesRemovedSteps(t *testing.T) {
 			t.Errorf("removed activity page %q kept", key)
 		}
 	}
-	if v.flags["substep:"+keep.step+":"+keep.call] == nil {
+	if v.flags["substep:"+keep.step+":"+keep.calls[0]] == nil {
 		t.Errorf("live substep flag pruned: %v", v.flags)
 	}
-	if v.flags["substep:"+gone.step+":"+gone.call] != nil {
+	if v.flags["substep:"+keep.step+":"+keep.calls[1]] != nil {
+		t.Errorf("removed nested call flag kept: %v", v.flags)
+	}
+	if v.flags["substep:"+gone.step+":"+gone.calls[0]] != nil {
 		t.Errorf("removed substep flag kept: %v", v.flags)
 	}
 	if v.flags["thinking:keep"] == nil {
 		t.Error("unrelated flag pruned")
+	}
+}
+
+func TestReleaseClearsSubstepState(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	cmd := scriptResultCall("c1", "Execute", map[string]any{"summary": "Run tests", "command": "go test"}, "ok\n\n[Process exited with code 0]", false)
+	script := substepShotScript("s1", 1000, 2000, cmd)
+	h := newSubstepUI(t, substepUIEntries(script), kit.Appearance{})
+	step := &h.g.steps[0]
+	h.v.scriptSubstepsFor(step)
+	h.v.activityPage("steps:" + h.g.key)
+	h.v.activityPage("substeps:" + step.id)
+	h.v.flag("substep:"+step.id+":"+cmd.Use.ID, false).Set(true)
+	h.v.flag("thinking:keep", false)
+	if len(h.v.substepCaches) == 0 || len(h.v.activityPages) == 0 {
+		t.Fatalf("caches=%d pages=%d, want populated", len(h.v.substepCaches), len(h.v.activityPages))
+	}
+	h.tt.Close()
+	h.v.Release()
+	if len(h.v.substepCaches) != 0 || len(h.v.activityPages) != 0 {
+		t.Fatalf("after Release caches=%d pages=%d, want empty", len(h.v.substepCaches), len(h.v.activityPages))
+	}
+	if h.v.flags["substep:"+step.id+":"+cmd.Use.ID] != nil {
+		t.Fatalf("substep flag survived Release: %v", h.v.flags)
+	}
+	if h.v.flags["thinking:keep"] == nil {
+		t.Error("unrelated flag cleared by Release")
 	}
 }

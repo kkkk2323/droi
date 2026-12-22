@@ -314,11 +314,22 @@ func (v *View) syncThinkingOpenRows(from int, prune bool) {
 // pruneActivityCaches drops per-step substep caches, pagination signals and
 // substep open flags whose steps or groups left the transcript.
 func (v *View) pruneActivityCaches(rows []transcriptRow) {
-	if len(v.substepCaches) == 0 && len(v.activityPages) == 0 && len(v.flags) == 0 {
+	substepFlags := false
+	for key := range v.flags {
+		if strings.HasPrefix(key, "substep:") {
+			substepFlags = true
+			break
+		}
+	}
+	if len(v.substepCaches) == 0 && len(v.activityPages) == 0 && !substepFlags {
 		return
 	}
 	liveGroups := make(map[string]struct{})
 	liveSteps := make(map[string]struct{})
+	var liveSubsteps map[string]struct{}
+	if substepFlags {
+		liveSubsteps = make(map[string]struct{})
+	}
 	for i := range rows {
 		r := &rows[i]
 		if r.kind != rowActivitySummary || r.activity == nil {
@@ -326,7 +337,15 @@ func (v *View) pruneActivityCaches(rows []transcriptRow) {
 		}
 		liveGroups[r.activity.key] = struct{}{}
 		for j := range r.activity.steps {
-			liveSteps[r.activity.steps[j].id] = struct{}{}
+			st := &r.activity.steps[j]
+			liveSteps[st.id] = struct{}{}
+			if liveSubsteps != nil && st.kind == stepScript && st.call != nil {
+				for _, call := range st.call.Nested {
+					if call != nil {
+						liveSubsteps[st.id+":"+call.Use.ID] = struct{}{}
+					}
+				}
+			}
 		}
 	}
 	for id := range v.substepCaches {
@@ -339,9 +358,21 @@ func (v *View) pruneActivityCaches(rows []transcriptRow) {
 			delete(v.activityPages, key)
 		}
 	}
-	for key := range v.flags {
-		if rest, ok := strings.CutPrefix(key, "substep:"); ok && !substepFlagLive(rest, liveSteps) {
-			delete(v.flags, key)
+	if substepFlags {
+		for key := range v.flags {
+			if rest, ok := strings.CutPrefix(key, "substep:"); ok {
+				if _, live := liveSubsteps[rest]; !live {
+					delete(v.flags, key)
+				}
+			}
+		}
+	}
+}
+
+func clearSubstepFlags(flags map[string]*ui.Signal[bool]) {
+	for key := range flags {
+		if strings.HasPrefix(key, "substep:") {
+			delete(flags, key)
 		}
 	}
 }
@@ -358,15 +389,6 @@ func activityPageLive(key string, liveGroups, liveSteps map[string]struct{}) boo
 		}
 	}
 	return true
-}
-
-func substepFlagLive(rest string, liveSteps map[string]struct{}) bool {
-	for id := range liveSteps {
-		if strings.HasPrefix(rest, id+":") {
-			return true
-		}
-	}
-	return false
 }
 
 // activitySummaryRow draws one turn's Unified Thinking State: a quiet header

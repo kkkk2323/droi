@@ -187,8 +187,36 @@ var scriptFallbackExitPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?m)^[ \t]*exit status (-?\d+)[ \t]*[.)]?[ \t]*$`),
 	regexp.MustCompile(`(?m)^[ \t]*exit code (-?\d+)[ \t]*[.)]?[ \t]*$`),
 	regexp.MustCompile(`(?m)^[ \t]*exited with code (-?\d+)[ \t]*[.)]?[ \t]*$`),
-	regexp.MustCompile(`(?m)\(exit status (-?\d+)\)[ \t]*$`),
-	regexp.MustCompile(`(?m)\(exit code (-?\d+)\)[ \t]*$`),
+	regexp.MustCompile(`(?m)\(exit status (-?\d+)\)`),
+	regexp.MustCompile(`(?m)\(exit code (-?\d+)\)`),
+}
+
+// fallbackScriptExitCode picks the rightmost fallback match across all
+// patterns, so an earlier zero does not hide a later non-zero exit code and
+// a trailing zero still wins over an earlier non-zero one.
+func fallbackScriptExitCode(text string) (int, bool) {
+	bestPos, bestCode := -1, 0
+	found := false
+	for _, re := range scriptFallbackExitPatterns {
+		for _, loc := range re.FindAllStringSubmatchIndex(text, -1) {
+			if len(loc) < 4 {
+				continue
+			}
+			code, err := strconv.Atoi(text[loc[2]:loc[3]])
+			if err != nil {
+				continue
+			}
+			if loc[0] >= bestPos {
+				bestPos = loc[0]
+				bestCode = code
+				found = true
+			}
+		}
+	}
+	if !found {
+		return 0, false
+	}
+	return bestCode, bestCode != 0
 }
 
 func lastScriptExitCode(re *regexp.Regexp, text string) (int, bool) {
@@ -233,7 +261,8 @@ func scriptSubstepExitCode(call *transcript.ToolCall) (int, bool) {
 	if call == nil || call.Result == nil {
 		return 0, false
 	}
-	text := transcript.ResultText(call.Result)
+	text := strings.ReplaceAll(transcript.ResultText(call.Result), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
 	if code, ok := lastScriptExitCode(scriptBracketExit, text); ok {
 		return code, code != 0
 	}
@@ -249,15 +278,7 @@ func scriptSubstepExitCode(call *transcript.ToolCall) (int, bool) {
 			return code, code != 0
 		}
 	}
-	for _, re := range scriptFallbackExitPatterns {
-		if m := re.FindStringSubmatch(text); m != nil {
-			code, err := strconv.Atoi(m[1])
-			if err == nil {
-				return code, code != 0
-			}
-		}
-	}
-	return 0, false
+	return fallbackScriptExitCode(text)
 }
 
 func scriptSubstepOutput(call *transcript.ToolCall) string {

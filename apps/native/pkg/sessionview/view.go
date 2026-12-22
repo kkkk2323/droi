@@ -1325,6 +1325,7 @@ func (v *View) Release() {
 	clear(v.chipCaches)
 	clear(v.substepCaches)
 	clear(v.activityPages)
+	clearSubstepFlags(v.flags)
 	clear(v.thinkingOpen)
 	clear(v.thinkingUser)
 	clear(v.stepOpen)
