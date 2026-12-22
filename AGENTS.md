@@ -73,9 +73,22 @@ each app declares its own dependencies. TypeScript unit tests sit next to the co
 | `pnpm format` / `pnpm format:check` | oxfmt |
 | `pnpm check` | format check + lint + typecheck |
 
+## Working agreement
+
+- Fix bugs and make small optimizations without asking first. For new features,
+  interaction changes, new dependencies, public interfaces and architecture,
+  propose first and wait for approval.
+- While working and before each commit, run the checks for what you changed.
+  Run the full Validation Workflow once, before opening the PR.
+- For a bug that is hard to reproduce, a migration or a release, check as much
+  as the risk needs.
+- List unrelated problems at the end; do not fix them in the same change.
+- For visible UI changes, compare screenshots and stop after two review rounds.
+- Verify another agent's review comments before acting on them.
+
 ## Validation Workflow
 
-Before committing run `pnpm check && pnpm test`, and for Go changes
+Before opening a PR run `pnpm check && pnpm test`, and for Go changes
 `"$(go env GOROOT)/bin/gofmt" -l apps/native`, `go vet` for darwin, windows and linux,
 and `go test` over `./apps/native/...` plus `go test -cpu 1 ./apps/native/internal/app`
 (as the PR workflow does: on one CPU a view test that races the Fake Daemon's answers fails
