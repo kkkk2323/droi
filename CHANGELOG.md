@@ -1,3 +1,10 @@
+## 1.107.4 - 2026-12-22
+
+### Fixed
+
+- Long sessions: when the loaded message window leaves out the latest TodoWrite, recover the latest `todo_state` from the local session transcript as a fallback, while keeping live TodoWrite updates first and clearing the fallback on unload, short reloads, stale in-flight reads, or read errors (#402).
+- Thinking State: fold background Script and command wake notices into the Thinking State timeline steps, keeping their output and background calls expandable and counting failed wakes without opening their details by default; settle a reply before a wake as its own TurnEnd and Copy reply, and exclude idle gaps spent waiting for a wake from Thinking State and TurnEnd durations (#404).
+
 ## 1.107.3 - 2026-12-21
 
 ### Fixed
