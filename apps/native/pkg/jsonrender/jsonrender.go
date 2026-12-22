@@ -42,7 +42,22 @@ const (
 	// VisualizationPending is a <droid-visualization> tag still streaming
 	// without its closing tag yet.
 	VisualizationPending
+	// Tabs is a :::tabs container of :::tab[Label] sections.
+	Tabs
 )
+
+// Tab is one section of a :::tabs container.
+type Tab struct {
+	Label   string
+	Content string
+}
+
+// TabsSpec is a :::tabs container; Open is true while its closing ::: has
+// not arrived yet.
+type TabsSpec struct {
+	Tabs []Tab
+	Open bool
+}
 
 // Segment is a piece of a reply: Text for Markdown, Spec for Render,
 // HTML/Title for Visualization, Raw for Pending/VisualizationPending.
@@ -53,6 +68,7 @@ type Segment struct {
 	Raw   string
 	HTML  string
 	Title string
+	Tabs  *TabsSpec
 }
 
 const (
@@ -62,7 +78,73 @@ const (
 	visCloseTagText = "</droid-visualization>"
 )
 
-var fence = regexp.MustCompile("^\\s{0,3}(```|~~~)")
+// fenceState is an open CommonMark code fence: its character, its length
+// and the info string that followed it.
+type fenceState struct {
+	char   byte
+	length int
+	info   string
+}
+
+// fenceIndent trims up to three leading spaces, as CommonMark's fences
+// allow; four spaces are an indented code block instead.
+func fenceIndent(line string) (string, bool) {
+	spaces := 0
+	for spaces < len(line) && line[spaces] == ' ' {
+		spaces++
+	}
+	if spaces > 3 {
+		return "", false
+	}
+	return line[spaces:], true
+}
+
+// parseFenceOpen reads an opening fence: at least three backticks or tildes,
+// with an info string (no backtick in a backtick fence's info string).
+func parseFenceOpen(line string) (fenceState, bool) {
+	s, ok := fenceIndent(line)
+	if !ok || len(s) < 3 || s[0] != '`' && s[0] != '~' {
+		return fenceState{}, false
+	}
+	ch := s[0]
+	n := 0
+	for n < len(s) && s[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return fenceState{}, false
+	}
+	info := s[n:]
+	if ch == '`' && strings.ContainsRune(info, '`') {
+		return fenceState{}, false
+	}
+	return fenceState{char: ch, length: n, info: strings.TrimSpace(info)}, true
+}
+
+// closesFence reports whether line closes f: the same character, at least
+// as long as the opening fence, and nothing but optional whitespace after it.
+func closesFence(line string, f fenceState) bool {
+	s, ok := fenceIndent(line)
+	if !ok || len(s) < f.length || s[0] != f.char {
+		return false
+	}
+	n := 0
+	for n < len(s) && s[n] == f.char {
+		n++
+	}
+	if n < f.length {
+		return false
+	}
+	return strings.TrimSpace(s[n:]) == ""
+}
+
+func fenceLanguage(info string) string {
+	s := strings.TrimSpace(info)
+	if i := strings.IndexAny(s, " \t\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	return strings.ToLower(s)
+}
 
 // HasRenderTag reports whether text may contain a <json-render> or
 // <droid-visualization> tag.
@@ -74,6 +156,108 @@ func HasRenderTag(text string) bool {
 // open tag.
 func HasVisualizationTag(text string) bool {
 	return strings.Contains(text, visOpenTagText)
+}
+
+// HasTabs reports whether text may contain a :::tabs container.
+func HasTabs(text string) bool { return strings.Contains(text, ":::tabs") }
+
+// HasUIBlocks reports whether text may contain any native Markdown UI block:
+// the render tags, a :::tabs container, or a plot/diff/metrics/cards fence
+// outside code fences.
+func HasUIBlocks(text string) bool {
+	var f fenceState
+	inFence := false
+	for pos := 0; ; {
+		line, next, ok := lineAt(text, pos)
+		if !ok {
+			break
+		}
+		pos = next
+		if inFence {
+			if closesFence(line, f) {
+				inFence = false
+			}
+			continue
+		}
+		if st, ok := parseFenceOpen(line); ok {
+			switch fenceLanguage(st.info) {
+			case "plot", "diff", "metrics", "cards":
+				return true
+			}
+			f, inFence = st, true
+			continue
+		}
+		if HasRenderTag(line) {
+			return true
+		}
+		if t, ok := tabsLine(line); ok && isTabsStart(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// lineAt returns the line starting at pos and the offset of the next line,
+// or ok false when pos is past the end. It allocates nothing.
+func lineAt(text string, pos int) (line string, next int, ok bool) {
+	if pos > len(text) {
+		return "", pos, false
+	}
+	if i := strings.IndexByte(text[pos:], '\n'); i >= 0 {
+		return text[pos : pos+i], pos + i + 1, true
+	}
+	return text[pos:], len(text) + 1, true
+}
+
+// NeedsSplit reports whether SplitReply must split text around tags or tabs
+// outside code fences. Fenced plot/diff/metrics/cards blocks stay inside
+// their Markdown segment and are drawn by the Markdown code hook.
+func NeedsSplit(text string) bool {
+	if !HasRenderTag(text) && !HasTabs(text) {
+		return false
+	}
+	var f fenceState
+	inFence := false
+	for pos := 0; ; {
+		line, next, ok := lineAt(text, pos)
+		if !ok {
+			break
+		}
+		pos = next
+		if inFence {
+			if closesFence(line, f) {
+				inFence = false
+			}
+			continue
+		}
+		if st, ok := parseFenceOpen(line); ok {
+			f, inFence = st, true
+			continue
+		}
+		if HasRenderTag(line) {
+			return true
+		}
+		if t, ok := tabsLine(line); ok && isTabsStart(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// EqualTabs compares two tabs specs by their drawn content.
+func EqualTabs(a, b *TabsSpec) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Open != b.Open || len(a.Tabs) != len(b.Tabs) {
+		return false
+	}
+	for i := range a.Tabs {
+		if a.Tabs[i] != b.Tabs[i] {
+			return false
+		}
+	}
+	return true
 }
 
 type captureKind uint8
@@ -89,16 +273,44 @@ func looksLikeVisualizationBody(inner string) bool {
 	return trimmed == "" || strings.HasPrefix(trimmed, "<")
 }
 
-// SplitReply splits a reply around its <json-render> and <droid-visualization> tags.
+// SplitReply splits a reply around its <json-render>, <droid-visualization>
+// tags and :::tabs containers.
 func SplitReply(text string) []Segment {
-	if !HasRenderTag(text) {
+	if !NeedsSplit(text) {
 		return []Segment{{Kind: Markdown, Text: text}}
 	}
 	var segments []Segment
 	var markdown []string
 	capturing := ""
 	capKind := captureNone
-	fenceMarker := ""
+	var fence fenceState
+	inFence := false
+	inTabs := false
+	tabsDepth := 0
+	var tabsSpec *TabsSpec
+	var curLabel string
+	var curLines []string
+	hasCur := false
+	finishTab := func() {
+		if hasCur && tabsSpec != nil {
+			tabsSpec.Tabs = append(tabsSpec.Tabs, Tab{Label: curLabel, Content: strings.Join(curLines, "\n")})
+		}
+		curLines = nil
+		hasCur = false
+	}
+	appendTabLine := func(line string) {
+		if hasCur {
+			curLines = append(curLines, line)
+		}
+	}
+	closeTabs := func(open bool) {
+		finishTab()
+		if tabsSpec != nil {
+			tabsSpec.Open = open
+			segments = append(segments, Segment{Kind: Tabs, Tabs: tabsSpec})
+		}
+		inTabs, tabsSpec, tabsDepth = false, nil, 0
+	}
 
 	flush := func() {
 		joined := strings.Join(markdown, "\n")
@@ -151,17 +363,64 @@ func SplitReply(text string) []Segment {
 				continue
 			}
 		}
-		if m := fence.FindStringSubmatch(line); m != nil {
-			if fenceMarker == "" {
-				fenceMarker = m[1]
-			} else if m[1] == fenceMarker {
-				fenceMarker = ""
+		if inTabs {
+			if inFence {
+				if closesFence(line, fence) {
+					inFence = false
+				}
+				appendTabLine(line)
+				continue
+			}
+			if st, ok := parseFenceOpen(line); ok {
+				fence, inFence = st, true
+				appendTabLine(line)
+				continue
+			}
+			if t, ok := tabsLine(line); ok {
+				switch {
+				case isTabsStart(t):
+					tabsDepth++
+					appendTabLine(line)
+					continue
+				case t == ":::":
+					if tabsDepth > 1 {
+						tabsDepth--
+						appendTabLine(line)
+						continue
+					}
+					closeTabs(false)
+					continue
+				}
+				if tabsDepth == 1 {
+					if label, ok := parseTabLine(t); ok {
+						finishTab()
+						curLabel, hasCur = label, true
+						continue
+					}
+				}
+			}
+			appendTabLine(line)
+			continue
+		}
+		if inFence {
+			if closesFence(line, fence) {
+				inFence = false
 			}
 			markdown = append(markdown, line)
 			continue
 		}
-		if fenceMarker != "" {
+		if st, ok := parseFenceOpen(line); ok {
+			fence, inFence = st, true
 			markdown = append(markdown, line)
+			continue
+		}
+		if t, ok := tabsLine(line); ok && isTabsStart(t) {
+			flush()
+			inTabs, tabsDepth = true, 1
+			tabsSpec = &TabsSpec{}
+			hasCur = false
+			curLines = nil
+			fence, inFence = fenceState{}, false
 			continue
 		}
 		for {
@@ -236,8 +495,46 @@ func SplitReply(text string) []Segment {
 			Title: ReadVisualizationTitle(capturing),
 		})
 	}
+	if inTabs {
+		closeTabs(true)
+	}
 	flush()
 	return segments
+}
+
+// tabsLine returns line trimmed of up to three leading spaces, for the
+// ::: container syntax that Markdown's indented code blocks leave alone.
+func tabsLine(line string) (string, bool) {
+	spaces := 0
+	for spaces < len(line) && line[spaces] == ' ' {
+		spaces++
+	}
+	if spaces > 3 {
+		return "", false
+	}
+	t := strings.TrimSpace(line[spaces:])
+	if !strings.HasPrefix(t, ":::") {
+		return "", false
+	}
+	return t, true
+}
+
+func isTabsStart(t string) bool {
+	return t == ":::tabs" || strings.HasPrefix(t, ":::tabs ")
+}
+
+// parseTabLine reads :::tab[Label], tolerating a label still streaming
+// without its closing bracket.
+func parseTabLine(t string) (string, bool) {
+	const prefix = ":::tab["
+	if !strings.HasPrefix(t, prefix) {
+		return "", false
+	}
+	rest := t[len(prefix):]
+	if i := strings.IndexByte(rest, ']'); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.TrimSpace(rest), true
 }
 
 // nextOpenTag returns the index and kind of the line's first render or
@@ -317,9 +614,30 @@ func StripVisualizationTags(text string) string {
 			}
 		case Pending:
 			parts = append(parts, openTagText+seg.Raw)
+		case Tabs:
+			if seg.Tabs != nil {
+				parts = append(parts, stripTabsMarkdown(*seg.Tabs))
+			}
 		}
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+// stripTabsMarkdown rebuilds a :::tabs container with its tab bodies kept,
+// stripping any visualization tags inside each tab recursively.
+func stripTabsMarkdown(spec TabsSpec) string {
+	var b strings.Builder
+	b.WriteString(":::tabs")
+	for _, tab := range spec.Tabs {
+		b.WriteString("\n:::tab[" + tab.Label + "]")
+		if content := StripVisualizationTags(tab.Content); content != "" {
+			b.WriteString("\n" + content)
+		}
+	}
+	if !spec.Open {
+		b.WriteString("\n:::")
+	}
+	return b.String()
 }
 
 // codeSpans are the line's code spans: a backtick run up to the next run of

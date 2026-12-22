@@ -406,6 +406,23 @@ func (t *Tokens) MenuTheme(base *ui.Theme, radius float32) *ui.Theme {
 	return out
 }
 
+// PlotPalette returns the series colors of a reply chart, harmonious with
+// the theme: its tint, success, attention and destructive colors, then two
+// hues chosen for the theme's background.
+func PlotPalette(t *Tokens) []s.Color {
+	if t == nil {
+		t = Of(Light)
+	}
+	switch t.Name {
+	case SolarizedLight:
+		return []s.Color{t.Tint, t.Success, t.Attention, t.Destructive, s.Hex("#6c71c4"), s.Hex("#2aa198")}
+	case Dark:
+		return []s.Color{t.Tint, t.Success, t.Attention, t.Destructive, s.Hex("#a78bfa"), s.Hex("#22d3ee")}
+	default:
+		return []s.Color{t.Tint, t.Success, t.Attention, t.Destructive, s.Hex("#7c3aed"), s.Hex("#0891b2")}
+	}
+}
+
 // Border returns a 1-DIP solid border attribute in color c.
 func Border(c s.Color) s.Attr {
 	return s.Of(s.BorderWidth(1), s.BorderColor(c))

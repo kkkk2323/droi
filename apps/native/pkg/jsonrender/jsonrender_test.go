@@ -2,6 +2,7 @@ package jsonrender
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -190,4 +191,211 @@ func TestSplitReplyVisualizations(t *testing.T) {
 			t.Errorf("StripVisualizationTags = %q, want %q", got, "Before\n\nAfter")
 		}
 	})
+}
+
+func TestSplitReplyTabs(t *testing.T) {
+	t.Run("prose around a closed tabs container", func(t *testing.T) {
+		reply := "Before\n\n:::tabs\n:::tab[One]\nFirst\n:::tab[Two]\nSecond\n:::\n\nAfter"
+		segs := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Markdown, Tabs, Markdown}) {
+			t.Fatalf("kinds = %v: %+v", kinds(segs), segs)
+		}
+		if segs[0].Text != "Before\n" || segs[2].Text != "\nAfter" {
+			t.Errorf("markdown = %q, %q", segs[0].Text, segs[2].Text)
+		}
+		tab := segs[1].Tabs
+		if tab == nil || tab.Open || len(tab.Tabs) != 2 || tab.Tabs[0].Label != "One" || tab.Tabs[0].Content != "First" || tab.Tabs[1].Content != "Second" {
+			t.Errorf("tabs = %+v", tab)
+		}
+	})
+	t.Run("unclosed container and label while streaming", func(t *testing.T) {
+		segs := SplitReply(":::tabs\n:::tab[Sum\nPartial line")
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Tabs}) {
+			t.Fatalf("kinds = %v", kinds(segs))
+		}
+		tab := segs[0].Tabs
+		if !tab.Open || len(tab.Tabs) != 1 || tab.Tabs[0].Label != "Sum" || tab.Tabs[0].Content != "Partial line" {
+			t.Errorf("tabs = %+v", tab)
+		}
+	})
+	t.Run("nested tabs stay in the outer tab content", func(t *testing.T) {
+		reply := ":::tabs\n:::tab[Outer]\n:::tabs\n:::tab[Inner]\nNested\n:::\n:::\n"
+		segs := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Tabs}) {
+			t.Fatalf("kinds = %v", kinds(segs))
+		}
+		outer := segs[0].Tabs
+		if len(outer.Tabs) != 1 || !strings.Contains(outer.Tabs[0].Content, ":::tab[Inner]") {
+			t.Fatalf("outer = %+v", outer)
+		}
+		inner := SplitReply(outer.Tabs[0].Content)
+		if !reflect.DeepEqual(kinds(inner), []SegmentKind{Tabs}) || len(inner[0].Tabs.Tabs) != 1 || inner[0].Tabs.Tabs[0].Content != "Nested" {
+			t.Fatalf("inner = %+v", inner)
+		}
+	})
+	t.Run("fences and code spans keep tabs literal", func(t *testing.T) {
+		fenced := "```md\n:::tabs\n:::tab[One]\ninside\n:::\n```"
+		if got := SplitReply(fenced); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: fenced}}) {
+			t.Errorf("fenced = %+v", got)
+		}
+		inline := "Use `:::tabs` and `:::tab[One]` in a reply."
+		if got := SplitReply(inline); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: inline}}) {
+			t.Errorf("inline = %+v", got)
+		}
+		inside := ":::tabs\n:::tab[One]\n```md\n:::tab[Not a tab]\n:::\n```\n:::\n"
+		segs := SplitReply(inside)
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Tabs}) || len(segs[0].Tabs.Tabs) != 1 || !strings.Contains(segs[0].Tabs.Tabs[0].Content, ":::tab[Not a tab]") {
+			t.Errorf("inside = %+v", segs)
+		}
+	})
+	t.Run("render tags inside a tab stay in its content and split recursively", func(t *testing.T) {
+		reply := ":::tabs\n:::tab[Tree]\n<json-render>" + table + "</json-render>\n:::\n"
+		segs := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Tabs}) {
+			t.Fatalf("kinds = %v", kinds(segs))
+		}
+		inner := SplitReply(segs[0].Tabs.Tabs[0].Content)
+		if !reflect.DeepEqual(kinds(inner), []SegmentKind{Render}) || inner[0].Spec.Root != "t" {
+			t.Fatalf("inner = %+v", inner)
+		}
+	})
+}
+
+func TestHasUIBlocksAndNeedsSplit(t *testing.T) {
+	if HasUIBlocks("plain reply") || NeedsSplit("plain reply") {
+		t.Error("plain reply reported UI blocks")
+	}
+	plot := "```plot title=x\n[1,2,3]\n```"
+	if !HasUIBlocks(plot) {
+		t.Error("plot fence not reported by HasUIBlocks")
+	}
+	if NeedsSplit(plot) {
+		t.Error("a plot fence should stay in its Markdown segment")
+	}
+	if !NeedsSplit(":::tabs\n:::tab[A]\nhi\n:::") {
+		t.Error("tabs should need splitting")
+	}
+	for _, lang := range []string{"diff", "metrics", "cards"} {
+		if !HasUIBlocks("```" + lang + "\n{}") {
+			t.Errorf("%s fence not reported", lang)
+		}
+	}
+}
+
+func TestNeedsSplitPlainDoesNotAllocate(t *testing.T) {
+	plain := strings.Repeat("A normal paragraph line of plain Markdown reply text.\n", 100)
+	if NeedsSplit(plain) || HasUIBlocks(plain) {
+		t.Fatal("plain reply reported UI")
+	}
+	if got := testing.AllocsPerRun(100, func() { NeedsSplit(plain) }); got != 0 {
+		t.Fatalf("NeedsSplit(plain) allocated %v times, want 0", got)
+	}
+	if got := testing.AllocsPerRun(100, func() { HasUIBlocks(plain) }); got != 0 {
+		t.Fatalf("HasUIBlocks(plain) allocated %v times, want 0", got)
+	}
+}
+
+func BenchmarkNeedsSplitPlain(b *testing.B) {
+	plain := strings.Repeat("A normal paragraph line of plain Markdown reply text.\n", 100)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if NeedsSplit(plain) {
+			b.Fatal("plain reply needed a split")
+		}
+	}
+}
+
+func TestSplitReplyCommonMarkFences(t *testing.T) {
+	t.Run("four-backtick fence hides plot and tabs", func(t *testing.T) {
+		text := "````markdown\n```plot\n:::tabs\n:::tab[Fake]\nbody\n:::\n```\n````"
+		if got := SplitReply(text); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: text}}) {
+			t.Fatalf("got %+v", got)
+		}
+		if HasUIBlocks(text) || NeedsSplit(text) {
+			t.Errorf("a 4-backtick example was detected as UI: HasUIBlocks=%v NeedsSplit=%v", HasUIBlocks(text), NeedsSplit(text))
+		}
+	})
+	t.Run("three-backtick fence with info does not close on inner plot fence", func(t *testing.T) {
+		text := "```markdown\n```plot\n:::tabs\n:::tab[Fake]\nbody\n:::\n```"
+		if got := SplitReply(text); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: text}}) {
+			t.Fatalf("got %+v", got)
+		}
+		if HasUIBlocks(text) || NeedsSplit(text) {
+			t.Errorf("inner plot fence was detected: %v %v", HasUIBlocks(text), NeedsSplit(text))
+		}
+	})
+	t.Run("four-backtick fence hides render tags", func(t *testing.T) {
+		text := "````markdown\n```html\n<json-render>{\"root\":\"x\",\"elements\":{}}</json-render>\n```\n````"
+		if got := SplitReply(text); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: text}}) {
+			t.Fatalf("got %+v", got)
+		}
+		if HasUIBlocks(text) || NeedsSplit(text) {
+			t.Errorf("render tag in fence was detected")
+		}
+	})
+	t.Run("four-backtick fence inside tab content stays literal recursively", func(t *testing.T) {
+		reply := ":::tabs\n:::tab[A]\n````markdown\n```plot\n:::tabs\n:::tab[Fake]\nbody\n:::\n```\n````\n:::"
+		segs := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Tabs}) || len(segs[0].Tabs.Tabs) != 1 {
+			t.Fatalf("outer = %+v", segs)
+		}
+		content := segs[0].Tabs.Tabs[0].Content
+		if got := SplitReply(content); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: content}}) {
+			t.Fatalf("recursive content = %+v", got)
+		}
+		if HasUIBlocks(content) {
+			t.Errorf("recursive content reported UI blocks")
+		}
+	})
+	t.Run("closing fence must have no info string", func(t *testing.T) {
+		text := "```markdown\n:::tabs\n```plot\n:::tab[Fake]\nbody\n:::\n```"
+		if got := SplitReply(text); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: text}}) {
+			t.Fatalf("got %+v", got)
+		}
+	})
+	t.Run("tilde fence length is respected", func(t *testing.T) {
+		text := "~~~~\n```plot\n:::tabs\n:::tab[Fake]\nbody\n:::\n~~~\n~~~~"
+		if got := SplitReply(text); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: text}}) {
+			t.Fatalf("got %+v", got)
+		}
+		if HasUIBlocks(text) || NeedsSplit(text) {
+			t.Errorf("tilde example was detected")
+		}
+	})
+	t.Run("four-backtick plot fence itself is a UI block", func(t *testing.T) {
+		text := "````plot\n[1,2]\n````"
+		if !HasUIBlocks(text) {
+			t.Error("4-backtick plot fence not detected")
+		}
+		if NeedsSplit(text) {
+			t.Error("plot fence should not need splitting")
+		}
+	})
+}
+
+func TestStripVisualizationTagsKeepsTabs(t *testing.T) {
+	vis := "<droid-visualization><div>x</div></droid-visualization>"
+	tabs := ":::tabs\n:::tab[A]\nhello\n:::"
+	if got := StripVisualizationTags(tabs); got != tabs {
+		t.Fatalf("tabs without visualization changed: %q", got)
+	}
+	got := StripVisualizationTags(tabs + "\n\n" + vis)
+	if !strings.Contains(got, tabs) || strings.Contains(got, "droid-visualization") {
+		t.Fatalf("tabs plus visualization = %q", got)
+	}
+	mixed := StripVisualizationTags("Before\n\n" + tabs + "\n\n" + vis + "\n\nAfter")
+	for _, want := range []string{"Before", tabs, "After"} {
+		if !strings.Contains(mixed, want) {
+			t.Errorf("mixed lost %q: %q", want, mixed)
+		}
+	}
+	if strings.Contains(mixed, "droid-visualization") {
+		t.Errorf("mixed kept visualization: %q", mixed)
+	}
+	inner := ":::tabs\n:::tab[A]\nhello\n" + vis + "\nworld\n:::"
+	gotInner := StripVisualizationTags(inner)
+	if !strings.Contains(gotInner, ":::tabs") || !strings.Contains(gotInner, "hello") || !strings.Contains(gotInner, "world") || strings.Contains(gotInner, "droid-visualization") {
+		t.Errorf("visualization inside tab = %q", gotInner)
+	}
 }
