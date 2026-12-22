@@ -19,6 +19,13 @@ var autoresearchSkill string
 //go:embed skills/ledger.md
 var ledgerSkill string
 
+//go:embed skills/generative-ui.md
+var generativeUISkill string
+
+// SkillGenerativeUI is Droi's built-in skill for its native Markdown UI
+// blocks. Unlike the Workstream skills it is offered to every Session.
+const SkillGenerativeUI = "generative-ui"
+
 // Skills are the Workstream skills (sessions.WorkstreamSkills) by name, each
 // its SKILL.md. droid lists an overlay's skill ahead of its built-in ones,
 // so a name here must be one no ordinary Session's built-in skill has.
@@ -26,6 +33,15 @@ func Skills() map[string]string {
 	return map[string]string{
 		sessions.SkillAutoresearch: autoresearchSkill,
 		sessions.SkillLedger:       ledgerSkill,
+	}
+}
+
+// BuiltinSkills are Droi's own skills that every Session gets, apart from the
+// Workstream skills. The Runtime Overlay adds them before an app's or an
+// extension's skills, so an extension cannot take their names.
+func BuiltinSkills() map[string]string {
+	return map[string]string{
+		SkillGenerativeUI: generativeUISkill,
 	}
 }
 

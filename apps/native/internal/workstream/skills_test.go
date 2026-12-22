@@ -51,6 +51,29 @@ func TestEachWorkstreamSkillIsASkillFileUnderItsOwnName(t *testing.T) {
 	}
 }
 
+func TestTheGenerativeUISkillIsBuiltIn(t *testing.T) {
+	skills := BuiltinSkills()
+	text, ok := skills[SkillGenerativeUI]
+	if !ok {
+		t.Fatalf("BuiltinSkills = %v", skills)
+	}
+	m := frontmatter.FindStringSubmatch(text)
+	if m == nil || m[1] != SkillGenerativeUI || len(m[2]) > 400 {
+		t.Fatalf("frontmatter: %q", text[:min(len(text), 260)])
+	}
+	if _, hidden := Skills()[SkillGenerativeUI]; hidden {
+		t.Error("generative-ui is also a Workstream skill")
+	}
+	if slices.Contains(sessions.WorkstreamSkills, SkillGenerativeUI) {
+		t.Error("generative-ui is hidden from the slash menu as a Workstream skill")
+	}
+	for _, part := range []string{"```plot", "```diff", "```metrics", ":::tabs", ":::tab[", "<droid-visualization>"} {
+		if !strings.Contains(text, part) {
+			t.Errorf("the skill lacks %q", part)
+		}
+	}
+}
+
 func TestTheAutoresearchSkillNamesDroisToolsAndFiles(t *testing.T) {
 	text := Skills()[sessions.SkillAutoresearch]
 	for _, part := range []string{

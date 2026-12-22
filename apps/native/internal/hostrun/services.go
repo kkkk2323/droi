@@ -724,7 +724,8 @@ func (s *Services) Overlay(app host.OverlayOptions) host.OverlayOptions {
 	if s == nil || s.Tools == nil {
 		return app
 	}
-	return s.Tools.Overlay().Add(host.OverlayOptions{Skills: workstream.Skills()}).Add(app)
+	return s.Tools.Overlay().Add(host.OverlayOptions{Skills: workstream.Skills()}).
+		Add(host.OverlayOptions{Skills: workstream.BuiltinSkills()}).Add(app)
 }
 
 // HideFromClients leaves tools out of every Client's Session (from droid

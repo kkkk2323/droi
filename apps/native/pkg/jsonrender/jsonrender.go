@@ -42,7 +42,22 @@ const (
 	// VisualizationPending is a <droid-visualization> tag still streaming
 	// without its closing tag yet.
 	VisualizationPending
+	// Tabs is a :::tabs container of :::tab[Label] sections.
+	Tabs
 )
+
+// Tab is one section of a :::tabs container.
+type Tab struct {
+	Label   string
+	Content string
+}
+
+// TabsSpec is a :::tabs container; Open is true while its closing ::: has
+// not arrived yet.
+type TabsSpec struct {
+	Tabs []Tab
+	Open bool
+}
 
 // Segment is a piece of a reply: Text for Markdown, Spec for Render,
 // HTML/Title for Visualization, Raw for Pending/VisualizationPending.
@@ -53,6 +68,7 @@ type Segment struct {
 	Raw   string
 	HTML  string
 	Title string
+	Tabs  *TabsSpec
 }
 
 const (
@@ -76,6 +92,51 @@ func HasVisualizationTag(text string) bool {
 	return strings.Contains(text, visOpenTagText)
 }
 
+// HasTabs reports whether text may contain a :::tabs container.
+func HasTabs(text string) bool { return strings.Contains(text, ":::tabs") }
+
+// HasUIBlocks reports whether text may contain any native Markdown UI block:
+// the render tags, a :::tabs container, or a plot/diff/metrics/cards fence.
+func HasUIBlocks(text string) bool {
+	if HasRenderTag(text) || HasTabs(text) {
+		return true
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if m := fence.FindStringSubmatch(line); m != nil {
+			rest := strings.TrimSpace(line[len(m[0]):])
+			if i := strings.IndexAny(rest, " \t"); i >= 0 {
+				rest = rest[:i]
+			}
+			switch strings.ToLower(rest) {
+			case "plot", "diff", "metrics", "cards":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// NeedsSplit reports whether SplitReply must split text around tags or tabs.
+// Fenced plot/diff/metrics/cards blocks stay inside their Markdown segment and
+// are drawn by the Markdown code hook.
+func NeedsSplit(text string) bool { return HasRenderTag(text) || HasTabs(text) }
+
+// EqualTabs compares two tabs specs by their drawn content.
+func EqualTabs(a, b *TabsSpec) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Open != b.Open || len(a.Tabs) != len(b.Tabs) {
+		return false
+	}
+	for i := range a.Tabs {
+		if a.Tabs[i] != b.Tabs[i] {
+			return false
+		}
+	}
+	return true
+}
+
 type captureKind uint8
 
 const (
@@ -89,9 +150,10 @@ func looksLikeVisualizationBody(inner string) bool {
 	return trimmed == "" || strings.HasPrefix(trimmed, "<")
 }
 
-// SplitReply splits a reply around its <json-render> and <droid-visualization> tags.
+// SplitReply splits a reply around its <json-render>, <droid-visualization>
+// tags and :::tabs containers.
 func SplitReply(text string) []Segment {
-	if !HasRenderTag(text) {
+	if !NeedsSplit(text) {
 		return []Segment{{Kind: Markdown, Text: text}}
 	}
 	var segments []Segment
@@ -99,6 +161,32 @@ func SplitReply(text string) []Segment {
 	capturing := ""
 	capKind := captureNone
 	fenceMarker := ""
+	inTabs := false
+	tabsDepth := 0
+	var tabsSpec *TabsSpec
+	var curLabel string
+	var curLines []string
+	hasCur := false
+	finishTab := func() {
+		if hasCur && tabsSpec != nil {
+			tabsSpec.Tabs = append(tabsSpec.Tabs, Tab{Label: curLabel, Content: strings.Join(curLines, "\n")})
+		}
+		curLines = nil
+		hasCur = false
+	}
+	appendTabLine := func(line string) {
+		if hasCur {
+			curLines = append(curLines, line)
+		}
+	}
+	closeTabs := func(open bool) {
+		finishTab()
+		if tabsSpec != nil {
+			tabsSpec.Open = open
+			segments = append(segments, Segment{Kind: Tabs, Tabs: tabsSpec})
+		}
+		inTabs, tabsSpec, tabsDepth = false, nil, 0
+	}
 
 	flush := func() {
 		joined := strings.Join(markdown, "\n")
@@ -151,6 +239,46 @@ func SplitReply(text string) []Segment {
 				continue
 			}
 		}
+		if inTabs {
+			if m := fence.FindStringSubmatch(line); m != nil {
+				if fenceMarker == "" {
+					fenceMarker = m[1]
+				} else if m[1] == fenceMarker {
+					fenceMarker = ""
+				}
+				appendTabLine(line)
+				continue
+			}
+			if fenceMarker != "" {
+				appendTabLine(line)
+				continue
+			}
+			if t, ok := tabsLine(line); ok {
+				switch {
+				case isTabsStart(t):
+					tabsDepth++
+					appendTabLine(line)
+					continue
+				case t == ":::":
+					if tabsDepth > 1 {
+						tabsDepth--
+						appendTabLine(line)
+						continue
+					}
+					closeTabs(false)
+					continue
+				}
+				if tabsDepth == 1 {
+					if label, ok := parseTabLine(t); ok {
+						finishTab()
+						curLabel, hasCur = label, true
+						continue
+					}
+				}
+			}
+			appendTabLine(line)
+			continue
+		}
 		if m := fence.FindStringSubmatch(line); m != nil {
 			if fenceMarker == "" {
 				fenceMarker = m[1]
@@ -162,6 +290,14 @@ func SplitReply(text string) []Segment {
 		}
 		if fenceMarker != "" {
 			markdown = append(markdown, line)
+			continue
+		}
+		if t, ok := tabsLine(line); ok && isTabsStart(t) {
+			flush()
+			inTabs, tabsDepth = true, 1
+			tabsSpec = &TabsSpec{}
+			hasCur = false
+			curLines = nil
 			continue
 		}
 		for {
@@ -236,8 +372,46 @@ func SplitReply(text string) []Segment {
 			Title: ReadVisualizationTitle(capturing),
 		})
 	}
+	if inTabs {
+		closeTabs(true)
+	}
 	flush()
 	return segments
+}
+
+// tabsLine returns line trimmed of up to three leading spaces, for the
+// ::: container syntax that Markdown's indented code blocks leave alone.
+func tabsLine(line string) (string, bool) {
+	spaces := 0
+	for spaces < len(line) && line[spaces] == ' ' {
+		spaces++
+	}
+	if spaces > 3 {
+		return "", false
+	}
+	t := strings.TrimSpace(line[spaces:])
+	if !strings.HasPrefix(t, ":::") {
+		return "", false
+	}
+	return t, true
+}
+
+func isTabsStart(t string) bool {
+	return t == ":::tabs" || strings.HasPrefix(t, ":::tabs ")
+}
+
+// parseTabLine reads :::tab[Label], tolerating a label still streaming
+// without its closing bracket.
+func parseTabLine(t string) (string, bool) {
+	const prefix = ":::tab["
+	if !strings.HasPrefix(t, prefix) {
+		return "", false
+	}
+	rest := t[len(prefix):]
+	if i := strings.IndexByte(rest, ']'); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.TrimSpace(rest), true
 }
 
 // nextOpenTag returns the index and kind of the line's first render or

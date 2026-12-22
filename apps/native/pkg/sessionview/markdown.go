@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"math"
-	"slices"
 	"strings"
 	"sync"
 
@@ -176,6 +174,10 @@ func (m *Markdown) Options(k *kit.Kit, st MarkdownStyle) *markdown.Options {
 	em := o.Theme.FontSize
 	o.Code = map[string]func(b *markdown.CodeBlockView){
 		"mermaid": func(b *markdown.CodeBlockView) { m.mermaidBlock(k, b, em) },
+		"plot":    func(b *markdown.CodeBlockView) { m.plotBlock(k, b) },
+		"diff":    func(b *markdown.CodeBlockView) { m.diffBlock(k, b) },
+		"metrics": func(b *markdown.CodeBlockView) { m.metricsBlock(k, b) },
+		"cards":   func(b *markdown.CodeBlockView) { m.metricsBlock(k, b) },
 	}
 	images := m.Load != nil && m.Enlarge != nil
 	if images || st.Wide {
@@ -524,11 +526,11 @@ type replySegItem struct {
 	title string
 }
 
-// replyRow mounts a reactive transcript text block ONCE. When no <json-render>
-// or <droid-visualization> tag is present, markdown.Stream/View stays mounted
-// across all streaming deltas. When tags are present, ui.For keys each segment
-// stably so completed visualizations keep their mounted WebView while trailing
-// Markdown continues to stream in.
+// replyRow mounts a reactive transcript text block ONCE. When no
+// <json-render>, <droid-visualization> or :::tabs block is present,
+// markdown.Stream/View stays mounted across all streaming deltas. Otherwise
+// ui.For keys each segment stably so completed visualizations keep their
+// mounted WebView while trailing Markdown continues to stream in.
 func (v *View) replyRow(slot *rowSlot, style MarkdownStyle) {
 	k := v.kit()
 	o := v.md.Options(k, style)
@@ -540,91 +542,15 @@ func (v *View) replyRow(slot *rowSlot, style MarkdownStyle) {
 		return r.e.Blocks[r.block].Text
 	}
 	doneFn := func() bool { return !slot.data.Get().streaming }
-	hasRender := ui.NewMemo(func() bool { return jsonrender.HasRenderTag(textFn()) })
-	ui.Show(hasRender, func() {
-		segsMemo := ui.NewMemoFunc(func() []jsonrender.Segment {
-			return jsonrender.SplitReply(textFn())
-		}, nil)
-		itemsMemo := ui.NewMemoFunc(func() []replySegItem {
-			segs := segsMemo.Get()
-			items := make([]replySegItem, len(segs))
-			for i, seg := range segs {
-				item := replySegItem{index: i, kind: seg.Kind, html: seg.HTML, title: seg.Title}
-				switch seg.Kind {
-				case jsonrender.Markdown:
-					item.key = fmt.Sprintf("md:%d", i)
-				case jsonrender.Render:
-					item.key = fmt.Sprintf("jr:%d", i)
-				case jsonrender.Pending:
-					item.key = fmt.Sprintf("pending:%d", i)
-				case jsonrender.Visualization:
-					item.key = fmt.Sprintf("vis:%d:%s", i, visContentHash(seg.HTML))
-				case jsonrender.VisualizationPending:
-					item.key = fmt.Sprintf("vis-pending:%d", i)
-				}
-				items[i] = item
-			}
-			return items
-		}, slices.Equal)
-		ui.Column().Style(s.Gap(k.Px(12))).Children(func() {
-			ui.For(itemsMemo, func(it replySegItem) string { return it.key }, func(it replySegItem) {
-				idx := it.index
-				switch it.kind {
-				case jsonrender.Markdown:
-					segText := func() string {
-						segs := segsMemo.Get()
-						if idx >= 0 && idx < len(segs) && segs[idx].Kind == jsonrender.Markdown {
-							return segs[idx].Text
-						}
-						return ""
-					}
-					segDone := func() bool {
-						if doneFn() {
-							return true
-						}
-						segs := segsMemo.Get()
-						return idx < len(segs)-1
-					}
-					startStreaming := slot.data.Peek().streaming && idx == len(segsMemo.Peek())-1
-					markdownText(segText, segDone, o, startStreaming)
-				case jsonrender.Render:
-					ui.DynamicOn(func() *jsonrender.Spec {
-						segs := segsMemo.Get()
-						if idx >= 0 && idx < len(segs) && segs[idx].Kind == jsonrender.Render {
-							return segs[idx].Spec
-						}
-						return nil
-					}, func(spec *jsonrender.Spec) {
-						if spec != nil {
-							renderTree(k, spec)
-						}
-					})
-				case jsonrender.Pending:
-					k.Text(l10n.L("Rendering…"), 13, 19.5).Style(s.TextColor(k.T.MutedForeground))
-				case jsonrender.Visualization:
-					v.visualizationBlock(it.html, it.title)
-				case jsonrender.VisualizationPending:
-					visualizationPending(k, func() string {
-						segs := segsMemo.Get()
-						if idx >= 0 && idx < len(segs) && segs[idx].Kind == jsonrender.VisualizationPending {
-							return segs[idx].Title
-						}
-						return ""
-					})
-				}
-			})
-		})
-	}, func() {
-		markdownText(textFn, doneFn, o, slot.data.Peek().streaming)
-	})
+	v.richReply(k, o, textFn, doneFn, func() bool { return slot.data.Peek().streaming })
 }
 
-// reply draws a static text block (Markdown with optional json-render and
-// droid-visualization blocks).
+// reply draws a static text block (Markdown with optional json-render,
+// droid-visualization and :::tabs blocks).
 func (v *View) reply(text string, style MarkdownStyle) {
 	k := v.kit()
 	o := v.md.Options(k, style)
-	if !jsonrender.HasRenderTag(text) {
+	if !jsonrender.NeedsSplit(text) {
 		markdown.View(text, o)
 		return
 	}
@@ -633,28 +559,7 @@ func (v *View) reply(text string, style MarkdownStyle) {
 
 func (v *View) replySegments(text string, o *markdown.Options, streaming bool) {
 	k := v.kit()
-	segs := jsonrender.SplitReply(text)
-	ui.Column().Style(s.Gap(k.Px(12))).Children(func() {
-		for i, seg := range segs {
-			switch seg.Kind {
-			case jsonrender.Markdown:
-				if streaming && i == len(segs)-1 {
-					markdown.Stream(seg.Text, false, o)
-				} else {
-					markdown.View(seg.Text, o)
-				}
-			case jsonrender.Render:
-				renderTree(k, seg.Spec)
-			case jsonrender.Pending:
-				k.Text(l10n.L("Rendering…"), 13, 19.5).Style(s.TextColor(k.T.MutedForeground))
-			case jsonrender.Visualization:
-				v.visualizationBlock(seg.HTML, seg.Title)
-			case jsonrender.VisualizationPending:
-				title := seg.Title
-				visualizationPending(k, func() string { return title })
-			}
-		}
-	})
+	v.richReply(k, o, func() string { return text }, func() bool { return !streaming }, func() bool { return streaming })
 }
 
 var errNotLocalImage = errors.New("not an image on the computer")

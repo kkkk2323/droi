@@ -2,6 +2,7 @@ package jsonrender
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -190,4 +191,93 @@ func TestSplitReplyVisualizations(t *testing.T) {
 			t.Errorf("StripVisualizationTags = %q, want %q", got, "Before\n\nAfter")
 		}
 	})
+}
+
+func TestSplitReplyTabs(t *testing.T) {
+	t.Run("prose around a closed tabs container", func(t *testing.T) {
+		reply := "Before\n\n:::tabs\n:::tab[One]\nFirst\n:::tab[Two]\nSecond\n:::\n\nAfter"
+		segs := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Markdown, Tabs, Markdown}) {
+			t.Fatalf("kinds = %v: %+v", kinds(segs), segs)
+		}
+		if segs[0].Text != "Before\n" || segs[2].Text != "\nAfter" {
+			t.Errorf("markdown = %q, %q", segs[0].Text, segs[2].Text)
+		}
+		tab := segs[1].Tabs
+		if tab == nil || tab.Open || len(tab.Tabs) != 2 || tab.Tabs[0].Label != "One" || tab.Tabs[0].Content != "First" || tab.Tabs[1].Content != "Second" {
+			t.Errorf("tabs = %+v", tab)
+		}
+	})
+	t.Run("unclosed container and label while streaming", func(t *testing.T) {
+		segs := SplitReply(":::tabs\n:::tab[Sum\nPartial line")
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Tabs}) {
+			t.Fatalf("kinds = %v", kinds(segs))
+		}
+		tab := segs[0].Tabs
+		if !tab.Open || len(tab.Tabs) != 1 || tab.Tabs[0].Label != "Sum" || tab.Tabs[0].Content != "Partial line" {
+			t.Errorf("tabs = %+v", tab)
+		}
+	})
+	t.Run("nested tabs stay in the outer tab content", func(t *testing.T) {
+		reply := ":::tabs\n:::tab[Outer]\n:::tabs\n:::tab[Inner]\nNested\n:::\n:::\n"
+		segs := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Tabs}) {
+			t.Fatalf("kinds = %v", kinds(segs))
+		}
+		outer := segs[0].Tabs
+		if len(outer.Tabs) != 1 || !strings.Contains(outer.Tabs[0].Content, ":::tab[Inner]") {
+			t.Fatalf("outer = %+v", outer)
+		}
+		inner := SplitReply(outer.Tabs[0].Content)
+		if !reflect.DeepEqual(kinds(inner), []SegmentKind{Tabs}) || len(inner[0].Tabs.Tabs) != 1 || inner[0].Tabs.Tabs[0].Content != "Nested" {
+			t.Fatalf("inner = %+v", inner)
+		}
+	})
+	t.Run("fences and code spans keep tabs literal", func(t *testing.T) {
+		fenced := "```md\n:::tabs\n:::tab[One]\ninside\n:::\n```"
+		if got := SplitReply(fenced); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: fenced}}) {
+			t.Errorf("fenced = %+v", got)
+		}
+		inline := "Use `:::tabs` and `:::tab[One]` in a reply."
+		if got := SplitReply(inline); !reflect.DeepEqual(got, []Segment{{Kind: Markdown, Text: inline}}) {
+			t.Errorf("inline = %+v", got)
+		}
+		inside := ":::tabs\n:::tab[One]\n```md\n:::tab[Not a tab]\n:::\n```\n:::\n"
+		segs := SplitReply(inside)
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Tabs}) || len(segs[0].Tabs.Tabs) != 1 || !strings.Contains(segs[0].Tabs.Tabs[0].Content, ":::tab[Not a tab]") {
+			t.Errorf("inside = %+v", segs)
+		}
+	})
+	t.Run("render tags inside a tab stay in its content and split recursively", func(t *testing.T) {
+		reply := ":::tabs\n:::tab[Tree]\n<json-render>" + table + "</json-render>\n:::\n"
+		segs := SplitReply(reply)
+		if !reflect.DeepEqual(kinds(segs), []SegmentKind{Tabs}) {
+			t.Fatalf("kinds = %v", kinds(segs))
+		}
+		inner := SplitReply(segs[0].Tabs.Tabs[0].Content)
+		if !reflect.DeepEqual(kinds(inner), []SegmentKind{Render}) || inner[0].Spec.Root != "t" {
+			t.Fatalf("inner = %+v", inner)
+		}
+	})
+}
+
+func TestHasUIBlocksAndNeedsSplit(t *testing.T) {
+	if HasUIBlocks("plain reply") || NeedsSplit("plain reply") {
+		t.Error("plain reply reported UI blocks")
+	}
+	plot := "```plot title=x\n[1,2,3]\n```"
+	if !HasUIBlocks(plot) {
+		t.Error("plot fence not reported by HasUIBlocks")
+	}
+	if NeedsSplit(plot) {
+		t.Error("a plot fence should stay in its Markdown segment")
+	}
+	if !NeedsSplit(":::tabs\n:::tab[A]\nhi\n:::") {
+		t.Error("tabs should need splitting")
+	}
+	for _, lang := range []string{"diff", "metrics", "cards"} {
+		if !HasUIBlocks("```" + lang + "\n{}") {
+			t.Errorf("%s fence not reported", lang)
+		}
+	}
 }

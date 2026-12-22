@@ -1,0 +1,169 @@
+package mdblocks
+
+import (
+	"math"
+	"reflect"
+	"testing"
+)
+
+func TestParseMeta(t *testing.T) {
+	meta := ParseMeta("plot title=\"API latency\" subtitle='p50 edge' unit=ms height=220 smooth type=bar")
+	if meta["title"] != "API latency" || meta["subtitle"] != "p50 edge" || meta["unit"] != "ms" || meta["height"] != "220" || meta["smooth"] != "true" || meta["type"] != "bar" {
+		t.Fatalf("meta = %#v", meta)
+	}
+	// An unclosed quote keeps the rest of the info string while streaming.
+	if got := ParseMeta(`plot title="Still typing`)["title"]; got != "Still typing" {
+		t.Errorf("unclosed title = %q", got)
+	}
+	if got := MetaFloat(meta, "height", 0); got != 220 {
+		t.Errorf("height = %v", got)
+	}
+	if got := MetaString(meta, "missing", "fallback"); got != "fallback" {
+		t.Errorf("fallback = %q", got)
+	}
+}
+
+func TestParsePlotFormats(t *testing.T) {
+	t.Run("json object array", func(t *testing.T) {
+		p := ParsePlot("plot title=Sales", `[{"month":"Jan","web":10,"api":4},{"month":"Feb","web":14,"api":7}]`)
+		if p.Title != "Sales" || !reflect.DeepEqual(p.Labels, []string{"Jan", "Feb"}) || len(p.Series) != 2 || p.Series[0].Name != "api" || p.Series[1].Values[1] != 14 {
+			t.Fatalf("plot = %+v", p)
+		}
+	})
+	t.Run("structured object with meta override", func(t *testing.T) {
+		p := ParsePlot("plot type=area unit=ms", `{"type":"line","title":"Latency","x":["a","b","c"],"series":[{"name":"p50","values":[1,2,3]},{"name":"p95","values":[4,null,6]}]}`)
+		if p.Type != "area" || p.Title != "Latency" || p.Unit != "ms" || len(p.Labels) != 3 || len(p.Series) != 2 || !math.IsNaN(p.Series[1].Values[1]) {
+			t.Fatalf("plot = %+v", p)
+		}
+	})
+	t.Run("labels and data aliases", func(t *testing.T) {
+		p := ParsePlot("plot", `{"labels":["x","y"],"data":[{"v":3},{"v":5}]}`)
+		if len(p.Series) != 1 || p.Series[0].Name != "v" || p.Series[0].Values[1] != 5 {
+			t.Fatalf("plot = %+v", p)
+		}
+	})
+	t.Run("ndjson", func(t *testing.T) {
+		p := ParsePlot("plot", "{\"x\":\"Mon\",\"a\":1}\n{\"x\":\"Tue\",\"a\":2}\n{\"x\":\"Wed\",\"a\":3")
+		if len(p.Labels) != 2 || p.Series[0].Values[1] != 2 {
+			t.Fatalf("plot = %+v", p)
+		}
+	})
+	t.Run("csv and tsv", func(t *testing.T) {
+		csv := ParsePlot("plot", "day,p50,p95\nMon,40,120\nTue,38,110\nWed,42\n")
+		if !reflect.DeepEqual(csv.Labels, []string{"Mon", "Tue", "Wed"}) || len(csv.Series) != 2 || csv.Series[0].Values[2] != 42 || !math.IsNaN(csv.Series[1].Values[2]) {
+			t.Fatalf("csv = %+v", csv)
+		}
+		tsv := ParsePlot("plot", "day\tp50\nMon\t40\nTue\t38\n")
+		if len(tsv.Series) != 1 || tsv.Series[0].Name != "p50" || tsv.Series[0].Values[1] != 38 {
+			t.Fatalf("tsv = %+v", tsv)
+		}
+	})
+	t.Run("streaming truncated array and structured object", func(t *testing.T) {
+		p := ParsePlot("plot", `[{"x":"Mon","a":1},{"x":"Tue","a":2},{"x":"Wed","a":`)
+		if len(p.Labels) != 2 || p.Series[0].Values[1] != 2 {
+			t.Fatalf("array prefix = %+v", p)
+		}
+		p = ParsePlot("plot", `{"type":"line","title":"Live","x":["a","b","c"],"series":[{"name":"p50","values":[1,2,3]},{"name":"p95","values":[4,5`)
+		if p.Title != "Live" || len(p.Series) != 2 || p.Series[1].Values[1] != 5 {
+			t.Fatalf("structured prefix = %+v", p)
+		}
+	})
+	t.Run("pie rows and scalar array", func(t *testing.T) {
+		p := ParsePlot("plot type=pie", `[{"name":"A","value":10},{"name":"B","value":30}]`)
+		if len(p.Series) != 1 || p.Series[0].Values[1] != 30 || p.Labels[0] != "A" {
+			t.Fatalf("pie = %+v", p)
+		}
+		p = ParsePlot("plot", `[3,4,5]`)
+		if len(p.Series) != 1 || p.Series[0].Values[2] != 5 {
+			t.Fatalf("scalar = %+v", p)
+		}
+	})
+}
+
+func TestParseMetrics(t *testing.T) {
+	d := ParseMetrics("metrics title=Health", `[{"label":"Requests","value":1240000,"delta":"+12.4%","trend":"up","tone":"success","note":"24h"},{"label":"Errors","value":"0.18%","trend":"down"}]`)
+	if d.Title != "Health" || len(d.Items) != 2 || d.Items[0].Value != "1240000" || d.Items[0].Tone != "success" || d.Items[1].Trend != "down" {
+		t.Fatalf("metrics = %+v", d)
+	}
+	obj := ParseMetrics("cards", `{"title":"Summary","cards":[{"label":"A","value":1}]}`)
+	if obj.Title != "Summary" || len(obj.Items) != 1 || obj.Items[0].Value != "1" {
+		t.Fatalf("object = %+v", obj)
+	}
+	nd := ParseMetrics("metrics", "{\"label\":\"A\",\"value\":1}\n{\"label\":\"B\",\"value\":2")
+	if len(nd.Items) != 1 || nd.Items[0].Label != "A" {
+		t.Fatalf("ndjson = %+v", nd)
+	}
+	trunc := ParseMetrics("metrics", `[{"label":"A","value":1},{"label":"B","value":`)
+	if len(trunc.Items) != 1 || trunc.Items[0].Label != "A" {
+		t.Fatalf("truncated = %+v", trunc)
+	}
+	objTrunc := ParseMetrics("metrics", `{"title":"Live","items":[{"label":"A","value":1},{"label":"B"`)
+	if objTrunc.Title != "Live" || len(objTrunc.Items) != 1 {
+		t.Fatalf("object truncated = %+v", objTrunc)
+	}
+}
+
+const testDiff = `diff --git a/greet.go b/greet.go
+index 3b18e51..a2e8f0c 100644
+--- a/greet.go
++++ b/greet.go
+@@ -1,5 +1,6 @@ package main
+ package main
+
+-func greet() string {
+-	return "hello"
++// greet greets.
++func greet(name string) string {
++	return "hello " + name
+ }
+diff --git a/old.txt b/new.txt
+similarity 90%
+rename from old.txt
+rename to new.txt
+--- a/old.txt
++++ b/new.txt
+@@ -1 +1 @@
+-a
++b
+diff --git a/added.md b/added.md
+new file mode 100644
+--- /dev/null
++++ b/added.md
+@@ -0,0 +1,2 @@
++# Title
++text
+`
+
+func TestParseDiff(t *testing.T) {
+	d := ParseDiff("diff file=fallback.go title=Greeting", testDiff)
+	if !d.Recognized || len(d.Files) != 3 || d.Title != "Greeting" || d.Files[0].DisplayName() != "greet.go" {
+		t.Fatalf("diff = %+v", d)
+	}
+	if d.Files[0].Added != 3 || d.Files[0].Deleted != 2 || d.Added != 6 || d.Deleted != 3 {
+		t.Fatalf("stats = %+v total +%d -%d", d.Files[0], d.Added, d.Deleted)
+	}
+	if d.Files[1].DisplayName() != "old.txt → new.txt" || d.Files[2].OldName != "" || d.Files[2].NewName != "added.md" {
+		t.Fatalf("names = %+v %+v", d.Files[1], d.Files[2])
+	}
+	// Offset hunk numbers stay the patch's own.
+	offset := ParseDiff("diff", "--- a/x.go\n+++ b/x.go\n@@ -40,2 +40,3 @@\n e()\n+f()\n }\n")
+	if len(offset.Files) != 1 || offset.Files[0].Hunks[0].NewStart != 40 || offset.Files[0].Added != 1 {
+		t.Fatalf("offset = %+v", offset)
+	}
+	// A stream that stops mid-hunk keeps the lines already complete.
+	partial := ParseDiff("diff", "--- a/x.go\n+++ b/x.go\n@@ -10,3 +10,3 @@\n a()\n-b()\n+c")
+	if !partial.Recognized || len(partial.Files) != 1 || len(partial.Files[0].Hunks) != 1 || len(partial.Files[0].Hunks[0].Lines) != 3 {
+		t.Fatalf("partial = %+v", partial)
+	}
+	// Non-diff prose is not recognized, while a simple +/- block is.
+	if non := ParseDiff("diff", "This is just prose\nwithout changes"); non.Recognized {
+		t.Fatalf("prose recognized: %+v", non)
+	}
+	simple := ParseDiff("diff file=a.txt", "-old\n+new\n")
+	if !simple.Recognized || simple.Files[0].DisplayName() != "a.txt" || simple.Added != 1 || simple.Deleted != 1 {
+		t.Fatalf("simple = %+v", simple)
+	}
+	if LooksLikeDiff("just text") || !LooksLikeDiff("+a\n-b\n") || !LooksLikeDiff("@@ -1 +1 @@") {
+		t.Error("LooksLikeDiff")
+	}
+}
