@@ -686,6 +686,28 @@ func TestPlotLegendStableWhenSeriesArrive(t *testing.T) {
 	}
 }
 
+func TestPlotLegendKeysNeverCollide(t *testing.T) {
+	data := mdblocks.PlotData{
+		Labels: []string{"A", "A#2", "A", ""},
+		Series: []mdblocks.PlotSeries{{Name: "A"}, {Name: "A#2"}, {Name: "A"}, {Name: ""}},
+	}
+	for name, keys := range map[string][]string{
+		"series": plotSeriesKeys(data),
+		"pie":    plotPieKeys(data),
+	} {
+		if len(keys) != len(data.Series) {
+			t.Fatalf("%s keys = %v", name, keys)
+		}
+		seen := map[string]bool{}
+		for _, key := range keys {
+			if seen[key] {
+				t.Errorf("%s key %q collides: %v", name, key, keys)
+			}
+			seen[key] = true
+		}
+	}
+}
+
 func TestDiffLanguageInference(t *testing.T) {
 	if l := diffLanguage("", mdblocks.DiffFile{NewName: "src/app.go"}); l == nil || l.Name != "Go" {
 		t.Errorf("inferred from .go = %+v", l)

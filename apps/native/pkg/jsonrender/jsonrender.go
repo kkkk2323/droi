@@ -139,11 +139,11 @@ func closesFence(line string, f fenceState) bool {
 }
 
 func fenceLanguage(info string) string {
-	fields := strings.Fields(info)
-	if len(fields) == 0 {
-		return ""
+	s := strings.TrimSpace(info)
+	if i := strings.IndexAny(s, " \t\r\n"); i >= 0 {
+		s = s[:i]
 	}
-	return strings.ToLower(fields[0])
+	return strings.ToLower(s)
 }
 
 // HasRenderTag reports whether text may contain a <json-render> or
@@ -167,7 +167,12 @@ func HasTabs(text string) bool { return strings.Contains(text, ":::tabs") }
 func HasUIBlocks(text string) bool {
 	var f fenceState
 	inFence := false
-	for _, line := range strings.Split(text, "\n") {
+	for pos := 0; ; {
+		line, next, ok := lineAt(text, pos)
+		if !ok {
+			break
+		}
+		pos = next
 		if inFence {
 			if closesFence(line, f) {
 				inFence = false
@@ -192,13 +197,33 @@ func HasUIBlocks(text string) bool {
 	return false
 }
 
+// lineAt returns the line starting at pos and the offset of the next line,
+// or ok false when pos is past the end. It allocates nothing.
+func lineAt(text string, pos int) (line string, next int, ok bool) {
+	if pos > len(text) {
+		return "", pos, false
+	}
+	if i := strings.IndexByte(text[pos:], '\n'); i >= 0 {
+		return text[pos : pos+i], pos + i + 1, true
+	}
+	return text[pos:], len(text) + 1, true
+}
+
 // NeedsSplit reports whether SplitReply must split text around tags or tabs
 // outside code fences. Fenced plot/diff/metrics/cards blocks stay inside
 // their Markdown segment and are drawn by the Markdown code hook.
 func NeedsSplit(text string) bool {
+	if !HasRenderTag(text) && !HasTabs(text) {
+		return false
+	}
 	var f fenceState
 	inFence := false
-	for _, line := range strings.Split(text, "\n") {
+	for pos := 0; ; {
+		line, next, ok := lineAt(text, pos)
+		if !ok {
+			break
+		}
+		pos = next
 		if inFence {
 			if closesFence(line, f) {
 				inFence = false

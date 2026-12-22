@@ -71,10 +71,10 @@ func renderPlot(k *kit.Kit, c *ui.Context, data mdblocks.PlotData, hidden map[st
 	})
 }
 
-// plotSeriesKeys names each series for its legend toggle: the series name,
-// with an ordinal when two series share a name. A stream that adds a series
-// ahead of others therefore keeps the existing toggles attached to their
-// series.
+// plotSeriesKeys names each series for its legend toggle: each key carries
+// the occurrence number of its series name, so duplicate names (even one
+// written like "A#2") never collide. A stream that adds a series ahead of
+// others therefore keeps the existing toggles attached to their series.
 func plotSeriesKeys(data mdblocks.PlotData) []string {
 	keys := make([]string, len(data.Series))
 	seen := map[string]int{}
@@ -84,11 +84,7 @@ func plotSeriesKeys(data mdblocks.PlotData) []string {
 			base = fmt.Sprintf("series:%d", i+1)
 		}
 		seen[base]++
-		if seen[base] > 1 {
-			keys[i] = fmt.Sprintf("%s#%d", base, seen[base])
-		} else {
-			keys[i] = base
-		}
+		keys[i] = fmt.Sprintf("%d:%s", seen[base], base)
 	}
 	return keys
 }
@@ -102,11 +98,7 @@ func plotPieKeys(data mdblocks.PlotData) []string {
 			base = fmt.Sprintf("slice:%d", i+1)
 		}
 		seen[base]++
-		if seen[base] > 1 {
-			keys[i] = fmt.Sprintf("%s#%d", base, seen[base])
-		} else {
-			keys[i] = base
-		}
+		keys[i] = fmt.Sprintf("%d:%s", seen[base], base)
 	}
 	return keys
 }

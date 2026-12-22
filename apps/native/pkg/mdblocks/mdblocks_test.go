@@ -267,4 +267,77 @@ func TestParseDiffHunkCountsAndHeaders(t *testing.T) {
 			t.Errorf("name = %q", d.Files[0].DisplayName())
 		}
 	})
+	t.Run("multi-file simplified diff with diff --git", func(t *testing.T) {
+		code := "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n-old\n+new\n" +
+			"diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n-remove\n+add\n"
+		d := ParseDiff("diff", code)
+		if len(d.Files) != 2 || d.Added != 2 || d.Deleted != 2 {
+			t.Fatalf("multi-file git simple = %+v", d)
+		}
+		for i, want := range []struct {
+			name   string
+			lines  []string
+			added  int
+			delete int
+		}{
+			{"a.txt", []string{"-old", "+new"}, 1, 1},
+			{"b.txt", []string{"-remove", "+add"}, 1, 1},
+		} {
+			f := d.Files[i]
+			if f.DisplayName() != want.name || len(f.Hunks) != 1 || f.Added != want.added || f.Deleted != want.delete || !reflect.DeepEqual(f.Hunks[0].Lines, want.lines) {
+				t.Errorf("file %d = %+v", i, f)
+			}
+		}
+	})
+	t.Run("multi-file simplified diff with header pairs only", func(t *testing.T) {
+		code := "--- a/a.txt\n+++ b/a.txt\n-old\n+new\n--- a/b.txt\n+++ b/b.txt\n-remove\n+add\n"
+		d := ParseDiff("diff", code)
+		if len(d.Files) != 2 || d.Added != 2 || d.Deleted != 2 {
+			t.Fatalf("multi-file header simple = %+v", d)
+		}
+		if d.Files[0].DisplayName() != "a.txt" || d.Files[1].DisplayName() != "b.txt" {
+			t.Fatalf("names = %q, %q", d.Files[0].DisplayName(), d.Files[1].DisplayName())
+		}
+		if !reflect.DeepEqual(d.Files[0].Hunks[0].Lines, []string{"-old", "+new"}) ||
+			!reflect.DeepEqual(d.Files[1].Hunks[0].Lines, []string{"-remove", "+add"}) {
+			t.Errorf("hunks = %+v", d.Files)
+		}
+	})
+	t.Run("single added or removed line with file headers", func(t *testing.T) {
+		added := ParseDiff("diff", "--- a/x.txt\n+++ b/x.txt\n+new\n")
+		if len(added.Files) != 1 || len(added.Files[0].Hunks) != 1 || added.Added != 1 || added.Deleted != 0 ||
+			!reflect.DeepEqual(added.Files[0].Hunks[0].Lines, []string{"+new"}) {
+			t.Fatalf("single add = %+v", added)
+		}
+		removed := ParseDiff("diff", "--- a/x.txt\n+++ b/x.txt\n-old\n")
+		if len(removed.Files) != 1 || len(removed.Files[0].Hunks) != 1 || removed.Added != 0 || removed.Deleted != 1 ||
+			!reflect.DeepEqual(removed.Files[0].Hunks[0].Lines, []string{"-old"}) {
+			t.Fatalf("single remove = %+v", removed)
+		}
+	})
+	t.Run("overrunning hunk counts stop at next diff --git file", func(t *testing.T) {
+		code := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n-a\n+b\n" +
+			"diff --git a/b.go b/b.go\n--- a/b.go\n+++ b/b.go\n@@ -1,1 +1,1 @@\n-x\n+y\n"
+		d := ParseDiff("diff", code)
+		if len(d.Files) != 2 || d.Added != 2 || d.Deleted != 2 {
+			t.Fatalf("overrun git boundary = %+v", d)
+		}
+		if d.Files[0].DisplayName() != "a.go" || d.Files[1].DisplayName() != "b.go" ||
+			!reflect.DeepEqual(d.Files[0].Hunks[0].Lines, []string{"-a", "+b"}) ||
+			!reflect.DeepEqual(d.Files[1].Hunks[0].Lines, []string{"-x", "+y"}) {
+			t.Errorf("files = %+v", d.Files)
+		}
+	})
+	t.Run("overrunning hunk counts stop at next header pair", func(t *testing.T) {
+		code := "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n-a\n+b\n--- a/b.go\n+++ b/b.go\n@@ -1,1 +1,1 @@\n-x\n+y\n"
+		d := ParseDiff("diff", code)
+		if len(d.Files) != 2 || d.Added != 2 || d.Deleted != 2 {
+			t.Fatalf("overrun header boundary = %+v", d)
+		}
+		if d.Files[0].DisplayName() != "a.go" || d.Files[1].DisplayName() != "b.go" ||
+			!reflect.DeepEqual(d.Files[0].Hunks[0].Lines, []string{"-a", "+b"}) ||
+			!reflect.DeepEqual(d.Files[1].Hunks[0].Lines, []string{"-x", "+y"}) {
+			t.Errorf("files = %+v", d.Files)
+		}
+	})
 }

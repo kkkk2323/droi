@@ -282,6 +282,30 @@ func TestHasUIBlocksAndNeedsSplit(t *testing.T) {
 	}
 }
 
+func TestNeedsSplitPlainDoesNotAllocate(t *testing.T) {
+	plain := strings.Repeat("A normal paragraph line of plain Markdown reply text.\n", 100)
+	if NeedsSplit(plain) || HasUIBlocks(plain) {
+		t.Fatal("plain reply reported UI")
+	}
+	if got := testing.AllocsPerRun(100, func() { NeedsSplit(plain) }); got != 0 {
+		t.Fatalf("NeedsSplit(plain) allocated %v times, want 0", got)
+	}
+	if got := testing.AllocsPerRun(100, func() { HasUIBlocks(plain) }); got != 0 {
+		t.Fatalf("HasUIBlocks(plain) allocated %v times, want 0", got)
+	}
+}
+
+func BenchmarkNeedsSplitPlain(b *testing.B) {
+	plain := strings.Repeat("A normal paragraph line of plain Markdown reply text.\n", 100)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if NeedsSplit(plain) {
+			b.Fatal("plain reply needed a split")
+		}
+	}
+}
+
 func TestSplitReplyCommonMarkFences(t *testing.T) {
 	t.Run("four-backtick fence hides plot and tabs", func(t *testing.T) {
 		text := "````markdown\n```plot\n:::tabs\n:::tab[Fake]\nbody\n:::\n```\n````"
