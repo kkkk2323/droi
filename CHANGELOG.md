@@ -1,3 +1,21 @@
+## 1.108.0 - 2026-12-23
+
+### Added
+
+- Native Markdown UI blocks: `plot` (`line`, `area`, `bar`, `pie`) fences render interactive charts from JSON, NDJSON, or CSV/TSV with legend toggles and responsive x-axis ticks; `diff` fences render unified diffs with file stats, unified/split layout, multi-file folding, language inference, and Copy patch; `metrics` and `cards` fences render responsive metric cards with semantic deltas; and `:::tabs` containers render accessible underline tabs with keyboard navigation, recursive content, and selection kept while streaming (#406).
+- Added a built-in `generative-ui` skill documenting the native Markdown UI block syntax and examples (#406).
+
+### Changed
+
+- Thinking State: in the expanded timeline, Script steps now show semantic action phrases instead of tool-name labels, and commands plus failed nested calls render as indented, independently expandable substeps with exit codes, live durations, high-signal folding, and a source hint on hover or focus (#407).
+- Ordinary Markdown replies keep the existing fast path with zero additional allocations, while existing `<json-render>` and `<droid-visualization>` behavior stays unchanged (#406).
+- Contributor docs now record the working agreement and run the full validation workflow before opening a PR (#405).
+
+### Fixed
+
+- Thinking State: keep Script steps with nested failures visible beyond the step limit, extract exit codes from the last explicit process marker or structured JSON, stop counting failed non-command nested calls as successful actions, prune stale substep state on full sync and release, and show completed/failed wording for commands with no input (#407).
+- Native Markdown UI blocks: keep nested CommonMark fences literal, preserve tabs in Copy reply, keep diff fold state while streaming, accept malformed plot data without panicking, handle multi-file and simplified diffs reliably, and prevent plot legend key collisions (#406).
+
 ## 1.107.4 - 2026-12-22
 
 ### Fixed
