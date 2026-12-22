@@ -73,8 +73,8 @@ func TestActivityCurrentText(t *testing.T) {
 		{activityCurrent{kind: curTool, tool: "Create", arg: "b.go"}, "Creating b.go", ""},
 		{activityCurrent{kind: curTool, tool: "Create"}, "Creating a file", ""},
 		{activityCurrent{kind: curTool, tool: "memory_search"}, "Running memory_search", ""},
-		{activityCurrent{kind: curScript, comment: "// Read every theme surface"}, "Running Script", "// Read every theme surface"},
-		{activityCurrent{kind: curScript, summary: "Read · Grep"}, "Running Script", "· Read · Grep"},
+		{activityCurrent{kind: curScript, comment: "// Read every theme surface"}, "Running script", "// Read every theme surface"},
+		{activityCurrent{kind: curScript}, "Running script", ""},
 		{activityCurrent{kind: curThinking}, "Thinking", ""},
 	}
 	for _, c := range cases {

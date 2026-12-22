@@ -304,6 +304,7 @@ type View struct {
 	scriptSectionsCache map[string][]transcript.ScriptSection
 	scriptActivityCache map[string]*scriptActivityState
 	chipCaches          map[string]*scriptChipCache
+	substepCaches       map[string]*scriptSubstepCache
 	activityPages       map[string]*ui.Signal[int]
 	// thinkingOpen holds each turn's Thinking State open signal, and
 	// thinkingUser whether the user chose it: 1 open, -1 closed, 0 auto.
@@ -1322,7 +1323,9 @@ func (v *View) Release() {
 	clear(v.scriptSectionsCache)
 	clear(v.scriptActivityCache)
 	clear(v.chipCaches)
+	clear(v.substepCaches)
 	clear(v.activityPages)
+	clearSubstepFlags(v.flags)
 	clear(v.thinkingOpen)
 	clear(v.thinkingUser)
 	clear(v.stepOpen)

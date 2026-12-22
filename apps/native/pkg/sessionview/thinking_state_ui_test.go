@@ -325,8 +325,8 @@ func TestThinkingStateUINestedCallsPagination(t *testing.T) {
 		return false
 	})
 	h.click(header)
-	h.until("the Script step", func() bool { return h.hasText("Script · Read") })
-	h.click("Script · Read")
+	h.until("the Script step", func() bool { return h.hasText("Read 60 files") })
+	h.click("Read 60 files")
 	h.until("the first page of nested calls", func() bool {
 		return h.hasText("Read: apps/native/pkg/theme/file00.go") && h.hasText("Show the other 10 files")
 	})

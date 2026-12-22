@@ -137,9 +137,9 @@ func TestAgentsStartedFromAScriptShowAsRows(t *testing.T) {
 	}
 	h.click(header)
 	h.until("the Script step and chips", func() bool {
-		return h.hasText("Script · spawn_agent") && h.textCount("Alpha") > 0 && h.textCount("Beta") > 1
+		return h.textCount("Spawned 2 agents") >= 2 && h.textCount("Alpha") > 0 && h.textCount("Beta") > 1
 	})
-	h.click("Script · spawn_agent")
+	h.click("Spawned 2 agents")
 	h.until("the nested agent rows", func() bool {
 		return h.hasText("Alpha: Started") && h.hasText("Beta: Started")
 	})
@@ -229,8 +229,8 @@ func TestAScriptWithOtherCallsOrFailureFoldsWithVisibleError(t *testing.T) {
 		return ok
 	})
 	mixed.click(header)
-	mixed.until("the Script step", func() bool { return mixed.hasText("Script · spawn_agent · Read") })
-	mixed.click("Script · spawn_agent · Read")
+	mixed.until("the Script step", func() bool { return mixed.hasText("Spawned 1 agent, read 1 file") })
+	mixed.click("Spawned 1 agent, read 1 file")
 	mixed.until("the nested rows", func() bool { return mixed.hasText("Alpha: Started") && mixed.hasText("Read: /x") })
 
 	failed := build("// Run\nawait tools.droi_workstream.spawn_agent({ title: 'Alpha' });",
@@ -245,15 +245,15 @@ func TestAScriptWithOtherCallsOrFailureFoldsWithVisibleError(t *testing.T) {
 		}
 		return failedHeader != "" && failed.hasText("Go on")
 	})
-	if failed.hasText("Steps") || failed.hasText("Failed to run Script") || failed.hasText("Alpha: Started") {
+	if failed.hasText("Steps") || failed.textCount("Spawned 1 agent") > 0 || failed.hasText("Alpha: Started") {
 		t.Fatalf("a failed Script opened by default: %q", failed.tt.Texts())
 	}
 	failed.click(failedHeader)
-	failed.until("the failed step", func() bool { return failed.hasText("Failed to run Script") })
+	failed.until("the failed step", func() bool { return failed.textCount("Spawned 1 agent") > 0 })
 	if failed.hasText("Alpha: Started") {
 		t.Fatalf("the failed Script detail opened by default: %q", failed.tt.Texts())
 	}
-	failed.click("Failed to run Script")
+	failed.click("Spawned 1 agent")
 	failed.until("the Script failure detail", func() bool { return failed.hasText("Alpha: Started") })
 
 	printed := build("// Run\nawait tools.droi_workstream.spawn_agent({ title: 'Alpha' });",
@@ -265,8 +265,8 @@ func TestAScriptWithOtherCallsOrFailureFoldsWithVisibleError(t *testing.T) {
 		return ok
 	})
 	printed.click(header)
-	printed.until("the Script step", func() bool { return printed.hasText("Script · spawn_agent") })
-	printed.click("Script · spawn_agent")
+	printed.until("the Script step", func() bool { return printed.textCount("Spawned 1 agent") > 0 })
+	printed.click("Spawned 1 agent")
 	printed.until("the printed output", func() bool { return printed.hasText("hello from the script") })
 }
 
@@ -307,12 +307,12 @@ func TestWorkstreamScriptWithTodoWriteAndOutputKeepsCleanRows(t *testing.T) {
 	})
 	h.click(header)
 	h.until("the Script step and chips", func() bool {
-		return h.hasText("Script · create_task · spawn_agent · TodoWrite") && h.hasText("Audit theme") && h.hasText("Theme worker")
+		return h.hasText("Created 1 task, spawned 1 agent") && h.hasText("Audit theme") && h.hasText("Theme worker")
 	})
 	if h.hasText("droi-workstream") {
 		t.Fatalf("a raw Workstream MCP row leaked: %q", h.tt.Texts())
 	}
-	h.click("Script · create_task · spawn_agent · TodoWrite")
+	h.click("Created 1 task, spawned 1 agent")
 	h.until("the Script detail", func() bool {
 		return h.hasText("SOURCE") && h.hasText("Created task and started the worker.") &&
 			h.hasText("Audit theme: Created task") && h.hasText("Theme worker: Started") && h.hasText("TodoWrite")

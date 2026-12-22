@@ -69,7 +69,7 @@ func TestThinkingStateMarkAnimatesWhileRunning(t *testing.T) {
 	h := newHarness(t, thinkingScriptScenario())
 	h.markWorking("executing_tool")
 	h.until("the running Thinking State", func() bool {
-		return h.hasText("Running Script") && h.hasText("Steps")
+		return h.hasText("Running script") && h.hasText("Steps")
 	})
 	before := bytes.Clone(h.tt.Image().Pix)
 	h.clock = h.clock.Add(350 * time.Millisecond)
@@ -119,7 +119,7 @@ func TestThinkingStateReduceMotionStatic(t *testing.T) {
 		tt.Frame()
 		found := false
 		for _, txt := range tt.Texts() {
-			if txt == "Running Script" {
+			if txt == "Running script" {
 				found = true
 				break
 			}

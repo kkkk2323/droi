@@ -200,7 +200,7 @@ func TestThinkingStateUIRunningFailureStaysClosed(t *testing.T) {
 		output string
 	}{
 		{"tool", "Execute", map[string]any{"command": "go test ./..."}, "Failed to run Execute", "boom-output"},
-		{"script", transcript.ScriptTool, map[string]any{"script": "// boom\nthrow new Error('x')"}, "Failed to run Script", "boom-script-output"},
+		{"script", transcript.ScriptTool, map[string]any{"script": "// boom\nthrow new Error('x')"}, "Failed to run script", "boom-script-output"},
 		{"wait", transcript.WaitForScriptTool, map[string]any{"runId": "run-1"}, "Failed to run WaitForScript", "boom-wait-output"},
 	}
 	for _, c := range cases {

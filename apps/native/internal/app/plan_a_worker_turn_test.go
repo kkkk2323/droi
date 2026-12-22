@@ -101,15 +101,15 @@ func TestPlanAWorkerTurnFoldsExecutionAndKeepsReportStep(t *testing.T) {
 	if !h.hasText("Checks passed and I reported the result.") {
 		t.Fatalf("the final reply is missing: %q", h.tt.Texts())
 	}
-	if h.hasText("Script · Execute") || h.hasText("Waited for Script") {
+	if h.hasText("Ran 1 command") || h.hasText("Waited for Script") {
 		t.Fatalf("process steps showed before expanding: %q", h.tt.Texts())
 	}
 	h.click(summaryLabel)
 	h.until("the expanded timeline", func() bool {
-		return h.hasText("Steps") && h.textCount("Thought") >= 4 && h.textCount("Script · Execute") >= 3 &&
-			h.hasText("Edited 1 file") && h.hasText("Script · TodoWrite · report") && h.hasText("Waited for Script")
+		return h.hasText("Steps") && h.textCount("Thought") >= 4 && h.textCount("Ran 1 command") >= 3 &&
+			h.hasText("Edited 1 file") && h.hasText("Sent 1 report") && h.hasText("Waited for Script")
 	})
-	h.click("Script · Execute")
+	h.click("Ran 1 command")
 	h.until("the Script detail and output", func() bool {
 		return h.hasText("SOURCE") && h.hasText("go test ./apps/native/pkg/theme passed")
 	})
