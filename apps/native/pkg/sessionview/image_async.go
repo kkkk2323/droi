@@ -21,7 +21,18 @@ import (
 // Image-heavy Sessions show many artifact thumbnails at once. Decoding them
 // must stay off the UI thread, and the strip keeps only scaled thumbnails
 // until a picture is enlarged.
-const imageDecodeWorkerCount = 4
+const (
+	imageDecodeWorkerCount = 4
+	// imageDecodeMaxPixels matches ui/netimage's limit; a small file can
+	// declare enormous dimensions and make a decoder allocate gigabytes.
+	imageDecodeMaxPixels = 64 << 20
+)
+
+// Decoders are variables so tests can inject a panic, a pause or a call count.
+var (
+	scaledBitmapDecoder = ui.DecodeBitmapScaled
+	fullBitmapDecoder   = ui.DecodeBitmap
+)
 
 type imageDecodeQueue struct {
 	once sync.Once
@@ -200,7 +211,12 @@ func thumbMaxSide(w, h, targetW, targetH int) int {
 	return maxSide
 }
 
-func decodeArtifactThumb(img transcript.Image, targetW, targetH int, job *thumbDecodeJob) (*ui.Bitmap, int, int, bool) {
+func decodeArtifactThumb(img transcript.Image, targetW, targetH int, job *thumbDecodeJob) (bm *ui.Bitmap, origW, origH int, ok bool) {
+	defer func() {
+		if recover() != nil {
+			bm, origW, origH, ok = nil, 0, 0, false
+		}
+	}()
 	if job.canceled.Load() {
 		return nil, 0, 0, false
 	}
@@ -212,7 +228,8 @@ func decodeArtifactThumb(img transcript.Image, targetW, targetH int, job *thumbD
 		return nil, 0, 0, false
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		int64(cfg.Width)*int64(cfg.Height) > imageDecodeMaxPixels {
 		return nil, 0, 0, false
 	}
 	w, h := cfg.Width, cfg.Height
@@ -223,17 +240,22 @@ func decodeArtifactThumb(img transcript.Image, targetW, targetH int, job *thumbD
 	if job.canceled.Load() {
 		return nil, 0, 0, false
 	}
-	bm, err := ui.DecodeBitmapScaled(raw, maxSide)
-	if err != nil || bm == nil {
+	decoded, err := scaledBitmapDecoder(raw, maxSide)
+	if err != nil || decoded == nil {
 		return nil, 0, 0, false
 	}
 	if job.canceled.Load() {
 		return nil, 0, 0, false
 	}
-	return bm, w, h, true
+	return decoded, w, h, true
 }
 
-func decodeFullBitmap(img transcript.Image, job *fullDecodeJob) *ui.Bitmap {
+func decodeFullBitmap(img transcript.Image, job *fullDecodeJob) (bm *ui.Bitmap) {
+	defer func() {
+		if recover() != nil {
+			bm = nil
+		}
+	}()
 	if job.canceled.Load() {
 		return nil
 	}
@@ -244,14 +266,22 @@ func decodeFullBitmap(img transcript.Image, job *fullDecodeJob) *ui.Bitmap {
 	if job.canceled.Load() {
 		return nil
 	}
-	bm, err := ui.DecodeBitmap(raw)
-	if err != nil || bm == nil {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		int64(cfg.Width)*int64(cfg.Height) > imageDecodeMaxPixels {
 		return nil
 	}
 	if job.canceled.Load() {
 		return nil
 	}
-	return bm
+	decoded, err := fullBitmapDecoder(raw)
+	if err != nil || decoded == nil {
+		return nil
+	}
+	if job.canceled.Load() {
+		return nil
+	}
+	return decoded
 }
 
 // jpegExifOrientation reads the EXIF orientation of a JPEG. Rotated
@@ -520,11 +550,8 @@ func (v *View) zoomArtifact(id, label string, entry *artifactThumbEntry) {
 	v.zoomPending = nil
 	v.zoomGen++
 	gen := v.zoomGen
-	if v.zoomJob != nil {
-		v.zoomJob.gen.Store(0)
-		v.zoomJob = nil
-	}
 	src := &zoomSource{id: id, label: label, img: entry.img, rev: entry.rev}
+	v.cancelZoomDecode(zoomJobKey(src.id, src.rev))
 	v.zoomSrc = src
 	v.zoomSettled = false
 	v.zoomImgSig.Set(zoomState{bm: entry.bm, label: label, origW: entry.origW, origH: entry.origH})
@@ -532,8 +559,29 @@ func (v *View) zoomArtifact(id, label string, entry *artifactThumbEntry) {
 	v.startZoomFull(*src, gen)
 }
 
+func zoomJobKey(id string, rev uint64) string {
+	return id + "#" + strconv.FormatUint(rev, 10)
+}
+
+// cancelZoomDecode cancels every full decode except the job with keepKey
+// and drops it from fullJobs, so a queued decode never starts.
+func (v *View) cancelZoomDecode(keepKey string) {
+	for key, job := range v.fullJobs {
+		if key == keepKey {
+			continue
+		}
+		job.canceled.Store(true)
+		job.gen.Store(0)
+		delete(v.fullJobs, key)
+	}
+	if v.zoomJob != nil && v.zoomJob.key != keepKey {
+		v.zoomJob.gen.Store(0)
+		v.zoomJob = nil
+	}
+}
+
 func (v *View) startZoomFull(src zoomSource, gen uint64) {
-	key := src.id + "#" + strconv.FormatUint(src.rev, 10)
+	key := zoomJobKey(src.id, src.rev)
 	if v.fullJobs == nil {
 		v.fullJobs = map[string]*fullDecodeJob{}
 	}
@@ -576,10 +624,7 @@ func (v *View) resumeZoomDecode() {
 // already decoded; a pending artifact enlargement is left ignored.
 func (v *View) showZoom(st zoomState) {
 	v.zoomGen++
-	if v.zoomJob != nil {
-		v.zoomJob.gen.Store(0)
-		v.zoomJob = nil
-	}
+	v.cancelZoomDecode("")
 	if st.bm != nil && (st.origW <= 0 || st.origH <= 0) {
 		st.origW, st.origH = st.bm.Size()
 	}
@@ -592,10 +637,7 @@ func (v *View) showZoom(st zoomState) {
 
 func (v *View) closeZoom() {
 	v.zoomGen++
-	if v.zoomJob != nil {
-		v.zoomJob.gen.Store(0)
-		v.zoomJob = nil
-	}
+	v.cancelZoomDecode("")
 	v.zoomSrc = nil
 	v.zoomSettled = false
 	v.zoomPending = nil

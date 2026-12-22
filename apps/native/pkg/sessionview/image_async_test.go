@@ -3,11 +3,13 @@ package sessionview
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"image"
 	"image/color"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,21 +24,21 @@ import (
 
 // asyncBlockDecodeWorkers occupies every decode worker until release is
 // called, so tests can observe the UI before a picture arrives.
-func asyncBlockDecodeWorkers(t *testing.T) (release func()) {
+func asyncBlockDecodeWorkersCount(t *testing.T, count int) (release func()) {
 	t.Helper()
 	gate := make(chan struct{})
-	started := make(chan struct{}, imageDecodeWorkerCount)
+	started := make(chan struct{}, count)
 	var once sync.Once
 	var wg sync.WaitGroup
-	wg.Add(imageDecodeWorkerCount)
-	for range imageDecodeWorkerCount {
+	wg.Add(count)
+	for range count {
 		enqueueImageDecode(func() {
 			started <- struct{}{}
 			<-gate
 			wg.Done()
 		}, false)
 	}
-	for range imageDecodeWorkerCount {
+	for range count {
 		select {
 		case <-started:
 		case <-time.After(5 * time.Second):
@@ -52,6 +54,38 @@ func asyncBlockDecodeWorkers(t *testing.T) (release func()) {
 	}
 	t.Cleanup(release)
 	return release
+}
+
+func asyncBlockDecodeWorkers(t *testing.T) (release func()) {
+	t.Helper()
+	return asyncBlockDecodeWorkersCount(t, imageDecodeWorkerCount)
+}
+
+// asyncDrainDecodeWorkers occupies every worker and returns once all of
+// them reached the barrier, so earlier queued work has finished.
+func asyncDrainDecodeWorkers(t *testing.T) {
+	t.Helper()
+	gate := make(chan struct{})
+	started := make(chan struct{}, imageDecodeWorkerCount)
+	var wg sync.WaitGroup
+	wg.Add(imageDecodeWorkerCount)
+	for range imageDecodeWorkerCount {
+		enqueueImageDecode(func() {
+			started <- struct{}{}
+			<-gate
+			wg.Done()
+		}, false)
+	}
+	for range imageDecodeWorkerCount {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			close(gate)
+			t.Fatal("decode workers did not drain")
+		}
+	}
+	close(gate)
+	wg.Wait()
 }
 
 func asyncEntryForColor(v *View, want [3]int) *artifactThumbEntry {
@@ -392,10 +426,11 @@ func TestArtifactZoomAsyncFullAndLateResults(t *testing.T) {
 	if len(v.fullJobs) != 1 || v.zoomJob != job0 {
 		t.Fatalf("same picture started another decode: jobs=%d same=%v", len(v.fullJobs), v.zoomJob == job0)
 	}
-	// Opening another picture before the first finishes leaves the first late.
+	// Opening another picture before the first finishes cancels and drops
+	// the first decode; a queued one never starts.
 	v.zoomArtifact(e1.id, "Picture from Script", e1)
-	if len(v.fullJobs) != 2 || v.zoomJob == job0 || job0.gen.Load() != 0 {
-		t.Fatalf("switching picture did not ignore the old decode: jobs=%d oldGen=%d", len(v.fullJobs), job0.gen.Load())
+	if len(v.fullJobs) != 1 || v.zoomJob == job0 || !job0.canceled.Load() || job0.gen.Load() != 0 || v.fullJobs[job0.key] != nil {
+		t.Fatalf("switching picture did not cancel and drop the old decode: jobs=%d oldCanceled=%v oldGen=%d", len(v.fullJobs), job0.canceled.Load(), job0.gen.Load())
 	}
 	release()
 	imgHeavyWaitUntil(t, tt, "second picture full resolution", 5*time.Second, func() bool {
@@ -406,7 +441,7 @@ func TestArtifactZoomAsyncFullAndLateResults(t *testing.T) {
 		w, h := st.bm.Size()
 		return w == dims[1][0] && h == dims[1][1]
 	})
-	imgHeavyWaitUntil(t, tt, "old full decode finishes ignored", 5*time.Second, func() bool {
+	imgHeavyWaitUntil(t, tt, "current full decode settles", 5*time.Second, func() bool {
 		return len(v.fullJobs) == 0
 	})
 	for range 3 {
@@ -471,6 +506,490 @@ func TestArtifactZoomAsyncFullAndLateResults(t *testing.T) {
 		}
 		tt.Frame()
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// A panicking thumbnail decoder becomes a failed decode: the worker keeps
+// running, the next picture still decodes, and the failed picture clears its
+// pending state instead of leaving a placeholder forever.
+func TestArtifactThumbDecodePanicBecomesFailure(t *testing.T) {
+	colors := []color.RGBA{
+		{R: 220, G: 50, B: 50, A: 255},
+		{R: 40, G: 180, B: 70, A: 255},
+	}
+	dims := [][2]int{{400, 300}, {300, 500}}
+	fx := imgHeavyBuildCheck("asyncpanic", colors, dims)
+	k := imgHeavyKit()
+	asyncDrainDecodeWorkers(t)
+	orig := scaledBitmapDecoder
+	var calls atomic.Int64
+	started := make(chan struct{})
+	proceed := make(chan struct{})
+	var proceedOnce sync.Once
+	scaledBitmapDecoder = func(raw []byte, maxSide int) (*ui.Bitmap, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-proceed
+			panic("thumbnail decoder panic")
+		}
+		return orig(raw, maxSide)
+	}
+	openProceed := func() { proceedOnce.Do(func() { close(proceed) }) }
+	releaseWorkers := asyncBlockDecodeWorkersCount(t, imageDecodeWorkerCount-1)
+	defer func() {
+		openProceed()
+		releaseWorkers()
+		asyncDrainDecodeWorkers(t)
+		scaledBitmapDecoder = orig
+	}()
+	ctl, v, tt := imgHeavyStartCheck(t, fx, k)
+	defer func() {
+		tt.Close()
+		v.Release()
+		ctl.Close()
+	}()
+	imgHeavyWaitUntil(t, tt, "placeholders for panicking decode", 5*time.Second, func() bool {
+		return imgHeavyCountPicButtons(tt) == len(colors)
+	})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("thumbnail decoder did not start")
+	}
+	buttons := imgHeavyVisiblePicButtons(tt)
+	if len(buttons) != len(colors) {
+		t.Fatalf("visible placeholders = %d, want %d", len(buttons), len(colors))
+	}
+	b := buttons[0].Bounds
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	if v.zoomPending == nil {
+		t.Fatal("click before the thumbnail finished was not queued")
+	}
+	openProceed()
+	imgHeavyWaitUntil(t, tt, "panicking thumb failed and next decoded", 5*time.Second, func() bool {
+		failed, ready := false, false
+		for _, e := range v.thumbCache {
+			if e.failed && e.bm == nil && e.job == nil && e.pendingRev == 0 && e.pendingW == 0 && e.pendingH == 0 {
+				failed = true
+			}
+			if e.bm != nil && e.bmRev == e.rev && !e.failed && e.pendingRev == 0 {
+				ready = true
+			}
+		}
+		return failed && ready
+	})
+	if calls.Load() < 2 {
+		t.Fatalf("decoder calls = %d, want at least 2", calls.Load())
+	}
+	for range 3 {
+		tt.Frame()
+	}
+	if v.Zoomed() {
+		t.Fatal("panicked thumbnail opened the enlarge dialog")
+	}
+	if v.zoomPending != nil {
+		t.Fatal("panicked thumbnail kept a pending enlarge click")
+	}
+	if n := imgHeavyCountPicButtons(tt); n != 1 {
+		t.Fatalf("visible pictures after panicked thumbnail = %d, want 1", n)
+	}
+}
+
+// A panicking full decoder keeps the thumbnail dialog open and lets the next
+// full decode run.
+func TestArtifactFullDecodePanicKeepsThumbnail(t *testing.T) {
+	colors := []color.RGBA{{R: 220, G: 50, B: 50, A: 255}}
+	dims := [][2]int{{400, 300}}
+	fx := imgHeavyBuildCheck("asyncfullpanic", colors, dims)
+	k := imgHeavyKit()
+	asyncDrainDecodeWorkers(t)
+	orig := fullBitmapDecoder
+	var calls atomic.Int64
+	fullBitmapDecoder = func(raw []byte) (*ui.Bitmap, error) {
+		if calls.Add(1) == 1 {
+			panic("full decoder panic")
+		}
+		return orig(raw)
+	}
+	defer func() {
+		asyncDrainDecodeWorkers(t)
+		fullBitmapDecoder = orig
+	}()
+	ctl, v, tt := imgHeavyStartCheck(t, fx, k)
+	defer func() {
+		tt.Close()
+		v.Release()
+		ctl.Close()
+	}()
+	imgHeavyWaitUntil(t, tt, "thumbnail for full panic", 5*time.Second, func() bool {
+		return asyncAllThumbsReady(v, 1)
+	})
+	tt.Frame()
+	buttons := imgHeavyVisiblePicButtons(tt)
+	if len(buttons) != 1 {
+		t.Fatalf("visible pictures = %d, want 1", len(buttons))
+	}
+	b := buttons[0].Bounds
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "dialog before full panic", 5*time.Second, func() bool {
+		return v.Zoomed()
+	})
+	thumb := v.zoomImgSig.Peek().bm
+	imgHeavyWaitUntil(t, tt, "panicked full decode applied", 5*time.Second, func() bool {
+		return v.zoomJob == nil && v.zoomSettled && len(v.fullJobs) == 0
+	})
+	tt.Frame()
+	if !v.Zoomed() || v.zoomImgSig.Peek().bm != thumb {
+		t.Fatal("panicked full decode did not keep the thumbnail dialog open")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleDialog, "Enlarged image"); !ok {
+		t.Fatal("enlarged image dialog disappeared after full decode panic")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Frame()
+	buttons = imgHeavyVisiblePicButtons(tt)
+	if len(buttons) != 1 {
+		t.Fatalf("visible pictures after close = %d, want 1", len(buttons))
+	}
+	b = buttons[0].Bounds
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "full picture after panic", 5*time.Second, func() bool {
+		st := v.zoomImgSig.Peek()
+		if st.bm == nil {
+			return false
+		}
+		w, h := st.bm.Size()
+		return w == dims[0][0] && h == dims[0][1]
+	})
+	if calls.Load() < 2 {
+		t.Fatalf("full decoder calls = %d, want at least 2", calls.Load())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+}
+
+func asyncJPEGWithHeaderSize(t *testing.T, w, h int) []byte {
+	t.Helper()
+	raw, _ := imgHeavyPatternJPEG(17, 16, 16, color.RGBA{R: 120, G: 160, B: 200, A: 255})
+	for i := 2; i+9 <= len(raw); {
+		if raw[i] != 0xff {
+			break
+		}
+		marker := raw[i+1]
+		if marker == 0xda {
+			break
+		}
+		size := int(binary.BigEndian.Uint16(raw[i+2:]))
+		if size < 2 || i+2+size > len(raw) {
+			break
+		}
+		if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+			raw[i+5], raw[i+6] = byte(h>>8), byte(h)
+			raw[i+7], raw[i+8] = byte(w>>8), byte(w)
+			return raw
+		}
+		i += 2 + size
+	}
+	t.Fatal("jpeg has no SOF segment")
+	return nil
+}
+
+func asyncAllocBytes(fn func()) uint64 {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// A tiny file that announces enormous dimensions is refused before decoding,
+// with small allocation in both the thumbnail and full-size paths.
+func TestArtifactOverLimitImageIsRefusedCheaply(t *testing.T) {
+	cases := []struct {
+		name string
+		w, h int
+	}{
+		{name: "just_over", w: 8193, h: 8192},
+		{name: "huge_header", w: 65535, h: 65535},
+	}
+	const allocLimit = 1 << 20
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			raw := asyncJPEGWithHeaderSize(t, c.w, c.h)
+			if len(raw) > 4<<10 {
+				t.Fatalf("test file = %d bytes, want a small file", len(raw))
+			}
+			cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+			if err != nil || cfg.Width != c.w || cfg.Height != c.h {
+				t.Fatalf("header size = %dx%d (%v), want %dx%d", cfg.Width, cfg.Height, err, c.w, c.h)
+			}
+			img := transcript.Image{MediaType: "image/jpeg", Data: base64.StdEncoding.EncodeToString(raw)}
+			var bm *ui.Bitmap
+			var ok bool
+			thumbAlloc := asyncAllocBytes(func() {
+				bm, _, _, ok = decodeArtifactThumb(img, 192, 128, &thumbDecodeJob{})
+			})
+			if ok || bm != nil {
+				t.Fatal("over-limit thumbnail decoded")
+			}
+			if thumbAlloc > allocLimit {
+				t.Fatalf("over-limit thumbnail allocated %d bytes, want <= %d", thumbAlloc, allocLimit)
+			}
+			var full *ui.Bitmap
+			fullAlloc := asyncAllocBytes(func() {
+				full = decodeFullBitmap(img, &fullDecodeJob{})
+			})
+			if full != nil {
+				t.Fatal("over-limit full picture decoded")
+			}
+			if fullAlloc > allocLimit {
+				t.Fatalf("over-limit full picture allocated %d bytes, want <= %d", fullAlloc, allocLimit)
+			}
+			t.Logf("%dx%d file bytes=%d thumbnail alloc=%d full alloc=%d", c.w, c.h, len(raw), thumbAlloc, fullAlloc)
+		})
+	}
+}
+
+// Closing the dialog cancels a queued full decode and drops it from fullJobs,
+// so the canceled decode never starts; opening the same picture again shows
+// the full picture.
+func TestArtifactZoomCloseCancelsQueuedFullDecode(t *testing.T) {
+	colors := []color.RGBA{{R: 220, G: 50, B: 50, A: 255}}
+	dims := [][2]int{{400, 300}}
+	fx := imgHeavyBuildCheck("asyncclosequeued", colors, dims)
+	k := imgHeavyKit()
+	ctl, v, tt := imgHeavyStartCheck(t, fx, k)
+	defer func() {
+		tt.Close()
+		v.Release()
+		ctl.Close()
+	}()
+	imgHeavyWaitUntil(t, tt, "thumbnail for close cancel", 5*time.Second, func() bool {
+		return asyncAllThumbsReady(v, 1)
+	})
+	tt.Frame()
+	asyncDrainDecodeWorkers(t)
+	orig := fullBitmapDecoder
+	var calls atomic.Int64
+	fullBitmapDecoder = func(raw []byte) (*ui.Bitmap, error) {
+		calls.Add(1)
+		return orig(raw)
+	}
+	releaseWorkers := asyncBlockDecodeWorkers(t)
+	defer func() {
+		releaseWorkers()
+		asyncDrainDecodeWorkers(t)
+		fullBitmapDecoder = orig
+	}()
+	buttons := imgHeavyVisiblePicButtons(tt)
+	if len(buttons) != 1 {
+		t.Fatalf("visible pictures = %d, want 1", len(buttons))
+	}
+	b := buttons[0].Bounds
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "dialog with queued full decode", 5*time.Second, func() bool {
+		return v.Zoomed()
+	})
+	job := v.zoomJob
+	if job == nil || len(v.fullJobs) != 1 || job.canceled.Load() {
+		t.Fatalf("queued full decode state: job=%v jobs=%d canceled=%v", job, len(v.fullJobs), job != nil && job.canceled.Load())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Frame()
+	if v.Zoomed() {
+		t.Fatal("Escape did not close the dialog")
+	}
+	if !job.canceled.Load() || job.gen.Load() != 0 || len(v.fullJobs) != 0 || v.zoomJob != nil {
+		t.Fatalf("close left the full decode: canceled=%v gen=%d jobs=%d zoomJob=%v", job.canceled.Load(), job.gen.Load(), len(v.fullJobs), v.zoomJob)
+	}
+	if st := v.zoomImgSig.Peek(); st.bm != nil || st.label != "" {
+		t.Fatalf("zoom state retained after close: %+v", st)
+	}
+	releaseWorkers()
+	asyncDrainDecodeWorkers(t)
+	for range 3 {
+		tt.Frame()
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("canceled queued full decode started %d times", calls.Load())
+	}
+	buttons = imgHeavyVisiblePicButtons(tt)
+	if len(buttons) != 1 {
+		t.Fatalf("visible pictures after close = %d, want 1", len(buttons))
+	}
+	b = buttons[0].Bounds
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "full picture after reopen", 5*time.Second, func() bool {
+		st := v.zoomImgSig.Peek()
+		if st.bm == nil {
+			return false
+		}
+		w, h := st.bm.Size()
+		return w == dims[0][0] && h == dims[0][1]
+	})
+	if calls.Load() < 1 {
+		t.Fatal("reopened picture did not start a full decode")
+	}
+	imgHeavyWaitUntil(t, tt, "reopened full decode settles", 5*time.Second, func() bool {
+		return v.zoomJob == nil && len(v.fullJobs) == 0
+	})
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Frame()
+	if v.Zoomed() {
+		t.Fatal("Escape did not close the reopened dialog")
+	}
+}
+
+// Switching to another picture cancels and drops the first queued full decode
+// so only the new picture decodes.
+func TestArtifactZoomSwitchCancelsQueuedFullDecode(t *testing.T) {
+	colors := []color.RGBA{
+		{R: 220, G: 50, B: 50, A: 255},
+		{R: 40, G: 180, B: 70, A: 255},
+	}
+	dims := [][2]int{{400, 300}, {640, 360}}
+	fx := imgHeavyBuildCheck("asyncswitchqueued", colors, dims)
+	k := imgHeavyKit()
+	ctl, v, tt := imgHeavyStartCheck(t, fx, k)
+	defer func() {
+		tt.Close()
+		v.Release()
+		ctl.Close()
+	}()
+	imgHeavyWaitUntil(t, tt, "thumbnails for switch cancel", 5*time.Second, func() bool {
+		return asyncAllThumbsReady(v, len(colors))
+	})
+	tt.Frame()
+	e0 := asyncEntryForColor(v, fx.avg[0])
+	e1 := asyncEntryForColor(v, fx.avg[1])
+	if e0 == nil || e1 == nil {
+		t.Fatal("thumbnail entries for switch not found")
+	}
+	asyncDrainDecodeWorkers(t)
+	orig := fullBitmapDecoder
+	var calls atomic.Int64
+	fullBitmapDecoder = func(raw []byte) (*ui.Bitmap, error) {
+		calls.Add(1)
+		return orig(raw)
+	}
+	releaseWorkers := asyncBlockDecodeWorkers(t)
+	defer func() {
+		releaseWorkers()
+		asyncDrainDecodeWorkers(t)
+		fullBitmapDecoder = orig
+	}()
+	v.zoomArtifact(e0.id, "Picture from Script", e0)
+	job0 := v.zoomJob
+	if job0 == nil || len(v.fullJobs) != 1 {
+		t.Fatalf("first full decode not queued: jobs=%d", len(v.fullJobs))
+	}
+	v.zoomArtifact(e1.id, "Picture from Script", e1)
+	if len(v.fullJobs) != 1 || v.zoomJob == job0 || !job0.canceled.Load() || job0.gen.Load() != 0 || v.fullJobs[job0.key] != nil {
+		t.Fatalf("switch left the first decode: jobs=%d canceled=%v gen=%d", len(v.fullJobs), job0.canceled.Load(), job0.gen.Load())
+	}
+	releaseWorkers()
+	imgHeavyWaitUntil(t, tt, "second full picture after switch", 5*time.Second, func() bool {
+		st := v.zoomImgSig.Peek()
+		if st.bm == nil {
+			return false
+		}
+		w, h := st.bm.Size()
+		return w == dims[1][0] && h == dims[1][1]
+	})
+	asyncDrainDecodeWorkers(t)
+	if calls.Load() != 1 {
+		t.Fatalf("full decoder calls after switch = %d, want 1", calls.Load())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Frame()
+}
+
+// A full decode that already started may finish after the dialog closes, but
+// its bitmap never reaches the view.
+func TestArtifactZoomCloseDropsStartedFullDecode(t *testing.T) {
+	colors := []color.RGBA{{R: 220, G: 50, B: 50, A: 255}}
+	dims := [][2]int{{400, 300}}
+	fx := imgHeavyBuildCheck("asyncclosestarted", colors, dims)
+	k := imgHeavyKit()
+	asyncDrainDecodeWorkers(t)
+	orig := fullBitmapDecoder
+	started := make(chan struct{})
+	proceed := make(chan struct{})
+	var startedOnce, proceedOnce sync.Once
+	fullBitmapDecoder = func(raw []byte) (*ui.Bitmap, error) {
+		startedOnce.Do(func() { close(started) })
+		<-proceed
+		return orig(raw)
+	}
+	openProceed := func() { proceedOnce.Do(func() { close(proceed) }) }
+	defer func() {
+		openProceed()
+		asyncDrainDecodeWorkers(t)
+		fullBitmapDecoder = orig
+	}()
+	ctl, v, tt := imgHeavyStartCheck(t, fx, k)
+	defer func() {
+		tt.Close()
+		v.Release()
+		ctl.Close()
+	}()
+	imgHeavyWaitUntil(t, tt, "thumbnail for started close", 5*time.Second, func() bool {
+		return asyncAllThumbsReady(v, 1)
+	})
+	tt.Frame()
+	buttons := imgHeavyVisiblePicButtons(tt)
+	if len(buttons) != 1 {
+		t.Fatalf("visible pictures = %d, want 1", len(buttons))
+	}
+	b := buttons[0].Bounds
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "dialog before started close", 5*time.Second, func() bool {
+		return v.Zoomed()
+	})
+	job := v.zoomJob
+	if job == nil {
+		t.Fatal("full decode job missing")
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("full decode did not start")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Frame()
+	if v.Zoomed() {
+		t.Fatal("Escape did not close the dialog")
+	}
+	if !job.canceled.Load() || job.gen.Load() != 0 || len(v.fullJobs) != 0 || v.zoomJob != nil {
+		t.Fatalf("close left the started full decode: canceled=%v gen=%d jobs=%d", job.canceled.Load(), job.gen.Load(), len(v.fullJobs))
+	}
+	openProceed()
+	asyncDrainDecodeWorkers(t)
+	for range 4 {
+		tt.Frame()
+	}
+	if v.Zoomed() {
+		t.Fatal("dialog reopened after a closed full decode finished")
+	}
+	if st := v.zoomImgSig.Peek(); st.bm != nil || st.label != "" {
+		t.Fatalf("late full decode reached the zoom state: %+v", st)
+	}
+	for _, bm := range imgHeavyCollectBitmaps(v, tt) {
+		if bm.w == dims[0][0] && bm.h == dims[0][1] {
+			t.Fatalf("late full bitmap reached the view: %dx%d", bm.w, bm.h)
+		}
 	}
 }
 
