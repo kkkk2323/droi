@@ -473,8 +473,8 @@ func (v *View) rowTrigger(open *ui.Signal[bool], label string) *ui.CollapsiblePa
 
 // toolRow is a ToolRow: icon, name, the input's summary, the diff's
 // counts, and whether it ran; it opens to the input and the result. A
-// TaskOutput or TaskStop call shows the subagent it is about, with a button
-// to its Session.
+// TaskOutput, TaskStop or WaitFor call with a subagent target shows the
+// subagent it is about, with a button to its Session.
 func (v *View) toolRow(slot *rowSlot) {
 	ui.DynamicOn(func() *transcript.ToolCall { return slot.data.Get().call }, func(call *transcript.ToolCall) {
 		if call == nil {

@@ -4,10 +4,15 @@ import {
   buildTranscript,
   formatDuration,
   formatTurnEnd,
+  isWaitTool,
   reuseUnchanged,
+  scriptRunOf,
   toolResultImages,
   toolResultText,
   turnEnds,
+  WAIT_FOR_SCRIPT_TOOL,
+  WAIT_FOR_TOOL,
+  type ToolUseBlock,
 } from './transcript'
 
 const message = (
@@ -151,6 +156,86 @@ describe('buildTranscript', () => {
     expect(first.calls[1]!.nested).toBeUndefined()
     expect(second.calls.map((c) => c.use.id)).toEqual(['wait'])
     expect(second.calls[0]!.nested!.map((c) => c.use.id)).toEqual(['run-5'])
+  })
+
+  test('WaitFor binds to known Script runs, including nested <runId>_<n> targets', () => {
+    const nested = (id: string, name: string, outer: string) =>
+      message('assistant', [
+        {
+          type: 'tool_use',
+          id,
+          name,
+          input: {},
+          scriptExecution: { runId: outer, outerToolUseId: outer },
+        },
+      ])
+    const entries = buildTranscript([
+      message('user', [{ type: 'text', text: 'go' }]),
+      message('assistant', [
+        {
+          type: 'tool_use',
+          id: 'run_1',
+          name: 'Script',
+          input: { script: 'await tools.Read({})' },
+        },
+      ]),
+      nested('run_1-1', 'Read', 'run_1'),
+      message('assistant', [
+        { type: 'tool_use', id: 'w1', name: WAIT_FOR_TOOL, input: { id: 'run_1', action: 'wait' } },
+      ]),
+      nested('run_1-2', 'Execute', 'run_1'),
+      message('assistant', [
+        {
+          type: 'tool_use',
+          id: 'w2',
+          name: WAIT_FOR_TOOL,
+          input: { id: 'run_1_0', action: 'wait' },
+        },
+      ]),
+      nested('run_1-3', 'Grep', 'run_1'),
+      message('assistant', [
+        {
+          type: 'tool_use',
+          id: 'w3',
+          name: WAIT_FOR_TOOL,
+          input: { id: 'task_1', action: 'status' },
+        },
+      ]),
+      nested('run_1-4', 'LS', 'run_1'),
+    ])
+    const blocks = entries.flatMap((entry) => entry.blocks)
+    const calls = blocks.flatMap((block) => (block.kind === 'tools' ? block.calls : []))
+    const script = calls.find((call) => call.use.id === 'run_1')
+    const w1 = calls.find((call) => call.use.id === 'w1')
+    const w2 = calls.find((call) => call.use.id === 'w2')
+    const w3 = calls.find((call) => call.use.id === 'w3')
+    expect(script?.nested?.map((call) => call.use.id)).toEqual(['run_1-1'])
+    expect(w1?.nested?.map((call) => call.use.id)).toEqual(['run_1-2'])
+    expect(w2?.nested?.map((call) => call.use.id)).toEqual(['run_1-3', 'run_1-4'])
+    expect(w3?.nested).toBeUndefined()
+  })
+
+  test('scriptRunOf resolves WaitFor targets only against known Script runs', () => {
+    const wait = {
+      type: 'tool_use',
+      id: 'w',
+      name: WAIT_FOR_TOOL,
+      input: { id: 'run-1' },
+    } as ToolUseBlock
+    const nested = { ...wait, input: { id: 'run-1_0' } } as ToolUseBlock
+    const task = { ...wait, input: { id: 'task_1' } } as ToolUseBlock
+    const legacy = {
+      ...wait,
+      name: WAIT_FOR_SCRIPT_TOOL,
+      input: { toolCallId: 'run-1' },
+    } as ToolUseBlock
+    expect(scriptRunOf(wait)).toBe('run-1')
+    expect(scriptRunOf(wait, new Set(['run-1']))).toBe('run-1')
+    expect(scriptRunOf(nested, new Set(['run-1']))).toBe('run-1')
+    expect(scriptRunOf(task, new Set(['run-1']))).toBeNull()
+    expect(scriptRunOf(legacy, new Set())).toBe('run-1')
+    expect(isWaitTool(WAIT_FOR_TOOL) && isWaitTool(WAIT_FOR_SCRIPT_TOOL)).toBe(true)
+    expect(isWaitTool('Task')).toBe(false)
   })
 
   test("a Script's call whose run is not in the transcript stays a call of its own", () => {

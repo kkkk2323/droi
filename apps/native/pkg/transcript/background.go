@@ -390,7 +390,8 @@ func readJobMessage(m *protocol.FactoryDroidMessage) *jobMessage {
 			if !bytes.Contains(b.Raw, []byte(`"command"`)) &&
 				!bytes.Contains(b.Raw, []byte(`"summary"`)) &&
 				!bytes.Contains(b.Raw, []byte(ScriptTool)) &&
-				!bytes.Contains(b.Raw, []byte(WaitForScriptTool)) {
+				!bytes.Contains(b.Raw, []byte(WaitForScriptTool)) &&
+				!bytes.Contains(b.Raw, []byte(WaitForTool)) {
 				continue
 			}
 			if id, name, ok := toolUseMeta(b.Raw); ok {
@@ -632,7 +633,7 @@ func (jr *JobReader) ReadFrom(messages []protocol.FactoryDroidMessage, knownPref
 							}
 							jr.order = append(jr.order, s.run)
 							u.addedJobs = append(u.addedJobs, s.run)
-						case s.status != "running" && s.status != "stalled" && name == WaitForScriptTool:
+						case s.status != "running" && s.status != "stalled" && IsWaitTool(name):
 							prevEnd, hadPrev := jr.ends[s.run]
 							u.endUndos = append(u.endUndos, jobEndUndo{id: s.run, hadPrev: hadPrev, prev: prevEnd})
 							jr.ends[s.run] = jobEndRec{at: at, status: s.status}
@@ -727,8 +728,8 @@ func (j *Job) withUse(use protocol.ToolUse) {
 	}
 }
 
-// runAnswer is the run a Script or WaitForScript answer is about and the
-// status it gave, from its closing JSON.
+// runAnswer is the run a Script or wait answer is about and the status it
+// gave, from its closing JSON.
 func runAnswer(r *protocol.ToolResult) (run, status string) {
 	return runAnswerFromTexts(textParts(r))
 }

@@ -10,6 +10,7 @@ import {
   toolSummaryParts,
   truncateLines,
 } from '@droi/daemon-layer/tool-calls'
+import { isScriptCall } from '@droi/daemon-layer/script-runs'
 import type { ToolCall } from '@droi/daemon-layer/transcript'
 import type { DiffLine } from '@droi/daemon-layer/tool-calls'
 import {
@@ -77,9 +78,9 @@ export function ToolCluster({ calls }: { calls: ToolCall[] }) {
       <Folded fold={fold}>
         <View style={[styles.rows, { borderLeftColor: colors.border }]}>
           {calls.map((call) =>
-            call.nested ? (
+            isScriptCall(call) ? (
               <ScriptGroup key={call.use.id} call={call}>
-                {call.nested.map((inner) => (
+                {(call.nested ?? []).map((inner) => (
                   <ToolRow key={inner.use.id} call={inner} />
                 ))}
               </ScriptGroup>

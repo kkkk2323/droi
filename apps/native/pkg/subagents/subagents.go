@@ -210,15 +210,23 @@ const (
 	TaskStopTool   = "TaskStop"
 )
 
-// TaskTarget is the subagent a TaskOutput or TaskStop call is about: its
-// task_id, the subagent's Session id or the start of it. "" for any other
-// call.
+// TaskTarget is the subagent a TaskOutput, TaskStop or WaitFor call is about:
+// its task_id (or WaitFor's id), the subagent's Session id or the start of
+// it. "" for any other call. The caller still matches it against known
+// subagent Sessions, so a Script id or PID never matches one.
 func TaskTarget(call *transcript.ToolCall) string {
-	if call.Use.Name != TaskOutputTool && call.Use.Name != TaskStopTool {
-		return ""
+	switch call.Use.Name {
+	case TaskOutputTool, TaskStopTool:
+		id, _ := call.Input["task_id"].(string)
+		return strings.TrimSpace(id)
+	case transcript.WaitForTool:
+		id, _ := call.Input["id"].(string)
+		if strings.TrimSpace(id) == "" {
+			id, _ = call.Input["task_id"].(string)
+		}
+		return strings.TrimSpace(id)
 	}
-	id, _ := call.Input["task_id"].(string)
-	return strings.TrimSpace(id)
+	return ""
 }
 
 // SubagentName turns `explorer` into `Explorer`, the way the Daemon titles the

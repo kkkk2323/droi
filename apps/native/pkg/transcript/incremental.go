@@ -1448,15 +1448,21 @@ func (bl *Builder) makeCall(d *decodedBlock, result *protocol.ToolResult, starte
 		c.EndedAt = resultAt
 	}
 	c.Queued = queuedStateOf(&c, bl.queuedResolved)
-	run := ScriptRunOf(d.use, c.Input)
-	if p := d.call; run == "" && p != nil && p.Result == c.Result && p.Queued == c.Queued && !p.Lifecycle && p.Nested == nil && p.StartedAt == c.StartedAt && p.EndedAt == c.EndedAt {
+	run, nested := ScriptWatchOf(d.use, c.Input, bl.knownScriptRun)
+	if p := d.call; run == "" && p != nil && p.Result == c.Result && p.Queued == c.Queued && !p.Lifecycle && !p.WaitNested && p.Nested == nil && p.StartedAt == c.StartedAt && p.EndedAt == c.EndedAt {
 		return p, ""
 	}
 	c.Lifecycle = run != ""
+	c.WaitNested = nested
 	call := new(ToolCall)
 	*call = c
 	bl.newCallSrc[call] = d
 	return call, run
+}
+
+func (bl *Builder) knownScriptRun(id string) bool {
+	d := bl.starters[id]
+	return d != nil && d.use.Name == ScriptTool && d.use.ScriptExecution == nil
 }
 
 func (bl *Builder) hasWatcherLoc(useID string) bool {
@@ -2135,7 +2141,7 @@ func (bl *Builder) canonical(c *ToolCall) *ToolCall {
 	if d == nil {
 		return c
 	}
-	if p := d.call; p != nil && p.Result == c.Result && p.Queued == c.Queued && p.Lifecycle == c.Lifecycle && p.StartedAt == c.StartedAt && p.EndedAt == c.EndedAt && slices.Equal(p.Nested, c.Nested) {
+	if p := d.call; p != nil && p.Result == c.Result && p.Queued == c.Queued && p.Lifecycle == c.Lifecycle && p.WaitNested == c.WaitNested && p.StartedAt == c.StartedAt && p.EndedAt == c.EndedAt && slices.Equal(p.Nested, c.Nested) {
 		return p
 	}
 	d.call = c

@@ -7,12 +7,12 @@ description: Use Droi's native Markdown UI blocks (plot, diff, metrics/cards, ::
 
 Droi draws a few reply blocks natively. Use them instead of HTML, images, or a `<droid-visualization>` whenever the block fits: they follow Light, Dark and Solarized, keep the reply selectable and copyable as Markdown, and stream cleanly.
 
-| Need | Use |
-| --- | --- |
-| Line, area, bar or pie chart of numbers | a `plot` fence |
-| Unified diff to review | a `diff` fence |
-| KPI strip of numbers with deltas | a `metrics` fence (alias `cards`) |
-| Tabbed report with Markdown or other blocks inside | `:::tabs` with `:::tab[Label]` |
+| Need                                                                             | Use                                              |
+| -------------------------------------------------------------------------------- | ------------------------------------------------ |
+| Line, area, bar or pie chart of numbers                                          | a `plot` fence                                   |
+| Unified diff to review                                                           | a `diff` fence                                   |
+| KPI strip of numbers with deltas                                                 | a `metrics` fence (alias `cards`)                |
+| Tabbed report with Markdown or other blocks inside                               | `:::tabs` with `:::tab[Label]`                   |
 | Custom interactive controls (sliders, buttons), free HTML/SVG/canvas, bespoke D3 | `<droid-visualization>...</droid-visualization>` |
 
 Do not wrap a native block in `<json-render>` or `<droid-visualization>`. Do not hand-draw a chart as ASCII or SVG when `plot` can show it.
@@ -64,13 +64,15 @@ Do not wrap a native block in `<json-render>` or `<droid-visualization>`. Do not
 ````markdown
 :::tabs
 :::tab[Summary]
+
 ### Result
 
 | Check | Status |
-| --- | --- |
+| ----- | ------ |
 | Tests | Passed |
 
 :::tab[Chart]
+
 ```plot title="Latency"
 [{"x":"Mon","p95":120},{"x":"Tue","p95":110}]
 ```

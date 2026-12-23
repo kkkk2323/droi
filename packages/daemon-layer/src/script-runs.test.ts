@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import {
+  hasScriptEnvelope,
+  isScriptCall,
   leafCalls,
   readScriptRun,
   scriptSource,
@@ -103,6 +105,7 @@ describe('scriptSource', () => {
       scriptSource(call('Script', { script: 'text(inputs.body)', inputs: { body: 'hi', n: 3 } })),
     ).toEqual({ script: 'text(inputs.body)', inputs: [{ name: 'body', text: 'hi' }] })
     expect(scriptSource(call('WaitForScript', { toolCallId: 'run-1' }))).toBeNull()
+    expect(scriptSource(call('WaitFor', { id: 'run-1' }))).toBeNull()
   })
 })
 
@@ -134,6 +137,40 @@ describe('scriptSummary', () => {
     expect(scriptSummary(call('WaitForScript', { toolCallId: 'run-1', action: 'wait' }))).toBe(
       'continued',
     )
+    expect(scriptSummary(call('WaitFor', { id: 'run-1' }))).toBe('continued')
+    expect(scriptSummary(call('WaitFor', { id: 'run-1', action: 'wait' }))).toBe('continued')
+    expect(scriptSummary(call('WaitFor', { id: 'run-1', action: 'status' }))).toBe('checked')
+    expect(scriptSummary(call('WaitFor', { id: 'run-1', action: 'kill' }))).toBe('stopped')
+  })
+})
+
+describe('isScriptCall and hasScriptEnvelope', () => {
+  test('WaitFor renders as Script only when bound to one or carrying a Script envelope', () => {
+    const envelope = {
+      type: 'tool_result',
+      toolUseId: 'run-1',
+      content: '{"toolCallId":"run-1","status":"completed"}',
+    }
+    const plain = { type: 'tool_result', toolUseId: 'run-1', content: 'Status: running' }
+    const failed = { type: 'tool_result', toolUseId: 'run-1', content: 'boom', isError: true }
+    const wait = (result: unknown) =>
+      ({
+        use: {
+          type: 'tool_use',
+          id: 'run-1',
+          name: 'WaitFor',
+          input: { id: 'run-1', action: 'wait' },
+        },
+        result,
+      }) as unknown as ToolCall
+    expect(isScriptCall({ ...wait(plain), nested: [] })).toBe(true)
+    expect(isScriptCall(call('WaitForScript', { toolCallId: 'run-1' }))).toBe(true)
+    expect(isScriptCall(wait(envelope))).toBe(true)
+    expect(hasScriptEnvelope(wait(envelope))).toBe(true)
+    expect(hasScriptEnvelope(wait(plain))).toBe(false)
+    expect(hasScriptEnvelope(wait(failed))).toBe(false)
+    expect(isScriptCall(wait(plain))).toBe(false)
+    expect(isScriptCall(wait(failed))).toBe(false)
   })
 })
 
