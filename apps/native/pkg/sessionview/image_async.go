@@ -545,11 +545,16 @@ func (v *View) applyFullResult(res *imageResult) {
 	job.gen.Store(0)
 	v.zoomSettled = true
 	v.zoomSrc = nil
+	st := v.zoomImgSig.Peek()
 	if res.failed || res.bm == nil {
+		if st.bm == nil {
+			st.failed = true
+			v.zoomImgSig.Set(st)
+		}
 		return
 	}
-	st := v.zoomImgSig.Peek()
 	st.bm = res.bm
+	st.failed = false
 	if st.origW <= 0 || st.origH <= 0 {
 		st.origW, st.origH = res.bm.Size()
 	}
@@ -588,7 +593,9 @@ func zoomJobKey(id string, rev uint64) string {
 // zoomArtifacts opens the Lightbox for a Thinking State's artifact strip. A
 // single picture keeps the original single-picture zoom; more than one opens
 // the multi-picture gallery with the clicked index, decoding the full image
-// directly when the picture was folded and never thumbnailed.
+// directly when the picture was folded and never thumbnailed. A folded strip
+// (>5) opens at once with a neutral placeholder while a clicked thumbnail is
+// still pending; a strip of up to five keeps waiting for its upright size.
 func (v *View) zoomArtifacts(artifacts []thinkingArtifact, idx int, entry *artifactThumbEntry) {
 	if len(artifacts) == 0 || idx < 0 || idx >= len(artifacts) {
 		return
@@ -604,7 +611,10 @@ func (v *View) zoomArtifacts(artifacts []thinkingArtifact, idx int, entry *artif
 		items[i] = zoomItem{id: a.id, label: artifactLabel(a), img: a.img}
 	}
 	if entry == nil || entry.bmRev != entry.rev || entry.bm == nil || entry.origW <= 0 || entry.origH <= 0 {
-		if entry != nil {
+		// Folded strips open the gallery at once, with a neutral placeholder
+		// until the full picture decodes, even when its thumbnail is still
+		// pending. Unfolded strips keep waiting for the upright size.
+		if entry != nil && len(artifacts) <= artifactStripDefault {
 			v.zoomPending = &zoomPendingOpen{
 				id: items[idx].id, label: items[idx].label, rev: entry.rev, gallery: items, idx: idx,
 			}

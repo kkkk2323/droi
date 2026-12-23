@@ -13,6 +13,10 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/kkkk2323/droid-sdk-go/controller"
+	"github.com/kkkk2323/droid-sdk-go/protocol"
+	"github.com/kkkk2323/droid-sdk-go/session"
+
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 	"github.com/kkkk2323/droi/apps/native/pkg/transcript"
@@ -733,4 +737,350 @@ func TestArtifactStripChineseControls(t *testing.T) {
 	imgHeavyWaitUntil(t, tt, "Chinese collapse", 3*time.Second, func() bool {
 		return len(artifactTestChinesePics(tt)) == 4 && artifactTestHasButton(tt, "显示另外 2 张图片")
 	})
+}
+
+func artifactTestStartAt(tb testing.TB, fx *imgHeavyCheckFixture, k *kit.Kit, w, h float32) (*controller.Controller, *View, *ui.Tester) {
+	tb.Helper()
+	ctl := controller.New(controller.Config{})
+	store := ctl.Store()
+	store.LoadSession(fx.id, fx.msgs, session.LoadOptions{WorkingState: protocol.DroidWorkingStateIdle})
+	v := New(fx.id, Env{
+		Controller: ctl,
+		Ctx:        context.Background(),
+		Kit:        func() *kit.Kit { return k },
+	})
+	tt := ui.NewTesterWith(func() {
+		k.BindTheme()
+		v.Build(nil)
+	}, w, h, ui.TesterOptions{Now: imgHeavyNowFixed()})
+	return ctl, v, tt
+}
+
+// artifactTestContentRight is the reading column's inner right edge in a
+// window w DIPs wide showing the transcript.
+func artifactTestContentRight(w float32, k *kit.Kit) float32 {
+	inner := w - 2*scrollGutter
+	col := min(inner, k.Px(ColumnWidth))
+	left := scrollGutter + (inner-col)/2
+	return left + col - k.Px(24)
+}
+
+func TestArtifactStripSlotsFitFormula(t *testing.T) {
+	cases := []struct {
+		name             string
+		avail, tile, gap float32
+		want             int
+	}{
+		{"unmeasured", 0, 96, 8, artifactStripDefault},
+		{"negative", -10, 96, 8, artifactStripDefault},
+		{"zero tile", 300, 0, 8, artifactStripDefault},
+		{"too narrow clamps", 40, 96, 8, 2},
+		{"two exact", 200, 96, 8, 2},
+		{"three below", 303, 96, 8, 2},
+		{"three exact", 304, 96, 8, 3},
+		{"four below", 407, 96, 8, 3},
+		{"four exact", 408, 96, 8, 4},
+		{"five below", 511, 96, 8, 4},
+		{"five exact", 512, 96, 8, 5},
+		{"wide clamps", 1400, 96, 8, artifactStripDefault},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := artifactStripSlots(c.avail, c.tile, c.gap); got != c.want {
+				t.Fatalf("artifactStripSlots(%v, %v, %v) = %d, want %d", c.avail, c.tile, c.gap, got, c.want)
+			}
+		})
+	}
+}
+
+func TestArtifactStripFitsNarrowViewports(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	k := imgHeavyKit()
+	widths := []struct {
+		w     float32
+		slots int
+	}{{360, 2}, {480, 3}, {720, 5}}
+	for _, n := range []int{4, 5, 58} {
+		for _, wc := range widths {
+			t.Run(fmt.Sprintf("%d_images_%d_dip", n, int(wc.w)), func(t *testing.T) {
+				fx := artifactTestFixture(fmt.Sprintf("fit%d-%d", n, int(wc.w)), n)
+				ctl, v, tt := artifactTestStartAt(t, fx, k, wc.w, imgHeavyWindowH)
+				defer func() {
+					tt.Close()
+					v.Release()
+					ctl.Close()
+				}()
+				slots := wc.slots
+				folded := n > slots
+				wantPics := n
+				restName := ""
+				if folded {
+					wantPics = slots - 1
+					restName = fmt.Sprintf("Show %d more pictures", n-(slots-1))
+				}
+				imgHeavyWaitUntil(t, tt, "strip laid out", 5*time.Second, func() bool {
+					if !tt.HasText("Synthetic check reply") || len(artifactTestPicButtons(tt)) != wantPics {
+						return false
+					}
+					if folded {
+						return artifactTestHasButton(tt, restName)
+					}
+					return true
+				})
+				for range 3 {
+					tt.Frame()
+				}
+				right := artifactTestContentRight(wc.w, k)
+				buttons := artifactTestPicButtons(tt)
+				if len(buttons) != wantPics {
+					t.Fatalf("picture buttons = %d, want %d", len(buttons), wantPics)
+				}
+				y := buttons[0].Bounds.Y
+				if folded {
+					rest := artifactTestButton(t, tt, restName)
+					if rest.Bounds.W != k.Px(96) || rest.Bounds.H != k.Px(64) {
+						t.Fatalf("+N cell bounds = %v, want 96x64", rest.Bounds)
+					}
+					if rest.Bounds.X+rest.Bounds.W > right+0.25 {
+						t.Fatalf("+N cell right = %v, container right = %v", rest.Bounds.X+rest.Bounds.W, right)
+					}
+					if rest.Bounds.Y != y {
+						t.Fatalf("+N cell y = %v, pictures y = %v", rest.Bounds.Y, y)
+					}
+					if len(buttons)+1 != slots {
+						t.Fatalf("folded cells = %d, want slots %d", len(buttons)+1, slots)
+					}
+				} else {
+					for _, a := range tt.AccessAll() {
+						if strings.Contains(a.Name, "more pictures") {
+							t.Fatalf("unfolded strip showed a rest cell: %q", a.Name)
+						}
+					}
+				}
+				for i, b := range buttons {
+					if b.Bounds.W != k.Px(96) || b.Bounds.H != k.Px(64) {
+						t.Fatalf("picture %d bounds = %v, want 96x64", i, b.Bounds)
+					}
+					if b.Bounds.Y != y {
+						t.Fatalf("picture %d wrapped: y=%v, want %v", i, b.Bounds.Y, y)
+					}
+					if b.Bounds.X+b.Bounds.W > right+0.25 {
+						t.Fatalf("picture %d right = %v, container right = %v", i, b.Bounds.X+b.Bounds.W, right)
+					}
+				}
+				last := buttons[len(buttons)-1]
+				if last.Bounds.W != k.Px(96) || last.Bounds.X+last.Bounds.W > right+0.25 {
+					t.Fatalf("newest picture clipped: %v, container right %v", last.Bounds, right)
+				}
+				visible := min(n, slots)
+				imgHeavyWaitUntil(t, tt, "visible thumbnails only", 10*time.Second, func() bool {
+					return asyncAllThumbsReady(v, visible) && len(v.thumbCache) == visible && asyncQueueEmpty()
+				})
+				g := artifactTestGroup(t, v, n)
+				for i, a := range g.artifacts {
+					_, cached := v.thumbCache[a.id]
+					if i < n-visible && cached {
+						t.Fatalf("folded picture %d (%s) was decoded", i, a.id)
+					}
+					if i >= n-visible && !cached {
+						t.Fatalf("visible picture %d (%s) has no thumbnail entry", i, a.id)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestArtifactStripReflowsOnResize(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	fx := artifactTestFixture("reflow58", 58)
+	k := imgHeavyKit()
+	ctl, v, tt := imgHeavyStartCheck(t, fx, k)
+	defer func() {
+		tt.Close()
+		v.Release()
+		ctl.Close()
+	}()
+	imgHeavyWaitUntil(t, tt, "wide collapsed row", 5*time.Second, func() bool {
+		return tt.HasText("Synthetic check reply") && len(artifactTestPicButtons(tt)) == 4 &&
+			artifactTestHasButton(tt, "Show 54 more pictures")
+	})
+	imgHeavyWaitUntil(t, tt, "wide visible thumbnails", 5*time.Second, func() bool {
+		return asyncAllThumbsReady(v, 5) && len(v.thumbCache) == 5 && asyncQueueEmpty()
+	})
+	tt.Resize(360, imgHeavyWindowH)
+	imgHeavyWaitUntil(t, tt, "narrow collapsed row", 5*time.Second, func() bool {
+		return len(artifactTestPicButtons(tt)) == 1 && artifactTestHasButton(tt, "Show 57 more pictures")
+	})
+	imgHeavyWaitUntil(t, tt, "narrow cache pruned to visible", 5*time.Second, func() bool {
+		return len(v.thumbCache) == 2 && asyncAllThumbsReady(v, 2) && asyncQueueEmpty()
+	})
+	for range 2 {
+		tt.Frame()
+	}
+	right := artifactTestContentRight(360, k)
+	buttons := artifactTestPicButtons(tt)
+	if len(buttons) != 1 || buttons[0].Bounds.W != k.Px(96) || buttons[0].Bounds.X+buttons[0].Bounds.W > right+0.25 {
+		t.Fatalf("narrow newest picture = %v, container right %v", buttons, right)
+	}
+	rest := artifactTestButton(t, tt, "Show 57 more pictures")
+	if rest.Bounds.X+rest.Bounds.W > right+0.25 {
+		t.Fatalf("narrow +N cell right = %v, container right %v", rest.Bounds.X+rest.Bounds.W, right)
+	}
+	g := artifactTestGroup(t, v, 58)
+	for i, a := range g.artifacts {
+		_, cached := v.thumbCache[a.id]
+		if i < 56 && cached {
+			t.Fatalf("hidden picture %d (%s) stayed cached after narrowing", i, a.id)
+		}
+		if i >= 56 && !cached {
+			t.Fatalf("visible picture %d (%s) missing after narrowing", i, a.id)
+		}
+	}
+	tt.Resize(imgHeavyWindowW, imgHeavyWindowH)
+	imgHeavyWaitUntil(t, tt, "wide row restored", 5*time.Second, func() bool {
+		return len(artifactTestPicButtons(tt)) == 4 &&
+			artifactTestHasButton(tt, "Show 54 more pictures") &&
+			len(v.thumbCache) == 5 && asyncAllThumbsReady(v, 5) && asyncQueueEmpty()
+	})
+}
+
+func TestArtifactLightboxCorruptOldPictureShowsError(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	fx := artifactTestFixture("bad6", 6)
+	// Artifact 0 is folded out of the collapsed strip; corrupt its tool result
+	// so its full decode fails when the Lightbox reaches it.
+	fx.msgs[2] = imgHeavyCheckReplaceImage(fx, 2, "%%not-a-valid-image%%")
+	k := imgHeavyKit()
+	ctl, v, tt := imgHeavyStartCheck(t, fx, k)
+	defer func() {
+		tt.Close()
+		v.Release()
+		ctl.Close()
+	}()
+	imgHeavyWaitUntil(t, tt, "capped row", 5*time.Second, func() bool {
+		return tt.HasText("Synthetic check reply") && len(artifactTestPicButtons(tt)) == 4 &&
+			artifactTestHasButton(tt, "Show 2 more pictures")
+	})
+	imgHeavyWaitUntil(t, tt, "visible thumbnails", 5*time.Second, func() bool {
+		return asyncAllThumbsReady(v, 5) && asyncQueueEmpty()
+	})
+	g := artifactTestGroup(t, v, 6)
+	arts := g.artifacts
+	if _, ok := v.thumbCache[arts[0].id]; ok {
+		t.Fatal("corrupt folded picture was thumbnailed")
+	}
+	buttons := imgHeavyVisiblePicButtons(tt)
+	if len(buttons) != 4 {
+		t.Fatalf("visible picture buttons = %d, want 4", len(buttons))
+	}
+	b := buttons[0].Bounds
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "gallery opens", 3*time.Second, func() bool {
+		return v.Zoomed() && tt.HasText("3 / 6")
+	})
+	for range 2 {
+		tt.Key(0, ui.KeyLeft)
+		tt.Frame()
+	}
+	imgHeavyWaitUntil(t, tt, "corrupt picture shows error", 5*time.Second, func() bool {
+		st := v.zoomImgSig.Peek()
+		return v.zoomGallerySig.Peek().idx == 0 && tt.HasText("1 / 6") &&
+			v.zoomSettled && st.failed && st.bm == nil && v.zoomJob == nil &&
+			tt.HasText("Failed to load image")
+	})
+	if _, ok := tt.AccessByRole(ui.RoleDialog, "Enlarged image"); !ok {
+		t.Fatal("error placeholder closed the Lightbox")
+	}
+	if !tt.HasText("Failed to load image") {
+		t.Fatalf("error placeholder text missing: %q", tt.Texts())
+	}
+	prev := artifactTestButton(t, tt, "Previous image")
+	next := artifactTestButton(t, tt, "Next image")
+	if !prev.Disabled || next.Disabled {
+		t.Fatalf("error placeholder paging buttons: prev=%v next=%v", prev.Disabled, next.Disabled)
+	}
+	// Paging right to a good picture clears the error and decodes it.
+	tt.Key(0, ui.KeyRight)
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "good picture after error", 5*time.Second, func() bool {
+		st := v.zoomImgSig.Peek()
+		return v.zoomGallerySig.Peek().idx == 1 && tt.HasText("2 / 6") &&
+			!st.failed && v.zoomSettled && st.bm != nil
+	})
+	if tt.HasText("Failed to load image") {
+		t.Fatal("error placeholder stayed after paging to a good picture")
+	}
+	if !v.Zoomed() {
+		t.Fatal("paging cleared the Lightbox")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "error Lightbox closes", 2*time.Second, func() bool { return !v.Zoomed() })
+}
+
+func TestArtifactGalleryPendingThumbnailOpensImmediately(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	fx := artifactTestFixture("pending6", 6)
+	k := imgHeavyKit()
+	ctl, v, tt := imgHeavyStartCheck(t, fx, k)
+	defer func() {
+		tt.Close()
+		v.Release()
+		ctl.Close()
+	}()
+	imgHeavyWaitUntil(t, tt, "capped row", 5*time.Second, func() bool {
+		return tt.HasText("Synthetic check reply") && len(artifactTestPicButtons(tt)) == 4 &&
+			artifactTestHasButton(tt, "Show 2 more pictures")
+	})
+	imgHeavyWaitUntil(t, tt, "visible thumbnails", 5*time.Second, func() bool {
+		return asyncAllThumbsReady(v, 5) && asyncQueueEmpty()
+	})
+	g := artifactTestGroup(t, v, 6)
+	arts := g.artifacts
+	release := asyncBlockDecodeWorkers(t)
+	rest := artifactTestButton(t, tt, "Show 2 more pictures")
+	tt.ClickAt(rest.Bounds.Center())
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "expanded gallery pending thumbnail", 3*time.Second, func() bool {
+		e := v.thumbCache[arts[0].id]
+		return len(artifactTestPicButtons(tt)) == 6 && tt.HasText("Show less") &&
+			e != nil && e.bm == nil && e.job != nil
+	})
+	buttons := artifactTestPicButtons(tt)
+	if len(buttons) != 6 {
+		t.Fatalf("expanded picture buttons = %d, want 6", len(buttons))
+	}
+	b := buttons[0].Bounds
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "pending thumbnail opens gallery at once", 2*time.Second, func() bool {
+		st := v.zoomImgSig.Peek()
+		return v.Zoomed() && v.zoomPending == nil && tt.HasText("1 / 6") &&
+			v.zoomSrc != nil && v.zoomSrc.id == arts[0].id &&
+			v.zoomJob != nil && st.bm == nil && !st.failed
+	})
+	if _, ok := tt.AccessByRole(ui.RoleDialog, "Enlarged image"); !ok {
+		t.Fatal("Lightbox dialog did not open for a pending thumbnail")
+	}
+	frame := tt.Image()
+	pr, pg, pb, _ := frame.RGBAAt(200, 150).RGBA()
+	br, bg, bb, _ := frame.RGBAAt(10, 10).RGBA()
+	if (pr>>8)+(pg>>8)+(pb>>8) < 550 || (br>>8)+(bg>>8)+(bb>>8) > 450 {
+		t.Fatalf("pending thumbnail placeholder is blank or invisible: inside=%d,%d,%d scrim=%d,%d,%d",
+			pr>>8, pg>>8, pb>>8, br>>8, bg>>8, bb>>8)
+	}
+	release()
+	imgHeavyWaitUntil(t, tt, "pending picture full decode", 5*time.Second, func() bool {
+		st := v.zoomImgSig.Peek()
+		if !v.Zoomed() || !v.zoomSettled || st.bm == nil {
+			return false
+		}
+		w, h := st.bm.Size()
+		return w == fx.dims[0][0] && h == fx.dims[0][1]
+	})
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	imgHeavyWaitUntil(t, tt, "pending Lightbox closes", 2*time.Second, func() bool { return !v.Zoomed() })
 }

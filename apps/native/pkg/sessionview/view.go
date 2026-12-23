@@ -198,10 +198,11 @@ type loadStatus struct {
 }
 
 type zoomState struct {
-	bm    *ui.Bitmap
-	label string
-	origW int
-	origH int
+	bm     *ui.Bitmap
+	label  string
+	origW  int
+	origH  int
+	failed bool
 }
 
 // zoomItem is one picture in a strip's Lightbox gallery: a snapshot of an

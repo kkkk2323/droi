@@ -316,11 +316,30 @@ func (v *View) zoomView() {
 			s.Radius(k.Px(8)), s.Overflow(s.Clip), s.Cursor(s.CursorPointer),
 		).OnClick(func() { v.zoomOpenSig.Set(false) })
 		ui.DynamicOn(func() zoomState { return v.zoomImgSig.Get() }, func(st zoomState) {
+			if st.failed {
+				v.zoomErrorPlaceholder(k)
+				return
+			}
 			if st.bm == nil {
 				return
 			}
 			ui.Image(st.bm).Fit(ui.Contain).Label(st.label).Style(s.Width(s.Fill), s.Height(s.Fill))
 		})
+	})
+}
+
+// zoomErrorPlaceholder is the restrained failed-to-load state of the
+// single-picture and multi-picture Lightbox.
+func (v *View) zoomErrorPlaceholder(k *kit.Kit) ui.Element {
+	t := k.T
+	return ui.Box().Style(
+		s.Width(s.Fill), s.Height(s.Fill), s.Background(t.Card),
+		s.Direction(s.Vertical), s.Align(s.Center), s.Justify(s.Center), s.Gap(k.Px(8)),
+	).Children(func() {
+		k.Icon("circle-alert", 22, t.MutedForeground.Alpha(0.75))
+		k.Text(l10n.L("Failed to load image"), 12.5, 18).Style(
+			s.TextColor(t.MutedForeground), s.TextAlign(s.Center),
+		)
 	})
 }
 
@@ -387,6 +406,10 @@ func (v *View) zoomGalleryDialog(k *kit.Kit, panel ui.Element) {
 	frame.Children(func() {
 		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Radius(k.Px(8)), s.Overflow(s.Clip)).Children(func() {
 			ui.DynamicOn(func() zoomState { return v.zoomImgSig.Get() }, func(st zoomState) {
+				if st.failed {
+					v.zoomErrorPlaceholder(k)
+					return
+				}
 				if st.bm == nil {
 					ui.Box().Style(
 						s.Width(s.Fill), s.Height(s.Fill), s.Background(t.Card),

@@ -323,6 +323,7 @@ var zh = map[string]string{
 	"Factory-managed worktrees on this computer.": "这台电脑上由 Factory 管理的 worktree。",
 	"Failed":                                      "失败",
 	"Failed to delete worktree: %s":               "删除 worktree 失败：%s",
+	"Failed to load image":                        "图片加载失败",
 	"Failed to load managed worktrees.":           "无法加载受管理的 worktree。",
 	"Favorites":                                   "收藏",
 	"File":                                        "文件",
