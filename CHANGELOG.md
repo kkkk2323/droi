@@ -1,3 +1,17 @@
+## 1.108.1 - 2026-12-23
+
+### Added
+
+- Droid 1.40 compatibility: support the unified `WaitFor` tool across the desktop transcript parser, Thinking State, subagent links, daemon layer, and Phone App, including nested `<runId>_<n>` Script waits, strict Script vs Task/PID target handling, background Script completion, and backward compatibility with `WaitForScript`, `TaskOutput`, and `TaskStop` (#409).
+
+### Changed
+
+- Workstream orchestrator: stop disabling `TaskOutput` and `TaskStop` (while keeping `Task` disabled) so Droid 1.40's `WaitFor` stays available for waiting on background Script runs (#409).
+
+### Fixed
+
+- Thinking State: point the Show less chevron upward, keep short and medium substep summaries intact beside long command previews, and keep summary and command preview metadata inside narrow rows by clipping the left text container before the exit pill, chevron, and duration (#408).
+
 ## 1.108.0 - 2026-12-23
 
 ### Added
