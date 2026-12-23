@@ -1,3 +1,14 @@
+## 1.108.2 - 2026-12-23
+
+### Added
+
+- Thinking State: when a turn produces more pictures than fit in one row, the picture strip folds into a single row with a `+N` summary cell and the newest thumbnails; clicking `+N` expands a bounded, scrollable gallery with Show less and the total picture count (#410).
+- Lightbox: multi-picture galleries from a Thinking State now support paging with Previous and Next buttons, left and right arrow keys, Escape to close, a bottom `N / M` counter pill with a keyboard hint, and a failed-to-load placeholder for unreadable pictures while keeping single-picture behavior unchanged (#410).
+
+### Changed
+
+- Thinking State: the picture strip now chooses between two and five cells to fit the available row width, keeping the newest thumbnails fully visible from narrow windows to desktop widths and decoding only the thumbnails currently shown (#410).
+
 ## 1.108.1 - 2026-12-23
 
 ### Added
