@@ -204,6 +204,32 @@ type zoomState struct {
 	origH int
 }
 
+// zoomItem is one picture in a strip's Lightbox gallery: a snapshot of an
+// artifact and its accessible label, with its original image for decoding.
+type zoomItem struct {
+	id    string
+	label string
+	img   transcript.Image
+}
+
+// zoomGallery is the multi-picture Lightbox's snapshot of one Thinking
+// State's artifacts and the index showing now. An empty items list is the
+// single-picture zoom.
+type zoomGallery struct {
+	items []zoomItem
+	idx   int
+}
+
+func sameZoomGallery(a, b zoomGallery) bool {
+	if a.idx != b.idx || len(a.items) != len(b.items) {
+		return false
+	}
+	if len(a.items) == 0 {
+		return true
+	}
+	return &a.items[0] == &b.items[0]
+}
+
 // View is the state of one Session's page, kept while its app shows it so
 // that going back finds it where it was.
 type View struct {
@@ -246,6 +272,7 @@ type View struct {
 	pendingJumpSig     *ui.Signal[string]
 	zoomOpenSig        *ui.Signal[bool]
 	zoomImgSig         *ui.Signal[zoomState]
+	zoomGallerySig     *ui.Signal[zoomGallery]
 	listedSig          *ui.Signal[[]sessions.Summary]
 	linksMemo          *ui.Memo[*subagents.Links]
 	jobsSig            *ui.Signal[[]transcript.Job]
@@ -390,6 +417,7 @@ func New(id string, env Env) *View {
 		pendingJumpSig:     ui.NewSignal(""),
 		zoomOpenSig:        ui.NewSignal(false),
 		zoomImgSig:         ui.NewSignal(zoomState{}),
+		zoomGallerySig:     ui.NewSignalFunc(zoomGallery{}, sameZoomGallery),
 		listedSig:          ui.NewSignalFunc[[]sessions.Summary](nil, sameSummarySlice),
 		jobsSig:            ui.NewSignalFunc[[]transcript.Job](nil, nil),
 		jobsStopping:       ui.NewSet[string](),
@@ -1326,6 +1354,7 @@ func (v *View) Release() {
 	clear(v.substepCaches)
 	clear(v.activityPages)
 	clearSubstepFlags(v.flags)
+	clearArtifactFlags(v.flags)
 	clear(v.thinkingOpen)
 	clear(v.thinkingUser)
 	clear(v.stepOpen)

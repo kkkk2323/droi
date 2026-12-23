@@ -279,7 +279,8 @@ func (v *View) picture(id string, img transcript.Image, maxH float32, label stri
 }
 
 // zoomView shows the picture clicked in the transcript at the size the
-// window holds; a click or Escape closes it.
+// window holds; a click or Escape closes it. A Thinking State strip opens a
+// multi-picture gallery with paging controls instead.
 func (v *View) zoomView() {
 	v.resumeZoomDecode()
 	ui.Watch(v.zoomOpenSig.Get, func(open, _ bool) {
@@ -289,6 +290,11 @@ func (v *View) zoomView() {
 	})
 	ui.DialogBase(v.zoomOpenSig, func(backdrop, panel ui.Element) {
 		k := v.kit()
+		backdrop.Style(s.Background(k.T.ScrimDeep))
+		if len(v.zoomGallerySig.Peek().items) > 1 {
+			v.zoomGalleryDialog(k, panel)
+			return
+		}
 		sz := ui.Current().Size()
 		dim := ui.NewMemo(func() [2]float32 {
 			st := v.zoomImgSig.Get()
@@ -304,7 +310,6 @@ func (v *View) zoomView() {
 			scale := min(float32(1), maxW/float32(w), maxH/float32(h))
 			return [2]float32{float32(w) * scale, float32(h) * scale}
 		})
-		backdrop.Style(s.Background(k.T.ScrimDeep))
 		panel.Label(l10n.L("Enlarged image")).Style(
 			s.Width(func() s.Length { return s.Px(dim.Get()[0]) }),
 			s.Height(func() s.Length { return s.Px(dim.Get()[1]) }),
@@ -316,6 +321,139 @@ func (v *View) zoomView() {
 			}
 			ui.Image(st.bm).Fit(ui.Contain).Label(st.label).Style(s.Width(s.Fill), s.Height(s.Fill))
 		})
+	})
+}
+
+func (v *View) zoomGalleryDialog(k *kit.Kit, panel ui.Element) {
+	t := k.T
+	sz := ui.Current().Size()
+	type galleryLayout struct {
+		iw, ih       float32
+		left, top    float32
+		prevX, nextX float32
+		btnTop       float32
+	}
+	lay := ui.NewMemo(func() galleryLayout {
+		st := v.zoomImgSig.Get()
+		w, h := st.origW, st.origH
+		if w <= 0 || h <= 0 {
+			w, h = 960, 600
+		}
+		win := sz.Get()
+		sideReserve := k.Px(136)
+		if capped := max((win.Width-k.Px(160))/2, k.Px(24)); sideReserve > capped {
+			sideReserve = capped
+		}
+		availW := max(win.Width-2*sideReserve, k.Px(1))
+		topGap := k.Px(52)
+		bottomPad := k.Px(30)
+		controlsH := k.Px(56)
+		aboveGap := k.Px(52)
+		availH := max(win.Height-topGap-bottomPad-controlsH-aboveGap, k.Px(1))
+		scale := min(float32(1), availW/float32(w), availH/float32(h))
+		iw, ih := float32(w)*scale, float32(h)*scale
+		areaTop := topGap
+		areaBottom := win.Height - bottomPad - controlsH - aboveGap
+		if areaBottom < areaTop {
+			areaBottom = areaTop
+		}
+		top := areaTop + max(areaBottom-areaTop-ih, 0)/2
+		left := (win.Width - iw) / 2
+		btnSize := k.Px(40)
+		gap := k.Px(24)
+		prevX := max(left-gap-btnSize, k.Px(8))
+		nextX := min(left+iw+gap, win.Width-k.Px(8)-btnSize)
+		if nextX < k.Px(8) {
+			nextX = k.Px(8)
+		}
+		return galleryLayout{iw: iw, ih: ih, left: left, top: top, prevX: prevX, nextX: nextX, btnTop: top + ih/2 - btnSize/2}
+	})
+	panel.Label(l10n.L("Enlarged image")).Style(
+		s.Width(s.Fill), s.Height(s.Fill), s.Padding(0), s.Radius(0),
+		s.Background(s.Transparent), s.Position(s.Relative), s.Cursor(s.CursorDefault),
+	).OnClick(func() { v.zoomOpenSig.Set(false) })
+	ui.Shortcut(0, ui.KeyLeft, func() { v.zoomStep(-1) })
+	ui.Shortcut(0, ui.KeyRight, func() { v.zoomStep(1) })
+
+	frame := ui.Box().Style(
+		s.Position(s.Absolute),
+		s.Left(func() s.Length { return s.Px(lay.Get().left) }),
+		s.Top(func() s.Length { return s.Px(lay.Get().top) }),
+		s.Width(func() s.Length { return s.Px(lay.Get().iw) }),
+		s.Height(func() s.Length { return s.Px(lay.Get().ih) }),
+		s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
+		s.Shadow(s.BoxShadow{Y: k.Px(12), Blur: k.Px(32), Color: t.Scrim}),
+	).OnClick(func() { v.zoomOpenSig.Set(false) })
+	frame.Children(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Radius(k.Px(8)), s.Overflow(s.Clip)).Children(func() {
+			ui.DynamicOn(func() zoomState { return v.zoomImgSig.Get() }, func(st zoomState) {
+				if st.bm == nil {
+					ui.Box().Style(
+						s.Width(s.Fill), s.Height(s.Fill), s.Background(t.Card),
+						s.Align(s.Center), s.Justify(s.Center),
+					).Children(func() {
+						k.Icon("loader-circle", 22, t.MutedForeground.Alpha(0.75))
+					})
+					return
+				}
+				ui.Image(st.bm).Fit(ui.Contain).Label(st.label).Style(s.Width(s.Fill), s.Height(s.Fill))
+			})
+		})
+	})
+
+	nav := func(label, icon string, prev bool, delta int, off func() bool) ui.Element {
+		b := ui.ButtonBase().Label(label).Tooltip(label).Disabled(off).Style(
+			s.Position(s.Absolute),
+			s.Top(func() s.Length { return s.Px(lay.Get().btnTop) }),
+			s.Width(k.Px(40)), s.Height(k.Px(40)), s.Padding(0), s.Radius(k.Px(20)),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Background(t.ScrimDeep), s.BorderWidth(1), s.BorderColor(t.OnFill.Alpha(0.22)),
+			s.Cursor(s.CursorPointer), s.Hover(s.Background(t.ScrimDeep.Alpha(0.85))),
+			s.Shadow(s.BoxShadow{Y: k.Px(4), Blur: k.Px(12), Color: t.Scrim}),
+			s.Opacity(func() float32 {
+				if off() {
+					return 0.35
+				}
+				return 1
+			}),
+		).OnClick(func() { v.zoomStep(delta) })
+		if prev {
+			b.Style(s.Left(func() s.Length { return s.Px(lay.Get().prevX) }))
+		} else {
+			b.Style(s.Left(func() s.Length { return s.Px(lay.Get().nextX) }))
+		}
+		b.Children(func() { k.Icon(icon, 20, t.OnFill.Alpha(0.92)) })
+		return b
+	}
+	prevOff := func() bool { return v.zoomGallerySig.Get().idx <= 0 }
+	nextOff := func() bool {
+		g := v.zoomGallerySig.Get()
+		return g.idx >= len(g.items)-1
+	}
+	nav(l10n.L("Previous image"), "chevron-left", true, -1, prevOff)
+	nav(l10n.L("Next image"), "chevron-right", false, 1, nextOff)
+
+	ui.Column().Style(
+		s.Position(s.Absolute), s.Left(0), s.Right(0), s.Bottom(k.Px(30)),
+		s.Align(s.Center), s.Gap(k.Px(10)), s.Cursor(s.CursorDefault),
+	).OnClick(func() {}).Children(func() {
+		pill := ui.Row().Style(
+			s.Height(k.Px(28)), s.PaddingLeft(k.Px(11)), s.PaddingRight(k.Px(11)), s.Radius(k.Px(14)),
+			s.Background(t.ScrimDeep), s.BorderWidth(1), s.BorderColor(t.OnFill.Alpha(0.14)),
+			s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorDefault),
+		).OnClick(func() {})
+		pill.Children(func() {
+			kit.TextOf(k, func() string {
+				g := v.zoomGallerySig.Get()
+				return fmt.Sprintf("%d / %d", g.idx+1, len(g.items))
+			}, 12, 18).Style(
+				s.Font(k.Mono), s.FontWeight(s.Medium), s.TextColor(t.OnFill.Alpha(0.92)),
+				s.FontFeatures("tnum"), s.LetterSpacing(0.15),
+			)
+		})
+		k.Text(l10n.L("← → to switch · Esc to close"), 12, 18).Style(
+			s.TextColor(t.OnFill.Alpha(0.64)), s.Cursor(s.CursorDefault),
+		).OnClick(func() {})
 	})
 }
 

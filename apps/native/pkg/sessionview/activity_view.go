@@ -308,6 +308,7 @@ func (v *View) syncThinkingOpenRows(from int, prune bool) {
 	}
 	if prune {
 		v.pruneActivityCaches(rows)
+		v.pruneArtifactFlags(rows)
 	}
 }
 
@@ -696,34 +697,6 @@ func markAlpha(w float32, phase float64) float32 {
 	p -= math.Floor(p)
 	tri := 1 - math.Abs(2*p-1)
 	return float32(1 - 0.85*tri)
-}
-
-// thinkingArtifacts is the always-visible strip of pictures the turn produced,
-// shown below the header outside the collapsible body.
-func (v *View) thinkingArtifacts(k *kit.Kit, g *activityGroup) {
-	t := k.T
-	targetW, targetH := artifactThumbTargets(k)
-	ui.Row().Style(
-		s.Wrap(true), s.Gap(k.Px(8)), s.PaddingLeft(k.Px(26)), s.MarginTop(k.Px(8)), s.MarginBottom(k.Px(4)),
-	).Children(func() {
-		for _, a := range g.artifacts {
-			a := a
-			label := l10n.L("Picture from %s", a.source)
-			if a.source == "Script" {
-				label = l10n.L("Picture from Script")
-			}
-			entry := v.artifactThumb(a.id, a.img, targetW, targetH)
-			ui.Image(func() ui.ImageSource { return entry.state.Get().bm }).
-				Fit(ui.Cover).Label(label).Role(ui.RoleButton).Focusable().Tooltip(l10n.L("Click to enlarge")).
-				Hidden(func() bool { return entry.state.Get().failed }).
-				Style(
-					s.Width(k.Px(96)), s.Height(k.Px(64)), s.Shrink(0), s.MinWidth(0),
-					theme.Border(t.Border), s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
-				).OnClick(func() {
-				v.zoomArtifact(a.id, label, entry)
-			})
-		}
-	})
 }
 
 func thinkingStepHighSignal(st *thinkingStep) bool {

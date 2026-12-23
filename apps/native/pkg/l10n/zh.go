@@ -2200,4 +2200,11 @@ var zh = map[string]string{
 	"Unit: %s":           "单位：%s",
 	"Tab %d":             "标签页 %d",
 	"Tabs":               "标签页",
+
+	// Artifact strip, gallery and Lightbox paging
+	"Show %d more pictures":        "显示另外 %d 张图片",
+	"%d pictures total":            "共 %d 张图片",
+	"Previous image":               "上一张",
+	"Next image":                   "下一张",
+	"← → to switch · Esc to close": "← → 切换 · Esc 关闭",
 }
