@@ -323,6 +323,7 @@ var zh = map[string]string{
 	"Factory-managed worktrees on this computer.": "这台电脑上由 Factory 管理的 worktree。",
 	"Failed":                                      "失败",
 	"Failed to delete worktree: %s":               "删除 worktree 失败：%s",
+	"Failed to load image":                        "图片加载失败",
 	"Failed to load managed worktrees.":           "无法加载受管理的 worktree。",
 	"Favorites":                                   "收藏",
 	"File":                                        "文件",
@@ -2200,4 +2201,11 @@ var zh = map[string]string{
 	"Unit: %s":           "单位：%s",
 	"Tab %d":             "标签页 %d",
 	"Tabs":               "标签页",
+
+	// Artifact strip, gallery and Lightbox paging
+	"Show %d more pictures":        "显示另外 %d 张图片",
+	"%d pictures total":            "共 %d 张图片",
+	"Previous image":               "上一张",
+	"Next image":                   "下一张",
+	"← → to switch · Esc to close": "← → 切换 · Esc 关闭",
 }

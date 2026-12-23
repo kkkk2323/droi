@@ -107,9 +107,11 @@ type zoomSource struct {
 }
 
 type zoomPendingOpen struct {
-	id    string
-	label string
-	rev   uint64
+	id      string
+	label   string
+	rev     uint64
+	gallery []zoomItem
+	idx     int
 }
 
 type thumbView struct {
@@ -501,7 +503,26 @@ func (v *View) applyThumbResult(res *imageResult) {
 	entry.state.Set(thumbView{bm: res.bm})
 	if p := v.zoomPending; p != nil && p.id == res.id && p.rev == res.rev {
 		v.zoomPending = nil
-		v.zoomArtifact(res.id, p.label, entry)
+		if len(p.gallery) > 1 {
+			v.openZoomGallery(p.gallery, p.idx)
+		} else {
+			v.zoomArtifact(res.id, p.label, entry)
+		}
+	}
+	if v.zoomOpenSig != nil && v.zoomOpenSig.Peek() && !v.zoomSettled && v.zoomSrc != nil &&
+		v.zoomSrc.id == res.id && v.zoomSrc.rev == res.rev {
+		st := v.zoomImgSig.Peek()
+		if st.bm == nil {
+			w, h := res.origW, res.origH
+			if w <= 0 || h <= 0 {
+				w, h = res.bm.Size()
+			}
+			st.bm, st.origW, st.origH = res.bm, w, h
+			if st.label == "" {
+				st.label = v.zoomSrc.label
+			}
+			v.zoomImgSig.Set(st)
+		}
 	}
 }
 
@@ -524,11 +545,16 @@ func (v *View) applyFullResult(res *imageResult) {
 	job.gen.Store(0)
 	v.zoomSettled = true
 	v.zoomSrc = nil
+	st := v.zoomImgSig.Peek()
 	if res.failed || res.bm == nil {
+		if st.bm == nil {
+			st.failed = true
+			v.zoomImgSig.Set(st)
+		}
 		return
 	}
-	st := v.zoomImgSig.Peek()
 	st.bm = res.bm
+	st.failed = false
 	if st.origW <= 0 || st.origH <= 0 {
 		st.origW, st.origH = res.bm.Size()
 	}
@@ -543,6 +569,7 @@ func (v *View) zoomArtifact(id, label string, entry *artifactThumbEntry) {
 	if entry == nil {
 		return
 	}
+	v.clearZoomGallery()
 	if entry.bmRev != entry.rev || entry.bm == nil || entry.origW <= 0 || entry.origH <= 0 {
 		v.zoomPending = &zoomPendingOpen{id: id, label: label, rev: entry.rev}
 		return
@@ -561,6 +588,112 @@ func (v *View) zoomArtifact(id, label string, entry *artifactThumbEntry) {
 
 func zoomJobKey(id string, rev uint64) string {
 	return id + "#" + strconv.FormatUint(rev, 10)
+}
+
+// zoomArtifacts opens the Lightbox for a Thinking State's artifact strip. A
+// single picture keeps the original single-picture zoom; more than one opens
+// the multi-picture gallery with the clicked index, decoding the full image
+// directly when the picture was folded and never thumbnailed. A folded strip
+// (>5) opens at once with a neutral placeholder while a clicked thumbnail is
+// still pending; a strip of up to five keeps waiting for its upright size.
+func (v *View) zoomArtifacts(artifacts []thinkingArtifact, idx int, entry *artifactThumbEntry) {
+	if len(artifacts) == 0 || idx < 0 || idx >= len(artifacts) {
+		return
+	}
+	if len(artifacts) == 1 {
+		a := artifacts[0]
+		v.zoomArtifact(a.id, artifactLabel(a), entry)
+		return
+	}
+	items := make([]zoomItem, len(artifacts))
+	for i := range artifacts {
+		a := artifacts[i]
+		items[i] = zoomItem{id: a.id, label: artifactLabel(a), img: a.img}
+	}
+	if entry == nil || entry.bmRev != entry.rev || entry.bm == nil || entry.origW <= 0 || entry.origH <= 0 {
+		// Folded strips open the gallery at once, with a neutral placeholder
+		// until the full picture decodes, even when its thumbnail is still
+		// pending. Unfolded strips keep waiting for the upright size.
+		if entry != nil && len(artifacts) <= artifactStripDefault {
+			v.zoomPending = &zoomPendingOpen{
+				id: items[idx].id, label: items[idx].label, rev: entry.rev, gallery: items, idx: idx,
+			}
+			return
+		}
+	}
+	v.openZoomGallery(items, idx)
+}
+
+func (v *View) openZoomGallery(items []zoomItem, idx int) {
+	if len(items) <= 1 || idx < 0 || idx >= len(items) {
+		return
+	}
+	v.zoomPending = nil
+	v.zoomGen++
+	gen := v.zoomGen
+	v.zoomGallerySig.Set(zoomGallery{items: items, idx: idx})
+	v.beginZoomGalleryItem(items[idx], gen)
+	v.zoomOpenSig.Set(true)
+}
+
+// zoomStep moves the Lightbox gallery by delta, ignoring steps past either
+// end so keyboard repeat never leaves the gallery or shows a blank picture.
+func (v *View) zoomStep(delta int) {
+	if !v.zoomOpenSig.Peek() {
+		return
+	}
+	g := v.zoomGallerySig.Peek()
+	if len(g.items) <= 1 {
+		return
+	}
+	next := g.idx + delta
+	if next < 0 || next >= len(g.items) || next == g.idx {
+		return
+	}
+	g.idx = next
+	v.zoomGallerySig.Set(g)
+	v.zoomGen++
+	v.beginZoomGalleryItem(g.items[next], v.zoomGen)
+}
+
+// zoomEntry returns the cached thumbnail entry and content revision for an
+// artifact snapshot, or nil and revision 0 for one not thumbnailed yet.
+func (v *View) zoomEntry(id string, img transcript.Image) (*artifactThumbEntry, uint64) {
+	if entry := v.thumbCache[id]; entry != nil && entry.img == img {
+		return entry, entry.rev
+	}
+	return nil, 0
+}
+
+// beginZoomGalleryItem shows item at once from its cached thumbnail, or a
+// neutral placeholder when it has none, and starts its full decode. Switching
+// cancels the previous picture's full decode.
+func (v *View) beginZoomGalleryItem(item zoomItem, gen uint64) {
+	entry, rev := v.zoomEntry(item.id, item.img)
+	src := &zoomSource{id: item.id, label: item.label, img: item.img, rev: rev}
+	v.cancelZoomDecode(zoomJobKey(src.id, src.rev))
+	v.zoomSrc = src
+	v.zoomSettled = false
+	st := zoomState{label: item.label}
+	if entry != nil && entry.bmRev == entry.rev && entry.bm != nil {
+		w, h := entry.origW, entry.origH
+		if w <= 0 || h <= 0 {
+			w, h = entry.bm.Size()
+		}
+		st.bm, st.origW, st.origH = entry.bm, w, h
+	}
+	v.zoomImgSig.Set(st)
+	v.startZoomFull(*src, gen)
+}
+
+func (v *View) clearZoomGallery() {
+	if v.zoomGallerySig == nil {
+		return
+	}
+	g := v.zoomGallerySig.Peek()
+	if len(g.items) != 0 || g.idx != 0 {
+		v.zoomGallerySig.Set(zoomGallery{})
+	}
 }
 
 // cancelZoomDecode cancels every full decode except the job with keepKey
@@ -624,6 +757,7 @@ func (v *View) resumeZoomDecode() {
 // already decoded; a pending artifact enlargement is left ignored.
 func (v *View) showZoom(st zoomState) {
 	v.zoomGen++
+	v.clearZoomGallery()
 	v.cancelZoomDecode("")
 	if st.bm != nil && (st.origW <= 0 || st.origH <= 0) {
 		st.origW, st.origH = st.bm.Size()
@@ -637,6 +771,7 @@ func (v *View) showZoom(st zoomState) {
 
 func (v *View) closeZoom() {
 	v.zoomGen++
+	v.clearZoomGallery()
 	v.cancelZoomDecode("")
 	v.zoomSrc = nil
 	v.zoomSettled = false
@@ -695,5 +830,6 @@ func (v *View) stopImageWork(release bool) {
 		if v.zoomImgSig != nil {
 			v.zoomImgSig.Set(zoomState{})
 		}
+		v.clearZoomGallery()
 	}
 }
