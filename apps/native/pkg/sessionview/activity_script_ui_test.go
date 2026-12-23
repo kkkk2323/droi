@@ -531,13 +531,25 @@ type substepLayoutBoxes struct {
 	summary  ui.Rect
 	command  ui.Rect
 	pill     ui.Rect
+	chevron  ui.Rect
 	duration ui.Rect
+}
+
+func (b substepLayoutBoxes) leftBounds() (start, right float32) {
+	start = b.trigger.X + 16
+	if b.pill.W > 0 {
+		right = b.pill.X - 6 - 8
+	} else {
+		right = b.chevron.X - 8
+	}
+	return start, right
 }
 
 func substepLayoutAt(t *testing.T, width float32, summary, command, result string, isErr bool) substepLayoutBoxes {
 	t.Helper()
-	call := substepShotCall("c1", "Execute", map[string]any{"summary": summary, "command": command}, result, isErr, 1000, 3000)
-	script := substepShotScript("s1", 1000, 9000, call)
+	const callDurationMs = 750000
+	call := substepShotCall("c1", "Execute", map[string]any{"summary": summary, "command": command}, result, isErr, 1000, 1000+callDurationMs)
+	script := substepShotScript("s1", 1000, 1000+callDurationMs+60000, call)
 	h := newSubstepUIAtWidth(t, substepUIEntries(script), kit.Appearance{}, width, true)
 	text := scriptSubstepTextOf(call)
 	trigger, ok := h.disclosure(text.accessible)
@@ -552,18 +564,25 @@ func substepLayoutAt(t *testing.T, width float32, summary, command, result strin
 		}
 		box.summary = r
 	}
-	if command != "" {
+	if command != "" && !text.mainMono {
 		r, ok := h.tt.Find(command)
 		if !ok {
 			t.Fatalf("width %.0f: no command %q: %q", width, command, h.tt.Texts())
 		}
 		box.command = r
 	}
-	if r, ok := h.tt.Find("exit 1"); ok {
+	if r, ok := h.tt.Find("exit 127"); ok {
 		box.pill = r
 	}
-	if r, ok := h.tt.Find("2 秒"); ok {
+	if r, ok := h.tt.Find("substep chevron"); ok {
+		box.chevron = r
+	} else if width >= 1 {
+		t.Fatalf("width %.0f: no chevron: %q", width, h.tt.Texts())
+	}
+	if r, ok := h.tt.Find("12 分钟 30 秒"); ok {
 		box.duration = r
+	} else {
+		t.Fatalf("width %.0f: no long duration: %q", width, h.tt.Texts())
 	}
 	return box
 }
@@ -574,88 +593,166 @@ func TestScriptSubstepsUISummaryKeepsWidthBesideLongCommand(t *testing.T) {
 	shortSummary := "确认远程主机连通性"
 	mediumSummary := "检查 Windows 构建状态"
 	longSummary := strings.Repeat("长", 45)
-	failed := "bad\n\n[Process exited with code 1]"
+	failed := "bad\n\n[Process exited with code 127]"
+	okay := "ok\n\n[Process exited with code 0]"
 
-	for _, width := range []float32{480, 720} {
+	for _, width := range []float32{320, 360, 420, 480, 720} {
 		t.Run(fmt.Sprintf("%.0f DIP", width), func(t *testing.T) {
-			base := substepLayoutAt(t, width, shortSummary, longCmd, failed, true)
-			if base.pill.W == 0 || base.duration.W == 0 {
-				t.Fatalf("right metadata missing: pill=%+v duration=%+v", base.pill, base.duration)
-			}
-			innerWidth := base.trigger.W - 16
-			cap := innerWidth * 0.65
-			rightEdge := base.trigger.X + base.trigger.W
-			t.Logf("width %.0f: trigger=%.2f inner=%.2f cap=%.2f short summary=%.2f command=%.2f pill.X=%.2f duration.X=%.2f", width, base.trigger.W, innerWidth, cap, base.summary.W, base.command.W, base.pill.X, base.duration.X)
-			if base.pill.X+base.pill.W > rightEdge+0.5 || base.duration.X+base.duration.W > rightEdge+0.5 {
-				t.Fatalf("right metadata overflows row: pill=%+v duration=%+v rightEdge=%.2f", base.pill, base.duration, rightEdge)
-			}
-
-			// Short and medium summaries stay whole while the long command
-			// gives up the remaining width.
-			for _, c := range []struct {
-				name, summary string
+			for _, meta := range []struct {
+				name, result string
+				isErr        bool
 			}{
-				{"short", shortSummary},
-				{"medium", mediumSummary},
+				{"exit127-long-duration", failed, true},
+				{"no-pill-long-duration", okay, false},
 			} {
-				got := substepLayoutAt(t, width, c.summary, longCmd, failed, true)
-				ref := substepLayoutAt(t, width, c.summary, "", failed, true)
-				t.Logf("width %.0f: %s summary=%.2f intrinsic=%.2f command=%.2f", width, c.name, got.summary.W, ref.summary.W, got.command.W)
-				if absF32(got.summary.W-ref.summary.W) > 0.5 {
-					t.Errorf("%s summary width %.2f, intrinsic %.2f (squeezed)", c.name, got.summary.W, ref.summary.W)
-				}
-				if got.summary.X+got.summary.W > got.command.X+0.5 {
-					t.Errorf("%s summary overlaps command: summary=%+v command=%+v", c.name, got.summary, got.command)
-				}
-				if got.command.W <= 0 || got.command.X+got.command.W > got.pill.X+0.5 {
-					t.Errorf("%s command box %+v, pill %+v", c.name, got.command, got.pill)
-				}
-				if absF32(got.pill.X-base.pill.X) > 0.5 || absF32(got.duration.X-base.duration.X) > 0.5 {
-					t.Errorf("%s shifted right metadata: pill=%.2f duration=%.2f", c.name, got.pill.X, got.duration.X)
-				}
-			}
+				t.Run(meta.name, func(t *testing.T) {
+					assertInside := func(where string, box substepLayoutBoxes) {
+						t.Helper()
+						right := box.trigger.X + box.trigger.W
+						if box.chevron.W == 0 || box.chevron.X+box.chevron.W > right+0.5 {
+							t.Errorf("%s: chevron out of trigger: chevron=%+v triggerRight=%.2f", where, box.chevron, right)
+						}
+						if box.duration.W == 0 || box.duration.X+box.duration.W > right+0.5 {
+							t.Errorf("%s: duration out of trigger: duration=%+v triggerRight=%.2f", where, box.duration, right)
+						}
+						if meta.isErr {
+							if box.pill.W == 0 {
+								t.Fatalf("%s: exit pill missing", where)
+							}
+							// The pill text box excludes 5px padding and 1px border on each side.
+							if box.pill.X+box.pill.W+6 > right+0.5 {
+								t.Errorf("%s: pill frame out of trigger: pill=%+v frameRight=%.2f triggerRight=%.2f", where, box.pill, box.pill.X+box.pill.W+6, right)
+							}
+						} else if box.pill.W != 0 {
+							t.Errorf("%s: unexpected exit pill %+v", where, box.pill)
+						}
+					}
 
-			lng := substepLayoutAt(t, width, longSummary, longCmd, failed, true)
-			t.Logf("width %.0f: long summary=%.2f command=%.2f pill.X=%.2f duration.X=%.2f", width, lng.summary.W, lng.command.W, lng.pill.X, lng.duration.X)
-			if lng.summary.W > cap+0.5 || lng.summary.W < cap-1.0 {
-				t.Errorf("long summary width %.2f, want cap %.2f", lng.summary.W, cap)
-			}
-			if lng.summary.X+lng.summary.W > lng.command.X+0.5 || lng.command.X+lng.command.W > lng.pill.X+0.5 {
-				t.Errorf("long summary row overlaps: summary=%+v command=%+v pill=%+v", lng.summary, lng.command, lng.pill)
-			}
-			if lng.pill.X+lng.pill.W > rightEdge+0.5 || lng.duration.X+lng.duration.W > rightEdge+0.5 {
-				t.Errorf("long summary pushed right metadata: pill=%+v duration=%+v rightEdge=%.2f", lng.pill, lng.duration, rightEdge)
-			}
-			if absF32(lng.pill.X-base.pill.X) > 0.5 || absF32(lng.duration.X-base.duration.X) > 0.5 {
-				t.Errorf("long summary shifted right metadata: pill=%.2f duration=%.2f", lng.pill.X, lng.duration.X)
-			}
+					base := substepLayoutAt(t, width, shortSummary, longCmd, meta.result, meta.isErr)
+					assertInside("short", base)
+					leftStart, leftRight := base.leftBounds()
+					leftWidth := leftRight - leftStart
+					cap := leftWidth * 0.65
+					right := base.trigger.X + base.trigger.W
+					pillOuter := float32(0)
+					if base.pill.W > 0 {
+						pillOuter = base.pill.X + base.pill.W + 6
+					}
+					t.Logf("width %.0f %s: triggerRight=%.2f left=%.2f cap=%.2f short summary=%.2f command=%.2f pillOuterRight=%.2f chevronRight=%.2f durationRight=%.2f",
+						width, meta.name, right, leftWidth, cap, base.summary.W, base.command.W, pillOuter, base.chevron.X+base.chevron.W, base.duration.X+base.duration.W)
 
-			// A single text.main without a command preview keeps the full
-			// available width, not the 65% cap used beside a command.
-			chars := 22
-			if width > 600 {
-				chars = 35
-			}
-			onlySummary := strings.Repeat("长", chars)
-			only := substepLayoutAt(t, width, onlySummary, "", failed, true)
-			wide := substepLayoutAt(t, 900, onlySummary, "", failed, true)
-			t.Logf("width %.0f: main-only summary=%.2f (cap %.2f, wide %.2f)", width, only.summary.W, cap, wide.summary.W)
-			if only.summary.W <= cap+4 {
-				t.Errorf("main-only summary width %.2f capped by %.2f", only.summary.W, cap)
-			}
-			if absF32(only.summary.W-wide.summary.W) > 0.5 {
-				t.Errorf("main-only summary width %.2f, want full %.2f", only.summary.W, wide.summary.W)
-			}
-			if only.summary.X+only.summary.W > only.pill.X+0.5 {
-				t.Errorf("main-only summary overlaps pill: summary=%+v pill=%+v", only.summary, only.pill)
+					for _, c := range []struct {
+						name, summary string
+					}{
+						{"medium", mediumSummary},
+						{"short", shortSummary},
+					} {
+						got := substepLayoutAt(t, width, c.summary, longCmd, meta.result, meta.isErr)
+						assertInside(c.name, got)
+						ref := substepLayoutAt(t, width, c.summary, "", meta.result, meta.isErr)
+						t.Logf("width %.0f %s: %s summary=%.2f intrinsic=%.2f command=%.2f", width, meta.name, c.name, got.summary.W, ref.summary.W, got.command.W)
+						if width >= 480 && absF32(got.summary.W-ref.summary.W) > 0.5 {
+							t.Errorf("%s %s summary width %.2f, intrinsic %.2f (squeezed)", meta.name, c.name, got.summary.W, ref.summary.W)
+						}
+						if got.summary.W > cap+0.5 {
+							t.Errorf("%s %s summary exceeds 65%% cap: %.2f > %.2f", meta.name, c.name, got.summary.W, cap)
+						}
+						if got.summary.X+got.summary.W > got.command.X+0.5 || got.command.X+got.command.W > leftRight+0.5 {
+							t.Errorf("%s %s row overflows: summary=%+v command=%+v leftRight=%.2f", meta.name, c.name, got.summary, got.command, leftRight)
+						}
+						if got.command.W <= 0 {
+							t.Errorf("%s %s command width %.2f, want positive", meta.name, c.name, got.command.W)
+						}
+						if absF32(got.pill.X-base.pill.X) > 0.5 || absF32(got.duration.X-base.duration.X) > 0.5 {
+							t.Errorf("%s %s shifted right metadata: pill=%.2f duration=%.2f", meta.name, c.name, got.pill.X, got.duration.X)
+						}
+					}
+
+					lng := substepLayoutAt(t, width, longSummary, longCmd, meta.result, meta.isErr)
+					assertInside("long", lng)
+					t.Logf("width %.0f %s: long summary=%.2f command=%.2f pillOuterRight=%.2f chevronRight=%.2f durationRight=%.2f",
+						width, meta.name, lng.summary.W, lng.command.W, func() float32 {
+							if lng.pill.W == 0 {
+								return 0
+							}
+							return lng.pill.X + lng.pill.W + 6
+						}(), lng.chevron.X+lng.chevron.W, lng.duration.X+lng.duration.W)
+					if lng.summary.W > cap+0.5 {
+						t.Errorf("%s long summary exceeds 65%% cap: %.2f > %.2f", meta.name, lng.summary.W, cap)
+					}
+					if lng.summary.X+lng.summary.W > lng.command.X+0.5 || lng.command.X+lng.command.W > leftRight+0.5 {
+						t.Errorf("%s long summary row overflows: summary=%+v command=%+v leftRight=%.2f", meta.name, lng.summary, lng.command, leftRight)
+					}
+					if width >= 480 && lng.command.W <= 0 {
+						t.Errorf("%s long summary left no command preview at %.0f DIP", meta.name, width)
+					}
+					if absF32(lng.pill.X-base.pill.X) > 0.5 || absF32(lng.duration.X-base.duration.X) > 0.5 {
+						t.Errorf("%s long summary shifted right metadata: pill=%.2f duration=%.2f", meta.name, lng.pill.X, lng.duration.X)
+					}
+
+					only := substepLayoutAt(t, width, longSummary, "", meta.result, meta.isErr)
+					assertInside("main-only", only)
+					if only.summary.W > leftWidth+0.5 || only.summary.W <= cap+4 {
+						t.Errorf("%s main-only summary width %.2f, want full left %.2f (> cap %.2f)", meta.name, only.summary.W, leftWidth, cap)
+					}
+					if only.summary.X+only.summary.W > leftRight+0.5 {
+						t.Errorf("%s main-only summary overflows left: summary=%+v leftRight=%.2f", meta.name, only.summary, leftRight)
+					}
+					t.Logf("width %.0f %s: main-only summary=%.2f (left %.2f cap %.2f)", width, meta.name, only.summary.W, leftWidth, cap)
+
+					mono := substepLayoutAt(t, width, "", longCmd, meta.result, meta.isErr)
+					assertInside("mainMono", mono)
+					if mono.command.W != 0 {
+						t.Errorf("%s mainMono unexpectedly exposed command box %+v", meta.name, mono.command)
+					}
+				})
 			}
 		})
 	}
 }
-
 func absF32(v float32) float32 {
 	if v < 0 {
 		return -v
 	}
 	return v
+}
+
+func TestScriptSubstepsUIMainMonoFillsTextColumn(t *testing.T) {
+	withLanguage(t, "zh-Hans", "zh-CN")
+	longCmd := `ssh win.myhome "powershell -NoProfile -Command \"Get-Content C:\\Users\\clive\\work\\logs\\droi.log -Tail 80\"" && echo done && echo more and more text here`
+	call := substepShotCall("c1", "Execute", map[string]any{"command": longCmd}, "ok\n\n[Process exited with code 0]", false, 1000, 751000)
+	script := substepShotScript("s1", 1000, 811000, call)
+	h := newSubstepUIAtWidth(t, substepUIEntries(script), kit.Appearance{}, 480, true)
+	text := scriptSubstepTextOf(call)
+	if !text.mainMono {
+		t.Fatal("expected a mainMono command")
+	}
+	trigger, ok := h.disclosure(text.accessible)
+	if !ok {
+		t.Fatalf("no mainMono trigger %q", text.accessible)
+	}
+	chevron, ok := h.tt.Find("substep chevron")
+	if !ok {
+		t.Fatal("no chevron")
+	}
+	leftStart := trigger.Bounds.X + 16
+	leftRight := chevron.X - 8
+	cap := (leftRight - leftStart) * 0.65
+	img := h.tt.Image()
+	bg := img.RGBAAt(0, 0)
+	rightmost := -1
+	for y := int(trigger.Bounds.Y + 3); y < int(trigger.Bounds.Y+21); y++ {
+		for x := int(leftStart); x < int(leftRight); x++ {
+			if img.RGBAAt(x, y) != bg && x > rightmost {
+				rightmost = x
+			}
+		}
+	}
+	t.Logf("mainMono: left=%.2f..%.2f cap=%.2f rightmost=%d", leftStart, leftRight, cap, rightmost)
+	if float32(rightmost) <= leftStart+cap+10 {
+		t.Fatalf("mainMono text stops at %d, want full text column beyond cap %.2f (leftRight %.2f)", rightmost, leftStart+cap, leftRight)
+	}
+	if float32(rightmost) > leftRight+1 {
+		t.Fatalf("mainMono text overflows left column: rightmost=%d leftRight=%.2f", rightmost, leftRight)
+	}
 }
