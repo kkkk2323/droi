@@ -462,14 +462,17 @@ func (v *View) scriptSubstepsMore(pageSig *ui.Signal[int], page, hidden int) {
 			v.hold()
 		})
 		b.Children(func() {
-			k.Icon("chevron-down", 12, t.MutedForeground)
+			icon := k.Icon("chevron-down", 12, t.MutedForeground)
+			if page > 0 {
+				icon.Style(s.Rotate(180))
+			}
 			k.Text(label, 11.5, 16.5)
 		})
 	})
 }
 
 func scriptSubstepChevron(k *kit.Kit, t *theme.Tokens, open *ui.Signal[bool]) ui.Element {
-	return k.Icon("chevron-right", 12, t.MutedForeground.Alpha(0.75)).AccessHidden(true).Style(
+	return k.Icon("chevron-right", 12, t.MutedForeground.Alpha(0.75)).Label("substep chevron").AccessHidden(true).Style(
 		s.NoShrink(true),
 		s.Rotate(func() float32 {
 			if open.Get() {
@@ -558,28 +561,42 @@ func (v *View) thinkingScriptSubstep(step *thinkingStep, call *transcript.ToolCa
 				mainColor = t.DestructiveForeground
 				weight = s.FontWeight(s.Medium)
 			}
-			if text.mainMono {
-				k.Text(text.main, 11.5, 18).Tooltip(text.main).Style(
-					s.Font(k.Mono), s.TextColor(mainColor), weight,
-					s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
-				)
-			} else {
-				k.Text(text.main, 12, 18).Tooltip(text.main).Style(
-					s.TextColor(mainColor), weight,
-					s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
-				)
-			}
-			if text.mono != "" {
-				monoColor := t.MutedForeground.Alpha(scriptSecondaryAlpha(t, 0.75, 0.82))
-				if state == transcript.CallFailed && activityCallCategory(call) != catCommand {
-					monoColor = t.DestructiveForeground.Alpha(0.85)
+			hasMono := text.mono != ""
+			ui.Row().Style(
+				s.Direction(s.Horizontal), s.Align(s.Center),
+				s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Gap(k.Px(8)),
+				s.Overflow(s.Clip),
+			).Children(func() {
+				if text.mainMono {
+					k.Text(text.main, 11.5, 18).Tooltip(text.main).Style(
+						s.Font(k.Mono), s.TextColor(mainColor), weight,
+						s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+					)
+				} else if hasMono {
+					// Keep a summary whole while the command preview gives way;
+					// its cap is relative to this text column, so the trailing
+					// exit pill, chevron and duration always keep their room.
+					k.Text(text.main, 12, 18).Tooltip(text.main).Style(
+						s.TextColor(mainColor), weight,
+						s.SingleLine(true), s.Shrink(1), s.MinWidth(0), s.MaxWidth(s.Percent(65)),
+					)
+				} else {
+					k.Text(text.main, 12, 18).Tooltip(text.main).Style(
+						s.TextColor(mainColor), weight,
+						s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+					)
 				}
-				k.Text(text.mono, 11.5, 18).Tooltip(text.mono).Style(
-					s.Font(k.Mono), s.TextColor(monoColor),
-					s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
-				)
-			}
-			ui.Box().Style(s.Grow(1))
+				if hasMono {
+					monoColor := t.MutedForeground.Alpha(scriptSecondaryAlpha(t, 0.75, 0.82))
+					if state == transcript.CallFailed && activityCallCategory(call) != catCommand {
+						monoColor = t.DestructiveForeground.Alpha(0.85)
+					}
+					k.Text(text.mono, 11.5, 18).Tooltip(text.mono).Style(
+						s.Font(k.Mono), s.TextColor(monoColor),
+						s.SingleLine(true), s.Grow(1), s.Shrink(1000), s.MinWidth(0),
+					)
+				}
+			})
 			if code, ok := scriptSubstepExitCode(call); ok {
 				v.scriptSubstepExitPill(k, t, code)
 			}
