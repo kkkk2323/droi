@@ -7,6 +7,8 @@
 import {
   SCRIPT_TOOL,
   WAIT_FOR_SCRIPT_TOOL,
+  WAIT_FOR_TOOL,
+  isWaitTool,
   toolResultImages,
   type ToolCall,
   type ToolResultBlock,
@@ -84,6 +86,12 @@ interface Envelope {
   error?: unknown
   result?: unknown
   resultPath?: unknown
+}
+
+/** Whether the call's result ends with a valid Script status envelope. */
+export function hasScriptEnvelope(call: ToolCall): boolean {
+  const parts = textParts(call.result)
+  return parts.length > 0 && parseEnvelope(parts[parts.length - 1]!) !== null
 }
 
 function parseEnvelope(text: string): Envelope | null {
@@ -165,9 +173,16 @@ export function scriptToolNames(script: string): string[] {
   return names
 }
 
-/** What a Script or WaitForScript row says after its name. */
+/** Whether a call renders as a Script row: Script, a wait bound to one, or a failed/successful Script wait envelope. */
+export function isScriptCall(call: ToolCall): boolean {
+  if (call.nested !== undefined) return true
+  if (call.use.name === WAIT_FOR_SCRIPT_TOOL) return true
+  return call.use.name === WAIT_FOR_TOOL && hasScriptEnvelope(call)
+}
+
+/** What a Script or Script-wait row says after its name. */
 export function scriptSummary(call: ToolCall): string {
-  if (call.use.name === WAIT_FOR_SCRIPT_TOOL) {
+  if (isWaitTool(call.use.name)) {
     // droid 0.245 took kill: true and timeoutMs to action; older transcripts
     // still hold kill.
     const action = call.use.input['action']

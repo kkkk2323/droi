@@ -45,7 +45,7 @@ const (
 )
 
 // activityItem is one process item folded into a turn's Thinking State: a
-// thinking block, a tool call, a Script run, a WaitForScript poll, a Workstream
+// thinking block, a tool call, a Script run, a Script wait poll, a Workstream
 // action, a human-interaction call, a quiet metadata call (ToolSearch/TodoWrite),
 // or a background wake.
 type activityItem struct {
@@ -142,7 +142,7 @@ const (
 )
 
 // thinkingStep is one row of the expanded timeline: one thinking block, one
-// commentary line, a run of same-kind tool calls, a Script, a WaitForScript,
+// commentary line, a run of same-kind tool calls, a Script, a Script wait,
 // a Workstream action, a human-interaction call, a metadata call, or a
 // background wake.
 type thinkingStep struct {
@@ -335,15 +335,83 @@ func workstreamKindOf(call *transcript.ToolCall) workstreamKind {
 	return wsOther
 }
 
+// activityKnownScriptRuns collects the Script run ids this session's rows
+// carry, including scripts already folded into earlier Thinking States.
+func activityKnownScriptRuns(rows []transcriptRow) map[string]bool {
+	known := map[string]bool{}
+	add := func(call *transcript.ToolCall) {
+		if call != nil && call.Use.Name == transcript.ScriptTool {
+			known[call.Use.ID] = true
+		}
+	}
+	for i := range rows {
+		r := &rows[i]
+		switch r.kind {
+		case rowCall:
+			add(r.call)
+		case rowActivitySummary:
+			if r.activity == nil {
+				continue
+			}
+			for j := range r.activity.steps {
+				if st := &r.activity.steps[j]; st.kind == stepScript {
+					add(st.call)
+				}
+			}
+		}
+	}
+	return known
+}
+
+// activityScriptWaitTarget resolves a wait call's Script target. WaitForScript
+// is always a Script wait. WaitFor is one only when its target is a known
+// Script run (or one nested call of it), builder-bound Lifecycle, it has
+// nested calls, or its result carries a valid Script run envelope. Task ids
+// and PIDs stay unbound and render as ordinary tool rows.
+func activityScriptWaitTarget(call *transcript.ToolCall, known map[string]bool) (runID string, nested bool, ok bool) {
+	if call == nil {
+		return "", false, false
+	}
+	switch call.Use.Name {
+	case transcript.WaitForScriptTool:
+		return transcript.ScriptRunOf(call.Use, call.Input), false, true
+	case transcript.WaitForTool:
+		if run, nested := transcript.ScriptWatchOf(call.Use, call.Input, func(id string) bool { return known[id] }); run != "" {
+			return run, nested, true
+		}
+		if call.Lifecycle {
+			return transcript.ScriptRunOf(call.Use, call.Input), call.WaitNested, true
+		}
+		if len(call.Nested) > 0 || transcript.HasScriptEnvelope(call) {
+			return transcript.ScriptRunOf(call.Use, call.Input), call.WaitNested, true
+		}
+	}
+	return "", false, false
+}
+
+func activityWaitScriptCall(call *transcript.ToolCall, known map[string]bool) bool {
+	_, _, ok := activityScriptWaitTarget(call, known)
+	return ok
+}
+
 // activityItemKindOf is what kind of process item a tool call becomes.
-func activityItemKindOf(call *transcript.ToolCall) activityItemKind {
+func activityItemKindOf(call *transcript.ToolCall, knownRuns ...map[string]bool) activityItemKind {
 	if call == nil {
 		return actTool
+	}
+	var known map[string]bool
+	if len(knownRuns) > 0 {
+		known = knownRuns[0]
 	}
 	name := call.Use.Name
 	switch {
 	case name == transcript.WaitForScriptTool:
 		return actWait
+	case name == transcript.WaitForTool:
+		if activityWaitScriptCall(call, known) {
+			return actWait
+		}
+		return actTool
 	case name == transcript.ScriptTool || call.Lifecycle:
 		return actScript
 	case activityToolIsAsk(name):
@@ -2032,6 +2100,9 @@ func activityStepFailedLabel(step *thinkingStep) string {
 		}
 		return l10n.L("Failed to run script")
 	case stepWait:
+		if step.call != nil && strings.TrimSpace(step.call.Use.Name) != "" {
+			return l10n.L("Failed to run %s", step.call.Use.Name)
+		}
 		return l10n.L("Failed to run %s", transcript.WaitForScriptTool)
 	case stepWorkstream:
 		return activityWorkstreamLabel(step.call)

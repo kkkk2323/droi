@@ -63,7 +63,8 @@ func refReadJobMessage(m *protocol.FactoryDroidMessage) *jobMessage {
 			if !bytes.Contains(b.Raw, []byte(`"command"`)) &&
 				!bytes.Contains(b.Raw, []byte(`"summary"`)) &&
 				!bytes.Contains(b.Raw, []byte(ScriptTool)) &&
-				!bytes.Contains(b.Raw, []byte(WaitForScriptTool)) {
+				!bytes.Contains(b.Raw, []byte(WaitForScriptTool)) &&
+				!bytes.Contains(b.Raw, []byte(WaitForTool)) {
 				continue
 			}
 			if id, name, ok := toolUseMeta(b.Raw); ok {

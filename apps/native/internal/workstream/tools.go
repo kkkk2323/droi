@@ -46,8 +46,11 @@ const maxAgentTitle = 120
 // OrchestratorDisabledBuiltinTools are disabled on Workstream orchestrator
 // sessions so coordination happens only via workstream tools and safe shared
 // files instead of direct code edits, shell commands, or subagent spawning.
+// TaskOutput and TaskStop are not listed: droid 1.40 maps both to WaitFor,
+// which the orchestrator needs to wait on a background Script; disabling Task
+// already prevents the orchestrator from creating subagents.
 var OrchestratorDisabledBuiltinTools = []string{
-	"Task", "TaskOutput", "TaskStop", "ExitSpecMode",
+	"Task", "ExitSpecMode",
 	"Edit", "MultiEdit", "Create", "ApplyPatch", "Execute",
 }
 

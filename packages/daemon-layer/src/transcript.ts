@@ -10,7 +10,7 @@ export interface ToolCall {
   use: ToolUseBlock
   result: ToolResultBlock | null
   /**
-   * Set on a Script or WaitForScript call: the calls its run made while this
+   * Set on a Script or Script-wait call: the calls its run made while this
    * call was the latest one watching it (see script-runs.ts).
    */
   nested?: ToolCall[]
@@ -28,16 +28,44 @@ export type TranscriptBlock =
 /** The tool that starts a subagent. */
 export const TASK_TOOL = 'Task'
 
-/** The tool that runs a program calling other tools, and the one that waits on a run past its first minute. */
+/** The tool that runs a program calling other tools, and the tools that wait on or manage such a run. */
 export const SCRIPT_TOOL = 'Script'
 export const WAIT_FOR_SCRIPT_TOOL = 'WaitForScript'
+export const WAIT_FOR_TOOL = 'WaitFor'
 
-/** The run a Script or WaitForScript call is about: the Script's own tool use id. */
-export function scriptRunOf(use: ToolUseBlock): string | null {
+/** Whether name is one of the tools that waits on or manages a Script run. */
+export function isWaitTool(name: string): boolean {
+  return name === WAIT_FOR_SCRIPT_TOOL || name === WAIT_FOR_TOOL
+}
+
+function stringInput(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+/**
+ * The run a Script or wait call names: the Script's own tool use id or the raw
+ * target id. With knownScriptRuns, a WaitFor binds only to a known Script run
+ * (or strips `_<digits>` to one for a nested call <runId>_<n>); a Task id or
+ * PID that merely ends in `_<digits>` stays unbound.
+ */
+export function scriptRunOf(
+  use: ToolUseBlock,
+  knownScriptRuns?: ReadonlySet<string>,
+): string | null {
   if (use.scriptExecution) return null
   if (use.name === SCRIPT_TOOL) return use.id
-  const watched = use.input['toolCallId']
-  if (use.name === WAIT_FOR_SCRIPT_TOOL && typeof watched === 'string') return watched
+  if (use.name === WAIT_FOR_SCRIPT_TOOL) {
+    return stringInput(use.input['toolCallId']) ?? stringInput(use.input['id'])
+  }
+  if (use.name === WAIT_FOR_TOOL) {
+    const id = stringInput(use.input['id']) ?? stringInput(use.input['toolCallId'])
+    if (!id) return null
+    if (!knownScriptRuns) return id
+    if (knownScriptRuns.has(id)) return id
+    const nested = /^(.+)_\d+$/.exec(id)
+    if (nested && knownScriptRuns.has(nested[1]!)) return nested[1]!
+    return null
+  }
   return null
 }
 
@@ -59,8 +87,9 @@ export function buildTranscript(messages: readonly FactoryDroidMessage[]): Trans
   }
 
   // A call a Script made goes under the latest call watching its run, so the
-  // calls a WaitForScript saw show where that wait sits in the turn.
+  // calls a Script wait saw show where that wait sits in the turn.
   const watching = new Map<string, ToolCall>()
+  const knownScriptRuns = new Set<string>()
   const entries: TranscriptEntry[] = []
   const lastMessage = messages[messages.length - 1]
   for (const message of messages) {
@@ -110,6 +139,7 @@ export function buildTranscript(messages: readonly FactoryDroidMessage[]): Trans
           break
         case 'tool_use': {
           const call: ToolCall = { use: block, result: results.get(block.id) ?? null }
+          if (block.name === SCRIPT_TOOL && !block.scriptExecution) knownScriptRuns.add(block.id)
           const owner = block.scriptExecution
             ? watching.get(block.scriptExecution.outerToolUseId)
             : undefined
@@ -117,10 +147,12 @@ export function buildTranscript(messages: readonly FactoryDroidMessage[]): Trans
             owner.nested!.push(call)
             break
           }
-          const run = scriptRunOf(block)
+          const run = scriptRunOf(block, knownScriptRuns)
           if (run) {
             call.nested = []
             watching.set(run, call)
+          } else if (block.name === WAIT_FOR_SCRIPT_TOOL) {
+            call.nested = []
           }
           if (block.name === TASK_TOOL) {
             blocks.push({ kind: 'subagent', id, call })

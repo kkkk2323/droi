@@ -657,18 +657,19 @@ func (v *View) callSlotRow(slot *rowSlot) {
 
 // foldActivityTurn folds the execution process of one turn into a single
 // Thinking State row: thinking, intermediate commentary, tools, Scripts,
-// WaitForScript polls, Workstream actions, background wakes and metadata all
+// Script wait polls, Workstream actions, background wakes and metadata all
 // become steps of one flat timeline. Only the final reply text, rich cards
 // (Task, Spec, pictures), notices and the turn end stay outside.
 func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64, running, lastTurn, waiting bool) []transcriptRow {
 	turn := slices.Clone(rows[start:])
 	out := rows[:start]
+	knownRuns := activityKnownScriptRuns(rows)
 	doneRuns := map[string]bool{}
 	for _, r := range turn {
-		if r.kind == rowCall && r.call != nil && r.call.Use.Name == transcript.WaitForScriptTool && r.call.Result != nil {
-			if run := v.scriptRun(r.call); activityWaitTerminal(r.call, run) {
-				if id := activityRunID(r.call); id != "" {
-					doneRuns[id] = true
+		if r.kind == rowCall && r.call != nil && transcript.IsWaitTool(r.call.Use.Name) && r.call.Result != nil {
+			if runID, nested, ok := activityScriptWaitTarget(r.call, knownRuns); ok && !nested {
+				if run := v.scriptRun(r.call); activityWaitTerminal(r.call, run) && runID != "" {
+					doneRuns[runID] = true
 				}
 			}
 		}
@@ -723,15 +724,16 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				rr := r
 				pieces = append(pieces, piece{row: &rr, body: true, text: text})
 			}
-		case r.kind == rowCall && r.call != nil && (v.startedBackground(r.call) || subagents.TaskTarget(r.call) != ""):
-			// A command left running in the background and a call about a
-			// subagent stay rows of their own: the first shows its state and
-			// duration after the turn, the second opens the subagent's Session.
+		case r.kind == rowCall && r.call != nil && (v.startedBackground(r.call) || (subagents.TaskTarget(r.call) != "" && !activityWaitScriptCall(r.call, knownRuns))):
+			// A command left running in the background and a non-Script
+			// WaitFor or TaskOutput/TaskStop about a subagent stay rows of
+			// their own: the first shows its state and duration after the
+			// turn, the others open the subagent's Session.
 			flush()
 			rr := r
 			pieces = append(pieces, piece{row: &rr})
 		case r.kind == rowCall && r.call != nil:
-			addItem(activityItemKindOf(r.call), r, r.call)
+			addItem(activityItemKindOf(r.call, knownRuns), r, r.call)
 		default:
 			flush()
 			rr := r

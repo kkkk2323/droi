@@ -205,10 +205,19 @@ func TestLinkForAResumedSubagent(t *testing.T) {
 }
 
 func TestTaskTarget(t *testing.T) {
-	for name, want := range map[string]string{"TaskOutput": "s-1", "TaskStop": "s-1", "Read": ""} {
+	for name, want := range map[string]string{"TaskOutput": "s-1", "TaskStop": "s-1", "WaitFor": "s-1", "Read": ""} {
 		call := &transcript.ToolCall{Use: protocol.ToolUse{Name: name}, Input: map[string]any{"task_id": " s-1 "}}
 		if got := TaskTarget(call); got != want {
 			t.Errorf("%s: %q, want %q", name, got, want)
+		}
+	}
+	for _, input := range []map[string]any{
+		{"id": " s-1 "},
+		{"id": "s-1", "task_id": "ignored"},
+	} {
+		call := &transcript.ToolCall{Use: protocol.ToolUse{Name: transcript.WaitForTool}, Input: input}
+		if got := TaskTarget(call); got != "s-1" {
+			t.Errorf("WaitFor %v: %q, want s-1", input, got)
 		}
 	}
 }

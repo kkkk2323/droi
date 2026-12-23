@@ -19,12 +19,13 @@ import (
 )
 
 // The tool that starts a subagent, the one that runs a program calling other
-// tools, the one that waits on such a run past its first minute, and the one
-// that ends Spec mode with a plan for the user to approve.
+// tools, the tools that wait on or manage such a run, and the one that ends
+// Spec mode with a plan for the user to approve.
 const (
 	TaskTool          = "Task"
 	ScriptTool        = "Script"
 	WaitForScriptTool = "WaitForScript"
+	WaitForTool       = "WaitFor"
 	SpecTool          = "ExitSpecMode"
 )
 
@@ -47,10 +48,13 @@ type ToolCall struct {
 	// time (or the latest nested call's end for a Script run).
 	StartedAt float64
 	EndedAt   float64
-	// Set on a Script or WaitForScript call (Lifecycle): the calls its run made
+	// Set on a Script or script-wait call (Lifecycle): the calls its run made
 	// while this call was the latest one watching it.
 	Nested    []*ToolCall
 	Lifecycle bool
+	// WaitNested marks a WaitFor whose target is one nested call
+	// (<runId>_<n>) of the Script run it watches, not the whole run.
+	WaitNested bool
 	// Queued is where an AskUser call that queued its questions stands.
 	Queued QueuedState
 }
@@ -101,19 +105,91 @@ type Entry struct {
 	IsError   bool
 }
 
-// ScriptRunOf is the run a Script or WaitForScript call is about: the
-// Script's own tool use id.
+// IsWaitTool reports whether name is one of the tools that waits on or
+// manages a Script run: WaitForScript or droid 1.40's unified WaitFor.
+func IsWaitTool(name string) bool {
+	return name == WaitForScriptTool || name == WaitForTool
+}
+
+// ScriptRunOf is the run a Script, WaitForScript or WaitFor call names: the
+// Script's own tool use id or the raw target id. WaitFor's target can also be
+// a nested call id (<runId>_<n>), a Task id or a PID; use ScriptWatchOf to
+// resolve which of those is a known Script run.
 func ScriptRunOf(use protocol.ToolUse, input map[string]any) string {
 	if use.ScriptExecution != nil {
 		return ""
 	}
-	if use.Name == ScriptTool {
+	switch use.Name {
+	case ScriptTool:
 		return use.ID
-	}
-	if w, ok := input["toolCallId"].(string); ok && use.Name == WaitForScriptTool {
-		return w
+	case WaitForScriptTool:
+		if w, ok := inputString(input, "toolCallId", "id"); ok {
+			return w
+		}
+	case WaitForTool:
+		if w, ok := inputString(input, "id", "toolCallId"); ok {
+			return w
+		}
 	}
 	return ""
+}
+
+// ScriptWatchOf resolves the Script run a Script or wait call watches against
+// the known Script run ids. WaitForScript always names its run directly. A
+// WaitFor binds only when its target is a known run or strips a trailing
+// _<digits> suffix to one known run (a nested call <runId>_<n>); a Task or PID
+// id that merely ends in _<digits> stays unbound. nested reports the target
+// was a nested call id.
+func ScriptWatchOf(use protocol.ToolUse, input map[string]any, known func(string) bool) (run string, nested bool) {
+	if use.ScriptExecution != nil {
+		return "", false
+	}
+	switch use.Name {
+	case ScriptTool:
+		return use.ID, false
+	case WaitForScriptTool:
+		if w, ok := inputString(input, "toolCallId", "id"); ok {
+			return w, false
+		}
+		return "", false
+	case WaitForTool:
+		id, ok := inputString(input, "id", "toolCallId")
+		if !ok || known == nil {
+			return "", false
+		}
+		if known(id) {
+			return id, false
+		}
+		if prefix, ok := nestedRunPrefix(id); ok && known(prefix) {
+			return prefix, true
+		}
+	}
+	return "", false
+}
+
+func inputString(input map[string]any, keys ...string) (string, bool) {
+	for _, k := range keys {
+		if v, ok := input[k].(string); ok {
+			if v = strings.TrimSpace(v); v != "" {
+				return v, true
+			}
+		}
+	}
+	return "", false
+}
+
+// nestedRunPrefix strips a trailing underscore and digits from id.
+func nestedRunPrefix(id string) (string, bool) {
+	i := strings.LastIndexByte(id, '_')
+	if i <= 0 || i == len(id)-1 {
+		return "", false
+	}
+	for j := i + 1; j < len(id); j++ {
+		if id[j] < '0' || id[j] > '9' {
+			return "", false
+		}
+	}
+	return id[:i], true
 }
 
 func decodeInput(raw map[string]json.RawMessage) map[string]any {

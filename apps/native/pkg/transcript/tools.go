@@ -167,6 +167,24 @@ func SummaryParts(c *ToolCall) []SummaryPart {
 	if c.Queued != NotQueued {
 		return queuedParts(c)
 	}
+	if IsWaitTool(c.Use.Name) {
+		parts := []SummaryPart{}
+		if id, ok := inputString(c.Input, "id", "toolCallId", "task_id"); ok {
+			parts = append(parts, SummaryPart{"id", firstLine(id, 60)})
+		}
+		action, _ := c.Input["action"].(string)
+		if action == "" {
+			if k, _ := c.Input["kill"].(bool); k {
+				action = "kill"
+			}
+		}
+		if action = strings.TrimSpace(action); action != "" {
+			parts = append(parts, SummaryPart{"action", firstLine(action, 40)})
+		}
+		if len(parts) > 0 {
+			return parts
+		}
+	}
 	if isApplyPatch(c) {
 		if parts := applyPatchSummaryParts(c); len(parts) > 0 {
 			return parts
@@ -476,6 +494,19 @@ func ReadScriptRun(c *ToolCall) ScriptRun {
 	return run
 }
 
+// HasScriptEnvelope reports whether the call's result ends with a valid Script
+// run status envelope, not merely an ordinary error or text result.
+func HasScriptEnvelope(c *ToolCall) bool {
+	if c == nil || c.Result == nil {
+		return false
+	}
+	parts := resultTextParts(c.Result)
+	if len(parts) == 0 {
+		return false
+	}
+	return parseEnvelope(parts[len(parts)-1]) != nil
+}
+
 type envelope struct {
 	Status     string `json:"status"`
 	Error      any    `json:"error"`
@@ -570,9 +601,9 @@ func scriptToolShortName(path string) string {
 	return segments[len(segments)-1]
 }
 
-// ScriptSummary is what a Script or WaitForScript row says after its name.
+// ScriptSummary is what a Script or wait row says after its name.
 func ScriptSummary(c *ToolCall) string {
-	if c.Use.Name == WaitForScriptTool {
+	if IsWaitTool(c.Use.Name) {
 		// droid 0.245 took kill: true and timeoutMs to action; older
 		// transcripts still hold kill.
 		action, _ := c.Input["action"].(string)

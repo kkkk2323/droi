@@ -41,6 +41,8 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 	}
 	records, resolved := queuedRecords(messages)
 	watching := map[string]*ToolCall{}
+	scriptRuns := map[string]bool{}
+	knownScriptRun := func(id string) bool { return scriptRuns[id] }
 	var entries []*Entry
 	spoke := false
 	for i, m := range messages {
@@ -89,6 +91,9 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 					call.EndedAt = resultTime[use.ID]
 				}
 				call.Queued = queuedStateOf(call, resolved)
+				if use.ScriptExecution == nil && use.Name == ScriptTool {
+					scriptRuns[use.ID] = true
+				}
 				if use.ScriptExecution != nil {
 					if owner := watching[use.ScriptExecution.OuterToolUseID]; owner != nil {
 						if at, ok := resultAt[owner.Use.ID]; spoke && ok && at < i {
@@ -102,8 +107,9 @@ func referenceBuild(messages []protocol.FactoryDroidMessage) []*Entry {
 						continue
 					}
 				}
-				if run := ScriptRunOf(use, call.Input); run != "" {
+				if run, nested := ScriptWatchOf(use, call.Input, knownScriptRun); run != "" {
 					call.Lifecycle = true
+					call.WaitNested = nested
 					watching[run] = call
 				}
 				if use.Name == TaskTool {
