@@ -185,3 +185,96 @@ func TestScriptSubstepsScreenshot(t *testing.T) {
 		substepShotImage(t, c.theme, filepath.Join(dir, c.name))
 	}
 }
+
+func TestSubstepsPolishScreenshot(t *testing.T) {
+	dir := os.Getenv("DROI_SUBSTEPS_POLISH_SHOTS")
+	if dir == "" {
+		t.Skip("set DROI_SUBSTEPS_POLISH_SHOTS to write the polish screenshot")
+	}
+	prev := l10n.Code()
+	l10n.Set(string(l10n.Chinese), "")
+	defer l10n.Set(string(prev), "")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ui.TakeTurn(t)
+	theme.RegisterFonts()
+	k := kit.New(theme.Light, theme.FontChoice(""), theme.TextSize(""), 1)
+
+	longCmd := `ssh win.myhome "powershell -NoProfile -Command \"Get-Content C:\\Users\\clive\\work\\logs\\droi.log -Tail 80\"" && echo done && echo more and more text here to make the command very long`
+	c1 := substepShotCall("p1", "Execute", map[string]any{"summary": "确认远程主机连通性", "command": longCmd}, "connection failed\n\n[Process exited with code 1]", true, 1000, 2051)
+	c2 := substepShotCall("p2", "Execute", map[string]any{"summary": "检查 Windows 构建状态", "command": longCmd}, "ok\n\n[Process exited with code 0]", false, 2051, 2691)
+	c3 := substepShotCall("p3", "Execute", map[string]any{
+		"summary": "检查远程 Windows 构建机器的输出日志并汇总最近构建状态以及所有错误与警告信息并给出修复建议",
+		"command": longCmd,
+	}, "ok\n\n[Process exited with code 0]", false, 2691, 4200)
+	c4 := substepShotCall("p4", "Execute", map[string]any{"summary": "运行 Go 格式化检查", "command": "gofmt -l apps/native"}, "ok\n\n[Process exited with code 0]", false, 4200, 4380)
+	c5 := substepShotCall("p5", "Execute", map[string]any{"summary": "运行 sessionview 测试", "command": "go test ./apps/native/pkg/sessionview/..."}, "PASS\n\n[Process exited with code 0]", false, 4380, 5040)
+	script := substepShotScript("s1", 1000, 6000, c1, c2, c3, c4, c5)
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 500, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "preview"}}},
+		{ID: "a1", CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{script}}}},
+	}
+	v := newViewForRows()
+	v.env.Kit = func() *kit.Kit { return k }
+	rows := v.cachedRows(entries, "", false)
+	if len(rows) != 2 || rows[1].activity == nil {
+		t.Fatalf("rows = %d, want one Thinking State", len(rows))
+	}
+	g := rows[1].activity
+	if len(g.steps) != 1 || g.steps[0].kind != stepScript {
+		t.Fatalf("steps = %+v, want one Script step", g.steps)
+	}
+	stepID := g.steps[0].id
+	v.activityPage("substeps:" + stepID).Set(1)
+	row := transcriptRow{kind: rowActivitySummary, key: g.key, activity: g}
+	slotData := ui.NewSignalFunc(row, sameTranscriptRow)
+	slot := &rowSlot{kind: rowActivitySummary, key: g.key, data: slotData}
+	nowSig := ui.NewSignal(time.UnixMilli(9000))
+	start := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	tt := ui.NewTesterWith(func() {
+		k.BindTheme()
+		ui.Column().Style(
+			s.Width(s.Fill), s.Height(s.Fill), s.Background(k.T.Background),
+		).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.PaddingY(k.Px(16))).Children(func() {
+				Column(k).Children(func() {
+					v.thinkingTimeline(slot, nowSig)
+				})
+			})
+		})
+	}, 768, 1000, ui.TesterOptions{Now: start, ReduceMotion: true})
+	tt.SetScale(2)
+	if _, ok := tt.Find("收起"); !ok {
+		t.Fatalf("no Show less button: %q", tt.Texts())
+	}
+	img := tt.Image()
+	bg := img.RGBAAt(0, 0)
+	top, bottom := -1, -1
+	for y := 0; y < img.Bounds().Dy(); y++ {
+		for x := 0; x < img.Bounds().Dx(); x++ {
+			if img.RGBAAt(x, y) != bg {
+				if top < 0 {
+					top = y
+				}
+				bottom = y
+				break
+			}
+		}
+	}
+	pad := int(20 * 2)
+	y0 := max(0, top-pad)
+	y1 := min(img.Bounds().Dy(), bottom+1+pad)
+	cropped := image.NewRGBA(image.Rect(0, 0, img.Bounds().Dx(), y1-y0))
+	draw.Draw(cropped, cropped.Bounds(), img, image.Point{Y: y0}, draw.Src)
+	out := filepath.Join(dir, "task76-substeps-polish-light.png")
+	f, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, cropped); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s: %dx%d", filepath.Base(out), cropped.Bounds().Dx(), cropped.Bounds().Dy())
+}

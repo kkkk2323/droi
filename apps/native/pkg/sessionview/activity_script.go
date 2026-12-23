@@ -462,7 +462,10 @@ func (v *View) scriptSubstepsMore(pageSig *ui.Signal[int], page, hidden int) {
 			v.hold()
 		})
 		b.Children(func() {
-			k.Icon("chevron-down", 12, t.MutedForeground)
+			icon := k.Icon("chevron-down", 12, t.MutedForeground)
+			if page > 0 {
+				icon.Style(s.Rotate(180))
+			}
 			k.Text(label, 11.5, 16.5)
 		})
 	})
@@ -558,10 +561,19 @@ func (v *View) thinkingScriptSubstep(step *thinkingStep, call *transcript.ToolCa
 				mainColor = t.DestructiveForeground
 				weight = s.FontWeight(s.Medium)
 			}
+			hasMono := text.mono != ""
 			if text.mainMono {
 				k.Text(text.main, 11.5, 18).Tooltip(text.main).Style(
 					s.Font(k.Mono), s.TextColor(mainColor), weight,
 					s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+				)
+			} else if hasMono {
+				// Keep a summary whole while the command preview gives way;
+				// its cap still lets a very long summary ellipsize beside the
+				// trailing exit pill, chevron and duration.
+				k.Text(text.main, 12, 18).Tooltip(text.main).Style(
+					s.TextColor(mainColor), weight,
+					s.SingleLine(true), s.Shrink(0), s.MinWidth(0), s.MaxWidth(s.Percent(65)),
 				)
 			} else {
 				k.Text(text.main, 12, 18).Tooltip(text.main).Style(
@@ -569,7 +581,7 @@ func (v *View) thinkingScriptSubstep(step *thinkingStep, call *transcript.ToolCa
 					s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
 				)
 			}
-			if text.mono != "" {
+			if hasMono {
 				monoColor := t.MutedForeground.Alpha(scriptSecondaryAlpha(t, 0.75, 0.82))
 				if state == transcript.CallFailed && activityCallCategory(call) != catCommand {
 					monoColor = t.DestructiveForeground.Alpha(0.85)
