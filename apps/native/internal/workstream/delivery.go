@@ -357,10 +357,17 @@ func (c *Coordinator) deliverOnLine(ctx context.Context, info targetInfo, d Even
 	}
 	c.mu.Unlock()
 	if c.deliveryBusyReason(ctx, info) != "" {
-		return c.enqueueDelivery(key, d, false)
+		// The target may have gone idle between the busy check and this
+		// enqueue; always signal after queueing so that wakeup is not lost.
+		return c.enqueueDelivery(key, d)
 	}
 	item := &queuedEvent{d: d}
 	c.mu.Lock()
+	if c.closed || c.life.Err() != nil {
+		c.mu.Unlock()
+		notifyDelivery(d.OnStatus, "failed", "host_stopped", "")
+		return "failed", "host_stopped"
+	}
 	if c.queueBusyLocked(key) {
 		st, rs := c.enqueueLocked(key, d)
 		if st == "queued" {
@@ -406,6 +413,9 @@ func (c *Coordinator) queueBusyLocked(key deliveryKey) bool {
 }
 
 func (c *Coordinator) enqueueLocked(key deliveryKey, d EventDelivery) (string, string) {
+	if c.closed || c.life.Err() != nil {
+		return "failed", "host_stopped"
+	}
 	if q := c.deliveryQueues[key]; q != nil && len(q.items) >= maxDeliveryQueue {
 		return "skipped", "target_queue_full"
 	}
@@ -414,10 +424,12 @@ func (c *Coordinator) enqueueLocked(key deliveryKey, d EventDelivery) (string, s
 	return "queued", ""
 }
 
-func (c *Coordinator) enqueueDelivery(key deliveryKey, d EventDelivery, signal bool) (string, string) {
+// enqueueDelivery queues d and always signals a flush after a successful
+// enqueue, so an idle/handoff signal that raced the busy check is not lost.
+func (c *Coordinator) enqueueDelivery(key deliveryKey, d EventDelivery) (string, string) {
 	c.mu.Lock()
 	st, rs := c.enqueueLocked(key, d)
-	if st == "queued" && signal {
+	if st == "queued" {
 		c.signalFlushKeyLocked(key)
 	}
 	c.mu.Unlock()

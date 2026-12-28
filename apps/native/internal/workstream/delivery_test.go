@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
+	"github.com/kkkk2323/droid-sdk-go/protocol"
 
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/internal/automationwork"
@@ -853,4 +854,147 @@ func TestDeliverEventOrchestratorConcurrentHandoffFlushDeliversExactlyOnce(t *te
 		}
 		return true
 	})
+}
+
+// The busy check reads a stale busy snapshot while an idle signal arrives
+// against the empty queue. Queueing the event afterwards must signal a
+// flush itself, or the event would stay queued on an idle target forever.
+func TestDeliverEventBusyBranchSignalsAfterEnqueueSoIdleSignalIsNotLost(t *testing.T) {
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+
+	seen := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	f.mu.Lock()
+	f.beforeAnswer = func(method, sessionID string) map[string]any {
+		if method != "daemon.list_opened_sessions" {
+			return nil
+		}
+		var stale map[string]any
+		once.Do(func() {
+			close(seen)
+			<-release
+			stale = map[string]any{"result": map[string]any{"sessions": []protocol.DaemonOpenedSessionInfo{{
+				SessionID:    agent,
+				WorkingState: protocol.DroidWorkingStateStreamingAssistantMessage,
+			}}}}
+		})
+		return stale
+	}
+	f.mu.Unlock()
+
+	var log statusLog
+	type deliveryResult struct{ status, reason string }
+	results := make(chan deliveryResult, 1)
+	go func() {
+		status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d-lost", Target: agent, Mode: "wake", WakeText: "not lost", OnStatus: log.on})
+		results <- deliveryResult{status, reason}
+	}()
+	select {
+	case <-seen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the busy check did not list opened sessions")
+	}
+	// An idle signal arrives while the busy check waits, with no queue yet.
+	f.c.signalFlush(agent)
+	close(release)
+	select {
+	case res := <-results:
+		if res.status != "queued" || res.reason != "" {
+			t.Fatalf("DeliverEvent = (%q, %q)", res.status, res.reason)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DeliverEvent did not return")
+	}
+	// No further idle signal is sent: the post-enqueue signal must flush.
+	log.wait(t, "dispatched:")
+	f.waitFor("the event delivered after the raced idle signal", func() bool {
+		return slices.Contains(f.messages(agent), "not lost")
+	})
+	f.c.mu.Lock()
+	defer f.c.mu.Unlock()
+	key := deliveryKey{Workstream: made.WorkstreamID, Agent: f.c.all[made.WorkstreamID].Agents[0]}
+	q := f.c.deliveryQueues[key]
+	if len(f.c.flushPending) != 0 || q != nil && (len(q.items) != 0 || q.inFlight != nil) {
+		t.Fatalf("queue left behind: pending=%v queue=%+v", f.c.flushPending, q)
+	}
+}
+
+// Close during the busy check must not leave a queue item behind: the
+// event fails host_stopped and reports it once.
+func TestDeliverEventClosedDuringBusyCheckFailsWithoutQueuing(t *testing.T) {
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+
+	seen := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	f.mu.Lock()
+	f.beforeAnswer = func(method, sessionID string) map[string]any {
+		if method != "daemon.list_opened_sessions" {
+			return nil
+		}
+		var stale map[string]any
+		once.Do(func() {
+			close(seen)
+			<-release
+			stale = map[string]any{"result": map[string]any{"sessions": []protocol.DaemonOpenedSessionInfo{{
+				SessionID:    agent,
+				WorkingState: protocol.DroidWorkingStateStreamingAssistantMessage,
+			}}}}
+		})
+		return stale
+	}
+	f.mu.Unlock()
+
+	var log statusLog
+	results := make(chan string, 1)
+	go func() {
+		status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d-closed", Target: agent, Mode: "wake", WakeText: "closed", OnStatus: log.on})
+		results <- status + ":" + reason
+	}()
+	select {
+	case <-seen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the busy check did not list opened sessions")
+	}
+	closed := make(chan struct{})
+	go func() {
+		f.c.Close()
+		close(closed)
+	}()
+	select {
+	case <-f.c.life.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not cancel the Coordinator")
+	}
+	close(release)
+	select {
+	case got := <-results:
+		if got != "failed:host_stopped" {
+			t.Fatalf("DeliverEvent during Close = %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DeliverEvent did not return")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	if got := log.count("failed:host_stopped"); got != 1 {
+		t.Fatalf("statuses %v", log.all())
+	}
+	f.c.mu.Lock()
+	defer f.c.mu.Unlock()
+	if len(f.c.deliveryQueues) != 0 || len(f.c.flushPending) != 0 {
+		t.Fatalf("queued after Close: queues=%v pending=%v", f.c.deliveryQueues, f.c.flushPending)
+	}
 }

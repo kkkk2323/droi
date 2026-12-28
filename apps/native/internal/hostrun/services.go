@@ -245,8 +245,12 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 		release()
 		return true
 	}
+	// The Scheduler has its own context so Services.Stop can drain the
+	// Workstreams' delivery queues before closing the Scheduler.
+	schedCtx, schedCancel := context.WithCancel(context.Background())
 	s.sched = sched
 	s.stopAutos = func() {
+		schedCancel()
 		sched.Close()
 		starter.Close()
 		release()
@@ -273,7 +277,7 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 			return cl, nil
 		},
 	}, nil)
-	go sched.Run(ctx)
+	go sched.Run(schedCtx)
 	return true
 }
 
@@ -846,8 +850,9 @@ func (s *Services) Stop() {
 	s.stopAutos = nil
 	s.mu.Unlock()
 	// Workstreams stop first so their delivery queues drain and report
-	// final statuses while the Scheduler still records them; the Scheduler
-	// then closes and ignores any late OnStatus callback.
+	// final statuses while the Scheduler still records them. The Scheduler
+	// runs on its own context, canceled only in stopAutos, so the shared
+	// context cancellation cannot close it before the drain finishes.
 	if stopWS != nil {
 		stopWS()
 	}

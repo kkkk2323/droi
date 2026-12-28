@@ -63,9 +63,13 @@ type fixture struct {
 	// for that Session.
 	archiveNoSuccessID string
 	extraOpened        []protocol.DaemonOpenedSessionInfo
-	notifyCh           chan []byte
-	refused            []string
-	logs               []string
+	// beforeAnswer, when set, runs before answer can answer or pass a
+	// request on: it may delay a response or answer in its place (nil to
+	// pass it to the Daemon).
+	beforeAnswer func(method, sessionID string) map[string]any
+	notifyCh     chan []byte
+	refused      []string
+	logs         []string
 }
 
 func run(t *testing.T, dir string, args ...string) string {
@@ -190,7 +194,17 @@ func (f *fixture) serveProxy(w http.ResponseWriter, r *http.Request) {
 			} `json:"params"`
 		}
 		_ = json.Unmarshal(b, &req)
-		if answer := f.answer(req.Method, req.Params.SessionID); answer != nil && req.ID != "" {
+		f.mu.Lock()
+		hook := f.beforeAnswer
+		f.mu.Unlock()
+		var answer map[string]any
+		if hook != nil {
+			answer = hook(req.Method, req.Params.SessionID)
+		}
+		if answer == nil {
+			answer = f.answer(req.Method, req.Params.SessionID)
+		}
+		if answer != nil && req.ID != "" {
 			answer["type"], answer["jsonrpc"], answer["id"] = "response", "2.0", req.ID
 			out, _ := json.Marshal(answer)
 			if writeDown(websocket.MessageText, out) != nil {
