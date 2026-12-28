@@ -120,6 +120,10 @@ func (h *GatewayHost) gatewayItem(it Item) gateway.Automation {
 		r := gatewayRun(*it.LastRun)
 		a.LastRun = &r
 	}
+	if ds, err := h.Scheduler.Deliveries(it.ID, 1); err == nil && len(ds) > 0 {
+		d := gatewayDelivery(ds[0])
+		a.LastDelivery = &d
+	}
 	return a
 }
 
@@ -206,9 +210,6 @@ func (h *GatewayHost) Save(_ context.Context, in gateway.Automation) (gateway.Au
 		a.TargetSessionID = current
 	}
 	creating := in.ID == ""
-	if creating && a.IsWebhook() && a.MaxRunsPerHour == 0 {
-		a.MaxRunsPerHour = automations.DefaultMaxRunsPerHour
-	}
 	saved, err := h.Scheduler.Save(a)
 	if err != nil {
 		return gateway.Automation{}, hostError(err)
@@ -305,7 +306,16 @@ func (h *GatewayHost) DeliverWebhook(ctx context.Context, id string, headers htt
 	if err != nil || secret == "" {
 		return gateway.WebhookDelivery{}, http.StatusUnauthorized, errors.New("webhook secret is not configured")
 	}
-	platform, ok := automations.VerifyWebhook(it.WebhookProvider, secret, headers, query, body)
+	platform, ok, err := automations.VerifyWebhookChecked(it.WebhookProvider, secret, headers, query, body)
+	if err != nil {
+		// An unknown or panicking provider is a configuration failure before
+		// authentication: it consumes the per-Automation limit and writes no
+		// delivery record.
+		if !h.Scheduler.AllowWebhook(id) {
+			return gateway.WebhookDelivery{}, http.StatusTooManyRequests, errors.New("too many webhook requests")
+		}
+		return gateway.WebhookDelivery{}, webhookProviderFailureStatus(err), err
+	}
 	if !ok {
 		return gateway.WebhookDelivery{}, http.StatusUnauthorized, errors.New("invalid webhook signature or token")
 	}
@@ -313,15 +323,22 @@ func (h *GatewayHost) DeliverWebhook(ctx context.Context, id string, headers htt
 		// Rate-limited requests leave no delivery record.
 		return gateway.WebhookDelivery{}, http.StatusTooManyRequests, errors.New("too many webhook requests")
 	}
-	ev, relevant, reason, err := automations.ParseWebhookEvent(platform, headers, body)
+	ev, relevant, reason, err := automations.ParseWebhookEventFor(it.WebhookProvider, platform, headers, query, body)
 	if err != nil {
+		if errors.Is(err, automations.ErrUnknownWebhookProvider) {
+			return gateway.WebhookDelivery{}, http.StatusServiceUnavailable, err
+		}
+		if errors.Is(err, automations.ErrWebhookProviderFailed) {
+			h.Scheduler.RecordWebhookFailed(id, "webhook provider failed", "", "", body)
+			return gateway.WebhookDelivery{Status: string(automations.DeliveryFailed), Reason: "webhook provider failed"}, http.StatusAccepted, nil
+		}
 		return gateway.WebhookDelivery{}, http.StatusBadRequest, err
 	}
 	if !relevant {
 		h.Scheduler.RecordWebhookSkipped(id, reason, "")
 		return gateway.WebhookDelivery{Status: string(automations.DeliverySkipped), Reason: reason}, http.StatusAccepted, nil
 	}
-	res, err := h.Scheduler.TriggerWebhookContext(ctx, id, ev)
+	res, err := h.Scheduler.TriggerWebhookBody(ctx, id, ev, body)
 	if err != nil {
 		switch {
 		case errors.Is(err, automations.ErrNotFound):
@@ -341,6 +358,16 @@ func (h *GatewayHost) DeliverWebhook(ctx context.Context, id string, headers htt
 		EventSummary: res.EventSummary,
 		Reason:       res.Reason,
 	}, http.StatusAccepted, nil
+}
+
+// webhookProviderFailureStatus maps a verification-time provider failure
+// to its HTTP status: an unavailable provider is a service configuration
+// fault, a panicking provider an internal error.
+func webhookProviderFailureStatus(err error) int {
+	if errors.Is(err, automations.ErrUnknownWebhookProvider) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusInternalServerError
 }
 
 func (h *GatewayHost) factoryEntries(ctx context.Context) (FactoryDaemon, []protocol.AutomationEntry, error) {

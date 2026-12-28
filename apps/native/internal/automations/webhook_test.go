@@ -376,8 +376,10 @@ func TestPromptHeaderWrapsAndSanitizesUntrustedFields(t *testing.T) {
 		t.Fatalf("FollowUpPrompt does not wrap:\n%.300s", fp)
 	}
 
+	ev.PRKey = "repo\npr" + strings.Repeat("x", 300)
 	norm := normalizeEvent(ev)
-	if strings.Contains(norm.Summary, "\n") || len(norm.Summary) > 200 || len(norm.EventKey) > 200 || strings.Contains(norm.Title, "\x00") {
+	if strings.Contains(norm.Summary, "\n") || len(norm.Summary) > 200 || len(norm.EventKey) > 200 || strings.Contains(norm.Title, "\x00") ||
+		strings.Contains(norm.PRKey, "\n") || len(norm.PRKey) > 200 {
 		t.Fatalf("normalizeEvent %+v", norm)
 	}
 	head := EventHeader("bad\" name\nnext", "id-1")

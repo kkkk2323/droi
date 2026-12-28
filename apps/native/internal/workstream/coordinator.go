@@ -550,7 +550,8 @@ func (c *Coordinator) List(ctx context.Context) ([]gateway.Workstream, error) {
 		w := r.w
 		g := gateway.Workstream{
 			ID: w.ID, Title: w.Title, Workspace: w.Workspace, Symbol: w.Symbol, SharedFolder: c.SharedFolder(w.ID),
-			OrchestratorID: w.OrchestratorID, AgentModel: w.AgentModel, AgentReasoningEffort: w.AgentReasoningEffort,
+			OrchestratorID: w.OrchestratorID, PreviousOrchestratorIDs: slices.Clone(w.PreviousOrchestratorIDs),
+			AgentModel: w.AgentModel, AgentReasoningEffort: w.AgentReasoningEffort,
 			CreatedAt: w.CreatedAt, ArchivedAt: w.ArchivedAt, Agents: make([]gateway.WorkstreamAgent, 0, len(r.agents)),
 			Starting: r.starting,
 		}
@@ -576,7 +577,8 @@ func (c *Coordinator) List(ctx context.Context) ([]gateway.Workstream, error) {
 				}
 			}
 			ga := gateway.WorkstreamAgent{
-				SessionID: a.SessionID, Title: title, WorktreePath: a.WorktreePath, Branch: a.Branch, BaseBranch: a.BaseBranch,
+				SessionID: a.SessionID, PreviousSessionIDs: slices.Clone(a.PreviousSessionIDs),
+				Title: title, WorktreePath: a.WorktreePath, Branch: a.Branch, BaseBranch: a.BaseBranch,
 				Model: a.Model, ReasoningEffort: a.ReasoningEffort, CreatedAt: a.CreatedAt, ArchivedAt: a.ArchivedAt, Awaiting: a.Awaiting,
 			}
 			if r := a.LastReport; r != nil {

@@ -24,7 +24,7 @@ import (
 //	pebble-challtestsrv -defaultIPv4 127.0.0.1 -dns01 :8053 -http01 "" -https01 "" -tlsalpn01 "" -doh "" &
 //	pebble -config test/config/pebble-config.json -dnsserver 127.0.0.1:8053 &
 //	DROI_RELAY_ACME=https://localhost:14000/dir DROI_RELAY_ACME_ROOT=$PWD/test/certs/pebble.minica.pem \
-//	  go test ./apps/native/internal/relay -run ACME -v
+//	  go test ./apps/native/pkg/relay -run ACME -v
 //
 // Pebble checks the challenge on port 5001, where the relay answers it.
 func TestACertificateFromAnACMEServer(t *testing.T) {

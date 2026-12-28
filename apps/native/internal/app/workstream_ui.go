@@ -18,12 +18,13 @@ import (
 
 // The side panel's tabs.
 const (
-	panelAgents = "agents"
-	panelTasks  = "tasks"
-	panelGoal   = "goal"
-	panelLedger = "ledger"
-	panelPRs    = "prs"
-	panelFiles  = "files"
+	panelAgents      = "agents"
+	panelTasks       = "tasks"
+	panelGoal        = "goal"
+	panelLedger      = "ledger"
+	panelPRs         = "prs"
+	panelFiles       = "files"
+	panelAutomations = "automations"
 )
 
 // workstreamUI is what the window keeps of one Workstream's page between
@@ -92,6 +93,8 @@ func (u workstreamUI) panel() string {
 		return panelLedger
 	case panelPRs:
 		return panelPRs
+	case panelAutomations:
+		return panelAutomations
 	}
 	return panelAgents
 }

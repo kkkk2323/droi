@@ -42,7 +42,7 @@ func TestTheToolsNameTheZoneAndRunAtTheirAutonomy(t *testing.T) {
 			if !strings.Contains(schedule, "Asia/Shanghai") {
 				t.Fatalf("the schedule's description %q names no zone", schedule)
 			}
-			if req := tool.InputSchema["required"]; len(req.([]any)) != 3 {
+			if req := tool.InputSchema["required"]; len(req.([]any)) != 2 {
 				t.Fatalf("create requires %v", req)
 			}
 		}
@@ -65,7 +65,7 @@ func TestDroidCreatesAndChangesAnAutomationWithTheTools(t *testing.T) {
 		t.Fatal("a tool made an automation that runs without asking")
 	}
 	text, err := call(t, h, ToolCreate, map[string]any{"name": "Daily report", "prompt": "Report.", "schedule": "0 9 * * 1-5", "workingDirectory": "/Users/me/app"})
-	if err != nil || !strings.Contains(text, "id daily-report") || !strings.Contains(text, "Next run: 2026-11-05T09:00:00+08:00") {
+	if err != nil || !strings.Contains(text, `"automationId": "daily-report"`) || !strings.Contains(text, "Next run: 2026-11-05T09:00:00+08:00") {
 		t.Fatalf("create: %q %v", text, err)
 	}
 	it, err := h.s.Get("daily-report")

@@ -1,7 +1,7 @@
 // A stand-in for a Relay in front of the Fake Daemon: it answers under /c/<Relay Id>/ as a
 // Relay addresses a computer (ADR 0034), or at its root as the computer's network address
 // would, and passes everything on, WebSockets included. The Relay's own protocol, between it
-// and the Host, is the Go tests' (apps/native/internal/relay); the phone sees only this.
+// and the Host, is the Go tests' (apps/native/pkg/relay); the phone sees only this.
 import { createServer, request } from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
 import { connect } from 'node:net'

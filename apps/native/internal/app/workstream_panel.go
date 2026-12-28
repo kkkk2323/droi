@@ -233,34 +233,38 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 			ui.Show(func() bool { return !expanded() }, func() { a.paneEdge() })
 		}
 		ui.Row().DragWindow().Style(
-			s.Height(k.Px(44)), s.NoShrink(true), s.PaddingX(k.Px(6)), s.Gap(k.Px(2)),
+			s.MinHeight(k.Px(44)), s.NoShrink(true), s.Padding(k.Px(5), k.Px(6), k.Px(5), k.Px(6)), s.Gap(k.Px(2)),
 			s.Align(s.Center), s.BorderWidth(0, 0, 1, 0), s.BorderColor(t.Border),
 		).Children(func() {
-			ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Grow(1), s.MinWidth(0)).Children(func() {
-				ui.Row().Role(ui.RoleTabList).Label(L("Panel tabs")).Style(s.Align(s.Center), s.Gap(k.Px(1))).Children(func() {
-					for _, tab := range [][3]string{
-						{panelAgents, "bot", L("Agents")},
-						{panelTasks, "list-checks", L("Tasks")},
-						{panelGoal, "target", L("Goal")},
-						{panelLedger, "layers", L("Ledger")},
-						{panelPRs, "git-pull-request", L("PRs")},
-						{panelFiles, "file", L("Files")},
-					} {
-						name, _, title := tab[0], tab[1], tab[2]
-						on := func() bool { return panelMemo.Get() == name }
-						ui.ButtonBase().Role(ui.RoleTab).Label(title).AccessSelected(on).Style(
-							s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-							s.Height(k.Px(28)), s.PaddingX(k.Px(7)), s.Radius(k.Px(7)),
-							s.Cursor(s.CursorPointer), s.TextColor(t.MutedForeground),
-							s.Hover(s.Background(t.SidebarAccent.Alpha(0.5)), s.TextColor(t.Foreground)),
-							s.When(on, s.Background(t.SidebarAccent), s.TextColor(t.Foreground)),
-						).OnClick(func() {
-							a.setWsState(wsID, func(u *workstreamUI) { u.Panel = name })
-						}).Children(func() {
-							k.Text(title, k.Dense(11, 12), k.Dense(16, 18)).Style(s.SingleLine(true), s.When(on, s.FontWeight(s.Medium)))
-						})
-					}
-				})
+			ui.Row().Role(ui.RoleTabList).Label(L("Panel tabs")).Style(
+				s.Align(s.Center), s.Gap(k.Px(1)), s.Grow(1), s.MinWidth(0), s.Wrap(true),
+			).Children(func() {
+				for _, tab := range [][3]string{
+					{panelAgents, "bot", L("Agents")},
+					{panelTasks, "list-checks", L("Tasks")},
+					{panelGoal, "target", L("Goal")},
+					{panelLedger, "layers", L("Ledger")},
+					{panelPRs, "git-pull-request", L("PRs")},
+					{panelFiles, "file", L("Files")},
+					{panelAutomations, "zap", L("Automations")},
+				} {
+					name, icon, title := tab[0], tab[1], tab[2]
+					on := func() bool { return panelMemo.Get() == name }
+					ui.ButtonBase().Role(ui.RoleTab).Label(title).AccessSelected(on).Style(
+						s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+						s.Height(k.Px(28)), s.PaddingX(k.Px(7)), s.Radius(k.Px(7)),
+						s.Cursor(s.CursorPointer), s.TextColor(t.MutedForeground),
+						s.Hover(s.Background(t.SidebarAccent.Alpha(0.5)), s.TextColor(t.Foreground)),
+						s.When(on, s.Background(t.SidebarAccent), s.TextColor(t.Foreground)),
+					).OnClick(func() {
+						a.setWsState(wsID, func(u *workstreamUI) { u.Panel = name })
+					}).Children(func() {
+						if name == panelAutomations {
+							k.Icon(icon, 12, s.Color{})
+						}
+						k.Text(title, k.Dense(11, 12), k.Dense(16, 18)).Style(s.SingleLine(true), s.When(on, s.FontWeight(s.Medium)))
+					})
+				}
 			})
 			if !drawer {
 				ui.Show(func() bool { return !expanded() }, func() {
@@ -298,6 +302,8 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 				a.prsPanel(wsID)
 			case panelFiles:
 				a.filesPanel(wsID)
+			case panelAutomations:
+				a.workstreamAutomationsPanel(wsID)
 			default:
 				a.agentsPanel(wsID, orchID)
 			}

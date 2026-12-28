@@ -164,6 +164,15 @@ else:
             self.expected(native=True, native_ui=True, windows_keypool=True),
         )
 
+    def test_pull_request_relay_package_change(self):
+        got = self.run_classifier(
+            "pull_request", pr_files=["apps/native/pkg/relay/server.go"]
+        )
+        self.assertEqual(
+            got,
+            self.expected(native=True, native_ui=True, windows_keypool=True),
+        )
+
     def test_pull_request_docs_only(self):
         got = self.run_classifier("pull_request", pr_files=["README.md"])
         self.assertEqual(got, self.expected())

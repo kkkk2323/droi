@@ -2,9 +2,11 @@ package droiapp
 
 import (
 	"context"
+	"log"
 	"slices"
 	"strings"
 
+	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/pkg/extension"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 	"github.com/kkkk2323/droi/apps/native/pkg/icons"
@@ -49,6 +51,11 @@ func (x *extensions) register() {
 		}
 		for typ, draw := range e.Components {
 			sessionview.RegisterComponent(typ, draw)
+		}
+		for _, p := range e.WebhookProviders {
+			if err := automations.RegisterWebhookProvider(p); err != nil {
+				log.Printf("droi: webhook provider: %v", err)
+			}
 		}
 	}
 }

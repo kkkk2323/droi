@@ -5,8 +5,8 @@
 
   Source files modeled:
     - apps/native/pkg/gateway/relay.go      (ReconcileRelay vs SetRemoteAccess)
-    - apps/native/internal/relay/agent.go   (tunnel.toLocal blocking tunnel.read)
-    - apps/native/internal/relay/server.go  (upload error hang, tunnelRequest.refund race)
+    - apps/native/pkg/relay/agent.go   (tunnel.toLocal blocking tunnel.read)
+    - apps/native/pkg/relay/server.go  (upload error hang, tunnelRequest.refund race)
     - apps/native/internal/updates/updates.go (Check / Install / Skip TOCTOU)
 
   Modeled bugs (active when BuggyMode = TRUE):

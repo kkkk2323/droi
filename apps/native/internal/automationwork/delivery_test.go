@@ -396,7 +396,7 @@ func TestRunAutomationToolDeliversATargetAutomation(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := ToolServer(s, LocalZone)
-	res, err := srv.Call(context.Background(), ToolRun, map[string]any{"id": saved.ID}, "")
+	res, err := srv.Call(context.Background(), ToolRun, map[string]any{"id": saved.ID}, "sess-1")
 	if err != nil || !strings.Contains(resultText(res), "Queued delivery") || !strings.Contains(resultText(res), "sess-1") {
 		t.Fatalf("run_automation = (%+v, %v)", res, err)
 	}
@@ -418,8 +418,11 @@ func TestWebhookSecretIsShownOnceAndNeverListed(t *testing.T) {
 	created, err := gh.Save(context.Background(), gateway.Automation{
 		Name: "Hook", Prompt: "Go.", TriggerMode: automations.TriggerModeWebhook, WebhookProvider: automations.WebhookProviderGeneric,
 	})
-	if err != nil || created.WebhookSecret == "" || created.MaxRunsPerHour != automations.DefaultMaxRunsPerHour {
+	if err != nil || created.WebhookSecret == "" {
 		t.Fatalf("create = (%+v, %v)", created, err)
+	}
+	if created.MaxRunsPerHour != 0 {
+		t.Fatalf("Gateway Save changed explicit 0 to %d, want unlimited", created.MaxRunsPerHour)
 	}
 	secretFile := filepath.Join(s.Folder(created.ID), ".webhook-secret")
 	if _, err := os.Stat(secretFile); err != nil {
