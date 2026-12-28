@@ -28,7 +28,9 @@ func stopAllIcon(t *testing.T, h *harness) ui.AccessInfo {
 	if !ok {
 		t.Fatalf("no Stop all icon button in %+v", h.tt.AccessAll())
 	}
-	if btn.Name != "Stop all" || btn.Description != "Stop all" {
+	// MyGo beta.17 drops a tooltip from the description when it repeats the
+	// name, so assistive technology does not read "Stop all" twice.
+	if btn.Name != "Stop all" || btn.Description != "" {
 		t.Fatalf("Stop all button name %q description %q", btn.Name, btn.Description)
 	}
 	if btn.Bounds.W != 24 || btn.Bounds.H != 24 {
