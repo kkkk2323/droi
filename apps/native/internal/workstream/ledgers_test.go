@@ -17,6 +17,35 @@ func TestParseLedgerProgressEstimateAcceptsPercent(t *testing.T) {
 	}
 }
 
+// The skill now writes whole numbers from 0 to 100, while ledgers written
+// earlier hold ratios. Reading both keeps their meaning unchanged.
+func TestParseLedgerProgressEstimateReadsWholeNumbersAndOldRatios(t *testing.T) {
+	ratio := func(v float64) *float64 { return &v }
+	for _, c := range []struct {
+		name string
+		body string
+		want *float64
+	}{
+		{"whole 65", `{"progressEstimate": 65}`, ratio(0.65)},
+		{"whole 100", `{"progressEstimate": 100}`, ratio(1)},
+		{"old ratio 0.65", `{"progressEstimate": 0.65}`, ratio(0.65)},
+		{"old 1 still reads as 100%", `{"progressEstimate": 1}`, ratio(1)},
+		{"absent", `{"title": "No progress yet"}`, nil},
+	} {
+		ledger, err := parseLedgerJSON("ledgers/"+c.name+".json", []byte(c.body), 0)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		switch {
+		case c.want == nil && ledger.ProgressEstimate != nil:
+			t.Errorf("%s: progressEstimate = %v, want absent", c.name, *ledger.ProgressEstimate)
+		case c.want != nil && (ledger.ProgressEstimate == nil || *ledger.ProgressEstimate != *c.want):
+			t.Errorf("%s: progressEstimate = %v, want %v", c.name, ledger.ProgressEstimate, *c.want)
+		}
+	}
+}
+
 func TestListLedgersReadsLenientlyAndRejectsBadFiles(t *testing.T) {
 	f := newFixture(t, fakeScenarioOK())
 	made := f.create("", "")
