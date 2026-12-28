@@ -1,0 +1,321 @@
+package automationwork
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kkkk2323/droi/apps/native/internal/automations"
+)
+
+// ErrTargetAutomation refuses RunNow for an Automation that delivers into
+// an existing Session; DeliverNow does that instead.
+var ErrTargetAutomation = errors.New("this automation delivers to an existing session; use deliver")
+
+// maxWebhookPerMinute bounds authenticated webhook requests per Automation.
+const maxWebhookPerMinute = 60
+
+// deliveryRetryWait is the wait before a delivery whose Daemon was
+// unreachable is tried again; tests shorten it.
+var deliveryRetryWait = time.Minute
+
+// EventDelivery is one event or prompt to deliver into an existing Session.
+type EventDelivery struct {
+	DeliveryID      string
+	TargetSessionID string
+	// Mode is "wake" (the default) or "notice".
+	Mode       string
+	WakeText   string
+	NoticeText string
+	// OnStatus reports queued, dispatched, skipped and failed; it must not
+	// block and is never called with the Scheduler's lock held by the caller.
+	OnStatus func(status, reason, sessionID string)
+}
+
+// SessionDeliverer delivers into an existing Session. hostrun wires it to
+// the Workstreams' Coordinator.
+type SessionDeliverer interface {
+	DeliverEvent(ctx context.Context, d EventDelivery) (status, reason string)
+}
+
+// deliveryRecorded reports whether status is an admitted or final state
+// that marks the event as seen.
+func deliveryRecorded(status string) bool {
+	switch automations.DeliveryStatus(status) {
+	case automations.DeliveryQueued, automations.DeliveryDispatched, automations.DeliveryFailed:
+		return true
+	}
+	return false
+}
+
+// newDeliveryLocked builds a delivery record for a; s.mu is held.
+func (s *Scheduler) newDeliveryLocked(a automations.Automation, trigger automations.Trigger, status automations.DeliveryStatus, reason, eventKey, summary string) automations.Delivery {
+	return automations.Delivery{
+		ID:              "d_" + uuid.NewString(),
+		At:              s.cfg.Now(),
+		Trigger:         trigger,
+		Status:          status,
+		Reason:          reason,
+		EventKey:        eventKey,
+		Summary:         summary,
+		TargetSessionID: a.TargetSessionID,
+		Mode:            a.EffectiveDeliveryMode(),
+	}
+}
+
+// saveDeliveryLocked writes d; s.mu is held.
+func (s *Scheduler) saveDeliveryLocked(id string, d automations.Delivery) {
+	if err := s.store.SaveDelivery(id, d, s.cfg.Now()); err != nil {
+		s.logf("automations: delivery %s of %s: %v", d.ID, id, err)
+	}
+}
+
+// updateDelivery updates one delivery record by id; it takes s.mu itself
+// and is safe as a SessionDeliverer callback.
+func (s *Scheduler) updateDelivery(id, deliveryID, status, reason, sessionID, runID string) {
+	if deliveryID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.updateDeliveryLocked(id, deliveryID, status, reason, sessionID, runID)
+}
+
+// updateDeliveryLocked updates one delivery record; s.mu is held.
+func (s *Scheduler) updateDeliveryLocked(id, deliveryID, status, reason, sessionID, runID string) {
+	if deliveryID == "" {
+		return
+	}
+	list, err := s.store.Deliveries(id)
+	if err != nil {
+		s.logf("automations: deliveries of %s: %v", id, err)
+		return
+	}
+	i := slices.IndexFunc(list, func(d automations.Delivery) bool { return d.ID == deliveryID })
+	if i < 0 {
+		return
+	}
+	d := list[i]
+	if status != "" {
+		d.Status = automations.DeliveryStatus(status)
+	}
+	d.Reason = reason
+	if sessionID != "" {
+		d.SessionID = sessionID
+	}
+	if runID != "" {
+		d.RunID = runID
+	}
+	s.saveDeliveryLocked(id, d)
+}
+
+// RecordWebhookSkipped records a webhook event the parser ignored on purpose.
+func (s *Scheduler) RecordWebhookSkipped(id, reason, summary string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, err := s.store.Get(id)
+	if err != nil {
+		return
+	}
+	d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliverySkipped, reason, "", summary)
+	s.saveDeliveryLocked(id, d)
+}
+
+// AllowWebhook is the authenticated per-Automation limit: 60 requests a
+// minute, counted on the Scheduler's clock.
+func (s *Scheduler) AllowWebhook(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.cfg.Now()
+	cutoff := now.Add(-time.Minute)
+	ts := s.webhookTimes[id]
+	keep := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			keep = append(keep, t)
+		}
+	}
+	if len(keep) >= maxWebhookPerMinute {
+		s.webhookTimes[id] = keep
+		return false
+	}
+	s.webhookTimes[id] = append(keep, now)
+	return true
+}
+
+// failLeftoverDeliveries marks deliveries left queued by an earlier process
+// as failed; s.mu is held.
+func (s *Scheduler) failLeftoverDeliveries() {
+	list, err := s.store.List()
+	if err != nil {
+		s.logf("automations: %v", err)
+		return
+	}
+	now := s.cfg.Now()
+	for _, a := range list {
+		ds, err := s.store.Deliveries(a.ID)
+		if err != nil {
+			s.logf("automations: deliveries of %s: %v", a.ID, err)
+			continue
+		}
+		for _, d := range ds {
+			if d.Status != automations.DeliveryQueued {
+				continue
+			}
+			d.Status, d.Reason = automations.DeliveryFailed, "host_stopped"
+			if err := s.store.SaveDelivery(a.ID, d, now); err != nil {
+				s.logf("automations: delivery %s of %s: %v", d.ID, a.ID, err)
+			}
+		}
+	}
+}
+
+// deliveryTexts are the wake and notice texts for a delivery into an
+// existing Session. An event's text carries the Host's [Event ...] header
+// (no summary) and the untrusted block; a schedule's text is the prompt.
+func (s *Scheduler) deliveryTexts(a automations.Automation, ev *automations.WebhookEvent) (wake, notice string) {
+	if ev == nil {
+		wake = a.Prompt
+		notice = s.scheduleNotice(a)
+		return wake, notice
+	}
+	wake = automations.EventHeader(a.Name, a.ID) + "\n" + ev.PromptHeader() + "\n" + a.Prompt
+	notice = automations.NoticeText(a.Name, ev.Summary)
+	return wake, notice
+}
+
+func (s *Scheduler) scheduleNotice(a automations.Automation) string {
+	detail := strings.TrimSpace(a.Schedule)
+	if _, loc, err := s.schedule(a); err == nil {
+		_, off := s.cfg.Now().In(loc).Zone()
+		detail = automations.Describe(a.Schedule, off)
+	}
+	return automations.AutomationNotice(a.Name, detail)
+}
+
+// deliverTarget sends one delivery into a.targetSessionId through the
+// Coordinator and updates its record. It never holds s.mu across the call.
+func (s *Scheduler) deliverTarget(ctx context.Context, a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent) WebhookResult {
+	return s.deliverTargetAttempt(ctx, a, d, ev, 0)
+}
+
+func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent, attempt int) WebhookResult {
+	base := WebhookResult{DeliveryID: d.ID, EventSummary: d.Summary}
+	if ev != nil {
+		base.EventKey, base.EventSummary = ev.EventKey, ev.Summary
+	}
+	deliverer := s.cfg.Deliver
+	if deliverer == nil {
+		s.updateDelivery(a.ID, d.ID, string(automations.DeliveryFailed), "session delivery is not available", "", "")
+		base.Status, base.Reason = string(automations.DeliveryFailed), "session delivery is not available"
+		return base
+	}
+	wake, notice := s.deliveryTexts(a, ev)
+	var (
+		lastStatus, lastReason, lastSession string
+	)
+	req := EventDelivery{
+		DeliveryID: d.ID, TargetSessionID: a.TargetSessionID, Mode: a.EffectiveDeliveryMode(),
+		WakeText: wake, NoticeText: notice,
+		OnStatus: func(status, reason, sessionID string) {
+			lastStatus, lastReason, lastSession = status, reason, sessionID
+			s.updateDelivery(a.ID, d.ID, status, reason, sessionID, "")
+		},
+	}
+	status, reason := deliverer.DeliverEvent(ctx, req)
+	if status == "" {
+		status, reason = lastStatus, lastReason
+	}
+	if status == "" {
+		status, reason = string(automations.DeliveryFailed), "session delivery returned no status"
+	}
+	// OnStatus may not have fired, as when no Coordinator is up yet; keep
+	// the record in step with the status returned.
+	s.updateDelivery(a.ID, d.ID, status, reason, lastSession, "")
+	if deliveryRecorded(status) && ev != nil && ev.EventKey != "" {
+		s.mu.Lock()
+		s.markSeenLocked(a.ID, ev.EventKey)
+		s.unlock(true)
+	}
+	if status == string(automations.DeliveryQueued) && reason == "daemon_unavailable" {
+		if attempt < maxWebhookUnavailableRetries {
+			s.retryDelivery(a, d, ev, attempt+1)
+		} else {
+			status, reason = string(automations.DeliveryFailed), "daemon_unavailable"
+			s.updateDelivery(a.ID, d.ID, status, reason, "", "")
+		}
+	}
+	base.Status, base.Reason = status, reason
+	return base
+}
+
+// retryDelivery tries a delivery whose Daemon was unreachable after a
+// minute; Close stops it and waits for it.
+func (s *Scheduler) retryDelivery(a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent, attempt int) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		timer := time.NewTimer(deliveryRetryWait)
+		defer timer.Stop()
+		select {
+		case <-s.baseCtx.Done():
+			return
+		case <-timer.C:
+		}
+		s.mu.Lock()
+		stopped := s.stopped
+		s.mu.Unlock()
+		if stopped {
+			return
+		}
+		s.deliverTargetAttempt(s.baseCtx, a, d, ev, attempt)
+	}()
+}
+
+// DeliverNow delivers a target Automation once, paused or not, and answers
+// its delivery record.
+func (s *Scheduler) DeliverNow(ctx context.Context, id string) (automations.Delivery, error) {
+	s.mu.Lock()
+	a, err := s.store.Get(id)
+	if err != nil {
+		s.unlock(false)
+		return automations.Delivery{}, err
+	}
+	if !a.TargetsSession() {
+		s.unlock(false)
+		return automations.Delivery{}, ErrTargetAutomation
+	}
+	d := s.newDeliveryLocked(a, automations.TriggerManual, automations.DeliveryQueued, "", "", "")
+	s.saveDeliveryLocked(id, d)
+	s.unlock(true)
+	s.deliverTarget(ctx, a, d, nil)
+	s.mu.Lock()
+	list, _ := s.store.Deliveries(id)
+	s.unlock(false)
+	for _, x := range list {
+		if x.ID == d.ID {
+			return x, nil
+		}
+	}
+	return d, nil
+}
+
+// Deliveries are an Automation's delivery records, newest first, at most
+// limit (all when limit is 0 or less).
+func (s *Scheduler) Deliveries(id string, limit int) ([]automations.Delivery, error) {
+	s.mu.Lock()
+	list, err := s.store.Deliveries(id)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(list)
+	if limit > 0 && len(list) > limit {
+		list = list[:limit]
+	}
+	return list, nil
+}

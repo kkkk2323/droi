@@ -14,4 +14,7 @@ func TestRedactTokenHidesTheTokenInADialError(t *testing.T) {
 	if got := RedactToken("no token here"); got != "no token here" {
 		t.Fatalf("got %q", got)
 	}
+	if got := RedactToken("https://relay.example/c/r1/webhooks/on-call?secret=whsec_abc&x=1"); got != "https://relay.example/c/r1/webhooks/on-call?secret=…&x=1" {
+		t.Fatalf("got %q", got)
+	}
 }

@@ -1,0 +1,427 @@
+package workstream
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
+
+	"github.com/kkkk2323/droi/apps/native/internal/automations"
+	"github.com/kkkk2323/droi/apps/native/internal/automationwork"
+	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
+)
+
+type statusLog struct {
+	mu  sync.Mutex
+	got []string
+}
+
+func (l *statusLog) on(status, reason, sessionID string) {
+	l.mu.Lock()
+	l.got = append(l.got, status+":"+reason)
+	l.mu.Unlock()
+}
+
+func (l *statusLog) has(want string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Contains(l.got, want)
+}
+
+func (l *statusLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.got)
+}
+
+func (f *fixture) setAwaiting(wsID, agentID string, v bool) {
+	f.t.Helper()
+	f.c.mu.Lock()
+	w := f.c.all[wsID]
+	a := agentIn(w, agentID)
+	a.Awaiting = v
+	f.c.save(w)
+	f.c.mu.Unlock()
+}
+
+func TestResolveSessionCurrentPreviousAndArchived(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+
+	if cur, state := f.c.ResolveSession(made.OrchestratorID); cur != made.OrchestratorID || state != TargetOK {
+		t.Fatalf("orchestrator resolves to (%q, %q)", cur, state)
+	}
+	if cur, state := f.c.ResolveSession(agent); cur != agent || state != TargetOK {
+		t.Fatalf("agent resolves to (%q, %q)", cur, state)
+	}
+	if cur, state := f.c.ResolveSession("no-such-session"); cur != "" || state != TargetNotFound {
+		t.Fatalf("unknown resolves to (%q, %q)", cur, state)
+	}
+
+	// A handed-off id follows the chain to the current session.
+	next := f.handOff(made.OrchestratorID)
+	f.waitFor("the handoff to resolve", func() bool {
+		cur, state := f.c.ResolveSession(made.OrchestratorID)
+		return cur == next && state == TargetOK
+	})
+	if cur, state := f.c.ResolveSession(next); cur != next || state != TargetOK {
+		t.Fatalf("current orchestrator resolves to (%q, %q)", cur, state)
+	}
+
+	// An archived agent is refused with target_archived.
+	if _, err := f.c.ArchiveAgent(f.ctx, made.WorkstreamID, agent, true); err != nil {
+		t.Fatalf("ArchiveAgent: %v", err)
+	}
+	if cur, state := f.c.ResolveSession(agent); cur != agent || state != TargetArchived {
+		t.Fatalf("archived agent resolves to (%q, %q)", cur, state)
+	}
+
+	// An archived Workstream is refused with workstream_archived.
+	if _, err := f.c.Archive(f.ctx, made.WorkstreamID); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+	if _, state := f.c.ResolveSession(next); state != TargetWorkstreamArchived {
+		t.Fatalf("archived workstream resolves to %q", state)
+	}
+}
+
+func TestDeliverEventLoadsRoleHiddenToolsAndNotice(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+
+	// A fresh Coordinator, as after a restart, loads the Session on its
+	// first delivery with its role's hidden tools.
+	f.start()
+	var log statusLog
+	text := "[Event \"On-call\" (on-call)]\n<droi-event-data>\nalert\n</droi-event-data>"
+	if status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d1", Target: made.OrchestratorID, Mode: "wake", WakeText: text, OnStatus: log.on}); status != "dispatched" || reason != "" {
+		t.Fatalf("deliver to orchestrator = (%q, %q)", status, reason)
+	}
+	if !slices.Contains(f.messages(made.OrchestratorID), text) {
+		t.Fatalf("orchestrator messages %q", f.messages(made.OrchestratorID))
+	}
+	if got := f.loadedHiding(made.OrchestratorID); !reflect.DeepEqual(got, orchestratorHidden()) {
+		t.Fatalf("orchestrator loaded hiding %v, want %v", got, orchestratorHidden())
+	}
+
+	if status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d2", Target: agent, Mode: "wake", WakeText: "second event", OnStatus: log.on}); status != "dispatched" || reason != "" {
+		t.Fatalf("deliver to agent = (%q, %q)", status, reason)
+	}
+	if got := f.loadedHiding(agent); !reflect.DeepEqual(got, agentHidden()) {
+		t.Fatalf("agent loaded hiding %v, want %v", got, agentHidden())
+	}
+	if !slices.Contains(agentHidden(), "mcp:droi-automations") {
+		t.Fatalf("agentHidden lacks mcp:droi-automations: %v", agentHidden())
+	}
+	if slices.Contains(orchestratorHiddenForTest(), "mcp:droi-automations") {
+		t.Fatalf("orchestratorHidden hides its own automations tools")
+	}
+
+	// A notice reaches the Session as a user-only message that starts no turn.
+	f.idle(made.OrchestratorID)
+	before := len(f.requests("daemon.add_user_message"))
+	if status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d3", Target: made.OrchestratorID, Mode: "notice", NoticeText: "[Event \"On-call\"] disk almost full", OnStatus: log.on}); status != "dispatched" || reason != "" {
+		t.Fatalf("notice = (%q, %q)", status, reason)
+	}
+	reqs := f.requests("daemon.add_user_message")
+	if len(reqs) != before+1 {
+		t.Fatalf("notice added %d messages, want 1", len(reqs)-before)
+	}
+	var p struct {
+		SessionID     string `json:"sessionId"`
+		Text          string `json:"text"`
+		SkipAgentLoop *bool  `json:"skipAgentLoop"`
+		Visibility    string `json:"visibility"`
+		Role          string `json:"role"`
+	}
+	if err := json.Unmarshal(reqs[len(reqs)-1], &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.SessionID != made.OrchestratorID || p.Text != "[Event \"On-call\"] disk almost full" || p.SkipAgentLoop == nil || !*p.SkipAgentLoop || p.Visibility != "user_only" || p.Role != "user" {
+		t.Fatalf("notice request %+v", p)
+	}
+	if !log.has("dispatched:") {
+		t.Fatalf("statuses %v", log.all())
+	}
+}
+
+// orchestratorHiddenForTest keeps the test above readable.
+func orchestratorHiddenForTest() []string { return orchestratorHidden() }
+
+func TestDeliverEventBusyQueuesAndFlushesInOrder(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}, DelayMs: 300}})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+
+	// A message from the orchestrator starts a real turn: the agent is busy.
+	if _, err := f.call(ToolSendMessage, map[string]any{"agent_id": agent, "message": "Second job."}, made.OrchestratorID); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor("the agent to be busy", func() bool {
+		return f.agent(made.WorkstreamID, agent).Awaiting || working(f.r.Session(agent))
+	})
+	var log statusLog
+	for i := 0; i < 3; i++ {
+		text := fmt.Sprintf("event %d", i)
+		if status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: fmt.Sprintf("d%d", i), Target: agent, Mode: "wake", WakeText: text, OnStatus: log.on}); status != "queued" || reason != "" {
+			t.Fatalf("busy delivery %d = (%q, %q)", i, status, reason)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if slices.Contains(f.messages(agent), fmt.Sprintf("event %d", i)) {
+			t.Fatalf("a busy target was sent event %d at once", i)
+		}
+	}
+	// The queue flushes asynchronously as the agent goes idle, in order.
+	f.waitFor("all three events", func() bool {
+		msgs := f.messages(agent)
+		return slices.Contains(msgs, "event 0") && slices.Contains(msgs, "event 1") && slices.Contains(msgs, "event 2")
+	})
+	msgs := f.messages(agent)
+	i0, i1, i2 := slices.Index(msgs, "event 0"), slices.Index(msgs, "event 1"), slices.Index(msgs, "event 2")
+	if !(i0 >= 0 && i0 < i1 && i1 < i2) {
+		t.Fatalf("events out of order: %q", msgs)
+	}
+	if got := log.count("dispatched:"); got != 3 {
+		t.Fatalf("dispatched statuses = %d (%v)", got, log.all())
+	}
+}
+
+func TestDeliverEventQueueOverflowArchiveAndClose(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}, DelayMs: 3000}})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent to work", func() bool { return working(f.r.Session(agent)) })
+
+	var log statusLog
+	for i := 0; i < maxDeliveryQueue; i++ {
+		if status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: fmt.Sprintf("dq%d", i), Target: agent, Mode: "wake", WakeText: fmt.Sprintf("queued %d", i), OnStatus: log.on}); status != "queued" || reason != "" {
+			t.Fatalf("queued delivery %d = (%q, %q)", i, status, reason)
+		}
+	}
+	if status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d33", Target: agent, Mode: "wake", WakeText: "overflow", OnStatus: log.on}); status != "skipped" || reason != "target_queue_full" {
+		t.Fatalf("overflow = (%q, %q)", status, reason)
+	}
+	if !log.has("skipped:target_queue_full") {
+		t.Fatalf("statuses %v", log.all())
+	}
+	// Archiving clears the queue and nothing queued is sent.
+	if _, err := f.c.ArchiveAgent(f.ctx, made.WorkstreamID, agent, true); err != nil {
+		t.Fatalf("ArchiveAgent: %v", err)
+	}
+	if !log.has("skipped:target_archived") {
+		t.Fatalf("statuses after archive %v", log.all())
+	}
+	if slices.Contains(f.messages(agent), "queued 0") {
+		t.Fatal("an archived target was sent a queued event")
+	}
+
+	// Close drains what is still queued as failed host_stopped.
+	agent2 := f.spawn(made.OrchestratorID, "Web", "Move the web client.")
+	f.waitFor("the second agent to work", func() bool { return working(f.r.Session(agent2)) })
+	var closing statusLog
+	if status, _ := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "dc", Target: agent2, Mode: "wake", WakeText: "closing event", OnStatus: closing.on}); status != "queued" {
+		t.Fatalf("delivery = %q", status)
+	}
+	f.c.Close()
+	if !closing.has("failed:host_stopped") {
+		t.Fatalf("statuses after Close %v", closing.all())
+	}
+}
+
+func (l *statusLog) count(want string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, s := range l.got {
+		if s == want {
+			n++
+		}
+	}
+	return n
+}
+
+type wsDeliverer struct{ c *Coordinator }
+
+func (d wsDeliverer) DeliverEvent(ctx context.Context, e automationwork.EventDelivery) (string, string) {
+	return d.c.DeliverEvent(ctx, EventDelivery{
+		DeliveryID: e.DeliveryID, Target: e.TargetSessionID, Mode: e.Mode,
+		WakeText: e.WakeText, NoticeText: e.NoticeText, OnStatus: e.OnStatus,
+	})
+}
+
+type noRunStarter struct{}
+
+func (noRunStarter) Start(context.Context, automationwork.RunSpec) (string, error) {
+	return "", errors.New("no runs in this test")
+}
+
+// A generic webhook posted to a loopback Gateway reaches a Workstream
+// orchestrator through the Coordinator: deduped, rate limited, recorded, and
+// wrapped in <droi-event-data>; a notice mode Automation adds a user-only
+// message that starts no turn.
+func TestLoopbackGatewayDeliversGenericWebhookIntoOrchestrator(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	f.idle(made.OrchestratorID)
+
+	sched := automationwork.New(automationwork.Config{
+		Dir:     t.TempDir(),
+		Starter: noRunStarter{},
+		Deliver: wsDeliverer{c: f.c},
+		Hold:    func() func() { return func() {} },
+	})
+	t.Cleanup(sched.Close)
+	gh := &automationwork.GatewayHost{
+		Scheduler: sched,
+		ResolveTarget: func(id string) (string, string) {
+			cur, state := f.c.ResolveSession(id)
+			return cur, string(state)
+		},
+	}
+	saved, err := sched.Save(automations.Automation{
+		Name: "On-call", Prompt: "Triage this alert.", TriggerMode: automations.TriggerModeWebhook,
+		WebhookProvider: automations.WebhookProviderGeneric, TargetSessionID: made.OrchestratorID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := sched.WebhookSecret(saved.ID)
+	if err != nil || secret == "" {
+		t.Fatal(err)
+	}
+	gw, err := gateway.Start(gateway.Options{
+		Port:         0,
+		PairingToken: func() string { return "pair-tok" },
+		Automations:  gh,
+	})
+	if err != nil {
+		t.Fatalf("gateway.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = gw.Close() })
+
+	post := func(id, deliveryID, secret string, body string) (int, gateway.WebhookDelivery) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, gw.URL()+"/webhooks/"+id, bytes.NewBufferString(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Webhook-Secret", secret)
+		req.Header.Set("X-Event-Type", "alert")
+		req.Header.Set("Content-Type", "application/json")
+		if deliveryID != "" {
+			req.Header.Set("X-Delivery-ID", deliveryID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		var d gateway.WebhookDelivery
+		_ = json.Unmarshal(raw, &d)
+		return resp.StatusCode, d
+	}
+
+	status, d := post(saved.ID, "evt-1", secret, `{"status":"firing","summary":"disk almost full"}`)
+	if status != http.StatusAccepted || d.Status != string(automations.DeliveryDispatched) || d.DeliveryID == "" {
+		t.Fatalf("first POST = %d %+v", status, d)
+	}
+	head := "[Event \"On-call\" (" + saved.ID + ")]"
+	f.waitFor("the wrapped event in the orchestrator", func() bool {
+		for _, m := range f.messages(made.OrchestratorID) {
+			if strings.HasPrefix(m, head) && strings.Contains(m, "<droi-event-data>") && strings.Contains(m, "- platform: generic") && strings.Contains(m, "Triage this alert.") && strings.Contains(m, `{"status":"firing"`) {
+				return true
+			}
+		}
+		return false
+	})
+
+	// The same delivery id is deduped and adds no message.
+	f.waitFor("the first turn to end", func() bool { return !f.r.Following(made.OrchestratorID) || !working(f.r.Session(made.OrchestratorID)) })
+	msgsBefore := len(f.messages(made.OrchestratorID))
+	status, d2 := post(saved.ID, "evt-1", secret, `{"status":"firing","summary":"disk almost full"}`)
+	if status != http.StatusAccepted || d2.Status != string(automations.DeliveryDeduped) {
+		t.Fatalf("duplicate POST = %d %+v", status, d2)
+	}
+	if got := len(f.messages(made.OrchestratorID)); got != msgsBefore {
+		t.Fatalf("a duplicate added a message: %d -> %d", msgsBefore, got)
+	}
+	recs, err := gh.Deliveries(context.Background(), saved.ID, 0)
+	if err != nil || len(recs) != 2 || recs[0].Status != string(automations.DeliveryDeduped) || recs[1].Status != string(automations.DeliveryDispatched) {
+		t.Fatalf("deliveries = %+v %v", recs, err)
+	}
+
+	// The authenticated per-Automation limit is 60 a minute. Pausing keeps
+	// the rest of this check off the orchestrator.
+	if err := sched.SetPaused(saved.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 58; i++ {
+		status, d := post(saved.ID, "evt-paused-"+time.Duration(i).String(), secret, `{"a":1}`)
+		if status != http.StatusAccepted || d.Status != string(automations.DeliverySkipped) {
+			t.Fatalf("paused POST %d = %d %+v", i, status, d)
+		}
+	}
+	if status, _ := post(saved.ID, "evt-over", secret, `{"a":1}`); status != http.StatusTooManyRequests {
+		t.Fatalf("over the post-auth limit = %d, want 429", status)
+	}
+
+	// Notice mode: a user-only message that starts no turn.
+	notice, err := sched.Save(automations.Automation{
+		Name: "Notify", Prompt: "Triage.", TriggerMode: automations.TriggerModeWebhook,
+		WebhookProvider: automations.WebhookProviderGeneric, TargetSessionID: made.OrchestratorID,
+		DeliveryMode: automations.DeliveryModeNotice,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noticeSecret, _ := sched.WebhookSecret(notice.ID)
+	f.idle(made.OrchestratorID)
+	before := len(f.requests("daemon.add_user_message"))
+	status, d3 := post(notice.ID, "evt-notice", noticeSecret, `{"status":"firing"}`)
+	if status != http.StatusAccepted || d3.Status != string(automations.DeliveryDispatched) {
+		t.Fatalf("notice POST = %d %+v", status, d3)
+	}
+	f.waitFor("the notice message", func() bool {
+		reqs := f.requests("daemon.add_user_message")
+		if len(reqs) <= before {
+			return false
+		}
+		var p struct {
+			SessionID     string `json:"sessionId"`
+			Text          string `json:"text"`
+			SkipAgentLoop *bool  `json:"skipAgentLoop"`
+			Visibility    string `json:"visibility"`
+			Role          string `json:"role"`
+		}
+		if json.Unmarshal(reqs[len(reqs)-1], &p) != nil {
+			return false
+		}
+		return p.SessionID == made.OrchestratorID && strings.HasPrefix(p.Text, "[Event \"Notify\"]") && p.SkipAgentLoop != nil && *p.SkipAgentLoop && p.Visibility == "user_only" && p.Role == "user"
+	})
+}

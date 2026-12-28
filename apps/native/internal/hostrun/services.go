@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -57,6 +58,48 @@ type Services struct {
 	stop      context.CancelFunc
 	stopAutos func()
 	stopWS    func()
+	// relayAddress says where the Relay reaches this Host's Gateway, once
+	// the Gateway has started; it builds the webhook URLs Automations show.
+	relayAddress func() string
+}
+
+// SetRelayAddress sets where the Relay reaches this Host's Gateway, for the
+// webhook URLs the Automation tools and page answer. Call it after the
+// Gateway has started.
+func (s *Services) SetRelayAddress(f func() string) {
+	s.mu.Lock()
+	s.relayAddress = f
+	s.mu.Unlock()
+}
+
+// relayURL is where the Relay reaches this Host's Gateway, "" without one.
+func (s *Services) relayURL() string {
+	s.mu.Lock()
+	f := s.relayAddress
+	s.mu.Unlock()
+	if f == nil {
+		return ""
+	}
+	return f()
+}
+
+// sessionDeliverer delivers an event or prompt into an existing Workstream
+// Session through the Coordinator. It reads Services.Workstreams lazily:
+// the Automations start before the Workstreams do, and a delivery before
+// then asks the Scheduler to retry.
+type sessionDeliverer struct{ s *Services }
+
+func (d sessionDeliverer) DeliverEvent(ctx context.Context, e automationwork.EventDelivery) (string, string) {
+	d.s.mu.Lock()
+	ws := d.s.Workstreams
+	d.s.mu.Unlock()
+	if ws == nil {
+		return string(automations.DeliveryQueued), "daemon_unavailable"
+	}
+	return ws.DeliverEvent(ctx, workstream.EventDelivery{
+		DeliveryID: e.DeliveryID, Target: e.TargetSessionID, Mode: e.Mode,
+		WakeText: e.WakeText, NoticeText: e.NoticeText, OnStatus: e.OnStatus,
+	})
 }
 
 // StartServices starts h's Services, after host.New and before h.Start;
@@ -186,10 +229,12 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 		Hold:    keepawake.Hold,
 		// DroidVersion reads the droid on disk, which the running Daemon
 		// differs from only until it restarts.
-		HiddenTools: func() []string { return runHiddenTools(h.DroidVersion()) },
-		Changed:     s.automationsChanged,
-		RunEnded:    func(run automations.Run) { markAutomationRunEnded(h.Times, run) },
-		Log:         logf,
+		HiddenTools:  func() []string { return runHiddenTools(h.DroidVersion()) },
+		Changed:      s.automationsChanged,
+		RunEnded:     func(run automations.Run) { markAutomationRunEnded(h.Times, run) },
+		Deliver:      sessionDeliverer{s: s},
+		RelayAddress: s.relayURL,
+		Log:          logf,
 	})
 	starter.Attach(sched)
 	s.mu.Lock()
@@ -210,6 +255,16 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 	s.held.set(&automationwork.GatewayHost{
 		Scheduler: sched,
 		Log:       logf,
+		ResolveTarget: func(id string) (string, string) {
+			s.mu.Lock()
+			ws := s.Workstreams
+			s.mu.Unlock()
+			if ws == nil {
+				return "", "unavailable"
+			}
+			current, state := ws.ResolveSession(id)
+			return current, string(state)
+		},
 		Daemon: func() (automationwork.FactoryDaemon, error) {
 			cl, err := s.Sessions.Client()
 			if err != nil {
@@ -519,9 +574,25 @@ func (h *heldAutomations) Zone(ctx context.Context) (string, error) {
 	return au.Zone(ctx)
 }
 
+func (h *heldAutomations) Deliveries(ctx context.Context, id string, limit int) ([]gateway.AutomationDelivery, error) {
+	au, err := h.get()
+	if err != nil {
+		return nil, err
+	}
+	return au.Deliveries(ctx, id, limit)
+}
+
+func (h *heldAutomations) Deliver(ctx context.Context, id string) (gateway.AutomationDelivery, error) {
+	au, err := h.get()
+	if err != nil {
+		return gateway.AutomationDelivery{}, err
+	}
+	return au.Deliver(ctx, id)
+}
+
 var _ gateway.WebhookAutomations = (*heldAutomations)(nil)
 
-func (h *heldAutomations) DeliverWebhook(ctx context.Context, id string, headers http.Header, body []byte) (gateway.WebhookDelivery, int, error) {
+func (h *heldAutomations) DeliverWebhook(ctx context.Context, id string, headers http.Header, query url.Values, body []byte) (gateway.WebhookDelivery, int, error) {
 	au, err := h.get()
 	if err != nil {
 		return gateway.WebhookDelivery{}, 0, err
@@ -530,7 +601,7 @@ func (h *heldAutomations) DeliverWebhook(ctx context.Context, id string, headers
 	if !ok {
 		return gateway.WebhookDelivery{}, http.StatusNotFound, errors.New("webhooks not supported")
 	}
-	return wa.DeliverWebhook(ctx, id, headers, body)
+	return wa.DeliverWebhook(ctx, id, headers, query, body)
 }
 
 func (h *heldAutomations) RotateWebhookSecret(ctx context.Context, id string) (string, error) {

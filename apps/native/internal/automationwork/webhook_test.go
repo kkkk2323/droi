@@ -88,7 +88,7 @@ func TestWebhookConcurrencyCoalescingAndDedup(t *testing.T) {
 
 	// PR #1 and PR #2 start immediately in parallel (MaxConcurrency=2).
 	r1, err := s.TriggerWebhook(saved.ID, ev1)
-	if err != nil || r1.Status != "accepted" {
+	if err != nil || r1.Status != "dispatched" {
 		t.Fatalf("TriggerWebhook ev1 = (%+v, %v)", r1, err)
 	}
 	spec1 := st.waitStart(t)
@@ -98,12 +98,12 @@ func TestWebhookConcurrencyCoalescingAndDedup(t *testing.T) {
 
 	// Duplicate retry of ev1 while in-flight is deduplicated.
 	dup, err := s.TriggerWebhook(saved.ID, ev1)
-	if err != nil || dup.Status != "duplicate" {
+	if err != nil || dup.Status != "deduped" {
 		t.Fatalf("expected duplicate for in-flight ev1, got (%+v, %v)", dup, err)
 	}
 
 	r2, err := s.TriggerWebhook(saved.ID, ev2)
-	if err != nil || r2.Status != "accepted" {
+	if err != nil || r2.Status != "dispatched" {
 		t.Fatalf("TriggerWebhook ev2 = (%+v, %v)", r2, err)
 	}
 	spec2 := st.waitStart(t)
@@ -147,7 +147,7 @@ func TestWebhookConcurrencyCoalescingAndDedup(t *testing.T) {
 	s2 := New(Config{Dir: dir, Starter: st, Hold: func() func() { return func() {} }})
 	defer s2.Close()
 	afterRestart, err := s2.TriggerWebhook(saved.ID, ev1)
-	if err != nil || afterRestart.Status != "duplicate" {
+	if err != nil || afterRestart.Status != "deduped" {
 		t.Fatalf("expected persisted duplicate after restart, got (%+v, %v)", afterRestart, err)
 	}
 
@@ -158,7 +158,7 @@ func TestWebhookConcurrencyCoalescingAndDedup(t *testing.T) {
 	ev4 := ev3
 	ev4.HeadSHA, ev4.EventKey = "sha4", "github:org/c#3@sha4"
 	pausedRes, err := s2.TriggerWebhook(saved.ID, ev4)
-	if err != nil || pausedRes.Status != "paused" {
+	if err != nil || pausedRes.Status != "skipped" {
 		t.Fatalf("expected paused status, got (%+v, %v)", pausedRes, err)
 	}
 }
@@ -188,7 +188,7 @@ func TestGatewayHostDeliverWebhookGitHubAndCodeup(t *testing.T) {
 	badHeaders := http.Header{}
 	badHeaders.Set("X-GitHub-Event", "pull_request")
 	badHeaders.Set("X-Hub-Signature-256", "sha256=0000000000000000000000000000000000000000000000000000000000000000")
-	if _, status, err := gh.DeliverWebhook(context.Background(), saved.ID, badHeaders, []byte(`{}`)); err == nil || status != http.StatusUnauthorized {
+	if _, status, err := gh.DeliverWebhook(context.Background(), saved.ID, badHeaders, nil, []byte(`{}`)); err == nil || status != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for bad signature, got status=%d err=%v", status, err)
 	}
 
@@ -199,8 +199,8 @@ func TestGatewayHostDeliverWebhookGitHubAndCodeup(t *testing.T) {
 	ghHeaders := http.Header{}
 	ghHeaders.Set("X-GitHub-Event", "pull_request")
 	ghHeaders.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
-	deliv, status, err := gh.DeliverWebhook(context.Background(), saved.ID, ghHeaders, ghBody)
-	if err != nil || status != http.StatusAccepted || deliv.Status != "accepted" {
+	deliv, status, err := gh.DeliverWebhook(context.Background(), saved.ID, ghHeaders, nil, ghBody)
+	if err != nil || status != http.StatusAccepted || deliv.Status != "dispatched" {
 		t.Fatalf("GitHub DeliverWebhook = (%+v, %d, %v)", deliv, status, err)
 	}
 	specGH := st.waitStart(t)
@@ -211,8 +211,8 @@ func TestGatewayHostDeliverWebhookGitHubAndCodeup(t *testing.T) {
 	cuHeaders := http.Header{}
 	cuHeaders.Set("Codeup-Event", "Merge Request Hook")
 	cuHeaders.Set("X-Codeup-Token", secret)
-	deliv2, status2, err2 := gh.DeliverWebhook(context.Background(), saved.ID, cuHeaders, cuBody)
-	if err2 != nil || status2 != http.StatusAccepted || deliv2.Status != "accepted" {
+	deliv2, status2, err2 := gh.DeliverWebhook(context.Background(), saved.ID, cuHeaders, nil, cuBody)
+	if err2 != nil || status2 != http.StatusAccepted || deliv2.Status != "dispatched" {
 		t.Fatalf("Codeup DeliverWebhook = (%+v, %d, %v)", deliv2, status2, err2)
 	}
 	specCU := st.waitStart(t)
@@ -328,7 +328,7 @@ func TestWebhookQueueFullRejectsWith429(t *testing.T) {
 	h := http.Header{}
 	h.Set("Codeup-Event", "Merge Request Hook")
 	h.Set("X-Codeup-Token", secret)
-	if _, status, err := gh.DeliverWebhook(context.Background(), saved.ID, h, overflowBody); err == nil || status != http.StatusTooManyRequests {
+	if _, status, err := gh.DeliverWebhook(context.Background(), saved.ID, h, nil, overflowBody); err == nil || status != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 when queue full, got status=%d err=%v", status, err)
 	}
 

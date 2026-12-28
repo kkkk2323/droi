@@ -80,6 +80,11 @@ type automationsState struct {
 	loadGen   uint64
 	formGen   uint64
 
+	deliveriesAt    map[string]time.Time
+	deliveriesBusy  map[string]bool
+	deliveriesGen   map[string]uint64
+	deliveriesAgain map[string]bool
+
 	// Live runs / daemon runs indexing.
 	liveKey       string
 	daemonByID    map[string][]sessions.Summary
@@ -104,12 +109,22 @@ type automationsState struct {
 	confirmDeleteSig *ui.Signal[bool]
 	promptOpenSig    *ui.Signal[bool]
 	secretOpenSig    *ui.Signal[bool]
-	movingSig        *ui.Signal[gateway.FactoryAutomation]
-	confirmMoveSig   *ui.Signal[bool]
-	liveSig          *ui.Signal[[]sessions.Summary]
-	waitingSig       *ui.Signal[map[string]bool]
-	busySig          *ui.Signal[map[string]activity.Activity]
-	daemonRevSig     *ui.Signal[uint64]
+	// freshSecretSig holds the webhook secret a create or a rotate just
+	// answered, by Automation, until the page is left; the list never holds it.
+	freshSecretSig *ui.Signal[map[string]string]
+	// deliveriesSig holds the delivery records read for a detail page.
+	deliveriesSig    *ui.Signal[map[string][]gateway.AutomationDelivery]
+	deliveriesErrSig *ui.Signal[map[string]string]
+	// targetsSig holds this computer's Workstreams, for the editor's
+	// existing-session picker.
+	targetsSig     *ui.Signal[[]gateway.Workstream]
+	targetsErrSig  *ui.Signal[string]
+	movingSig      *ui.Signal[gateway.FactoryAutomation]
+	confirmMoveSig *ui.Signal[bool]
+	liveSig        *ui.Signal[[]sessions.Summary]
+	waitingSig     *ui.Signal[map[string]bool]
+	busySig        *ui.Signal[map[string]activity.Activity]
+	daemonRevSig   *ui.Signal[uint64]
 }
 
 func (st *automationsState) init() {
@@ -157,6 +172,21 @@ func (st *automationsState) init() {
 	}
 	if st.secretOpenSig == nil {
 		st.secretOpenSig = ui.NewSignal(false)
+	}
+	if st.freshSecretSig == nil {
+		st.freshSecretSig = ui.NewSignalFunc(map[string]string{}, maps.Equal)
+	}
+	if st.deliveriesSig == nil {
+		st.deliveriesSig = ui.NewSignalFunc(map[string][]gateway.AutomationDelivery{}, nil)
+	}
+	if st.deliveriesErrSig == nil {
+		st.deliveriesErrSig = ui.NewSignalFunc(map[string]string{}, nil)
+	}
+	if st.targetsSig == nil {
+		st.targetsSig = ui.NewSignalFunc[[]gateway.Workstream](nil, nil)
+	}
+	if st.targetsErrSig == nil {
+		st.targetsErrSig = ui.NewSignal("")
 	}
 	if st.movingSig == nil {
 		st.movingSig = ui.NewSignalFunc(gateway.FactoryAutomation{}, nil)
@@ -320,49 +350,55 @@ func (a *App) runLive(sessionID string) bool {
 
 // automationForm is the local reactive state of an editor mount.
 type automationForm struct {
-	nameSig        *ui.Signal[string]
-	promptSig      *ui.Signal[string]
-	triggerModeSig *ui.Signal[string]
-	providerSig    *ui.Signal[string]
-	concurrencySig *ui.Signal[string]
-	clockSig       *ui.Signal[string]
-	minuteSig      *ui.Signal[string]
-	customSig      *ui.Signal[string]
-	workdirSig     *ui.Signal[string]
-	repeatSig      *ui.Signal[automations.Repeat]
-	weekdaySig     *ui.Signal[time.Weekday]
-	timezoneSig    *ui.Signal[string]
-	modelSig       *ui.Signal[string]
-	effortSig      *ui.Signal[string]
-	autonomySig    *ui.Signal[string]
-	modelOpenSig   *ui.Signal[bool]
-	picker         pickerState
-	errSig         *ui.Signal[string]
-	errOnSig       *ui.Signal[string]
+	nameSig         *ui.Signal[string]
+	promptSig       *ui.Signal[string]
+	triggerModeSig  *ui.Signal[string]
+	providerSig     *ui.Signal[string]
+	concurrencySig  *ui.Signal[string]
+	clockSig        *ui.Signal[string]
+	minuteSig       *ui.Signal[string]
+	customSig       *ui.Signal[string]
+	workdirSig      *ui.Signal[string]
+	repeatSig       *ui.Signal[automations.Repeat]
+	weekdaySig      *ui.Signal[time.Weekday]
+	timezoneSig     *ui.Signal[string]
+	modelSig        *ui.Signal[string]
+	effortSig       *ui.Signal[string]
+	autonomySig     *ui.Signal[string]
+	modelOpenSig    *ui.Signal[bool]
+	targetModeSig   *ui.Signal[string]
+	targetSig       *ui.Signal[string]
+	deliveryModeSig *ui.Signal[string]
+	picker          pickerState
+	errSig          *ui.Signal[string]
+	errOnSig        *ui.Signal[string]
 }
 
 // newAutomationForm initializes an editor's signals from e, or to a new
 // Automation's defaults when e is nil.
 func newAutomationForm(e *gateway.Automation) *automationForm {
 	f := &automationForm{
-		nameSig:        ui.NewSignal(""),
-		promptSig:      ui.NewSignal(""),
-		triggerModeSig: ui.NewSignal(automations.TriggerModeSchedule),
-		providerSig:    ui.NewSignal(automations.WebhookProviderGit),
-		concurrencySig: ui.NewSignal(strconv.Itoa(automations.DefaultWebhookConcurrency)),
-		clockSig:       ui.NewSignal("09:00"),
-		minuteSig:      ui.NewSignal("00"),
-		customSig:      ui.NewSignal(""),
-		workdirSig:     ui.NewSignal(""),
-		repeatSig:      ui.NewSignal(automations.Daily),
-		weekdaySig:     ui.NewSignal(time.Weekday(0)),
-		timezoneSig:    ui.NewSignal(""),
-		modelSig:       ui.NewSignal(""),
-		effortSig:      ui.NewSignal(""),
-		autonomySig:    ui.NewSignal(""),
-		modelOpenSig:   ui.NewSignal(false),
-		errSig:         ui.NewSignal(""),
-		errOnSig:       ui.NewSignal(""),
+		nameSig:         ui.NewSignal(""),
+		promptSig:       ui.NewSignal(""),
+		triggerModeSig:  ui.NewSignal(automations.TriggerModeSchedule),
+		providerSig:     ui.NewSignal(automations.WebhookProviderGit),
+		concurrencySig:  ui.NewSignal(strconv.Itoa(automations.DefaultWebhookConcurrency)),
+		clockSig:        ui.NewSignal("09:00"),
+		minuteSig:       ui.NewSignal("00"),
+		customSig:       ui.NewSignal(""),
+		workdirSig:      ui.NewSignal(""),
+		repeatSig:       ui.NewSignal(automations.Daily),
+		weekdaySig:      ui.NewSignal(time.Weekday(0)),
+		timezoneSig:     ui.NewSignal(""),
+		modelSig:        ui.NewSignal(""),
+		effortSig:       ui.NewSignal(""),
+		autonomySig:     ui.NewSignal(""),
+		modelOpenSig:    ui.NewSignal(false),
+		targetModeSig:   ui.NewSignal("new"),
+		targetSig:       ui.NewSignal(""),
+		deliveryModeSig: ui.NewSignal(automations.DeliveryModeWake),
+		errSig:          ui.NewSignal(""),
+		errOnSig:        ui.NewSignal(""),
 	}
 	if e != nil {
 		// A schedule read in a zone of its own stays as it is written.
@@ -398,6 +434,11 @@ func newAutomationForm(e *gateway.Automation) *automationForm {
 		f.clockSig = ui.NewSignal(automations.Clock(sc.Hour, sc.Minute))
 		f.minuteSig = ui.NewSignal(minute)
 		f.workdirSig = ui.NewSignal(e.WorkingDirectory)
+		if e.TargetSessionID != "" {
+			f.targetModeSig = ui.NewSignal("existing")
+			f.targetSig = ui.NewSignal(e.TargetSessionID)
+			f.deliveryModeSig = ui.NewSignal(cmp.Or(e.DeliveryMode, automations.DeliveryModeWake))
+		}
 	}
 	return f
 }
@@ -414,6 +455,17 @@ func (a *App) enterAutomations(r Route) {
 	st.noticeSig.Set(automationNoticeState{})
 	if r.Tab != "" {
 		st.formGen++
+	}
+	// A one-time secret stays only while its own page is open.
+	switch {
+	case r.Automation == "":
+		st.freshSecretSig.Set(map[string]string{})
+	case r.Tab != "":
+		secrets := maps.Clone(st.freshSecretSig.Peek())
+		if secrets != nil {
+			delete(secrets, r.Automation)
+			st.freshSecretSig.Set(secrets)
+		}
 	}
 }
 
@@ -556,6 +608,88 @@ func (a *App) loadRuns(id string, force bool) {
 				st.runsAgain[id] = false
 				a.loadRuns(id, true)
 			}
+		})
+	}()
+}
+
+// loadDeliveries reads an Automation's delivery records from the Gateway,
+// off the UI thread.
+func (a *App) loadDeliveries(id string, force bool) {
+	st := &a.automations
+	st.init()
+	if st.deliveriesAt == nil {
+		st.deliveriesAt, st.deliveriesBusy, st.deliveriesAgain, st.deliveriesGen = map[string]time.Time{}, map[string]bool{}, map[string]bool{}, map[string]uint64{}
+	}
+	if st.deliveriesBusy[id] {
+		st.deliveriesAgain[id] = st.deliveriesAgain[id] || force
+		return
+	}
+	gw := a.cfg.Gateway
+	if gw == nil || !force && !st.deliveriesAt[id].IsZero() && a.cfg.Now().Sub(st.deliveriesAt[id]) < runsRefresh {
+		return
+	}
+	st.deliveriesBusy[id] = true
+	st.deliveriesGen[id]++
+	gen := st.deliveriesGen[id]
+	go func() {
+		list, err := gw.AutomationDeliveries(a.ctx, id, 20)
+		a.post(func() {
+			if gw != a.cfg.Gateway || gen != st.deliveriesGen[id] {
+				return
+			}
+			st.deliveriesBusy[id] = false
+			st.deliveriesAt[id] = a.cfg.Now()
+			errs := maps.Clone(st.deliveriesErrSig.Peek())
+			if errs == nil {
+				errs = map[string]string{}
+			}
+			if err != nil {
+				errs[id] = err.Error()
+				st.deliveriesErrSig.Set(errs)
+			} else {
+				errs[id] = ""
+				st.deliveriesErrSig.Set(errs)
+				if list == nil {
+					list = []gateway.AutomationDelivery{}
+				}
+				all := maps.Clone(st.deliveriesSig.Peek())
+				if all == nil {
+					all = map[string][]gateway.AutomationDelivery{}
+				}
+				all[id] = list
+				st.deliveriesSig.Set(all)
+			}
+			if st.deliveriesAgain[id] {
+				st.deliveriesAgain[id] = false
+				a.loadDeliveries(id, true)
+			}
+		})
+	}()
+}
+
+// loadTargetSessions reads this computer's Workstreams, for the editor's
+// existing-session picker. A failure leaves the picker empty and the
+// session id can still be pasted.
+func (a *App) loadTargetSessions() {
+	st := &a.automations
+	st.init()
+	gw := a.cfg.Gateway
+	if gw == nil {
+		return
+	}
+	go func() {
+		list, err := gw.Workstreams(a.ctx)
+		a.post(func() {
+			if gw != a.cfg.Gateway {
+				return
+			}
+			if err != nil {
+				st.targetsSig.Set(nil)
+				st.targetsErrSig.Set(err.Error())
+				return
+			}
+			st.targetsErrSig.Set("")
+			st.targetsSig.Set(list)
 		})
 	}()
 }
@@ -1169,6 +1303,23 @@ func (a *App) automationMark(get func() gateway.Automation) {
 // while another works, and says so.
 func (a *App) runNow(id string) {
 	gw := a.cfg.Gateway
+	if e := a.findAutomationNow(id); e != nil && e.TargetSessionID != "" {
+		a.act(id, l10n.N("run"), L("Delivered to the session."), func() error {
+			d, err := gw.DeliverAutomation(a.ctx, id)
+			if err != nil {
+				return err
+			}
+			if d.Status == "queued" {
+				a.post(func() {
+					a.automations.noticeSig.Set(automationNoticeState{text: L("Queued for the session."), at: a.cfg.Now()})
+				})
+			}
+			return nil
+		}, func() {
+			a.loadDeliveries(id, true)
+		})
+		return
+	}
 	a.act(id, l10n.N("run"), L("Started a run."), func() error {
 		_, err := gw.RunAutomation(a.ctx, id)
 		return err
@@ -1674,6 +1825,17 @@ func (a *App) findAutomationNow(id string) *gateway.Automation {
 func (a *App) putAutomation(e gateway.Automation) {
 	st := &a.automations
 	st.init()
+	if sec := e.WebhookSecret; sec != "" {
+		// The list never holds a secret: a create or rotate answer shows it
+		// once, here, and the page reads it from freshSecretSig.
+		secrets := maps.Clone(st.freshSecretSig.Peek())
+		if secrets == nil {
+			secrets = map[string]string{}
+		}
+		secrets[e.ID] = sec
+		st.freshSecretSig.Set(secrets)
+		e.WebhookSecret = ""
+	}
 	cur := st.listSig.Peek()
 	next := make([]gateway.Automation, len(cur), len(cur)+1)
 	copy(next, cur)
@@ -1798,7 +1960,10 @@ func (a *App) automationView(id string) {
 	k, t := a.kit, a.kit.T
 	st := &a.automations
 	c := ui.Current()
-	c.Post(func() { a.loadRuns(id, false) })
+	c.Post(func() {
+		a.loadRuns(id, false)
+		a.loadDeliveries(id, false)
+	})
 	if a.following() {
 		// Another computer's Host tells of no change: read the runs again
 		// when due, often while one is running.
@@ -1841,6 +2006,8 @@ func (a *App) automationView(id string) {
 	}
 	busy := func() bool { return st.actingSig.Get() != "" }
 	status := func() string { return automationStatus(cur()) }
+	freshSecret := func() string { return st.freshSecretSig.Get()[id] }
+	freshSecretNow := func() string { return st.freshSecretSig.Peek()[id] }
 
 	a.automationHeader([]crumb{allAutomations(), {label: name}}, name, func() {
 		k.StatusPillWith(
@@ -1922,41 +2089,33 @@ func (a *App) automationView(id string) {
 					)
 				})
 			})
-			ui.Show(func() bool { return cur().WebhookSecret != "" }, func() {
-				a.fact(L("Webhook secret"), func() {
-					shown := func() string {
-						sec := cur().WebhookSecret
-						if st.secretOpenSig.Get() {
-							return sec
-						}
-						if len(sec) > 10 {
-							return sec[:10] + "••••••••"
-						}
-						return "••••••••"
-					}
-					kit.TextOf(k, shown, 12, 20).Style(
-						s.Font(k.Mono), s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+			a.fact(L("Secret"), func() {
+				ui.Show(func() bool { return freshSecret() != "" }, func() {
+					ui.Column().Style(s.Gap(k.Px(4)), s.Grow(1), s.MinWidth(0)).Children(func() {
+						k.Text(L("Copy this secret now. It will not be shown again."), 12, 18).Style(
+							s.TextColor(t.MutedForeground), s.Shrink(1), s.MinWidth(0),
+						)
+						ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
+							kit.TextOf(k, freshSecret, 12, 20).Style(
+								s.Font(k.Mono), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+							)
+							k.IconButton("copy", L("Copy webhook secret"), 24).Disabled(busy).OnClick(func() {
+								if sec := freshSecretNow(); sec != "" {
+									a.copyToClipboard(sec)
+									st.noticeSig.Set(automationNoticeState{text: L("Copied webhook secret."), at: a.cfg.Now()})
+								}
+							})
+						})
+					})
+				}, func() {
+					k.Text(L("Secret is hidden. Rotate to get a new one."), 12, 18).Style(
+						s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0),
 					)
-					ui.Show(st.secretOpenSig, func() {
-						k.SmallButton(kit.Ghost, L("Hide"), "").
-							Label(L("Hide webhook secret")).
-							OnClick(func() { st.secretOpenSig.Set(false) })
-					}, func() {
-						k.SmallButton(kit.Ghost, L("Show"), "").
-							Label(L("Show webhook secret")).
-							OnClick(func() { st.secretOpenSig.Set(true) })
-					})
-					k.IconButton("copy", L("Copy webhook secret"), 24).Disabled(busy).OnClick(func() {
-						if sec := cur().WebhookSecret; sec != "" {
-							a.copyToClipboard(sec)
-							st.noticeSig.Set(automationNoticeState{text: L("Copied webhook secret."), at: a.cfg.Now()})
-						}
-					})
-					k.SmallButton(kit.Outline, L("Rotate"), "refresh-cw").
-						Label(L("Rotate webhook secret")).
-						Disabled(busy).
-						OnClick(func() { a.rotateWebhookSecret(id) })
 				})
+				k.SmallButton(kit.Outline, L("Rotate"), "refresh-cw").
+					Label(L("Rotate webhook secret")).
+					Disabled(busy).
+					OnClick(func() { a.rotateWebhookSecret(id) })
 			})
 		}, func() {
 			a.scheduleFact(func() (string, string) {
@@ -2027,6 +2186,24 @@ func (a *App) automationView(id string) {
 			a.daemonRunList(L("Earlier runs in Factory"), earlier)
 		})
 	})
+	a.fact(L("Deliver to"), func() {
+		ui.Show(func() bool { return cur().TargetSessionID == "" }, func() {
+			k.Text(L("New session each run"), 13, 20).Style(s.SingleLine(true))
+		}, func() {
+			ui.Column().Style(s.Gap(k.Px(2)), s.Grow(1), s.MinWidth(0)).Children(func() {
+				kit.TextOf(k, func() string { return cur().TargetSessionID }, 12, 18).Style(
+					s.Font(k.Mono), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+				)
+				kit.TextOf(k, func() string {
+					if cur().DeliveryMode == automations.DeliveryModeNotice {
+						return L("Notice only")
+					}
+					return L("Wake the session")
+				}, 12, 18).Style(s.TextColor(t.MutedForeground), s.SingleLine(true))
+			})
+		})
+	})
+	a.deliveriesList(id)
 }
 
 // promptSection is a page's prompt, its first lines while it is long and
@@ -2107,10 +2284,13 @@ func (a *App) rotateWebhookSecret(id string) {
 		return err
 	}, func() {
 		st.loadGen++
-		if e := a.findAutomationNow(id); e != nil && nextSecret != "" {
-			updated := *e
-			updated.WebhookSecret = nextSecret
-			a.putAutomation(updated)
+		if nextSecret != "" {
+			secrets := maps.Clone(st.freshSecretSig.Peek())
+			if secrets == nil {
+				secrets = map[string]string{}
+			}
+			secrets[id] = nextSecret
+			st.freshSecretSig.Set(secrets)
 		}
 	})
 }
@@ -2144,6 +2324,120 @@ func (a *App) deleteDialog() {
 				a.act("", l10n.N("delete"), L("Deleted “%s”.", name), func() error { return gw.DeleteAutomation(a.ctx, id) },
 					func() { a.Go(Route{Name: "automations"}) })
 			})
+	})
+}
+
+// deliveryStatusLabel is a delivery's status in the window's language.
+func deliveryStatusLabel(status string) string {
+	switch status {
+	case "queued":
+		return L("Queued")
+	case "dispatched":
+		return L("Dispatched")
+	case "filtered":
+		return L("Filtered")
+	case "deduped":
+		return L("Deduped")
+	case "rate-capped":
+		return L("Rate-capped")
+	case "skipped":
+		return L("Skipped")
+	case "failed":
+		return L("Failed")
+	}
+	return status
+}
+
+// deliveriesList is an Automation's recent delivery records: when, how it
+// ended and what it carried.
+func (a *App) deliveriesList(id string) {
+	k, t := a.kit, a.kit.T
+	st := &a.automations
+	deliveriesOf := func() ([]gateway.AutomationDelivery, bool) {
+		list, loaded := st.deliveriesSig.Get()[id]
+		return list, loaded
+	}
+	ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
+		a.sectionTitle(L("Events"), func() string {
+			list, _ := deliveriesOf()
+			if len(list) > 0 {
+				return strconv.Itoa(len(list))
+			}
+			return ""
+		})
+		ui.DynamicOn(func() string {
+			list, loaded := deliveriesOf()
+			errMsg := st.deliveriesErrSig.Get()[id]
+			switch {
+			case errMsg != "" && !loaded:
+				return "failed"
+			case !loaded:
+				return "loading"
+			case len(list) == 0:
+				return "empty"
+			default:
+				return "list"
+			}
+		}, func(state string) {
+			switch state {
+			case "failed":
+				a.loadFailed(func() string { return L("Events did not load: %s", st.deliveriesErrSig.Get()[id]) }, func() { a.loadDeliveries(id, true) })
+			case "loading":
+				a.skeletonRows(L("Loading events"), 2, 40)
+			case "empty":
+				k.Text(L("No events yet."), 13, 20).Style(
+					s.TextColor(t.MutedForeground), s.Padding(k.Px(8), 0),
+				)
+			case "list":
+				ui.Column().Role(ui.RoleList).Label(L("Events")).Children(func() {
+					ui.For(func() []gateway.AutomationDelivery {
+						list, _ := deliveriesOf()
+						return list
+					}, func(d gateway.AutomationDelivery) string { return d.ID }, func(initial gateway.AutomationDelivery) {
+						a.deliveryRow(id, initial)
+					})
+				})
+			}
+		})
+	})
+}
+
+func (a *App) deliveryRow(automationID string, initial gateway.AutomationDelivery) {
+	k, t := a.kit, a.kit.T
+	st := &a.automations
+	cur := func() gateway.AutomationDelivery {
+		for _, d := range st.deliveriesSig.Get()[automationID] {
+			if d.ID == initial.ID {
+				return d
+			}
+		}
+		return initial
+	}
+	detail := func() string {
+		d := cur()
+		return cmp.Or(d.Summary, d.Reason, d.EventKey)
+	}
+	ui.Row().Role(ui.RoleListItem).Label(func() string {
+		d := cur()
+		return deliveryStatusLabel(d.Status) + " " + detail()
+	}).Style(s.Gap(k.Px(12)), s.Align(s.Center), s.Padding(k.Px(8), k.Px(8))).Children(func() {
+		kit.TextOf(k, func() string {
+			d := cur()
+			if d.At == "" {
+				return ""
+			}
+			return automations.When(d.At, a.now())
+		}, 12, 18).Style(s.TextColor(t.MutedForeground), s.NoShrink(true), s.FontFeatures("tnum"))
+		kit.TextOf(k, func() string { return deliveryStatusLabel(cur().Status) }, 12, 18).Style(
+			s.NoShrink(true),
+			s.TextColor(func() s.Color {
+				if cur().Status == "failed" {
+					return t.DestructiveForeground
+				}
+				return t.MutedForeground
+			}),
+		)
+		kit.TextOf(k, detail, 12, 18).Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 	})
 }
 
@@ -2443,6 +2737,30 @@ func (a *App) automationEditor(id string) {
 		}
 	}
 	f := newAutomationForm(initial)
+	ui.Current().Post(func() { a.loadTargetSessions() })
+
+	targetOpts := func() []kit.Option {
+		opts := []kit.Option{}
+		for _, w := range a.automations.targetsSig.Get() {
+			if w.ArchivedAt != "" {
+				continue
+			}
+			title := trimOr(w.Title, w.ID)
+			if w.OrchestratorID != "" {
+				opts = append(opts, kit.Option{Value: w.OrchestratorID, Label: title + " · " + L("Orchestrator")})
+			}
+			for _, ag := range w.Agents {
+				if ag.SessionID != "" && ag.ArchivedAt == "" {
+					opts = append(opts, kit.Option{Value: ag.SessionID, Label: title + " · " + trimOr(ag.Title, ag.SessionID)})
+				}
+			}
+		}
+		cur := f.targetSig.Get()
+		if cur != "" && !slices.ContainsFunc(opts, func(o kit.Option) bool { return o.Value == cur }) {
+			opts = append(opts, kit.Option{Value: cur, Label: cur})
+		}
+		return opts
+	}
 
 	choices := func() []models.Choice {
 		if dv := a.sessionDefaults(); dv != nil {
@@ -2535,7 +2853,12 @@ func (a *App) automationEditor(id string) {
 				)
 			})
 		})
-		a.formField(L("Prompt"), func() string { return L("Each run starts a new session with this prompt.") }, problem("prompt"), func() {
+		a.formField(L("Prompt"), func() string {
+			if f.targetModeSig.Get() == "existing" {
+				return L("This prompt is sent with each event delivered to the session.")
+			}
+			return L("Each run starts a new session with this prompt.")
+		}, problem("prompt"), func() {
 			ui.Row().Style(
 				s.Radius(k.Px(10)), s.BorderWidth(1),
 				s.BorderColor(func() s.Color {
@@ -2548,6 +2871,59 @@ func (a *App) automationEditor(id string) {
 			).Children(func() {
 				k.TextArea(f.promptSig, L("Automation prompt"), L("Summarize yesterday’s commits in this repository and list anything that looks risky."),
 					kit.AreaStyle{Pad: [4]float32{8, 12, 8, 12}, Size: 14, Line: 20, MinLines: 5, Color: t.Foreground})
+			})
+		})
+		a.formField(L("Deliver to"), func() string {
+			if f.targetModeSig.Get() == "existing" {
+				return L("Only Workstream sessions on this computer can be delivered to. A handed-off session is followed to its current one.")
+			}
+			return L("Each run starts a new session of its own.")
+		}, problem("target"), func() {
+			ui.Row().Children(func() {
+				k.SegmentedWith(L("Deliver to"), f.targetModeSig.Get, func() []kit.Option {
+					return []kit.Option{
+						{Value: "new", Label: L("New session")},
+						{Value: "existing", Label: L("Existing session")},
+					}
+				}, func(next string) {
+					f.targetModeSig.Set(next)
+					if next == "new" {
+						f.targetSig.Set("")
+					}
+					f.errSig.Set("")
+					f.errOnSig.Set("")
+				})
+			})
+			ui.Show(func() bool { return f.targetModeSig.Get() == "existing" }, func() {
+				ui.Column().Style(s.Gap(k.Px(8)), s.MarginTop(k.Px(8))).Children(func() {
+					ui.Show(func() bool { return len(targetOpts()) > 0 }, func() {
+						ui.Row().Children(func() {
+							k.FieldSelectWith(L("Workstream session"), f.targetSig.Get, targetOpts, nil, func(next string) { f.targetSig.Set(next) })
+						})
+					})
+					ui.Row().Children(func() {
+						k.Field(f.targetSig, L("Session ID"), "Paste a Workstream session ID", false, false).Style(
+							s.When(func() bool { return f.errOnSig.Get() == "target" }, s.BorderColor(t.Destructive.Alpha(0.6))),
+						)
+					})
+				})
+			})
+		})
+		ui.Show(func() bool { return f.targetModeSig.Get() == "existing" }, func() {
+			a.formField(L("Delivery"), func() string {
+				if f.deliveryModeSig.Get() == automations.DeliveryModeNotice {
+					return L("Shows the event in the session’s transcript for you only. The model never sees it and no turn starts.")
+				}
+				return L("Sends the event as a new turn in the session. If the session is busy, the event waits and is delivered when it is idle.")
+			}, nil, func() {
+				ui.Row().Children(func() {
+					k.SegmentedWith(L("Delivery"), f.deliveryModeSig.Get, func() []kit.Option {
+						return []kit.Option{
+							{Value: automations.DeliveryModeWake, Label: L("Wake the session")},
+							{Value: automations.DeliveryModeNotice, Label: L("Notice only")},
+						}
+					}, func(next string) { f.deliveryModeSig.Set(next) })
+				})
 			})
 		})
 		a.formField(L("Trigger"), nil, nil, func() {
@@ -2569,12 +2945,14 @@ func (a *App) automationEditor(id string) {
 					})
 				})
 			})
-			a.formField(L("Max parallel runs"), func() string {
-				return L("Different pull requests run in parallel up to this limit; new pushes on the same pull request wait and coalesce to the latest commit.")
-			}, nil, func() {
-				ui.Row().Children(func() {
-					k.SegmentedWith(L("Max parallel runs"), f.concurrencySig.Get, func() []kit.Option { return concurrencyOpts }, func(next string) {
-						f.concurrencySig.Set(next)
+			ui.Show(func() bool { return f.targetModeSig.Get() != "existing" }, func() {
+				a.formField(L("Max parallel runs"), func() string {
+					return L("Different pull requests run in parallel up to this limit; new pushes on the same pull request wait and coalesce to the latest commit.")
+				}, nil, func() {
+					ui.Row().Children(func() {
+						k.SegmentedWith(L("Max parallel runs"), f.concurrencySig.Get, func() []kit.Option { return concurrencyOpts }, func(next string) {
+							f.concurrencySig.Set(next)
+						})
 					})
 				})
 			})
@@ -2623,41 +3001,43 @@ func (a *App) automationEditor(id string) {
 				})
 			})
 		})
-		a.formField(L("Model and reasoning effort"), func() string { return L("Runs use your default model and reasoning effort unless you pick others.") }, nil, func() {
-			ui.Row().Children(func() {
-				settingsview.ModelEffortField(k, a.prefs, L("Automation model"), func() string { return L("Your default model") }, nil, f.modelOpenSig, &f.picker, choices, f.modelSig.Get, f.effortSig.Get,
-					func(mid string) {
-						f.modelSig.Set(mid)
-						if !modelHasEffort(ui.Untrack(choices), mid, f.effortSig.Peek()) {
-							f.effortSig.Set("")
-						}
-					}, f.effortSig.Set)
-			})
-		})
-		a.formField(L("Permissions"), permissionsHelp, nil, func() {
-			ui.Row().Children(func() {
-				k.FieldSelect(L("Permissions"), f.autonomySig, permissionOptions())
-			})
-		})
-		a.formField(L("Workspace"), func() string {
-			return L("Runs work in this folder, with its skills and settings. Leave it empty for the automation’s own folder in Droi’s data.")
-		}, nil, func() {
-			ui.Row().Style(s.Gap(k.Px(8))).Children(func() {
-				k.Field(f.workdirSig, L("Automation workspace"), "/Users/you/project", true, false)
-				if !a.following() {
-					k.SmallButton(kit.Outline, L("Choose…"), "folder-open").Label(L("Choose a workspace")).OnClick(func() {
-						formGen := st.formGen
-						go func() {
-							if dir := a.pickFolder(L("Choose a workspace")); dir != "" {
-								a.post(func() {
-									if st.formGen == formGen {
-										f.workdirSig.Set(dir)
-									}
-								})
+		ui.Show(func() bool { return f.targetModeSig.Get() != "existing" }, func() {
+			a.formField(L("Model and reasoning effort"), func() string { return L("Runs use your default model and reasoning effort unless you pick others.") }, nil, func() {
+				ui.Row().Children(func() {
+					settingsview.ModelEffortField(k, a.prefs, L("Automation model"), func() string { return L("Your default model") }, nil, f.modelOpenSig, &f.picker, choices, f.modelSig.Get, f.effortSig.Get,
+						func(mid string) {
+							f.modelSig.Set(mid)
+							if !modelHasEffort(ui.Untrack(choices), mid, f.effortSig.Peek()) {
+								f.effortSig.Set("")
 							}
-						}()
-					}).Style(s.Height(k.Px(36)))
-				}
+						}, f.effortSig.Set)
+				})
+			})
+			a.formField(L("Permissions"), permissionsHelp, nil, func() {
+				ui.Row().Children(func() {
+					k.FieldSelect(L("Permissions"), f.autonomySig, permissionOptions())
+				})
+			})
+			a.formField(L("Workspace"), func() string {
+				return L("Runs work in this folder, with its skills and settings. Leave it empty for the automation’s own folder in Droi’s data.")
+			}, nil, func() {
+				ui.Row().Style(s.Gap(k.Px(8))).Children(func() {
+					k.Field(f.workdirSig, L("Automation workspace"), "/Users/you/project", true, false)
+					if !a.following() {
+						k.SmallButton(kit.Outline, L("Choose…"), "folder-open").Label(L("Choose a workspace")).OnClick(func() {
+							formGen := st.formGen
+							go func() {
+								if dir := a.pickFolder(L("Choose a workspace")); dir != "" {
+									a.post(func() {
+										if st.formGen == formGen {
+											f.workdirSig.Set(dir)
+										}
+									})
+								}
+							}()
+						}).Style(s.Height(k.Px(36)))
+					}
+				})
 			})
 		})
 	})
@@ -2683,6 +3063,11 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	workdir := strings.TrimSpace(f.workdirSig.Peek())
 	triggerMode := f.triggerModeSig.Peek()
 	isWebhook := triggerMode == automations.TriggerModeWebhook
+	target, delivery := "", ""
+	if f.targetModeSig.Peek() == "existing" {
+		target = strings.TrimSpace(f.targetSig.Peek())
+		delivery = cmp.Or(f.deliveryModeSig.Peek(), automations.DeliveryModeWake)
+	}
 	var expr string
 	var err error
 	if !isWebhook {
@@ -2698,6 +3083,9 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	case prompt == "":
 		f.errSig.Set(L("Enter a prompt for the automation to run."))
 		f.errOnSig.Set("prompt")
+	case f.targetModeSig.Peek() == "existing" && target == "":
+		f.errSig.Set(L("Choose or paste a Workstream session ID."))
+		f.errOnSig.Set("target")
 	case !isWebhook && err != nil:
 		f.errSig.Set(err.Error())
 		f.errOnSig.Set("schedule")
@@ -2711,15 +3099,28 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 		ReasoningEffort:  f.effortSig.Peek(),
 		Autonomy:         f.autonomySig.Peek(),
 		WorkingDirectory: workdir,
+		TargetSessionID:  target,
+		DeliveryMode:     delivery,
+	}
+	if target != "" {
+		// A delivery uses the target session's own settings.
+		in.Model, in.ReasoningEffort, in.Autonomy, in.WorkingDirectory = "", "", "", ""
 	}
 	if isWebhook {
-		conc, _ := strconv.Atoi(f.concurrencySig.Peek())
-		if conc <= 0 {
-			conc = automations.DefaultWebhookConcurrency
-		}
 		in.TriggerMode = automations.TriggerModeWebhook
 		in.WebhookProvider = f.providerSig.Peek()
-		in.MaxConcurrency = conc
+		if target == "" {
+			conc, _ := strconv.Atoi(f.concurrencySig.Peek())
+			if conc <= 0 {
+				conc = automations.DefaultWebhookConcurrency
+			}
+			in.MaxConcurrency = conc
+		}
+		if e != nil {
+			in.PayloadRegex, in.MaxRunsPerHour = e.PayloadRegex, e.MaxRunsPerHour
+		} else {
+			in.MaxRunsPerHour = automations.DefaultMaxRunsPerHour
+		}
 	} else {
 		in.Timezone = ui.Untrack(f.zone)
 	}

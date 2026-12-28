@@ -175,6 +175,11 @@ type Gateway struct {
 	// done closes with the Gateway, which ends the long polls at once:
 	// shutting a listener down waits for every request to end.
 	done chan struct{}
+	// webhookRate bounds /webhooks requests before their body is read, per
+	// Automation id and in all, in memory.
+	webhookRateMu sync.Mutex
+	webhookRate   map[string][]time.Time
+	webhookTotal  []time.Time
 }
 
 type lanListener struct {
@@ -509,7 +514,8 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		status, body := g.answerSessionTimes(r, path, q)
 		reply(w, status, body)
 	case AutomationsPath, AutomationRunsPath, AutomationSavePath, AutomationPausePath, AutomationRunPath,
-		AutomationDeletePath, FactoryAutomationsPath, FactoryAutomationMovePath, AutomationZonePath:
+		AutomationDeletePath, FactoryAutomationsPath, FactoryAutomationMovePath, AutomationZonePath,
+		AutomationDeliverPath, AutomationDeliveriesPath:
 		status, body := g.answerAutomations(w, r, path, q)
 		reply(w, status, body)
 	case AutomationRotateSecretPath:

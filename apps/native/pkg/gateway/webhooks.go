@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const (
@@ -16,18 +17,49 @@ const (
 	// AutomationRotateSecretPath rotates an Automation's webhook secret, to a
 	// POST with AutomationIDQuery; answers AutomationWebhookSecret.
 	AutomationRotateSecretPath = "/automations/webhook-secret"
+	// AutomationDeliveriesPath answers an Automation's delivery records,
+	// newest first, to a GET with AutomationIDQuery and an optional limit.
+	AutomationDeliveriesPath = "/automations/deliveries"
+	// AutomationDeliverPath delivers a target Automation once now, to a POST
+	// with AutomationIDQuery; it answers AutomationDelivery.
+	AutomationDeliverPath = "/automations/deliver"
+	// AutomationLimitQuery bounds AutomationDeliveriesPath's answer.
+	AutomationLimitQuery = "limit"
 
 	// maxWebhookBody bounds one inbound webhook payload (4 MiB).
 	maxWebhookBody = 4 << 20
+	// webhookPerIDPerMinute and webhookGlobalPerMinute bound unauthenticated
+	// webhook requests before their body is read.
+	webhookPerIDPerMinute  = 120
+	webhookGlobalPerMinute = 600
 )
 
 // WebhookDelivery is the JSON answer to an inbound /webhooks/<id> POST.
+// Status is queued, dispatched, filtered, deduped, rate-capped, skipped or
+// failed.
 type WebhookDelivery struct {
 	Status       string `json:"status"`
+	DeliveryID   string `json:"deliveryId,omitempty"`
 	RunID        string `json:"runId,omitempty"`
 	EventKey     string `json:"eventKey,omitempty"`
 	EventSummary string `json:"eventSummary,omitempty"`
 	Reason       string `json:"reason,omitempty"`
+}
+
+// AutomationDelivery is one delivery of an Automation: an event sent to an
+// existing Session or a new-session run.
+type AutomationDelivery struct {
+	ID              string `json:"deliveryId"`
+	At              string `json:"at,omitempty"`
+	Trigger         string `json:"trigger,omitempty"`
+	Status          string `json:"status"`
+	Reason          string `json:"reason,omitempty"`
+	EventKey        string `json:"eventKey,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+	TargetSessionID string `json:"targetSessionId,omitempty"`
+	Mode            string `json:"mode,omitempty"`
+	RunID           string `json:"runId,omitempty"`
+	SessionID       string `json:"sessionId,omitempty"`
 }
 
 // AutomationWebhookSecret is AutomationRotateSecretPath's answer.
@@ -36,10 +68,51 @@ type AutomationWebhookSecret struct {
 }
 
 // WebhookAutomations is an optional extension of Automations for Host
-// implementations that accept inbound webhooks.
+// implementations that accept inbound webhooks and deliver into Sessions.
 type WebhookAutomations interface {
-	DeliverWebhook(ctx context.Context, id string, headers http.Header, body []byte) (WebhookDelivery, int, error)
+	DeliverWebhook(ctx context.Context, id string, headers http.Header, query url.Values, body []byte) (WebhookDelivery, int, error)
 	RotateWebhookSecret(ctx context.Context, id string) (string, error)
+}
+
+// allowWebhookRate reports whether a webhook request for id may go on to
+// read its body: 120 a minute per Automation id and 600 a minute in all,
+// counted in memory on the Gateway's clock. Unknown ids count in the total
+// bucket too, so a flood of made-up ids is still bounded.
+func (g *Gateway) allowWebhookRate(id string, now time.Time) bool {
+	g.webhookRateMu.Lock()
+	defer g.webhookRateMu.Unlock()
+	cutoff := now.Add(-time.Minute)
+	prune := func(ts []time.Time) []time.Time {
+		keep := ts[:0]
+		for _, t := range ts {
+			if t.After(cutoff) {
+				keep = append(keep, t)
+			}
+		}
+		return keep
+	}
+	if g.webhookRate == nil {
+		g.webhookRate = map[string][]time.Time{}
+	}
+	g.webhookTotal = prune(g.webhookTotal)
+	if len(g.webhookTotal) >= webhookGlobalPerMinute {
+		return false
+	}
+	perID := prune(g.webhookRate[id])
+	if len(perID) >= webhookPerIDPerMinute {
+		g.webhookRate[id] = perID
+		return false
+	}
+	g.webhookTotal = append(g.webhookTotal, now)
+	g.webhookRate[id] = append(perID, now)
+	if len(g.webhookRate) > 1024 {
+		for k, ts := range g.webhookRate {
+			if len(ts) == 0 {
+				delete(g.webhookRate, k)
+			}
+		}
+	}
+	return true
 }
 
 func (g *Gateway) answerWebhook(w http.ResponseWriter, r *http.Request, path string) (int, any) {
@@ -58,6 +131,12 @@ func (g *Gateway) answerWebhook(w http.ResponseWriter, r *http.Request, path str
 	if err != nil || id == "" || strings.Contains(id, "/") {
 		return http.StatusBadRequest, errorBody{Error: "Invalid automation id"}
 	}
+	// Before the body is read: an unauthenticated flood must not cost a
+	// 4 MiB read each time.
+	if !g.allowWebhookRate(id, time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		return http.StatusTooManyRequests, errorBody{Error: "Too many webhook requests"}
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
@@ -68,7 +147,7 @@ func (g *Gateway) answerWebhook(w http.ResponseWriter, r *http.Request, path str
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), automationTimeout)
 	defer cancel()
-	delivery, status, err := wa.DeliverWebhook(ctx, id, r.Header, body)
+	delivery, status, err := wa.DeliverWebhook(ctx, id, r.Header, r.URL.Query(), body)
 	if err != nil {
 		if status == 0 {
 			switch {
@@ -79,6 +158,9 @@ func (g *Gateway) answerWebhook(w http.ResponseWriter, r *http.Request, path str
 			default:
 				status = http.StatusInternalServerError
 			}
+		}
+		if status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "60")
 		}
 		return status, errorBody{Error: err.Error()}
 	}

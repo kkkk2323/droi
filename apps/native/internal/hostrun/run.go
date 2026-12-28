@@ -134,6 +134,7 @@ func Run(ctx context.Context, o Options) error {
 	lastMu.Lock()
 	gw = started
 	lastMu.Unlock()
+	svc.SetRelayAddress(started.RelayAddress)
 	mem := StartMemory(h, o.Home, func() {})
 	h.Start()
 	defer func() {

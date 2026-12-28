@@ -16,9 +16,11 @@ const (
 	maxWebhookUnavailableRetries = 3
 )
 
-// WebhookResult describes how the Scheduler handled a verified webhook event.
+// WebhookResult describes how the Scheduler handled a verified webhook
+// event: "queued", "dispatched", "deduped", "skipped" or "failed".
 type WebhookResult struct {
-	Status       string // "accepted", "queued", "duplicate", "paused"
+	Status       string
+	DeliveryID   string
 	RunID        string
 	EventKey     string
 	EventSummary string
@@ -66,12 +68,19 @@ func (s *Scheduler) RotateWebhookSecret(id string) (string, error) {
 	return secret, err
 }
 
-// TriggerWebhook admits a verified, relevant webhook event for Automation id:
-// deduplicating by EventKey, coalescing pending code-update events for the
-// same PRKey so only the newest push runs (while keeping comment triggers
-// independent), enforcing MaxConcurrency and queue bounds, and launching the
-// run asynchronously under s.wg so Close() waits for all in-flight starts.
+// TriggerWebhook admits a verified, relevant webhook event for Automation id.
 func (s *Scheduler) TriggerWebhook(id string, ev automations.WebhookEvent) (WebhookResult, error) {
+	return s.TriggerWebhookContext(context.Background(), id, ev)
+}
+
+// TriggerWebhookContext admits a verified, relevant webhook event for
+// Automation id: deduplicating by EventKey, coalescing pending code-update
+// events for the same PRKey so only the newest push runs (while keeping
+// comment triggers independent), enforcing MaxConcurrency and queue bounds,
+// and launching the run asynchronously under s.wg so Close() waits for all
+// in-flight starts. An Automation with a target Session delivers into it
+// instead of starting a run.
+func (s *Scheduler) TriggerWebhookContext(ctx context.Context, id string, ev automations.WebhookEvent) (WebhookResult, error) {
 	s.mu.Lock()
 	if s.stopped {
 		s.unlock(false)
@@ -86,39 +95,48 @@ func (s *Scheduler) TriggerWebhook(id string, ev automations.WebhookEvent) (Webh
 		s.unlock(false)
 		return WebhookResult{}, ErrNotWebhook
 	}
+	base := WebhookResult{EventKey: ev.EventKey, EventSummary: ev.Summary}
 	if a.Paused {
+		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliverySkipped, "automation is paused", ev.EventKey, ev.Summary)
+		s.saveDeliveryLocked(id, d)
 		s.unlock(false)
-		return WebhookResult{
-			Status:       "paused",
-			EventKey:     ev.EventKey,
-			EventSummary: ev.Summary,
-			Reason:       "automation is paused",
-		}, nil
+		base.Status, base.Reason, base.DeliveryID = string(d.Status), d.Reason, d.ID
+		return base, nil
 	}
 	if ev.EventKey != "" && s.isSeenLocked(id, ev.EventKey) {
+		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDeduped, "event already processed", ev.EventKey, ev.Summary)
+		s.saveDeliveryLocked(id, d)
 		s.unlock(false)
-		return WebhookResult{
-			Status:       "duplicate",
-			EventKey:     ev.EventKey,
-			EventSummary: ev.Summary,
-			Reason:       "event already processed",
-		}, nil
+		base.Status, base.Reason, base.DeliveryID = string(d.Status), d.Reason, d.ID
+		return base, nil
+	}
+	if a.TargetsSession() {
+		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryQueued, "", ev.EventKey, ev.Summary)
+		s.saveDeliveryLocked(id, d)
+		s.unlock(false)
+		evCopy := ev
+		return s.deliverTarget(ctx, a, d, &evCopy), nil
 	}
 	limit := a.EffectiveConcurrency()
 	samePRBusy := ev.PRKey != "" && s.hasActivePRLocked(id, ev.PRKey)
 	if samePRBusy || len(s.active[id]) >= limit {
-		if !s.enqueuePendingLocked(id, pendingWebhook{ev: ev}) {
+		if !s.willQueueLocked(id, ev) {
 			s.unlock(false)
 			return WebhookResult{}, ErrWebhookQueueFull
 		}
+		s.supersedePendingLocked(id, ev)
+		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryQueued, "", ev.EventKey, ev.Summary)
+		s.saveDeliveryLocked(id, d)
+		s.enqueuePendingLocked(id, pendingWebhook{ev: ev, deliveryID: d.ID})
 		s.unlock(false)
-		return WebhookResult{
-			Status:       "queued",
-			EventKey:     ev.EventKey,
-			EventSummary: ev.Summary,
-		}, nil
+		base.Status, base.DeliveryID = string(d.Status), d.ID
+		return base, nil
 	}
-	act := s.beginWebhookLocked(a, ev, 0, s.cfg.Now())
+	act := s.beginWebhookLocked(a, ev, 0, s.cfg.Now(), "")
+	d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDispatched, "", ev.EventKey, ev.Summary)
+	d.RunID = act.run.RunID
+	act.deliveryID = d.ID
+	s.saveDeliveryLocked(id, d)
 	runID := act.run.RunID
 	// Register with s.wg before unlocking so Close() cannot return while this start is pending.
 	s.wg.Add(1)
@@ -127,15 +145,39 @@ func (s *Scheduler) TriggerWebhook(id string, ev automations.WebhookEvent) (Webh
 		defer s.wg.Done()
 		_, _ = s.start(s.webhookCtx(), a, act, time.Time{})
 	}()
-	return WebhookResult{
-		Status:       "accepted",
-		RunID:        runID,
-		EventKey:     ev.EventKey,
-		EventSummary: ev.Summary,
-	}, nil
+	base.Status, base.RunID, base.DeliveryID = string(d.Status), runID, d.ID
+	return base, nil
 }
 
-func (s *Scheduler) beginWebhookLocked(a automations.Automation, ev automations.WebhookEvent, retryCount int, now time.Time) *active {
+// willQueueLocked reports whether ev can join the pending queue: a
+// coalesceable event may replace the one for its PRKey. s.mu is held.
+func (s *Scheduler) willQueueLocked(id string, ev automations.WebhookEvent) bool {
+	q := s.pending[id]
+	if ev.Coalesceable() {
+		for i := range q {
+			if q[i].ev.Coalesceable() && q[i].ev.PRKey == ev.PRKey {
+				return true
+			}
+		}
+	}
+	return len(q) < maxPendingWebhooks
+}
+
+// supersedePendingLocked marks the delivery of a pending code-update event
+// that ev replaces; s.mu is held.
+func (s *Scheduler) supersedePendingLocked(id string, ev automations.WebhookEvent) {
+	if !ev.Coalesceable() {
+		return
+	}
+	for i := range s.pending[id] {
+		old := s.pending[id][i]
+		if old.ev.Coalesceable() && old.ev.PRKey == ev.PRKey && old.deliveryID != "" {
+			s.updateDeliveryLocked(id, old.deliveryID, string(automations.DeliverySkipped), "superseded by a newer push", "", "")
+		}
+	}
+}
+
+func (s *Scheduler) beginWebhookLocked(a automations.Automation, ev automations.WebhookEvent, retryCount int, now time.Time, deliveryID string) *active {
 	prompt := a.Prompt
 	if header := ev.PromptHeader(); header != "" {
 		prompt = header + "\n" + a.Prompt
@@ -171,6 +213,7 @@ func (s *Scheduler) beginWebhookLocked(a automations.Automation, ev automations.
 		resumeSessionID: resumeID,
 		resumePrompt:    resumePrompt,
 		retryCount:      retryCount,
+		deliveryID:      deliveryID,
 	}
 	s.active[a.ID] = append(s.active[a.ID], act)
 	return act
@@ -293,12 +336,14 @@ func (s *Scheduler) requeueRetryLocked(id string, item pendingWebhook) {
 	if item.ev.Coalesceable() {
 		for _, existing := range q {
 			if existing.ev.Coalesceable() && existing.ev.PRKey == item.ev.PRKey {
+				s.updateDeliveryLocked(id, item.deliveryID, string(automations.DeliverySkipped), "superseded by a newer push", "", "")
 				return
 			}
 		}
 	}
 	if len(q) >= maxPendingWebhooks {
 		s.logf("automations: webhook retry queue full for %s; dropping %s", id, item.ev.EventKey)
+		s.updateDeliveryLocked(id, item.deliveryID, string(automations.DeliveryFailed), "webhook queue is full", "", "")
 		return
 	}
 	s.pending[id] = append(q, item)
@@ -324,6 +369,8 @@ func (s *Scheduler) reconcilePendingLocked(old, saved automations.Automation) []
 			for _, item := range q {
 				if platformCompatible(saved.WebhookProvider, item.ev.Platform) {
 					kept = append(kept, item)
+				} else {
+					s.updateDeliveryLocked(saved.ID, item.deliveryID, string(automations.DeliverySkipped), "provider changed", "", "")
 				}
 			}
 			if len(kept) == 0 {
@@ -362,6 +409,13 @@ func (s *Scheduler) drainPendingLocked(id string) []queuedStart {
 	if a.Paused {
 		return nil
 	}
+	if a.TargetsSession() {
+		delete(s.pending, id)
+		for _, item := range q {
+			s.updateDeliveryLocked(id, item.deliveryID, string(automations.DeliverySkipped), "automation now delivers to a session", "", "")
+		}
+		return nil
+	}
 	// Detach before checking isSeenLocked so queued items do not match themselves.
 	delete(s.pending, id)
 	limit := a.EffectiveConcurrency()
@@ -378,9 +432,10 @@ func (s *Scheduler) drainPendingLocked(id string) []queuedStart {
 			continue
 		}
 		if item.ev.EventKey != "" && s.isSeenLocked(id, item.ev.EventKey) {
+			s.updateDeliveryLocked(id, item.deliveryID, string(automations.DeliverySkipped), "event already processed", "", "")
 			continue
 		}
-		act := s.beginWebhookLocked(a, item.ev, item.retryCount, now)
+		act := s.beginWebhookLocked(a, item.ev, item.retryCount, now, item.deliveryID)
 		out = append(out, queuedStart{a: a, act: act})
 	}
 	if len(kept) > 0 {

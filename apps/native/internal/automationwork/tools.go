@@ -254,6 +254,17 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 		return mcpserver.Text("Resumed "+id+".", false), nil
 	case ToolRun:
 		id := text(args, "id")
+		if it, err := s.Get(id); err == nil && it.TargetsSession() {
+			d, err := s.DeliverNow(ctx, id)
+			if err != nil {
+				return mcpserver.Result{}, toolError(id, err)
+			}
+			verb := "Delivered"
+			if d.Status == automations.DeliveryQueued {
+				verb = "Queued"
+			}
+			return mcpserver.Text(fmt.Sprintf("%s delivery %s of %s to session %s.", verb, d.ID, id, d.TargetSessionID), false), nil
+		}
 		run, err := s.RunNow(ctx, id)
 		if err != nil {
 			return mcpserver.Result{}, toolError(id, err)

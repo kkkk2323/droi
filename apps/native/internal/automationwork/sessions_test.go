@@ -460,7 +460,7 @@ func TestWebhookFollowUpReusesPRSessionOnDaemonAndFallsBackIfDeleted(t *testing.
 		Summary: "codeup: ops !247 (comment)",
 	}
 	res1, err := h.s.TriggerWebhook(a.ID, ev1)
-	if err != nil || res1.Status != "accepted" {
+	if err != nil || res1.Status != "dispatched" {
 		t.Fatalf("TriggerWebhook ev1 = (%+v, %v)", res1, err)
 	}
 	run1 := h.waitRun("first resumed webhook run", func(r automations.Run) bool {
@@ -478,7 +478,7 @@ func TestWebhookFollowUpReusesPRSessionOnDaemonAndFallsBackIfDeleted(t *testing.
 		Summary: "codeup: ops !247 (push_update)",
 	}
 	res2, err := h.s.TriggerWebhook(a.ID, ev2)
-	if err != nil || res2.Status != "accepted" {
+	if err != nil || res2.Status != "dispatched" {
 		t.Fatalf("TriggerWebhook ev2 = (%+v, %v)", res2, err)
 	}
 	run2 := h.waitRun("second resumed webhook run", func(r automations.Run) bool {
@@ -527,7 +527,7 @@ func TestWebhookFollowUpReusesPRSessionOnDaemonAndFallsBackIfDeleted(t *testing.
 		Summary: "codeup: ops !248 (push_update)",
 	}
 	res3, err := h.s.TriggerWebhook(a.ID, ev3)
-	if err != nil || res3.Status != "accepted" {
+	if err != nil || res3.Status != "dispatched" {
 		t.Fatalf("TriggerWebhook ev3 = (%+v, %v)", res3, err)
 	}
 	run3 := h.waitRun("fallback webhook run", func(r automations.Run) bool {

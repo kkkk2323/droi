@@ -100,6 +100,17 @@ type Coordinator struct {
 	gates      map[string]*workstreamGate
 	childWatch map[*Agent]context.CancelFunc
 
+	// sessionQueue is the end of each orchestrator Session's line of work
+	// (see serialSession), by Session id.
+	sessionQueue map[string]chan struct{}
+	// deliveryQueues are the event deliveries waiting for a busy target, by
+	// the Session id the delivery named.
+	deliveryQueues map[string][]*queuedEvent
+	// flushPending are targets whose queues are to be flushed; guarded by mu.
+	flushPending map[string]bool
+	// deliveryFlush wakes deliveryLoop; it never blocks a caller.
+	deliveryFlush chan struct{}
+
 	// subsMu guards the subscribers of OnChange, which dirty tells to be
 	// called.
 	subsMu  sync.Mutex
@@ -122,6 +133,8 @@ func New(cfg Config) *Coordinator {
 		archiving: map[string]bool{}, failedTurns: map[*Agent]int{},
 		sharedMu: map[string]*sync.Mutex{}, taskMu: map[string]*sync.Mutex{},
 		gates: map[string]*workstreamGate{}, childWatch: map[*Agent]context.CancelFunc{},
+		sessionQueue: map[string]chan struct{}{}, deliveryQueues: map[string][]*queuedEvent{},
+		flushPending: map[string]bool{}, deliveryFlush: make(chan struct{}, deliveryFlushBuffer),
 		subs: map[int]func(){}, dirty: make(chan struct{}, 1),
 	}
 	c.life, c.end = context.WithCancel(context.Background())
@@ -130,6 +143,11 @@ func New(cfg Config) *Coordinator {
 	go func() {
 		defer c.work.Done()
 		c.announce()
+	}()
+	c.work.Add(1)
+	go func() {
+		defer c.work.Done()
+		c.deliveryLoop()
 	}()
 	return c
 }
@@ -150,6 +168,7 @@ func (c *Coordinator) Close() {
 	c.stopAllWakeGates()
 	c.unsubscribe()
 	c.end()
+	c.drainDeliveryQueues("failed", "host_stopped")
 	c.work.Wait()
 }
 
@@ -441,7 +460,15 @@ func orchestratorHidden() []string {
 }
 
 func agentHidden() []string {
-	return slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools, hostToolsSelector(orchestratorOnlyTools...))
+	return slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools, []string{"mcp:" + automationwork.ServerName}, hostToolsSelector(orchestratorOnlyTools...))
+}
+
+// listenerHidden is the tools a Listener Agent will have (Phase 2): an
+// agent's set without write or Execute tools, the automations tools,
+// shared-folder writes or questions to the user; it triages read-only and
+// reports to its orchestrator.
+func listenerHidden() []string {
+	return slices.Concat(agentHidden(), OrchestratorDisabledBuiltinTools, []string{"AskUser"}, hostToolsSelector(ToolWriteSharedFile))
 }
 
 // orchestratorTag is w's orchestrator's droi.workstream tag; under c.mu or
@@ -781,8 +808,16 @@ func (c *Coordinator) follow(ctx context.Context, id string, hidden []string) (*
 }
 
 // send sends a Session a user message, loading it first as follow does.
+// It runs on the Session's line of work, so that a message and an event
+// delivery never overlap.
 func (c *Coordinator) send(ctx context.Context, id string, hidden []string, text string) error {
-	_, err := c.sendTurn(ctx, id, hidden, text)
+	err := errClosed
+	<-c.serialSession(id, func() {
+		ctx, cancel := context.WithCancel(ctx)
+		defer context.AfterFunc(c.life, cancel)()
+		defer cancel()
+		_, err = c.sendTurn(ctx, id, hidden, text)
+	})
 	return err
 }
 
@@ -1368,6 +1403,10 @@ func (c *Coordinator) archiveAgentInternal(ctx context.Context, w *Workstream, a
 		a.ArchivedAt = c.now()
 		delete(c.failedTurns, a)
 	})
+	c.mu.Lock()
+	ids := slices.Concat([]string{a.SessionID, id}, a.PreviousSessionIDs)
+	c.mu.Unlock()
+	c.clearDeliveryQueuesFor(ids, "skipped", "target_archived")
 	return removed, kept, nil
 }
 
@@ -1546,6 +1585,14 @@ func (c *Coordinator) Archive(ctx context.Context, id string) ([]string, error) 
 			w.ArchivedAt = c.now()
 		}
 	})
+	c.mu.Lock()
+	ids := slices.Concat([]string{w.OrchestratorID}, w.PreviousOrchestratorIDs)
+	for _, a := range w.Agents {
+		ids = append(ids, a.SessionID)
+		ids = append(ids, a.PreviousSessionIDs...)
+	}
+	c.mu.Unlock()
+	c.clearDeliveryQueuesFor(ids, "skipped", "workstream_archived")
 	return kept, nil
 }
 
@@ -1581,6 +1628,7 @@ func (c *Coordinator) hear(e hostsession.Event) {
 		if member {
 			c.changed()
 		}
+		c.signalFlush(e.SessionID)
 	case hostsession.SettingsUpdated:
 		c.mu.Lock()
 		news := c.news[e.SessionID]
@@ -1608,6 +1656,7 @@ func (c *Coordinator) hear(e hostsession.Event) {
 			default:
 			}
 		}
+		c.signalFlush(e.SessionID)
 	case hostsession.TurnEnded:
 		if w := c.orchestratorOf(e.SessionID); w != nil {
 			c.noteOrchestratorActivity(w.ID, c.cfg.Now())
@@ -1616,6 +1665,7 @@ func (c *Coordinator) hear(e hostsession.Event) {
 			c.cancelChildWatch(a)
 			c.serial(a, func() { c.turnEnded(e) })
 		}
+		c.signalFlush(e.SessionID)
 	}
 }
 
@@ -1745,6 +1795,9 @@ func (c *Coordinator) finalizeTurnEnded(w *Workstream, a *Agent, e hostsession.T
 	if err := c.moveAgent(ctx, w, a); err != nil {
 		c.cfg.Log("moving agent " + e.SessionID + " to the workstream's settings: " + err.Error())
 	}
+	// Awaiting is cleared above; a queued event may now go. The signal is
+	// asynchronous, so it never blocks this line or deadlocks on it.
+	c.signalFlush(e.SessionID)
 }
 
 // agentGone records an agent whose Session id the Daemon no longer has,
@@ -1765,6 +1818,10 @@ func (c *Coordinator) agentGone(w *Workstream, a *Agent, id string) {
 		title = a.Title
 		a.Awaiting, a.ArchivedAt = false, c.now()
 	})
+	c.mu.Lock()
+	ids := slices.Concat([]string{id, a.SessionID}, a.PreviousSessionIDs)
+	c.mu.Unlock()
+	c.clearDeliveryQueuesFor(ids, "skipped", "target_archived")
 	if wasActive {
 		_ = c.deliverAgentMessage(ctx, w, id, "done", true, externalArchiveNotice(title, id))
 	}

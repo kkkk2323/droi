@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strconv"
 	"testing"
 )
 
@@ -13,19 +15,29 @@ type fakeWebhookAutomations struct {
 	gotID      string
 	gotBody    string
 	gotToken   string
+	gotQuery   string
 	nextSecret string
+	deliveries int
 }
 
-func (f *fakeWebhookAutomations) DeliverWebhook(_ context.Context, id string, headers http.Header, body []byte) (WebhookDelivery, int, error) {
+func (f *fakeWebhookAutomations) DeliverWebhook(_ context.Context, id string, headers http.Header, query url.Values, body []byte) (WebhookDelivery, int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.deliveries++
 	f.gotID = id
 	f.gotBody = string(body)
 	f.gotToken = headers.Get("X-Codeup-Token")
-	if f.gotToken != "secret-ok" {
+	f.gotQuery = ""
+	if q, ok := query["secret"]; ok && len(q) > 0 {
+		f.gotQuery = q[0]
+	}
+	if f.gotToken == "limited" {
+		return WebhookDelivery{}, http.StatusTooManyRequests, http.ErrNoCookie
+	}
+	if f.gotToken != "secret-ok" && f.gotQuery != "secret-ok" {
 		return WebhookDelivery{}, http.StatusUnauthorized, http.ErrNoCookie
 	}
-	return WebhookDelivery{Status: "accepted", RunID: "run-9", EventKey: "codeup:1!2@abc"}, http.StatusAccepted, nil
+	return WebhookDelivery{Status: "dispatched", DeliveryID: "d_9", RunID: "run-9", EventKey: "codeup:1!2@abc"}, http.StatusAccepted, nil
 }
 
 func (f *fakeWebhookAutomations) RotateWebhookSecret(_ context.Context, id string) (string, error) {
@@ -37,14 +49,8 @@ func (f *fakeWebhookAutomations) RotateWebhookSecret(_ context.Context, id strin
 	return f.nextSecret, nil
 }
 
-func TestGatewayWebhookRouteAndRotateSecret(t *testing.T) {
-	au := &fakeWebhookAutomations{
-		fakeAutomations: fakeAutomations{
-			list:   []Automation{{ID: "pr-review", Name: "PR Review", TriggerMode: "webhook"}},
-			paused: map[string]bool{},
-		},
-		nextSecret: "whsec_rotated_123",
-	}
+func newWebhookGateway(t *testing.T, au *fakeWebhookAutomations) *Gateway {
+	t.Helper()
 	gw, err := Start(Options{
 		Port:         0,
 		PairingToken: func() string { return "pair-tok" },
@@ -53,7 +59,19 @@ func TestGatewayWebhookRouteAndRotateSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = gw.Close() }()
+	t.Cleanup(func() { _ = gw.Close() })
+	return gw
+}
+
+func TestGatewayWebhookRouteAndRotateSecret(t *testing.T) {
+	au := &fakeWebhookAutomations{
+		fakeAutomations: fakeAutomations{
+			list:   []Automation{{ID: "pr-review", Name: "PR Review", TriggerMode: "webhook"}},
+			paused: map[string]bool{},
+		},
+		nextSecret: "whsec_rotated_123",
+	}
+	gw := newWebhookGateway(t, au)
 
 	// GET on /webhooks/<id> -> 405.
 	resp, err := http.Get(gw.URL() + "/webhooks/pr-review")
@@ -92,8 +110,19 @@ func TestGatewayWebhookRouteAndRotateSecret(t *testing.T) {
 	if err := json.NewDecoder(respOK.Body).Decode(&deliv); err != nil {
 		t.Fatal(err)
 	}
-	if deliv.Status != "accepted" || deliv.RunID != "run-9" || au.gotID != "pr-review" {
+	if deliv.Status != "dispatched" || deliv.DeliveryID != "d_9" || deliv.RunID != "run-9" || au.gotID != "pr-review" {
 		t.Fatalf("unexpected delivery: %+v (gotID=%q)", deliv, au.gotID)
+	}
+
+	// ?secret= reaches the Host as the query's secret.
+	reqQuery, _ := http.NewRequest(http.MethodPost, gw.URL()+"/webhooks/pr-review?secret=secret-ok", bytes.NewBufferString(`{"hello":3}`))
+	respQuery, err := http.DefaultClient.Do(reqQuery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respQuery.Body.Close()
+	if respQuery.StatusCode != http.StatusAccepted || au.gotQuery != "secret-ok" {
+		t.Fatalf("?secret= webhook = %d, host saw query %q", respQuery.StatusCode, au.gotQuery)
 	}
 
 	// Rotate secret through Gateway Client (requires Pairing Token).
@@ -104,5 +133,101 @@ func TestGatewayWebhookRouteAndRotateSecret(t *testing.T) {
 	sec, err := cl.RotateAutomationWebhookSecret(context.Background(), "pr-review")
 	if err != nil || sec != "whsec_rotated_123" {
 		t.Fatalf("RotateAutomationWebhookSecret = (%q, %v)", sec, err)
+	}
+}
+
+func TestGatewayWebhookPostAuthLimitKeepsRetryAfter(t *testing.T) {
+	au := &fakeWebhookAutomations{
+		fakeAutomations: fakeAutomations{list: []Automation{{ID: "pr-review", TriggerMode: "webhook"}}, paused: map[string]bool{}},
+	}
+	gw := newWebhookGateway(t, au)
+	req, _ := http.NewRequest(http.MethodPost, gw.URL()+"/webhooks/pr-review", bytes.NewBufferString(`{}`))
+	req.Header.Set("X-Codeup-Token", "limited")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "60" {
+		t.Fatalf("post-auth 429 = %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+}
+
+func TestGatewayWebhookBodyLimit(t *testing.T) {
+	au := &fakeWebhookAutomations{
+		fakeAutomations: fakeAutomations{list: []Automation{{ID: "pr-review", TriggerMode: "webhook"}}, paused: map[string]bool{}},
+	}
+	gw := newWebhookGateway(t, au)
+	big := bytes.NewBuffer(make([]byte, maxWebhookBody+1))
+	req, _ := http.NewRequest(http.MethodPost, gw.URL()+"/webhooks/pr-review", big)
+	req.Header.Set("X-Codeup-Token", "secret-ok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize body = %d, want 413", resp.StatusCode)
+	}
+}
+
+func TestGatewayWebhookPreAuthLimitRunsBeforeTheBody(t *testing.T) {
+	au := &fakeWebhookAutomations{
+		fakeAutomations: fakeAutomations{list: []Automation{{ID: "pr-review", TriggerMode: "webhook"}}, paused: map[string]bool{}},
+	}
+	gw := newWebhookGateway(t, au)
+	url := gw.URL() + "/webhooks/pr-review"
+	for i := 0; i < webhookPerIDPerMinute; i++ {
+		req, _ := http.NewRequest(http.MethodPost, url, bytes.NewBufferString(`{}`))
+		req.Header.Set("X-Codeup-Token", "wrong")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("request %d = %d, want 401", i, resp.StatusCode)
+		}
+	}
+	// The next request is refused before its oversize body is read: 429, not 413.
+	req, _ := http.NewRequest(http.MethodPost, url, bytes.NewBuffer(make([]byte, maxWebhookBody+1)))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "60" {
+		t.Fatalf("over the per-id limit = %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if au.deliveries != webhookPerIDPerMinute {
+		t.Fatalf("host saw %d deliveries, want %d", au.deliveries, webhookPerIDPerMinute)
+	}
+}
+
+func TestGatewayWebhookPreAuthLimitIsGlobalToo(t *testing.T) {
+	au := &fakeWebhookAutomations{
+		fakeAutomations: fakeAutomations{list: []Automation{{ID: "pr-review", TriggerMode: "webhook"}}, paused: map[string]bool{}},
+	}
+	gw := newWebhookGateway(t, au)
+	for i := 0; i < webhookGlobalPerMinute; i++ {
+		req, _ := http.NewRequest(http.MethodPost, gw.URL()+"/webhooks/id-"+strconv.Itoa(i), bytes.NewBufferString(`{}`))
+		req.Header.Set("X-Codeup-Token", "wrong")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("request %d = %d, want 401", i, resp.StatusCode)
+		}
+	}
+	req, _ := http.NewRequest(http.MethodPost, gw.URL()+"/webhooks/pr-review", bytes.NewBufferString(`{}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("over the global limit = %d, want 429", resp.StatusCode)
 	}
 }
