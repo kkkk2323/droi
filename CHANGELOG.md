@@ -1,3 +1,15 @@
+## 1.108.3 - 2026-12-28
+
+### Changed
+
+- Thinking State: background commands now stay inside the Thinking State timeline instead of splitting the process into separate sections, and each background command shows its status and output when the timeline is expanded (#411).
+
+### Fixed
+
+- Thinking State: background command steps now update after the process exits, including when the process exits locally without a new job list, and stop showing as running once the job ends (#411).
+- Thinking State: a background command stopped with exit code 143 now shows as terminated instead of failed, while other non-zero exits and failed statuses still count as failures (#411).
+- Thinking State: the spacing between the Thinking State header and the row below it is now consistent (#411).
+
 ## 1.108.2 - 2026-12-23
 
 ### Added
