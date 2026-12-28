@@ -1545,7 +1545,11 @@ func (a *App) loadRemoteGoal(wsID string, force bool) {
 				var res gateway.SharedFileContent
 				res, uerr = gw.ReadWorkstreamFile(a.ctx, wsID, picked)
 				if uerr == nil {
-					content = res.Content
+					if text, ok := sharedFileText(res); ok {
+						content = text
+					} else {
+						picked, uerr = "", nil
+					}
 				} else if errors.Is(uerr, gateway.ErrNotFound) {
 					picked, uerr = "", nil
 				}
@@ -1966,30 +1970,57 @@ func (a *App) openRemoteFilePreview(wsID, rel string) {
 	}
 	ws := &a.workstreams
 	ws.ensure()
-	gen := uint64(1)
-	if ws.filePreview != nil {
-		gen = ws.filePreview.gen + 1
-	}
+	ws.filePreviewGen++
+	gen := ws.filePreviewGen
 	ws.filePreview = &filePreviewState{
-		wsID:    wsID,
-		path:    rel,
-		loading: true,
-		gen:     gen,
+		wsID:      wsID,
+		path:      rel,
+		localPath: a.localSharedFilePath(wsID, rel),
+		loading:   true,
+		gen:       gen,
 	}
 	ws.filePreviewVerSig.Set(ws.filePreviewVerSig.Peek() + 1)
 	ws.filePreviewOpenSig.Set(true)
 	go func() {
 		res, err := gw.ReadWorkstreamFile(a.ctx, wsID, rel)
+		var kind filePreviewKind
+		var content string
+		var bm *ui.Bitmap
+		imageFailed := false
+		if err == nil {
+			switch {
+			case isWorkstreamImagePath(rel):
+				data, derr := decodeSharedFileContent(res)
+				if derr == nil {
+					bm, derr = ui.DecodeBitmap(data)
+				}
+				if derr != nil {
+					imageFailed = true
+				} else {
+					kind = filePreviewImage
+				}
+			default:
+				if text, ok := sharedFileText(res); ok {
+					kind = filePreviewText
+					content = text
+				} else {
+					kind = filePreviewBinary
+				}
+			}
+		}
 		a.post(func() {
 			cur := ws.filePreview
 			if cur == nil || cur.gen != gen {
 				return
 			}
 			cur.loading = false
-			if err != nil {
+			switch {
+			case err != nil:
 				cur.err = L("Could not read file: %s", err)
-			} else {
-				cur.content = res.Content
+			case imageFailed:
+				cur.err = L("Failed to load image")
+			default:
+				cur.kind, cur.content, cur.image = kind, content, bm
 			}
 			ws.filePreviewVerSig.Set(ws.filePreviewVerSig.Peek() + 1)
 		})

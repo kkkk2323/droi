@@ -46,6 +46,7 @@ type fakeWorkstreams struct {
 	ledgersErr     error
 	sharedFiles    []gateway.SharedFileEntry
 	sharedData     map[string]gateway.SharedFileContent
+	readGates      map[string]chan struct{}
 	changed        func()
 }
 
@@ -163,13 +164,20 @@ func (f *fakeWorkstreams) ListSharedFiles(_ context.Context, _ string, _ string)
 	return slices.Clone(f.sharedFiles), nil
 }
 
-func (f *fakeWorkstreams) ReadSharedFile(_ context.Context, _ string, rel string) (gateway.SharedFileContent, error) {
+func (f *fakeWorkstreams) ReadSharedFile(ctx context.Context, _ string, rel string) (gateway.SharedFileContent, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.sharedData != nil {
-		if c, ok := f.sharedData[rel]; ok {
-			return c, nil
+	gate := f.readGates[rel]
+	c, ok := f.sharedData[rel]
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return gateway.SharedFileContent{}, ctx.Err()
 		}
+	}
+	if ok {
+		return c, nil
 	}
 	return gateway.SharedFileContent{}, gateway.ErrNotFound
 }
