@@ -88,7 +88,7 @@ type Markdown struct {
 	appearance kit.Appearance
 	opts       map[MarkdownStyle]*markdown.Options
 	images     sync.Map // url → *mdImageEntry
-	rawImages  sync.Map // url → *imageDragFile
+	rawImages  imageDragCache
 	drag       *imageDragController
 	roomSig    *ui.Signal[mdRoom]
 
@@ -592,6 +592,14 @@ var errNotLocalImage = errors.New("not an image on the computer")
 // through the Daemon, so a reply's screenshot shows over any connection
 // to it. Other images stay their descriptions.
 func (v *View) loadImage(url string) (ui.ImageSource, error) {
+	if v.env.LoadImageWithBytes != nil {
+		if src, data, name, err := v.env.LoadImageWithBytes(url); err == nil && src != nil {
+			if len(data) > 0 {
+				v.md.rememberImageDrag(url, name, data)
+			}
+			return src, nil
+		}
+	}
 	if v.env.LoadImage != nil {
 		if src, err := v.env.LoadImage(url); err == nil && src != nil {
 			if v.env.LoadImageFile != nil {
@@ -601,7 +609,7 @@ func (v *View) loadImage(url string) (ui.ImageSource, error) {
 			}
 			return src, nil
 		}
-	} else if v.env.LoadImageFile != nil {
+	} else if v.env.LoadImageWithBytes == nil && v.env.LoadImageFile != nil {
 		if data, name, err := v.env.LoadImageFile(url); err == nil && len(data) > 0 {
 			bm, err := DecodeImageBitmap(data)
 			if err != nil {

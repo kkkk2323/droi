@@ -47,6 +47,7 @@ type fakeWorkstreams struct {
 	ledgersErr     error
 	sharedFiles    []gateway.SharedFileEntry
 	sharedData     map[string]gateway.SharedFileContent
+	sharedReads    map[string]int
 	readErrs       map[string]error
 	readGates      map[string]chan struct{}
 	changed        func()
@@ -178,6 +179,10 @@ func (f *fakeWorkstreams) ListSharedFiles(_ context.Context, _ string, _ string)
 
 func (f *fakeWorkstreams) ReadSharedFile(ctx context.Context, _ string, rel string) (gateway.SharedFileContent, error) {
 	f.mu.Lock()
+	if f.sharedReads == nil {
+		f.sharedReads = map[string]int{}
+	}
+	f.sharedReads[rel]++
 	gate := f.readGates[rel]
 	c, ok := f.sharedData[rel]
 	err := f.readErrs[rel]
@@ -196,6 +201,12 @@ func (f *fakeWorkstreams) ReadSharedFile(ctx context.Context, _ string, rel stri
 		return c, nil
 	}
 	return gateway.SharedFileContent{}, gateway.ErrNotFound
+}
+
+func (f *fakeWorkstreams) readCount(rel string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sharedReads[rel]
 }
 
 func (f *fakeWorkstreams) WriteSharedFile(_ context.Context, req gateway.WriteSharedFileRequest) (gateway.SharedFileMeta, error) {

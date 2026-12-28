@@ -2,13 +2,14 @@ package sessionview
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/base64"
 	"errors"
 	"image"
 	"io"
-	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
@@ -138,36 +139,6 @@ func imageNameFromPath(p string) string {
 	if i := strings.LastIndex(s, "/"); i >= 0 {
 		s = s[i+1:]
 	}
-	if decoded, err := url.PathUnescape(s); err == nil {
-		s = decoded
-	}
-	return s
-}
-
-func imageNameFromURL(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if u, err := url.Parse(s); err == nil && u.Path != "" {
-		base := u.Path
-		if i := strings.LastIndex(base, "/"); i >= 0 {
-			base = base[i+1:]
-		}
-		if base != "" {
-			return base
-		}
-	}
-	if i := strings.IndexAny(s, "?#"); i >= 0 {
-		s = s[:i]
-	}
-	s = strings.ReplaceAll(s, "\\", "/")
-	if i := strings.LastIndex(s, "/"); i >= 0 {
-		s = s[i+1:]
-	}
-	if decoded, err := url.PathUnescape(s); err == nil {
-		s = decoded
-	}
 	return s
 }
 
@@ -207,6 +178,12 @@ func exportImageName(original, ext string) string {
 }
 
 func windowsReservedName(stem string) bool {
+	// Windows reserves the base name before the first dot: CON.tar.png is
+	// as reserved as CON.png.
+	if i := strings.IndexByte(stem, '.'); i >= 0 {
+		stem = stem[:i]
+	}
+	stem = strings.TrimRight(stem, " ")
 	switch strings.ToUpper(stem) {
 	case "CON", "PRN", "AUX", "NUL",
 		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
@@ -259,6 +236,14 @@ func (c *imageDragController) attach(el ui.Element, key string, source func() *i
 			click()
 		}
 	})
+	el.OnKey(func(ev ui.KeyEvent) bool {
+		// A failed drag may leave suppressClick for a release that lands
+		// outside the picture; keyboard activation still has to work.
+		if c.gesture.key == key && (ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace) {
+			c.gesture.suppressClick = false
+		}
+		return false
+	})
 	el.OnPointer(func(ev ui.PointerEvent) {
 		c.pointer(key, source, ev)
 	})
@@ -295,6 +280,8 @@ func (c *imageDragController) pointer(key string, source func() *imageDragFile, 
 			ctx = context.Background()
 		}
 		dragCtx, cancel := context.WithCancel(ctx)
+		// MyGo calls OnRelease after Done and every Write returned; an
+		// immediate error starts no drag and skips both callbacks.
 		err = c.start(dragCtx, []transfer.FilePromise{file}, mygo.FileDragOptions{
 			OnRelease: cancel,
 		})
@@ -318,21 +305,147 @@ func (c *imageDragController) pointer(key string, source func() *imageDragFile, 
 	}
 }
 
+const (
+	imageDragCacheMaxEntries = 32
+	imageDragCacheMaxBytes   = 64 << 20
+)
+
+type imageDragCacheEntry struct {
+	url  string
+	file *imageDragFile
+	size int
+}
+
+// imageDragCache keeps the original bytes of recently loaded Markdown
+// images so they can be dragged out, bounded by entry count and total bytes.
+type imageDragCache struct {
+	mu         sync.Mutex
+	order      *list.List
+	entries    map[string]*list.Element
+	bytes      int
+	maxEntries int
+	maxBytes   int
+}
+
+func (c *imageDragCache) limits() (int, int) {
+	entries, bytes := c.maxEntries, c.maxBytes
+	if entries <= 0 {
+		entries = imageDragCacheMaxEntries
+	}
+	if bytes <= 0 {
+		bytes = imageDragCacheMaxBytes
+	}
+	return entries, bytes
+}
+
+func (c *imageDragCache) initLocked() {
+	if c.entries == nil {
+		c.entries = map[string]*list.Element{}
+	}
+	if c.order == nil {
+		c.order = list.New()
+	}
+}
+
+func (c *imageDragCache) remember(url string, file *imageDragFile) {
+	if c == nil || url == "" || file == nil || len(file.raw) == 0 {
+		return
+	}
+	size := len(file.raw)
+	maxEntries, maxBytes := c.limits()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if size > maxBytes {
+		c.removeLocked(url)
+		return
+	}
+	c.initLocked()
+	if el, ok := c.entries[url]; ok {
+		entry := el.Value.(*imageDragCacheEntry)
+		c.bytes += size - entry.size
+		entry.file, entry.size = file, size
+		c.order.MoveToFront(el)
+	} else {
+		el := c.order.PushFront(&imageDragCacheEntry{url: url, file: file, size: size})
+		c.entries[url] = el
+		c.bytes += size
+	}
+	for len(c.entries) > maxEntries || c.bytes > maxBytes {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		entry := back.Value.(*imageDragCacheEntry)
+		c.order.Remove(back)
+		delete(c.entries, entry.url)
+		c.bytes -= entry.size
+	}
+}
+
+func (c *imageDragCache) removeLocked(url string) {
+	el, ok := c.entries[url]
+	if !ok {
+		return
+	}
+	entry := el.Value.(*imageDragCacheEntry)
+	c.order.Remove(el)
+	delete(c.entries, url)
+	c.bytes -= entry.size
+}
+
+func (c *imageDragCache) get(url string) *imageDragFile {
+	if c == nil || url == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.entries[url]
+	if !ok {
+		return nil
+	}
+	c.order.MoveToFront(el)
+	return el.Value.(*imageDragCacheEntry).file
+}
+
+func (c *imageDragCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.order = nil
+	c.entries = nil
+	c.bytes = 0
+}
+
+func (c *imageDragCache) count() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
+func (c *imageDragCache) byteLen() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bytes
+}
+
 func (m *Markdown) rememberImageDrag(url, name string, data []byte) {
 	if m == nil || url == "" || len(data) == 0 {
 		return
 	}
-	m.rawImages.Store(url, &imageDragFile{name: name, raw: data})
+	m.rawImages.remember(url, &imageDragFile{name: name, raw: data})
 }
 
 func (m *Markdown) imageDragFor(url string) *imageDragFile {
 	if m == nil {
 		return nil
 	}
-	if v, ok := m.rawImages.Load(url); ok {
-		if f, _ := v.(*imageDragFile); f != nil {
-			return f
-		}
-	}
-	return nil
+	return m.rawImages.get(url)
 }

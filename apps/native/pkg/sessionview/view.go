@@ -120,6 +120,11 @@ type Env struct {
 	// LoadImage, optional, loads an image URL (such as document://evidence/...)
 	// before falling back to local workspace image files.
 	LoadImage func(url string) (ui.ImageSource, error)
+	// LoadImageWithBytes, optional, loads an image URL once and returns the
+	// decoded image with its original bytes and file name, so dragging it out
+	// does not read the image again. It takes precedence over LoadImage and
+	// LoadImageFile.
+	LoadImageWithBytes func(url string) (src ui.ImageSource, data []byte, name string, err error)
 	// LoadImageFile, optional, loads an image URL's original bytes and file
 	// name for dragging it out. Nil leaves those images clickable but not
 	// draggable.
@@ -1379,6 +1384,8 @@ func (v *View) Release() {
 	clear(v.thinkingLive)
 	clear(v.stepLive)
 	clear(v.images)
+	v.md.images.Clear()
+	v.md.rawImages.clear()
 	v.stopImageWork(true)
 	v.jobs.reader, v.jobs.byID, v.jobs.list, v.jobs.syncedWithNotice = transcript.JobReader{}, nil, nil, false
 	v.jobsSig.Set(nil)

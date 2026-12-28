@@ -129,11 +129,8 @@ func (a *App) view(id string) *sessionView {
 				}
 				return workstreamCodeLink(code)
 			},
-			LoadImage: func(u string) (ui.ImageSource, error) {
-				return a.loadWorkstreamImage(id, u)
-			},
-			LoadImageFile: func(u string) ([]byte, string, error) {
-				return a.loadWorkstreamImageFile(id, u)
+			LoadImageWithBytes: func(u string) (ui.ImageSource, []byte, string, error) {
+				return a.loadWorkstreamImageWithBytes(id, u)
 			},
 			Quote:          v.quote,
 			ScrollShortcut: shortcut(CmdScrollToLatest),

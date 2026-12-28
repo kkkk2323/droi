@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -102,6 +103,9 @@ func TestImageDragFileNameFormatAndLazyWrite(t *testing.T) {
 		{"illegal characters removed", imageDragFile{name: `a:b*c?"<>|.png`, img: transcript.Image{MediaType: "image/png", Data: base64.StdEncoding.EncodeToString(gifRaw)}}, "abc.gif", gifRaw},
 		{"missing name uses readable default", imageDragFile{img: transcript.Image{MediaType: "image/png", Data: base64.StdEncoding.EncodeToString(pngRaw)}}, "droi-image.png", pngRaw},
 		{"reserved windows name", imageDragFile{name: "CON.png", img: transcript.Image{MediaType: "image/png", Data: base64.StdEncoding.EncodeToString(pngRaw)}}, "_CON.png", pngRaw},
+		{"reserved windows base before dots", imageDragFile{name: "CON.tar.png", img: transcript.Image{MediaType: "image/png", Data: base64.StdEncoding.EncodeToString(pngRaw)}}, "_CON.tar.png", pngRaw},
+		{"reserved windows device before dots", imageDragFile{name: "COM1.foo.png", img: transcript.Image{MediaType: "image/png", Data: base64.StdEncoding.EncodeToString(pngRaw)}}, "_COM1.foo.png", pngRaw},
+		{"literal percent in local name stays", imageDragFile{name: "/tmp/100%20done.png", raw: pngRaw}, "100%20done.png", pngRaw},
 		{"dot only uses default", imageDragFile{name: "../..", img: transcript.Image{MediaType: "image/jpeg", Data: base64.StdEncoding.EncodeToString(jpgRaw)}}, "droi-image.jpg", jpgRaw},
 		{"long name bounded", imageDragFile{name: long + ".png", img: transcript.Image{MediaType: "image/png", Data: base64.StdEncoding.EncodeToString(pngRaw)}}, strings.Repeat("x", 120) + ".png", pngRaw},
 		{"raw bytes preserve original format", imageDragFile{name: "checkout.jpg", raw: pngRaw}, "checkout.png", pngRaw},
@@ -164,10 +168,98 @@ func TestImageDragRejectsBadAndOversizedImages(t *testing.T) {
 	}
 }
 
+func TestImageNameFromLocalPathKeepsLiteralPercent(t *testing.T) {
+	if got := imageNameFromPath(`/repo/100%20done.png`); got != "100%20done.png" {
+		t.Fatalf("imageNameFromPath = %q, want literal percent kept", got)
+	}
+	call := &transcript.ToolCall{Input: map[string]any{"file_path": `C:\shots\a%20b.png`}}
+	if got := callImageName(call); got != "a%20b.png" {
+		t.Fatalf("callImageName = %q, want literal percent kept", got)
+	}
+}
+
+func TestImageDragCacheIsBoundedAndLRU(t *testing.T) {
+	cache := &imageDragCache{maxEntries: 2, maxBytes: 12}
+	file := func(name, raw string) *imageDragFile {
+		return &imageDragFile{name: name, raw: []byte(raw)}
+	}
+	a, b, c := file("a", "1234"), file("b", "1234"), file("c", "1234")
+	cache.remember("a", a)
+	cache.remember("b", b)
+	if cache.get("a") != a {
+		t.Fatal("cache lost a")
+	}
+	cache.remember("c", c) // b is least recently used and leaves.
+	if cache.get("b") != nil {
+		t.Fatal("cache kept the least recently used entry")
+	}
+	if cache.get("a") != a || cache.get("c") != c {
+		t.Fatal("cache lost the recent entries")
+	}
+	if cache.count() != 2 || cache.byteLen() != 8 {
+		t.Fatalf("cache = %d entries, %d bytes; want 2, 8", cache.count(), cache.byteLen())
+	}
+	// Replacing an entry counts the new size only, and moves it to the front.
+	a2 := file("a2", "123456")
+	cache.remember("a", a2)
+	if cache.get("a") != a2 || cache.count() != 2 || cache.byteLen() != 10 {
+		t.Fatalf("replaced cache = %d entries, %d bytes", cache.count(), cache.byteLen())
+	}
+	d := file("d", "1234")
+	cache.remember("d", d) // 6 + 4 + 4 > 12: c leaves.
+	if cache.get("c") != nil || cache.get("a") != a2 || cache.get("d") != d {
+		t.Fatal("byte limit did not evict the oldest entry")
+	}
+	if cache.byteLen() > 12 {
+		t.Fatalf("cache bytes = %d, over limit", cache.byteLen())
+	}
+	cache.remember("big", file("big", "1234567890123"))
+	if cache.get("big") != nil || cache.byteLen() > 12 {
+		t.Fatalf("oversized entry entered cache: bytes=%d", cache.byteLen())
+	}
+	cache.clear()
+	if cache.count() != 0 || cache.byteLen() != 0 {
+		t.Fatalf("cleared cache = %d entries, %d bytes", cache.count(), cache.byteLen())
+	}
+
+	// The default Markdown cache keeps a bounded number of recent images.
+	m := &Markdown{}
+	for i := 0; i < imageDragCacheMaxEntries+1; i++ {
+		m.rememberImageDrag(fmt.Sprintf("u%d", i), "x.png", []byte("x"))
+	}
+	if m.rawImages.count() != imageDragCacheMaxEntries {
+		t.Fatalf("default cache entries = %d, want %d", m.rawImages.count(), imageDragCacheMaxEntries)
+	}
+	if m.imageDragFor("u0") != nil || m.imageDragFor(fmt.Sprintf("u%d", imageDragCacheMaxEntries)) == nil {
+		t.Fatal("default cache did not evict the oldest image")
+	}
+}
+
+func TestReleaseClearsMarkdownImageCaches(t *testing.T) {
+	h := newHarness(t, replyScenario("Hello"))
+	h.until("the reply", func() bool { return h.hasText("Hello") && !h.v.Busy() })
+	h.v.md.rememberImageDrag("document://evidence/a.png", "a.png", []byte("bytes"))
+	h.v.md.images.Store("document://evidence/a.png", &mdImageEntry{})
+	if h.v.md.imageDragFor("document://evidence/a.png") == nil {
+		t.Fatal("image drag bytes were not remembered")
+	}
+	h.v.Release()
+	if h.v.md.imageDragFor("document://evidence/a.png") != nil {
+		t.Fatal("Release kept image drag bytes")
+	}
+	if _, ok := h.v.md.images.Load("document://evidence/a.png"); ok {
+		t.Fatal("Release kept decoded image entries")
+	}
+	if h.v.md.rawImages.count() != 0 {
+		t.Fatalf("Release left %d drag entries", h.v.md.rawImages.count())
+	}
+}
+
 type dragRecorder struct {
-	mu    sync.Mutex
-	calls []dragCall
-	err   error
+	mu     sync.Mutex
+	calls  []dragCall
+	err    error
+	errCtx context.Context
 }
 
 type dragCall struct {
@@ -180,10 +272,21 @@ func (r *dragRecorder) start(ctx context.Context, files []transfer.FilePromise, 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.err != nil {
+		r.errCtx = ctx
 		return r.err
 	}
 	r.calls = append(r.calls, dragCall{ctx: ctx, files: files, opts: opts})
 	return nil
+}
+
+func (r *dragRecorder) failedContext(t *testing.T) context.Context {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.errCtx == nil {
+		t.Fatal("no failed drag start recorded")
+	}
+	return r.errCtx
 }
 
 func (r *dragRecorder) count() int {
@@ -291,9 +394,36 @@ func TestImageDragControllerClickDragAndSuppression(t *testing.T) {
 	if clicks != 0 {
 		t.Fatalf("failed drag clicked %d times", clicks)
 	}
+	if err := fail.failedContext(t).Err(); err == nil {
+		t.Fatal("failed drag start did not cancel its context")
+	}
 	tt2.ClickAt(p)
 	if clicks != 1 {
 		t.Fatalf("click after failed drag = %d, want 1", clicks)
+	}
+
+	// A failed drag released outside the picture leaves no release click to
+	// suppress; keyboard activation must still work.
+	clicks = 0
+	tt4 := ui.NewTester(func() {
+		el := ui.Image(bm).Label("pic").Role(ui.RoleButton).Focusable().Style(s.Width(120), s.Height(80))
+		ctrl2.attach(el, "pic", func() *imageDragFile { return source }, func() { clicks++ })
+	}, 200, 200)
+	tt4.Frame()
+	tt4.PressButton(p, 0, 1)
+	tt4.MoveTo(ui.Point{X: p.X + 10, Y: p.Y})
+	tt4.ReleaseButton(ui.Point{X: 190, Y: 190}, 0)
+	tt4.Frame()
+	if clicks != 0 {
+		t.Fatalf("failed drag released outside clicked %d times", clicks)
+	}
+	if err := tt4.Focus("pic"); err != nil {
+		t.Fatal(err)
+	}
+	tt4.Key(0, ui.KeyEnter)
+	tt4.Frame()
+	if clicks != 1 {
+		t.Fatalf("keyboard activation after failed drag = %d, want 1", clicks)
 	}
 
 	// Without a starter the picture stays click-only.
@@ -442,11 +572,14 @@ func TestMarkdownReplyImageDragOut(t *testing.T) {
 		env.StartFileDrag = rec.start
 	})
 	h.until("the reply image", func() bool {
-		img, ok := h.tt.Find("The banner")
-		return ok && img.W > 0 && img.H > 0
+		_, ok := h.tt.AccessByRole(ui.RoleButton, "The banner")
+		return ok
 	})
 	h.frame()
-	img, _ := h.tt.Find("The banner")
+	img, ok := h.tt.Find("The banner")
+	if !ok || img.W <= 0 || img.H <= 0 {
+		t.Fatalf("loaded reply image not found: %+v ok=%v", img, ok)
+	}
 	dragPoint(h.tt, img.Center(), 12)
 	if h.v.Zoomed() {
 		t.Fatal("dragging the reply image opened the enlargement")
@@ -481,6 +614,54 @@ func TestMarkdownReplyImageDragOut(t *testing.T) {
 	h.frame()
 	if h.v.Zoomed() {
 		t.Fatal("clicking the enlargement did not close it")
+	}
+}
+
+func TestDocumentImageDragReusesLoadedBytes(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	raw := testImagePNG(t)
+	bm, err := ui.DecodeBitmap(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const url = "document://evidence/shot.png"
+	loads := 0
+	rec := &dragRecorder{}
+	h := newHarnessWithEnv(t, replyScenario("Here:\n\n![Evidence](document://evidence/shot.png)"), func(env *Env) {
+		env.StartFileDrag = rec.start
+		env.LoadImageWithBytes = func(u string) (ui.ImageSource, []byte, string, error) {
+			loads++
+			if u != url {
+				return nil, nil, "", fmt.Errorf("unexpected image URL %q", u)
+			}
+			return bm, raw, "shot.png", nil
+		}
+	})
+	h.until("the document image", func() bool {
+		_, ok := h.tt.AccessByRole(ui.RoleButton, "Evidence")
+		return ok
+	})
+	if loads != 1 {
+		t.Fatalf("document image loads = %d, want 1", loads)
+	}
+	img, ok := h.tt.Find("Evidence")
+	if !ok || img.W <= 0 || img.H <= 0 {
+		t.Fatalf("loaded document image not found: %+v ok=%v", img, ok)
+	}
+	dragPoint(h.tt, img.Center(), 12)
+	if rec.count() != 1 {
+		t.Fatalf("document image drags = %d, want 1", rec.count())
+	}
+	call := rec.last(t)
+	if len(call.files) != 1 || call.files[0].Name != "shot.png" {
+		t.Fatalf("document image promise = %+v", call.files)
+	}
+	var out bytes.Buffer
+	if err := call.files[0].Write(call.ctx, &out); err != nil || !bytes.Equal(out.Bytes(), raw) {
+		t.Fatalf("document image Write: err=%v bytes=%d", err, out.Len())
+	}
+	if loads != 1 {
+		t.Fatalf("dragging reloaded the document image: loads=%d", loads)
 	}
 }
 

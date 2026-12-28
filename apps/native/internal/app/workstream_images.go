@@ -1,36 +1,36 @@
 package app
 
 import (
-	"encoding/base64"
 	"path"
 	"strings"
+
+	"github.com/egoist/mygo/ui"
 )
 
-// loadWorkstreamImageFile reads a document:// image's original bytes and
-// file name for dragging it out of the window. The name is the base name
-// only, never a local path.
-func (a *App) loadWorkstreamImageFile(sessionID, rawURL string) ([]byte, string, error) {
+// loadWorkstreamImageWithBytes reads a document:// image once and returns
+// its decoded bitmap, original bytes and base file name for dragging it out.
+// The name is never a local path.
+func (a *App) loadWorkstreamImageWithBytes(sessionID, rawURL string) (ui.ImageSource, []byte, string, error) {
 	kind, rel, ok := parseWorkstreamLink(rawURL)
 	if !ok || kind != "document" || !isWorkstreamImagePath(rel) {
-		return nil, "", errNotWorkstreamImage
+		return nil, nil, "", errNotWorkstreamImage
 	}
 	gw := a.cfg.Gateway
 	wsID := a.workstreamIDForSession(sessionID)
 	if gw == nil || wsID == "" {
-		return nil, "", errNotWorkstreamImage
+		return nil, nil, "", errNotWorkstreamImage
 	}
 	file, err := gw.ReadWorkstreamFile(a.ctx, wsID, rel)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
-	var data []byte
-	if strings.EqualFold(file.Encoding, "base64") {
-		data, err = base64.StdEncoding.DecodeString(file.Content)
-		if err != nil {
-			return nil, "", err
-		}
-	} else {
-		data = []byte(file.Content)
+	data, err := decodeSharedFileContent(file)
+	if err != nil {
+		return nil, nil, "", err
 	}
-	return data, path.Base(strings.ReplaceAll(rel, "\\", "/")), nil
+	src, err := decodeWorkstreamImage(data)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return src, data, path.Base(strings.ReplaceAll(rel, "\\", "/")), nil
 }

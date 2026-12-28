@@ -122,6 +122,92 @@ func TestWorkstreamDocumentImageOversizedShowsFailureWithoutFullDecode(t *testin
 	}
 }
 
+func TestWorkstreamDocumentImageReadsSharedFileOnce(t *testing.T) {
+	prev := l10n.Code()
+	l10n.Set(string(l10n.English), "")
+	defer l10n.Set(string(prev), "")
+	const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	sc := filePreviewScenario("**Checkout**\n![Checkout screen](document://evidence/checkout.png)")
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		sharedData: map[string]gateway.SharedFileContent{
+			"evidence/checkout.png": {Path: "evidence/checkout.png", Content: pngB64, Encoding: "base64"},
+		},
+	}
+	h := workstreamsHarnessOf(t, sc, fake, nil)
+	h.openOrchestrator()
+	h.until("the document image", func() bool {
+		_, ok := h.tt.AccessByRole(ui.RoleButton, "Checkout screen")
+		return ok
+	})
+	if n := fake.readCount("evidence/checkout.png"); n != 1 {
+		t.Fatalf("document image read %d times, want 1", n)
+	}
+}
+
+func TestLoadWorkstreamImageWithBytesRejectsBeforeReading(t *testing.T) {
+	raw := []byte("not an image")
+	b64 := base64.StdEncoding.EncodeToString(raw)
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		sharedData: map[string]gateway.SharedFileContent{
+			"evidence/shot.png": {Path: "evidence/shot.png", Content: b64, Encoding: "base64"},
+			"plan.md":           {Path: "plan.md", Content: "# Plan", Encoding: "utf8"},
+		},
+	}
+	h := workstreamsHarnessOf(t, filePreviewScenario("x"), fake, nil)
+	h.until("the Workstream loaded", func() bool { return h.a.workstreamIDForSession("orch-1") != "" })
+	// A corrupt image returns the decode error after one read.
+	if _, _, _, err := h.a.loadWorkstreamImageWithBytes("orch-1", "document://evidence/shot.png"); err == nil {
+		t.Fatal("corrupt document image decoded")
+	}
+	if n := fake.readCount("evidence/shot.png"); n != 1 {
+		t.Fatalf("corrupt document image read %d times, want 1", n)
+	}
+	// Non-images and traversal never read the Shared Folder.
+	if _, _, _, err := h.a.loadWorkstreamImageWithBytes("orch-1", "document://plan.md"); err == nil {
+		t.Fatal("non-image document accepted")
+	}
+	if _, _, _, err := h.a.loadWorkstreamImageWithBytes("orch-1", "document://../secret.png"); err == nil {
+		t.Fatal("traversal document image accepted")
+	}
+	if n := fake.readCount("plan.md"); n != 0 {
+		t.Fatalf("non-image document read %d times, want 0", n)
+	}
+	if n := fake.readCount("../secret.png"); n != 0 {
+		t.Fatalf("traversal document image read %d times, want 0", n)
+	}
+}
+
+func TestLoadWorkstreamImageWithBytesReturnsImageBytesAndName(t *testing.T) {
+	const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	raw, err := base64.StdEncoding.DecodeString(pngB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		sharedData: map[string]gateway.SharedFileContent{
+			"evidence/checkout.png": {Path: "evidence/checkout.png", Content: pngB64, Encoding: "base64"},
+		},
+	}
+	h := workstreamsHarnessOf(t, filePreviewScenario("x"), fake, nil)
+	h.until("the Workstream loaded", func() bool { return h.a.workstreamIDForSession("orch-1") != "" })
+	src, data, name, err := h.a.loadWorkstreamImageWithBytes("orch-1", "document://evidence/checkout.png")
+	if err != nil || src == nil {
+		t.Fatalf("loadWorkstreamImageWithBytes: src=%v err=%v", src, err)
+	}
+	if name != "checkout.png" {
+		t.Fatalf("name = %q, want checkout.png", name)
+	}
+	if !bytes.Equal(data, raw) {
+		t.Fatalf("data = %d bytes, want original %d bytes", len(data), len(raw))
+	}
+	if n := fake.readCount("evidence/checkout.png"); n != 1 {
+		t.Fatalf("document image read %d times, want 1", n)
+	}
+}
+
 func TestOpeningHostSizeLimitedFileShowsUnpreviewableWithLocalOpen(t *testing.T) {
 	prev := l10n.Code()
 	defer l10n.Set(string(prev), "")

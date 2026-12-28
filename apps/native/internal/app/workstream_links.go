@@ -184,22 +184,6 @@ func isWorkstreamImagePath(rel string) bool {
 // Folder (e.g. ![Checkout](document://evidence/checkout.png)) through the
 // Gateway so outcome evidence renders inline and enlarges on click.
 func (a *App) loadWorkstreamImage(sessionID, rawURL string) (ui.ImageSource, error) {
-	kind, rel, ok := parseWorkstreamLink(rawURL)
-	if !ok || kind != "document" || !isWorkstreamImagePath(rel) {
-		return nil, errNotWorkstreamImage
-	}
-	gw := a.cfg.Gateway
-	wsID := a.workstreamIDForSession(sessionID)
-	if gw == nil || wsID == "" {
-		return nil, errNotWorkstreamImage
-	}
-	file, err := gw.ReadWorkstreamFile(a.ctx, wsID, rel)
-	if err != nil {
-		return nil, err
-	}
-	data, err := decodeSharedFileContent(file)
-	if err != nil {
-		return nil, err
-	}
-	return decodeWorkstreamImage(data)
+	src, _, _, err := a.loadWorkstreamImageWithBytes(sessionID, rawURL)
+	return src, err
 }
