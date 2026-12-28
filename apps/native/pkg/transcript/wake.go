@@ -349,6 +349,9 @@ func WakeLabel(b Block) (label, detail string) {
 		return l10n.L("Background Script finished"), detail
 	}
 	if n.ExitCode != nil && *n.ExitCode != 0 {
+		if *n.ExitCode == 143 {
+			return l10n.L("Terminated"), detail
+		}
 		return l10n.L("Background command exited with code %d", *n.ExitCode), detail
 	}
 	return l10n.L("Background command finished"), detail
@@ -360,7 +363,10 @@ func WakeFailed(b Block) bool {
 		return false
 	}
 	n := b.Notices[len(b.Notices)-1]
-	return n.ExitCode != nil && *n.ExitCode != 0 || n.Status == "failed" || n.Status == "cancelled"
+	if n.ExitCode != nil {
+		return *n.ExitCode != 0 && *n.ExitCode != 143
+	}
+	return n.Status == "failed" || n.Status == "cancelled"
 }
 
 func callNames(calls []*ToolCall) string {

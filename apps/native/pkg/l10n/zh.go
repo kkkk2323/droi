@@ -759,6 +759,7 @@ var zh = map[string]string{
 	"System follows this computer's language.": "“系统”会跟随这台电脑的系统语言。",
 	"Tab panel":                  "标签页面板",
 	"Task":                       "任务",
+	"Terminated":                 "已终止",
 	"Tasks":                      "任务",
 	"Tasks, %d of %d done":       "任务，已完成 %[1]d/%[2]d",
 	"Test":                       "试听",

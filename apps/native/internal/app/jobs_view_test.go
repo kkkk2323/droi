@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,11 +37,26 @@ func backgroundJobScenario(t *testing.T) fakedaemon.Scenario {
 func TestABackgroundCommandShowsWhileItRuns(t *testing.T) {
 	h := newHarness(t, backgroundJobScenario(t), "")
 	h.openSession("Ship the release")
-	h.until("the header's count", func() bool { return h.hasText("1 background task") && h.hasText("Running in background · ") })
+	h.until("the header's count", func() bool {
+		return h.hasText("1 background task") && h.hasText("Ran 1 command") && h.hasText("The release runs in the background.")
+	})
 	h.until("the sidebar's mark", func() bool { return h.hasText("1 background task running") })
 	if h.hasText("2 background tasks") {
 		t.Fatalf("the running Script counts as a background task: %q", h.tt.Texts())
 	}
+	if h.hasText("Running in background") {
+		t.Fatalf("collapsed Thinking State exposed the background step: %q", h.tt.Texts())
+	}
+	// Expanding the Thinking State shows the background step's live state.
+	for _, text := range h.tt.Texts() {
+		if strings.HasPrefix(text, "Ran 1 command") {
+			h.click(text)
+			break
+		}
+	}
+	h.until("the background step", func() bool {
+		return h.hasText("Steps") && h.hasText("Running in background · ")
+	})
 
 	h.click("1 background task")
 	h.click("Output of Release Droi 1.58.0")
@@ -52,9 +68,50 @@ func TestABackgroundCommandShowsWhileItRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.until("the task ended", func() bool { return !h.hasText("Running in background") && !h.hasText("1 background task") })
-	if !h.hasText("Finished") {
-		t.Fatalf("the row does not say it finished: %q", h.tt.Texts())
+	h.assertClean()
+}
+
+// A background command's end arrives after its turn ended: its Thinking State
+// must update its failure count and status, not keep the stale cached row.
+func TestALateBackgroundCommandEndUpdatesItsThinkingState(t *testing.T) {
+	ended := "<system-reminder>Background Execute command finished.\ntool_use_id: toolu_bg\nsummary: Release Droi 1.58.0\nexit_status: code 1\noutput_file: /tmp/bg.out\noutput: boom</system-reminder>"
+	h := newHarness(t, backgroundJobScenario(t), "")
+	h.openSession("Ship the release")
+	h.until("the background command row", func() bool {
+		return h.hasText("1 background task") && h.hasText("The release runs in the background.")
+	})
+	if err := h.d.Notify(h.a.Route().SessionID, map[string]any{"type": "create_message", "message": map[string]any{
+		"id": "execute-completion:toolu_bg", "role": "user", "visibility": "llm_only",
+		"content": []any{map[string]any{"type": "text", "text": ended}}, "createdAt": 2, "updatedAt": 2,
+	}}); err != nil {
+		t.Fatal(err)
 	}
+	h.until("the late failure in the header", func() bool {
+		return h.hasText("1 failed") && !h.hasText("2 failed") && !h.hasText("Running in background")
+	})
+	h.until("the wake segment", func() bool {
+		return h.hasText("Background command exited with code 1")
+	})
+	h.assertClean()
+}
+
+// Exit code 143 (SIGTERM) reads as a neutral Terminated, not a failure.
+func TestATerminatedBackgroundCommandIsNeutral(t *testing.T) {
+	ended := "<system-reminder>Background Execute command finished.\ntool_use_id: toolu_bg\nsummary: Release Droi 1.58.0\nexit_status: code 143\nstopped_by: process\noutput_file: /tmp/bg.out\noutput: stopped</system-reminder>"
+	h := newHarness(t, backgroundJobScenario(t), "")
+	h.openSession("Ship the release")
+	h.until("the background command row", func() bool {
+		return h.hasText("1 background task") && h.hasText("The release runs in the background.")
+	})
+	if err := h.d.Notify(h.a.Route().SessionID, map[string]any{"type": "create_message", "message": map[string]any{
+		"id": "execute-completion:toolu_bg", "role": "user", "visibility": "llm_only",
+		"content": []any{map[string]any{"type": "text", "text": ended}}, "createdAt": 2, "updatedAt": 2,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	h.until("the neutral terminated state", func() bool {
+		return h.hasText("Terminated") && !h.hasText("failed") && !h.hasText("Exited with code 143") && !h.hasText("Running in background")
+	})
 	h.assertClean()
 }
 
@@ -86,7 +143,9 @@ func TestABackgroundTaskIsMarkedWhileItsSessionIsClosed(t *testing.T) {
 	notifyWork(1)
 	h.until("the mark back", func() bool { return h.hasText("1 background task running") })
 	h.openSession("Ship the release")
-	h.until("the view's own count", func() bool { return h.hasText("1 background task") && h.hasText("Running in background · ") })
+	h.until("the view's own count", func() bool {
+		return h.hasText("1 background task") && h.hasText("Ran 1 command")
+	})
 	if !h.hasText("1 background task running") {
 		t.Fatalf("opening the Session dropped the sidebar mark: %q", h.tt.Texts())
 	}

@@ -50,9 +50,18 @@ func ProcessJob(p protocol.SessionBackgroundProcess) Job {
 		PID: int(p.Pid), OutputFile: p.OutputFile, StartedAt: p.StartedAtMs}
 }
 
+// Terminated is whether the command ended by SIGTERM (exit code 143), which
+// reads as a neutral stop rather than a failure.
+func (j Job) Terminated() bool {
+	return j.ExitCode != nil && *j.ExitCode == 143
+}
+
 // Failed is whether the job ended badly, as far as is known.
 func (j Job) Failed() bool {
-	return j.ExitCode != nil && *j.ExitCode != 0 || j.Status == "failed" || j.Status == "cancelled"
+	if j.ExitCode != nil {
+		return *j.ExitCode != 0 && *j.ExitCode != 143
+	}
+	return j.Status == "failed" || j.Status == "cancelled"
 }
 
 // RunningJobs counts the jobs not done.

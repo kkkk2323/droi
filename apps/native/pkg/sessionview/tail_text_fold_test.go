@@ -273,15 +273,15 @@ func TestThinkingOpenPrunesRemovedKeysWhenRowCountUnchanged(t *testing.T) {
 	}
 }
 
-// When a running Execute call leaves the folded Thinking State as a
-// standalone background row, the row count stays equal and the new suffix has
-// no summary row; the old group and step keys must still be pruned.
-func TestThinkingOpenPrunesWhenBackgroundExecuteLeavesFold(t *testing.T) {
+// A background Execute stays a step of the same Thinking State before and
+// after its start result arrives: the group key, step key and the user's open
+// choices survive, and no standalone row leaves the fold.
+func TestBackgroundExecuteStaysInFoldAcrossStartResult(t *testing.T) {
 	msgs := []protocol.FactoryDroidMessage{
 		tailTestMessage(t, "u0", "", 1767225601000, protocol.MessageRoleUser, map[string]any{"type": "text", "text": "one"}),
 		tailTestMessage(t, "a0", "u0", 1767225602000, protocol.MessageRoleAssistant, map[string]any{"type": "text", "text": "done"}),
 		tailTestMessage(t, "u1", "a0", 1767225603000, protocol.MessageRoleUser, map[string]any{"type": "text", "text": "two"}),
-		tailTestMessage(t, "a1", "u1", 1767225604000, protocol.MessageRoleAssistant, map[string]any{"type": "tool_use", "id": "x1", "name": "Execute", "input": map[string]any{"command": "sleep 100"}}),
+		tailTestMessage(t, "a1", "u1", 1767225604000, protocol.MessageRoleAssistant, map[string]any{"type": "tool_use", "id": "x1", "name": "Execute", "input": map[string]any{"summary": "Sleep", "command": "sleep 100", "fireAndForget": true}}),
 	}
 	var bl transcript.Builder
 	v := newViewForRows()
@@ -299,45 +299,51 @@ func TestThinkingOpenPrunesWhenBackgroundExecuteLeavesFold(t *testing.T) {
 		}
 	}
 	if oldGroup == "" || oldStep == "" {
-		t.Fatalf("running Execute is not folded: %+v", v.rowCache.rows)
+		t.Fatalf("running background Execute is not folded: %+v", v.rowCache.rows)
+	}
+	if step := v.rowCache.rows[len(v.rowCache.rows)-1].activity.steps[0]; !step.background {
+		t.Fatalf("background Execute is not a background step before its result: %+v", step)
 	}
 	v.thinkingUser = map[string]int8{oldGroup: 1}
 	v.stepOpen = map[string]*ui.Signal[bool]{oldStep: ui.NewSignal(true)}
 	v.stepUser = map[string]int8{oldStep: -1}
 
 	msgs = append(msgs, tailTestMessage(t, "r1", "a1", 1767225605000, protocol.MessageRoleTool,
-		map[string]any{"type": "tool_result", "toolUseId": "x1", "content": "Background process started (PID: 42)\nCommand: sleep 100"}))
+		map[string]any{"type": "tool_result", "toolUseId": "x1", "content": "Background process started (PID: 42)\nCommand: sleep 100\nOutput: /tmp/x1.out"}))
 	d = bl.BuildWithNoticesDelta(msgs, nil)
 	oldRows := len(v.rowCache.rows)
 	rows, rowDirtyFrom, _, tailText := v.cutRowsIncremental(&v.rowCache, d.Entries, len(d.Entries)-1, true, "", true)
 	if len(rows) != oldRows || rowDirtyFrom == 0 || tailText {
 		t.Fatalf("cut rows=%d (was %d) dirtyFrom=%d tail=%v", len(rows), oldRows, rowDirtyFrom, tailText)
 	}
-	foundCall := false
 	for i := rowDirtyFrom; i < len(rows); i++ {
 		r := &rows[i]
-		if r.kind == rowActivitySummary {
-			t.Fatalf("background Execute stayed in the fold: %+v", rows)
-		}
 		if r.kind == rowCall && r.call != nil && r.call.Use.ID == "x1" {
-			foundCall = true
+			t.Fatalf("background Execute left the fold: %+v", rows)
 		}
 	}
-	if !foundCall {
-		t.Fatalf("background Execute did not become a standalone row: %+v", rows)
+	var summary *transcriptRow
+	for i := range rows {
+		if rows[i].kind == rowActivitySummary && rows[i].activity != nil && rows[i].e != nil && rows[i].e.ID == "a1" {
+			summary = &rows[i]
+		}
+	}
+	if summary == nil || len(summary.activity.steps) != 1 {
+		t.Fatalf("background Execute step missing: %+v", rows)
+	}
+	step := summary.activity.steps[0]
+	if summary.activity.key != oldGroup || step.id != oldStep || !step.background {
+		t.Fatalf("group/step keys changed: group %q -> %q, step %q -> %q, step %+v", oldGroup, summary.activity.key, oldStep, step.id, step)
 	}
 	v.syncThinkingOpenFor(rows, rowDirtyFrom, oldRows, tailText)
-	if _, ok := v.thinkingOpen[oldGroup]; ok {
-		t.Fatalf("stale group key %q kept: %v", oldGroup, v.thinkingOpen)
+	if v.thinkingOpen[oldGroup] == nil || !v.thinkingOpen[oldGroup].Peek() {
+		t.Fatalf("user's group open state lost: %v", v.thinkingOpen)
 	}
-	if _, ok := v.thinkingUser[oldGroup]; ok {
-		t.Fatalf("stale group choice %q kept", oldGroup)
+	if v.thinkingUser[oldGroup] != 1 {
+		t.Fatalf("user's group choice lost: %v", v.thinkingUser)
 	}
-	if _, ok := v.stepOpen[oldStep]; ok {
-		t.Fatalf("stale step key %q kept", oldStep)
-	}
-	if _, ok := v.stepUser[oldStep]; ok {
-		t.Fatalf("stale step choice %q kept", oldStep)
+	if v.stepOpen[oldStep] == nil || !v.stepOpen[oldStep].Peek() || v.stepUser[oldStep] != -1 {
+		t.Fatalf("user's step open state lost: open=%v user=%v", v.stepOpen, v.stepUser)
 	}
 }
 

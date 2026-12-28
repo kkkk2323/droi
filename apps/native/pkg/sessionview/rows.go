@@ -665,6 +665,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 	out := rows[:start]
 	knownRuns := activityKnownScriptRuns(rows)
 	doneRuns := map[string]bool{}
+	bgFailed := v.activityFailedBackgroundIDs(rows)
 	for _, r := range turn {
 		if r.kind == rowCall && r.call != nil && transcript.IsWaitTool(r.call.Use.Name) && r.call.Result != nil {
 			if runID, nested, ok := activityScriptWaitTarget(r.call, knownRuns); ok && !nested {
@@ -724,11 +725,9 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 				rr := r
 				pieces = append(pieces, piece{row: &rr, body: true, text: text})
 			}
-		case r.kind == rowCall && r.call != nil && (v.startedBackground(r.call) || (subagents.TaskTarget(r.call) != "" && !activityWaitScriptCall(r.call, knownRuns))):
-			// A command left running in the background and a non-Script
-			// WaitFor or TaskOutput/TaskStop about a subagent stay rows of
-			// their own: the first shows its state and duration after the
-			// turn, the others open the subagent's Session.
+		case r.kind == rowCall && r.call != nil && subagents.TaskTarget(r.call) != "" && !activityWaitScriptCall(r.call, knownRuns):
+			// A non-Script WaitFor or TaskOutput/TaskStop about a subagent
+			// stays a row of its own: it opens the subagent's Session.
 			flush()
 			rr := r
 			pieces = append(pieces, piece{row: &rr})
@@ -769,7 +768,7 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		if p.seg != nil {
 			items := p.seg.items
 			idx := segIndex(p.seg)
-			state := activityRunState{active: running, atTail: lastTurn, waiting: waiting, doneRuns: doneRuns}
+			state := activityRunState{active: running, atTail: lastTurn, waiting: waiting, doneRuns: doneRuns, bgFailed: bgFailed}
 			if idx != lastSeg {
 				state.active, state.atTail = false, false
 			} else {
@@ -828,8 +827,10 @@ func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID str
 		default:
 			if lastSummary == len(out)-1 && lastSummary >= 0 {
 				out[lastSummary].bottom = 0
-			}
-			if r.top == 0 && r.bottom == 0 {
+				// A standalone row directly after a Thinking State keeps the
+				// same 6 DIP gap as a body or notice, whatever entry it leads.
+				r.top = 6
+			} else if r.top == 0 && r.bottom == 0 {
 				r.top = 2
 			}
 		}
