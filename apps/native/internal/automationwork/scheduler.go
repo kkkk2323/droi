@@ -932,20 +932,11 @@ func (s *Scheduler) clearFailureStateLocked(id string) bool {
 	return true
 }
 
-// clearFailuresLocked clears a failed streak after a success, resuming an
-// Automation Droi had auto-paused; s.mu is held.
+// clearFailuresLocked clears a failed streak after a success; s.mu is
+// held. A success never changes the paused state or its reason: only the
+// user's explicit resume clears an automatic pause.
 func (s *Scheduler) clearFailuresLocked(id string) {
 	delete(s.failureCounts, id)
-	if _, ok := s.state.PausedReason[id]; !ok {
-		return
-	}
-	delete(s.state.PausedReason, id)
-	s.saveState()
-	if a, err := s.store.Get(id); err == nil && a.Paused {
-		if err := s.store.SetPaused(id, false); err != nil {
-			s.logf("automations: resuming %s: %v", id, err)
-		}
-	}
 }
 
 func (s *Scheduler) spec(a automations.Automation, act *active) RunSpec {
@@ -1317,7 +1308,7 @@ func (s *Scheduler) SetPaused(id string, paused bool) error {
 		err = s.store.SetPaused(id, paused)
 	}
 	var drained []queuedStart
-	if err == nil {
+	if err == nil && !paused {
 		s.clearFailureStateLocked(id)
 	}
 	if err == nil && a.Paused && !paused {

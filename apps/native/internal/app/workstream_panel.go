@@ -688,6 +688,7 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 		return wsAutomationsBySession(a.automations.listSig.Get(), *w)[r.tab]
 	}, nil)
 	autosOpen := ui.NewSignal(false)
+	autosErr := ui.NewSignal("")
 
 	ui.Column().Key(key).Role(ui.RoleListItem).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(4))).Children(func() {
@@ -871,18 +872,21 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 				trigger := k.IconButton("repeat", L("Session automations"), 24).
 					Tooltip(func() string { return L("Automations") }).
 					Expanded(autosOpen).
-					OnClick(func() { autosOpen.Set(!autosOpen.Peek()) }).
+					OnClick(func() {
+						autosErr.Set("")
+						autosOpen.Set(!autosOpen.Peek())
+					}).
 					Style(s.TextColor(func() s.Color {
-						if autosOpen.Get() {
-							return t.Foreground
-						}
 						if allPaused() {
 							return t.MutedForeground
+						}
+						if autosOpen.Get() {
+							return t.Foreground
 						}
 						return t.Tint
 					}))
 				ui.PopoverBase(trigger, autosOpen, func(pop ui.Element) {
-					a.agentAutomationPopover(pop, autosMemo, autosOpen)
+					a.agentAutomationPopover(pop, autosMemo, autosOpen, autosErr)
 				}, ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: k.Px(6)})
 			})
 		})
@@ -922,7 +926,7 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 
 // agentAutomationPopover lists the Automations delivering to one agent
 // Session, with their status, source, latest delivery and next run.
-func (a *App) agentAutomationPopover(p ui.Element, autosMemo *ui.Memo[[]gateway.Automation], open *ui.Signal[bool]) {
+func (a *App) agentAutomationPopover(p ui.Element, autosMemo *ui.Memo[[]gateway.Automation], open *ui.Signal[bool], errSig *ui.Signal[string]) {
 	k, t := a.kit, a.kit.T
 	p.Role(ui.RoleDialog).Label(L("Session automations")).Style(
 		s.Width(k.Px(320)), s.Padding(k.Px(4)),
@@ -932,12 +936,15 @@ func (a *App) agentAutomationPopover(p ui.Element, autosMemo *ui.Memo[[]gateway.
 	)
 	ui.Column().Style(s.Gap(k.Px(2)), s.Padding(k.Px(4))).Children(func() {
 		ui.For(autosMemo.Get, func(e gateway.Automation) string { return e.ID }, func(initial gateway.Automation) {
-			a.agentAutomationPopoverRow(initial, open)
+			a.agentAutomationPopoverRow(initial, open, errSig)
+		})
+		ui.Show(func() bool { return errSig.Get() != "" }, func() {
+			kit.TextOf(k, func() string { return errSig.Get() }, 11, 16).Style(s.TextColor(t.DestructiveForeground))
 		})
 	})
 }
 
-func (a *App) agentAutomationPopoverRow(initial gateway.Automation, open *ui.Signal[bool]) {
+func (a *App) agentAutomationPopoverRow(initial gateway.Automation, open *ui.Signal[bool], errSig *ui.Signal[string]) {
 	k, t := a.kit, a.kit.T
 	cur := func() gateway.Automation {
 		if e := a.findAutomation(initial.ID); e != nil {
@@ -1003,24 +1010,39 @@ func (a *App) agentAutomationPopoverRow(initial gateway.Automation, open *ui.Sig
 			if action == "resume" {
 				k.IconButton("play", L("Resume automation"), 24).
 					Tooltip(L("Resume")).
-					OnClick(func() { a.agentAutomationSetPaused(initial.ID, false) })
+					OnClick(func() { a.agentAutomationSetPaused(initial.ID, false, errSig) })
 			} else {
 				k.IconButton("pause", L("Pause automation"), 24).
 					Tooltip(L("Pause")).
-					OnClick(func() { a.agentAutomationSetPaused(initial.ID, true) })
+					OnClick(func() { a.agentAutomationSetPaused(initial.ID, true, errSig) })
 			}
 		})
 	})
 }
 
-func (a *App) agentAutomationSetPaused(id string, pause bool) {
+func (a *App) agentAutomationSetPaused(id string, pause bool, errSig *ui.Signal[string]) {
 	gw := a.cfg.Gateway
 	if gw == nil {
 		return
 	}
+	name := id
+	if e := a.findAutomationNow(id); e != nil {
+		name = trimOr(e.Name, e.ID)
+	}
+	action := "resume"
+	if pause {
+		action = "pause"
+	}
 	go func() {
-		_ = gw.PauseAutomation(a.ctx, id, pause)
-		a.post(func() { a.loadAutomations(true) })
+		err := gw.PauseAutomation(a.ctx, id, pause)
+		a.post(func() {
+			if err != nil {
+				errSig.Set(a.failure(action, name, err))
+				return
+			}
+			errSig.Set("")
+			a.loadAutomations(true)
+		})
 	}()
 }
 

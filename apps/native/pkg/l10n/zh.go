@@ -2292,4 +2292,12 @@ var zh = map[string]string{
 	"The session it delivers to was archived.":             "投递目标会话已归档。",
 	"Its Workstream was archived.":                         "所属 Workstream 已归档。",
 	"Paused because its listener Agent failed repeatedly.": "监听 Agent 连续失败，已自动暂停。",
+	"Max runs per day":                                     "每天最多运行次数",
+	"Hourly limit":                                         "每小时上限",
+	"Daily limit":                                          "每天上限",
+	"Optional limit counted per local natural day: enter 1 to 1000, or leave empty for no limit.":                                                                         "可选，按本地自然日计数：填写 1 到 1000，留空表示不限。",
+	"Enter a number between 1 and 1000, or leave empty for no limit.":                                                                                                     "填写 1 到 1000 之间的数字，留空表示不限。",
+	"X-Hub-Signature-256 is the HMAC-SHA256 of the request body using the webhook secret. Use Send test event to test without signing.":                                   "X-Hub-Signature-256 是使用 Webhook 密钥对请求体计算的 HMAC-SHA256 签名。可直接点“发送测试事件”测试，无需签名。",
+	"GitHub uses X-Hub-Signature-256 (HMAC-SHA256 of the request body with the webhook secret); Codeup uses X-Codeup-Token. Use Send test event to test without signing.": "GitHub 使用 X-Hub-Signature-256（使用 Webhook 密钥对请求体计算 HMAC-SHA256）；Codeup 使用 X-Codeup-Token。可直接点“发送测试事件”测试，无需签名。",
+	"This provider requires its own signature headers. Use Send test event to test without signing.":                                                                      "此 Provider 需要按自己的方式设置签名请求头。可直接点“发送测试事件”测试，无需签名。",
 }

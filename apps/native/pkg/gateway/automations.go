@@ -97,8 +97,8 @@ type Automation struct {
 	// limit.
 	MaxRunsPerDay int  `json:"maxRunsPerDay,omitempty"`
 	Paused        bool `json:"paused"`
-	// PausedReason says why Droi paused it automatically; a user pause,
-	// resume or a successful run clears it.
+	// PausedReason says why Droi paused it automatically; it stays until
+	// the user resumes the Automation.
 	PausedReason string `json:"pausedReason,omitempty"`
 	// The rest is the Host's to answer; a save ignores it.
 	CreatedAt string `json:"createdAt,omitempty"`

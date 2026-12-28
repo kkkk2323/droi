@@ -175,6 +175,7 @@ func (p *wsAutomationPanelState) resetForm(w gateway.Workstream) {
 	f.concurrencySig.Set(strconv.Itoa(automations.DefaultWebhookConcurrency))
 	f.payloadRegexSig.Set("")
 	f.maxRunsSig.Set(strconv.Itoa(automations.DefaultMaxRunsPerHour))
+	f.maxRunsDaySig.Set("")
 	f.repeatSig.Set(automations.Daily)
 	f.weekdaySig.Set(0)
 	f.clockSig.Set("09:00")
@@ -356,6 +357,8 @@ func (a *App) wsAutomationCreate(p *wsAutomationPanelState) {
 	payloadRegex := f.payloadRegexSig.Peek()
 	maxRunsRaw := strings.TrimSpace(f.maxRunsSig.Peek())
 	maxRuns := 0
+	maxRunsDayRaw := strings.TrimSpace(f.maxRunsDaySig.Peek())
+	maxRunsDay := 0
 	if isWebhook {
 		if payloadRegex != "" {
 			if _, err := regexp.Compile(payloadRegex); err != nil {
@@ -371,6 +374,14 @@ func (a *App) wsAutomationCreate(p *wsAutomationPanelState) {
 			}
 			maxRuns = n
 		}
+		if maxRunsDayRaw != "" {
+			n, err := strconv.Atoi(maxRunsDayRaw)
+			if err != nil || n < 1 || n > automations.MaxAllowedRunsPerDay {
+				fail(L("Enter a number between 1 and 1000, or leave empty for no limit."))
+				return
+			}
+			maxRunsDay = n
+		}
 	}
 	in := gateway.Automation{
 		Name:            name,
@@ -383,6 +394,7 @@ func (a *App) wsAutomationCreate(p *wsAutomationPanelState) {
 		in.WebhookProvider = f.providerSig.Peek()
 		in.PayloadRegex = payloadRegex
 		in.MaxRunsPerHour = maxRuns
+		in.MaxRunsPerDay = maxRunsDay
 	} else {
 		in.Schedule = expr
 	}
@@ -861,27 +873,37 @@ func (a *App) wsAutomationDetailView(p *wsAutomationPanelState, id string) {
 					return cmp.Or(cur.WebhookURL, cur.WebhookPath)
 				})
 				a.formField(L("curl example"), nil, nil, func() {
-					ui.Column().Style(s.Gap(k.Px(4)), s.Grow(1), s.MinWidth(0)).Children(func() {
-						kit.TextOf(k, func() string {
-							cur := a.findAutomation(id)
-							if cur == nil {
-								return ""
-							}
-							return webhookCurlSnippet(*cur)
-						}, 11, 17).Style(s.Font(k.Mono), s.TextColor(t.Foreground))
-						k.IconButton("copy", L("Copy curl example"), 24).OnClick(func() {
-							cur := a.findAutomationNow(id)
-							if cur == nil {
-								return
-							}
-							if snippet := webhookCurlSnippet(*cur); snippet != "" {
-								a.copyToClipboard(snippet)
-								p.notice.Set(wsNotice{text: L("Copied curl example."), at: a.now()})
-							}
-						}).Style(s.AlignSelf(s.Start))
-						k.Text(L("Replace <secret> with the webhook secret. The real secret is never shown here."), 11, 16).Style(
-							s.TextColor(t.MutedForeground),
-						)
+					snippet := func() string {
+						cur := a.findAutomation(id)
+						if cur == nil {
+							return ""
+						}
+						s, _ := webhookCurlExample(*cur)
+						return s
+					}
+					help := func() string {
+						cur := a.findAutomation(id)
+						if cur == nil {
+							return ""
+						}
+						_, h := webhookCurlExample(*cur)
+						return h
+					}
+					ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
+						ui.Column().Style(s.Gap(k.Px(4)), s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Show(func() bool { return snippet() != "" }, func() {
+								kit.TextOf(k, snippet, 11, 17).Style(s.Font(k.Mono), s.TextColor(t.Foreground))
+							})
+							kit.TextOf(k, help, 11, 16).Style(s.TextColor(t.MutedForeground))
+						})
+						ui.Show(func() bool { return snippet() != "" }, func() {
+							k.IconButton("copy", L("Copy curl example"), 24).OnClick(func() {
+								if s := snippet(); s != "" {
+									a.copyToClipboard(s)
+									p.notice.Set(wsNotice{text: L("Copied curl example."), at: a.now()})
+								}
+							}).Style(s.AlignSelf(s.Start))
+						})
 					})
 				})
 			})
@@ -901,12 +923,24 @@ func (a *App) wsAutomationDetailView(p *wsAutomationPanelState, id string) {
 				cur := a.findAutomation(id)
 				return cur != nil && cur.MaxRunsPerHour > 0
 			}, func() {
-				a.wsAutomationFact(L("Max runs per hour"), func() string {
+				a.wsAutomationFact(L("Hourly limit"), func() string {
 					cur := a.findAutomation(id)
 					if cur == nil {
 						return ""
 					}
 					return strconv.Itoa(cur.MaxRunsPerHour)
+				})
+			})
+			ui.Show(func() bool {
+				cur := a.findAutomation(id)
+				return cur != nil && cur.MaxRunsPerDay > 0
+			}, func() {
+				a.wsAutomationFact(L("Daily limit"), func() string {
+					cur := a.findAutomation(id)
+					if cur == nil {
+						return ""
+					}
+					return strconv.Itoa(cur.MaxRunsPerDay)
 				})
 			})
 		})
@@ -1049,6 +1083,11 @@ func (a *App) wsAutomationCreateView(p *wsAutomationPanelState) {
 					return L("Enter 1 to 60, or leave empty for no limit. New webhook automations default to 10.")
 				}, nil, func() {
 					k.Field(f.maxRunsSig, L("Max runs per hour"), L("No limit"), true, false)
+				})
+				a.formField(L("Max runs per day"), func() string {
+					return L("Optional limit counted per local natural day: enter 1 to 1000, or leave empty for no limit.")
+				}, nil, func() {
+					k.Field(f.maxRunsDaySig, L("Max runs per day"), L("No limit"), true, false)
 				})
 				k.Text(L("After saving, the webhook URL and a one-time secret appear here. Copy the secret then; it will not be shown again."), k.Dense(11, 12), k.Dense(17, 19)).Style(
 					s.TextColor(t.MutedForeground),

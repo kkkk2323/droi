@@ -220,7 +220,7 @@ type State struct {
 	// times are handled.
 	LastScheduled map[string]time.Time `json:"lastScheduled"`
 	// PausedReason is, per Automation, why Droi paused it automatically.
-	// A user pause, resume or a successful run clears it.
+	// Only the user's explicit resume or deleting the Automation clears it.
 	PausedReason map[string]string `json:"pausedReason,omitempty"`
 }
 

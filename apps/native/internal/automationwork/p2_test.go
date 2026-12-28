@@ -3,6 +3,7 @@ package automationwork
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,7 +12,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 )
 
-func TestAutoPauseAfterFiveConsecutiveRunFailuresIgnoresInterruptedAndClearsOnSuccess(t *testing.T) {
+func TestAutoPauseAfterFiveConsecutiveRunFailuresIgnoresInterruptedAndStaysUntilUserResume(t *testing.T) {
 	h := newHarness(t, "08:00")
 	defer h.s.Close()
 	a := h.save(automations.Automation{Name: "Daily report", Schedule: "0 9 * * *", Prompt: "Report."})
@@ -65,7 +66,8 @@ func TestAutoPauseAfterFiveConsecutiveRunFailuresIgnoresInterruptedAndClearsOnSu
 		t.Fatalf("gateway automation %+v err %v", got, err)
 	}
 
-	// A successful run clears the paused reason and resumes it.
+	// A successful run clears only the failure streak; it never clears
+	// the pause or its reason.
 	h.starter.mu.Lock()
 	h.starter.fail = nil
 	h.starter.mu.Unlock()
@@ -75,21 +77,22 @@ func TestAutoPauseAfterFiveConsecutiveRunFailuresIgnoresInterruptedAndClearsOnSu
 	}
 	h.s.Finished(run.RunID, automations.RunSucceeded, "")
 	it = h.item(a.ID)
-	if it.Paused || it.PausedReason != "" {
-		t.Fatalf("after success %+v", it)
+	if !it.Paused || it.PausedReason != "Paused automatically after repeated failures." {
+		t.Fatalf("success cleared the auto pause: %+v", it)
 	}
 	st, _ = (automations.Store{Dir: h.dir}).State()
-	if _, ok := st.PausedReason[a.ID]; ok {
-		t.Fatalf("success left pausedReason in state: %+v", st.PausedReason)
+	if st.PausedReason[a.ID] != it.PausedReason {
+		t.Fatalf("success cleared pausedReason in state: %+v", st.PausedReason)
+	}
+	h.mu.Lock()
+	paused = append([]autoPausedNotice(nil), h.autoPaused...)
+	h.mu.Unlock()
+	if len(paused) != 1 {
+		t.Fatalf("success triggered AutoPaused again: %+v", paused)
 	}
 
-	// A user resume clears the reason and the failure streak.
-	for range 5 {
-		fail()
-	}
-	if !h.item(a.ID).Paused {
-		t.Fatal("second streak did not pause")
-	}
+	// Only the user's explicit resume clears the pause, the reason and the
+	// failure streak.
 	if err := h.s.SetPaused(a.ID, false); err != nil {
 		t.Fatal(err)
 	}
@@ -97,9 +100,19 @@ func TestAutoPauseAfterFiveConsecutiveRunFailuresIgnoresInterruptedAndClearsOnSu
 	if it.Paused || it.PausedReason != "" {
 		t.Fatalf("after user resume %+v", it)
 	}
+	st, _ = (automations.Store{Dir: h.dir}).State()
+	if _, ok := st.PausedReason[a.ID]; ok {
+		t.Fatalf("user resume left pausedReason in state: %+v", st.PausedReason)
+	}
 	fail()
 	if h.item(a.ID).Paused {
 		t.Fatal("one failure after user resume paused it; streak was not cleared")
+	}
+	for range 4 {
+		fail()
+	}
+	if !h.item(a.ID).Paused {
+		t.Fatal("five failures after user resume did not pause")
 	}
 }
 
@@ -145,7 +158,8 @@ func TestTargetDeliveryFailuresAutoPauseAndIgnoreHostStopped(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// A successful delivery clears the auto pause.
+	// A successful target delivery clears only the failure streak; the
+	// auto pause and its reason stay until the user resumes.
 	mu.Lock()
 	status, reason = "dispatched", ""
 	mu.Unlock()
@@ -153,8 +167,14 @@ func TestTargetDeliveryFailuresAutoPauseAndIgnoreHostStopped(t *testing.T) {
 		t.Fatal(err)
 	}
 	it, _ = s.Get(a.ID)
-	if it.Paused || it.PausedReason != "" {
-		t.Fatalf("successful target delivery did not clear pause: %+v", it)
+	if !it.Paused || it.PausedReason != "Paused automatically after repeated failures." {
+		t.Fatalf("successful target delivery cleared pause: %+v", it)
+	}
+	if err := s.SetPaused(a.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if it, _ := s.Get(a.ID); it.Paused || it.PausedReason != "" {
+		t.Fatalf("user resume did not clear target pause: %+v", it)
 	}
 
 	// host_stopped failures never count.
@@ -214,6 +234,95 @@ func TestPauseByTargetsPausesMatchingAutomationsAndClearsOnResume(t *testing.T) 
 	_ = ctx
 }
 
+func TestAutoPausedScheduleResumeDoesNotCatchUpMissedTimes(t *testing.T) {
+	h := newHarness(t, "08:00")
+	defer h.s.Close()
+	a := h.save(automations.Automation{Name: "Daily report", Schedule: "0 9 * * *", Prompt: "Report."})
+	ctx := context.Background()
+	h.starter.mu.Lock()
+	for range 5 {
+		h.starter.fail = append(h.starter.fail, errors.New("boom"))
+	}
+	h.starter.mu.Unlock()
+	for range 5 {
+		if _, err := h.s.RunNow(ctx, a.ID); err == nil {
+			t.Fatal("failing start succeeded")
+		}
+	}
+	if it := h.item(a.ID); !it.Paused {
+		t.Fatalf("not auto-paused: %+v", it)
+	}
+	// The missed 09:00 time passes while paused. Resuming at 10:00 moves
+	// the handled mark past it, so the next tick does not catch it up.
+	h.set("10:00")
+	if err := h.s.SetPaused(a.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	st, err := (automations.Store{Dir: h.dir}).State()
+	if err != nil || st.LastScheduled[a.ID].IsZero() {
+		t.Fatalf("resume state lastScheduled %v err %v", st.LastScheduled[a.ID], err)
+	}
+	before := h.starter.count()
+	h.tick("10:01")
+	if h.starter.count() != before {
+		t.Fatal("resumed automation caught up a time missed while paused")
+	}
+	h.tick("2026-11-06T09:00:00+08:00")
+	if h.starter.count() != before+1 {
+		t.Fatal("resumed automation did not run on its next schedule")
+	}
+}
+
+func TestSuccessfulDeliveryDoesNotUndoPauseByTargets(t *testing.T) {
+	dir := t.TempDir()
+	del := &fakeDeliverer{fn: func(_ context.Context, d EventDelivery) (string, string) {
+		d.OnStatus("dispatched", "", d.TargetSessionID)
+		return "dispatched", ""
+	}}
+	s := New(Config{Dir: dir, Starter: &fakeStarter{}, Deliver: del,
+		Now:  func() time.Time { return at(t, "2026-11-05T10:00:00+08:00") },
+		Hold: func() func() { return func() {} },
+	})
+	defer s.Close()
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		target string
+		reason string
+	}{
+		{"listener", "sess-listener", "Paused because its listener Agent failed repeatedly."},
+		{"archive", "sess-archived", "The session it delivers to was archived."},
+	}
+	for _, tc := range cases {
+		a, err := s.Save(automations.Automation{Name: tc.name, Prompt: "Triage.", TriggerMode: automations.TriggerModeWebhook, WebhookProvider: automations.WebhookProviderGeneric, TargetSessionID: tc.target})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if paused := s.PauseByTargets([]string{tc.target}, tc.reason); len(paused) != 1 || paused[0].ID != a.ID {
+			t.Fatalf("%s PauseByTargets = %+v", tc.name, paused)
+		}
+		// A queued or in-flight delivery reports success after the pause.
+		d, err := s.DeliverNow(ctx, a.ID)
+		if err != nil || d.Status != automations.DeliveryDispatched {
+			t.Fatalf("%s delivery = (%+v, %v)", tc.name, d, err)
+		}
+		it, _ := s.Get(a.ID)
+		if !it.Paused || it.PausedReason != tc.reason {
+			t.Fatalf("%s success undid pause: %+v", tc.name, it)
+		}
+		st, _ := (automations.Store{Dir: dir}).State()
+		if st.PausedReason[a.ID] != tc.reason {
+			t.Fatalf("%s success changed state reason: %q", tc.name, st.PausedReason[a.ID])
+		}
+		if err := s.SetPaused(a.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		if it, _ := s.Get(a.ID); it.Paused || it.PausedReason != "" {
+			t.Fatalf("%s user resume failed: %+v", tc.name, it)
+		}
+	}
+}
+
 func TestMaxRunsPerDayCapsLocalDayAndRestores(t *testing.T) {
 	h := newHarness(t, "2026-11-05T10:00:00+08:00")
 	a := h.save(automations.Automation{
@@ -252,6 +361,49 @@ func TestMaxRunsPerDayCapsLocalDayAndRestores(t *testing.T) {
 	res, err = s2.TriggerWebhookContext(ctx, a.ID, automations.WebhookEvent{EventKey: "e-e"})
 	if err != nil || res.Status != "dispatched" {
 		t.Fatalf("next day = (%+v, %v)", res, err)
+	}
+}
+
+func TestAutomationToolsExposeAndPreserveMaxRunsPerDay(t *testing.T) {
+	h := setupToolHarness(t)
+	text, err := callAs(t, h, "client-1", ToolCreate, map[string]any{
+		"name": "Daily cap", "prompt": "Triage.", "trigger": "webhook", "webhook_provider": "generic", "max_runs_per_day": float64(25),
+	})
+	if err != nil || !strings.Contains(text, "daily-cap") {
+		t.Fatalf("create with daily cap = %q %v", text, err)
+	}
+	if it, _ := h.s.Get("daily-cap"); it.MaxRunsPerDay != 25 || it.MaxRunsPerHour != automations.DefaultMaxRunsPerHour {
+		t.Fatalf("created limits %+v", it)
+	}
+	// An unrelated update keeps the configured daily cap.
+	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": "daily-cap", "name": "Renamed"}); err != nil {
+		t.Fatal(err)
+	}
+	if it, _ := h.s.Get("daily-cap"); it.MaxRunsPerDay != 25 || it.Name != "Renamed" {
+		t.Fatalf("update preserved %+v", it)
+	}
+	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": "daily-cap", "max_runs_per_day": float64(7)}); err != nil {
+		t.Fatal(err)
+	}
+	text, err = callAs(t, h, "client-1", ToolList, map[string]any{})
+	if err != nil || !strings.Contains(text, `"maxRunsPerDay": 7`) {
+		t.Fatalf("list after update = %q %v", text, err)
+	}
+	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": "daily-cap", "max_runs_per_day": float64(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if it, _ := h.s.Get("daily-cap"); it.MaxRunsPerDay != 0 {
+		t.Fatalf("explicit zero = %+v", it)
+	}
+	if _, err := callAs(t, h, "client-1", ToolCreate, map[string]any{
+		"name": "Too many", "prompt": "Triage.", "trigger": "webhook", "webhook_provider": "generic", "max_runs_per_day": float64(automations.MaxAllowedRunsPerDay + 1),
+	}); err == nil || !strings.Contains(err.Error(), "max_runs_per_day must be between 0 and 1000") {
+		t.Fatalf("over limit error = %v", err)
+	}
+	if _, err := callAs(t, h, "client-1", ToolCreate, map[string]any{
+		"name": "Schedule cap", "prompt": "Triage.", "schedule": "0 9 * * *", "max_runs_per_day": float64(1),
+	}); err == nil || !strings.Contains(err.Error(), "max_runs_per_day is only for webhook") {
+		t.Fatalf("schedule cap error = %v", err)
 	}
 }
 

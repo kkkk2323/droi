@@ -87,9 +87,14 @@ func TestSpawnUnattendedCreatesReadOnlyListenerWithoutWorktree(t *testing.T) {
 	if md["role"] != "agent" || md["unattended"] != "true" || md["workstreamId"] != made.WorkstreamID || md["orchestratorId"] != made.OrchestratorID {
 		t.Fatalf("listener tag metadata %+v", md)
 	}
-	for _, want := range []string{"## Read-only listener", "Do not change code or files", "do not push", "do not create or update tasks", "call report once", "end your turn without calling report"} {
+	for _, want := range []string{"# You are a read-only listener Agent", "Do not change code or files", "do not push", "do not create or update tasks", "do not ask the user questions", "call report once", "end your turn without calling report", "You work directly in"} {
 		if !strings.Contains(ip.SystemPrompt.Append, want) {
 			t.Errorf("listener prompt lacks %q:\n%s", want, ip.SystemPrompt.Append)
+		}
+	}
+	for _, unwanted := range []string{"Always call report when an assignment is done", "write_shared_file writes a file", "Use AskUser", "put long material in the shared folder", "Loop tool", "## Repeatable work"} {
+		if strings.Contains(ip.SystemPrompt.Append, unwanted) {
+			t.Errorf("listener prompt keeps ordinary agent instruction %q:\n%s", unwanted, ip.SystemPrompt.Append)
 		}
 	}
 	a := f.agent(made.WorkstreamID, id)
@@ -148,6 +153,29 @@ func TestUnattendedListenerNeedsNoReportAndLoadsListenerToolsAfterRestart(t *tes
 		}
 	}
 	f.idle(id)
+
+	// A message from the orchestrator does not re-arm Awaiting or produce a
+	// no-report notice for the listener.
+	if _, err := f.call(ToolSendMessage, map[string]any{"agent_id": id, "message": "Review the queue."}, made.OrchestratorID); err != nil {
+		t.Fatal(err)
+	}
+	f.waitFor("listener working on message", func() bool { return working(f.r.Session(id)) })
+	if err := f.d.Notify(id, turnCompleted("completed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Notify(id, map[string]any{"type": "droid_working_state_changed", "newState": "idle"}); err != nil {
+		t.Fatal(err)
+	}
+	f.idle(id)
+	f.barrier(id)
+	if a := f.agent(made.WorkstreamID, id); a.Awaiting {
+		t.Fatalf("message set Awaiting on listener: %+v", a)
+	}
+	for _, m := range f.messages(made.OrchestratorID) {
+		if strings.Contains(m, "Alert watcher") {
+			t.Fatalf("listener message turn sent a no-report notice: %q", m)
+		}
+	}
 
 	// After a restart, the first delivery loads the listener's read-only tools.
 	f.start()
@@ -275,6 +303,31 @@ func TestUnattendedListenerFailuresPauseItsAutomationsAndIgnoreCancelledTurns(t 
 		t.Fatalf("a completed turn did not reset the failure streak: %v", calls)
 	}
 	mu.Unlock()
+
+	// With no Automation to pause, the failure notice must not claim that
+	// Droi paused any.
+	f.mu.Lock()
+	f.pauseByTargets = func(targets []string, reason string) []string {
+		mu.Lock()
+		calls = append(calls, slices.Clone(targets))
+		mu.Unlock()
+		return nil
+	}
+	f.mu.Unlock()
+	finishTurn("model_provider_unavailable", "503")
+	f.waitFor("listener failure with nothing paused", func() bool {
+		for _, m := range f.messages(made.OrchestratorID) {
+			if strings.Contains(m, "It failed 5 turns in a row") && strings.Contains(m, "Nothing was paused.") {
+				return true
+			}
+		}
+		return false
+	})
+	for _, m := range f.messages(made.OrchestratorID) {
+		if strings.Contains(m, "Nothing was paused.") && strings.Contains(m, "Droi paused its automations") {
+			t.Fatalf("notice claimed a pause when nothing was paused: %q", m)
+		}
+	}
 }
 
 func TestArchivingAgentAndWorkstreamPausesAutomationsByAllSessionIDs(t *testing.T) {

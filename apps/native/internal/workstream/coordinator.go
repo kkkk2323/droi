@@ -1207,7 +1207,10 @@ func (c *Coordinator) message(ctx context.Context, w *Workstream, a *Agent, text
 		c.mu.Unlock()
 		return fmt.Errorf("Agent %q is archived.", a.Title)
 	}
-	a.Awaiting, a.ReportedSinceMessage = true, false
+	a.ReportedSinceMessage = false
+	if !a.Unattended {
+		a.Awaiting = true
+	}
 	c.save(w)
 	c.mu.Unlock()
 	turnID, err := c.sendTurn(ctx, id, agentHiddenTools(a), fromOrchestrator(text))
@@ -1835,9 +1838,11 @@ func (c *Coordinator) finalizeTurnEnded(w *Workstream, a *Agent, e hostsession.T
 	defer cancel()
 	if len(listenerPaused) > 0 {
 		names := c.pauseAutomationsForTargets(listenerPaused, l10n.N("Paused because its listener Agent failed repeatedly."))
-		notice := fromAgent(title, e.SessionID) + " It failed " + strconv.Itoa(maxListenerFailures) + " turns in a row, so Droi paused its automations."
+		notice := fromAgent(title, e.SessionID) + " It failed " + strconv.Itoa(maxListenerFailures) + " turns in a row."
 		if len(names) > 0 {
-			notice += " Paused: " + strings.Join(names, ", ") + "."
+			notice += " Droi paused its automations. Paused: " + strings.Join(names, ", ") + "."
+		} else {
+			notice += " Nothing was paused."
 		}
 		if err := c.deliverAgentMessage(ctx, w, e.SessionID, "update", true, notice); err != nil {
 			c.cfg.Log("telling the orchestrator of listener " + e.SessionID + ": " + err.Error())

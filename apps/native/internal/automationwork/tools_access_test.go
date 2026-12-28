@@ -105,7 +105,7 @@ func TestToolSchemasExposeNewFieldsAndDynamicProviders(t *testing.T) {
 	}
 	for _, name := range []string{ToolCreate, ToolUpdate} {
 		props := byName[name]["properties"].(map[string]any)
-		for _, field := range []string{"trigger", "webhook_provider", "target_session_id", "delivery_mode", "payload_filter", "max_runs_per_hour"} {
+		for _, field := range []string{"trigger", "webhook_provider", "target_session_id", "delivery_mode", "payload_filter", "max_runs_per_hour", "max_runs_per_day"} {
 			if _, ok := props[field]; !ok {
 				t.Errorf("%s lacks %s: %v", name, field, props)
 			}
