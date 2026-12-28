@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -27,6 +29,36 @@ const (
 	// declare enormous dimensions and make a decoder allocate gigabytes.
 	imageDecodeMaxPixels = 64 << 20
 )
+
+var errImageTooLarge = errors.New("image dimensions exceed the pixel limit")
+
+// imagePixelsWithinLimit reports whether w×h fits imageDecodeMaxPixels
+// without overflowing.
+func imagePixelsWithinLimit(w, h int) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	return int64(w) <= int64(imageDecodeMaxPixels)/int64(h)
+}
+
+// DecodeImageBitmap decodes data after checking its declared dimensions
+// against imageDecodeMaxPixels, so a small file cannot make the decoder
+// allocate gigabytes.
+func DecodeImageBitmap(data []byte) (bm *ui.Bitmap, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			bm, err = nil, fmt.Errorf("decode image: %v", r)
+		}
+	}()
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if !imagePixelsWithinLimit(cfg.Width, cfg.Height) {
+		return nil, errImageTooLarge
+	}
+	return fullBitmapDecoder(data)
+}
 
 // Decoders are variables so tests can inject a panic, a pause or a call count.
 var (
@@ -230,8 +262,7 @@ func decodeArtifactThumb(img transcript.Image, targetW, targetH int, job *thumbD
 		return nil, 0, 0, false
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
-		int64(cfg.Width)*int64(cfg.Height) > imageDecodeMaxPixels {
+	if err != nil || !imagePixelsWithinLimit(cfg.Width, cfg.Height) {
 		return nil, 0, 0, false
 	}
 	w, h := cfg.Width, cfg.Height
@@ -269,8 +300,7 @@ func decodeFullBitmap(img transcript.Image, job *fullDecodeJob) (bm *ui.Bitmap) 
 		return nil
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
-		int64(cfg.Width)*int64(cfg.Height) > imageDecodeMaxPixels {
+	if err != nil || !imagePixelsWithinLimit(cfg.Width, cfg.Height) {
 		return nil
 	}
 	if job.canceled.Load() {

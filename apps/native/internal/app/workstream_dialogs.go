@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -985,13 +986,24 @@ type archiveAgentForceState struct {
 	archiving bool
 }
 
+type filePreviewKind uint8
+
+const (
+	filePreviewText filePreviewKind = iota
+	filePreviewImage
+	filePreviewBinary
+)
+
 type filePreviewState struct {
-	wsID    string
-	path    string
-	content string
-	err     string
-	loading bool
-	gen     uint64
+	wsID      string
+	path      string
+	localPath string
+	kind      filePreviewKind
+	content   string
+	image     *ui.Bitmap
+	err       string
+	loading   bool
+	gen       uint64
 }
 
 func (a *App) renameAgentDialog() {
@@ -1134,6 +1146,10 @@ func (a *App) remoteFilePreviewDialog() {
 					k.Text(L("Loading file…"), k.Dense(12, 13), 18).Role(ui.RoleStatus).Style(s.TextColor(t.MutedForeground))
 				case st.err != "":
 					k.Text(st.err, k.Dense(12, 13), 18).Role(ui.RoleStatus).Style(s.TextColor(t.DestructiveForeground))
+				case st.kind == filePreviewImage && st.image != nil:
+					a.remoteFilePreviewImage(k, st)
+				case st.kind == filePreviewBinary:
+					a.remoteFilePreviewBinary(k, st)
 				default:
 					ui.ScrollView().Style(
 						s.Grow(1), s.MinHeight(0), s.Padding(k.Px(10)),
@@ -1146,5 +1162,55 @@ func (a *App) remoteFilePreviewDialog() {
 				}
 			})
 		})
+	})
+}
+
+func (a *App) remoteFilePreviewImage(k *kit.Kit, st *filePreviewState) {
+	t := k.T
+	bm := st.image
+	if bm == nil {
+		return
+	}
+	w, h := bm.Size()
+	sz := ui.Current().Size()
+	dim := ui.NewMemo(func() [2]float32 {
+		win := sz.Get()
+		panelW := min(k.Px(640), win.Width-k.Px(32))
+		panelH := min(k.Px(520), win.Height-k.Px(48))
+		availW := max(panelW-2*k.Px(16)-2*k.Px(10), k.Px(1))
+		availH := max(panelH-2*k.Px(16)-k.Px(26)-k.Px(10)-2*k.Px(10), k.Px(1))
+		scale := float32(1)
+		if w > 0 && h > 0 {
+			scale = min(scale, availW/float32(w), availH/float32(h))
+		}
+		return [2]float32{float32(max(w, 1)) * scale, float32(max(h, 1)) * scale}
+	})
+	ui.Column().Style(
+		s.Grow(1), s.MinHeight(0), s.Padding(k.Px(10)),
+		theme.Surface(t.Background, t.Border, k.Px(8)),
+		s.Align(s.Center), s.Justify(s.Center),
+	).Children(func() {
+		ui.Image(bm).Fit(ui.Contain).Label(filepath.Base(st.path)).Style(
+			s.Width(func() s.Length { return s.Px(dim.Get()[0]) }),
+			s.Height(func() s.Length { return s.Px(dim.Get()[1]) }),
+			s.Radius(k.Px(6)),
+		)
+	})
+}
+
+func (a *App) remoteFilePreviewBinary(k *kit.Kit, st *filePreviewState) {
+	t := k.T
+	ui.Column().Style(
+		s.Grow(1), s.MinHeight(0), s.Padding(k.Px(10)),
+		theme.Surface(t.Background, t.Border, k.Px(8)),
+		s.Align(s.Center), s.Justify(s.Center), s.Gap(k.Px(10)),
+	).Children(func() {
+		k.Text(L("This file can't be previewed"), k.Dense(12, 13), 18).Style(s.TextColor(t.MutedForeground))
+		if st.localPath != "" && a.cfg.OpenPath != nil {
+			p := st.localPath
+			k.SmallButton(kit.Outline, L("Open with default app"), "arrow-up-right").OnClick(func() {
+				go func() { _ = a.cfg.OpenPath(p) }()
+			})
+		}
 	})
 }

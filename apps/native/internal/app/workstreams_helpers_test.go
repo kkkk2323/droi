@@ -36,6 +36,7 @@ type fakeWorkstreams struct {
 	archiveErr     error
 	interrupted    []string
 	interruptFail  map[string]error
+	interruptGates map[string]chan struct{}
 	renamed        []gateway.WorkstreamAgentAction
 	agentArch      []gateway.WorkstreamAgentAction
 	archConflict   *gateway.ConflictError
@@ -46,6 +47,8 @@ type fakeWorkstreams struct {
 	ledgersErr     error
 	sharedFiles    []gateway.SharedFileEntry
 	sharedData     map[string]gateway.SharedFileContent
+	readErrs       map[string]error
+	readGates      map[string]chan struct{}
 	changed        func()
 }
 
@@ -56,10 +59,20 @@ func (f *fakeWorkstreams) OnChange(fn func()) func() {
 	return func() {}
 }
 
-func (f *fakeWorkstreams) InterruptAgent(_ context.Context, wsID, agentID string) error {
+func (f *fakeWorkstreams) InterruptAgent(ctx context.Context, wsID, agentID string) error {
+	f.mu.Lock()
+	f.interrupted = append(f.interrupted, wsID+"/"+agentID)
+	gate := f.interruptGates[agentID]
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.interrupted = append(f.interrupted, wsID+"/"+agentID)
 	if f.interruptFail != nil {
 		return f.interruptFail[agentID]
 	}
@@ -163,13 +176,24 @@ func (f *fakeWorkstreams) ListSharedFiles(_ context.Context, _ string, _ string)
 	return slices.Clone(f.sharedFiles), nil
 }
 
-func (f *fakeWorkstreams) ReadSharedFile(_ context.Context, _ string, rel string) (gateway.SharedFileContent, error) {
+func (f *fakeWorkstreams) ReadSharedFile(ctx context.Context, _ string, rel string) (gateway.SharedFileContent, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.sharedData != nil {
-		if c, ok := f.sharedData[rel]; ok {
-			return c, nil
+	gate := f.readGates[rel]
+	c, ok := f.sharedData[rel]
+	err := f.readErrs[rel]
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return gateway.SharedFileContent{}, ctx.Err()
 		}
+	}
+	if err != nil {
+		return gateway.SharedFileContent{}, err
+	}
+	if ok {
+		return c, nil
 	}
 	return gateway.SharedFileContent{}, gateway.ErrNotFound
 }

@@ -147,7 +147,7 @@ var toolList = []map[string]any{
 	},
 	{
 		"name":        ToolCreateTask,
-		"description": "Create a structured task in the workstream shared folder.",
+		"description": "Create a structured task under tasks/<id>/task.json in the workstream shared folder. Links may point to an agent session, a pull request, a shared file, a page or an experiment.",
 		"inputSchema": object(map[string]any{
 			"title":  map[string]any{"type": "string", "description": "Task title (1..300 characters)."},
 			"notes":  map[string]any{"type": "string", "description": "Optional detailed task notes."},
@@ -173,7 +173,7 @@ var toolList = []map[string]any{
 	},
 	{
 		"name":        ToolUpdateTask,
-		"description": "Update a structured task's fields, status, stage, notes, or links.",
+		"description": "Update a structured task: set its title, notes, status, stage or fields, and add or remove links. Use in_review while the task waits on the user (a question, a spec or plan to approve, a pull request to review or merge); set in_progress when work resumes, done when it is delivered, and canceled when it is dropped. notes replaces the whole text, so read the task first and keep what still applies. remove_links matches a link by type and value; to change a label, remove the old link and add the new one in the same call.",
 		"inputSchema": object(map[string]any{
 			"task_id":          map[string]any{"type": "string", "description": "Task id such as TASK-1."},
 			"title":            map[string]any{"type": "string"},
@@ -188,7 +188,7 @@ var toolList = []map[string]any{
 	},
 	{
 		"name":        ToolDeleteTask,
-		"description": "Delete a structured task folder by id.",
+		"description": "Delete a task folder by id. Use it only for a task created by mistake or a duplicate; mark finished or dropped work with update_task instead.",
 		"inputSchema": object(map[string]any{
 			"task_id": map[string]any{"type": "string", "description": "Task id such as TASK-1."},
 		}, "task_id"),
