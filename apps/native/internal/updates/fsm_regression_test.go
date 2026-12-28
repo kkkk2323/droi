@@ -158,7 +158,9 @@ func TestUpdaterCheckInstallSkipDoNotClobberPreflight(t *testing.T) {
 	wg.Add(3)
 	go func() { defer wg.Done(); _ = u.Check(context.Background()) }()
 	go func() { defer wg.Done(); _ = u.Install(context.Background()) }()
-	go func() { defer wg.Done(); u.Skip("1.0.0") }()
+	// A Skip of another version leaves this preflight running; skipping the
+	// version being installed aborts it (TestSkipDuringPreflightAbortsInstall).
+	go func() { defer wg.Done(); u.Skip("0.9.0") }()
 	wg.Wait()
 
 	if st := u.State(); st.Status != Checking {

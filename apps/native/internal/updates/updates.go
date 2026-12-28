@@ -81,7 +81,14 @@ type Updater struct {
 	// release finishes; waitingInstall is whether Install is waiting for it.
 	quietDone      chan struct{}
 	waitingInstall bool
-	listeners      []func(State)
+	// installAbort is closed by Skip to cancel an Install that has not
+	// started downloading; installVersion is the version it targets.
+	installAbort   chan struct{}
+	installVersion string
+	// waitSignal, when set by tests, receives when Install starts waiting
+	// for a quiet check.
+	waitSignal chan struct{}
+	listeners  []func(State)
 }
 
 func New(src Source) *Updater { return &Updater{src: src, state: State{Status: Idle}} }
@@ -158,12 +165,22 @@ func (u *Updater) check(ctx context.Context) (State, Release) {
 	return next, rel
 }
 
+// clearInstallLocked clears the in-flight Install flags. It expects u.mu
+// held.
+func (u *Updater) clearInstallLocked() {
+	u.installing = false
+	u.waitingInstall = false
+	u.installAbort = nil
+	u.installVersion = ""
+}
+
 // Install checks once more for the latest release, then downloads it and
 // puts it in place; the app runs it after a relaunch. The check has a short
 // timeout and falls back to the cached release when it fails, so a network
 // hiccup does not block installing. If a quiet background recheck is in
 // flight while the release is Available, Install waits for it and reuses
-// its result instead of dropping the click.
+// its result instead of dropping the click. Skip cancels an Install until
+// it starts downloading.
 func (u *Updater) Install(ctx context.Context) State {
 	u.mu.Lock()
 	cached := u.release
@@ -178,10 +195,23 @@ func (u *Updater) Install(ctx context.Context) State {
 		u.mu.Unlock()
 		return s
 	}
+	version := cached.Version()
+	if u.state.Status == Available && u.state.Version != "" {
+		version = u.state.Version
+	}
+	abort := make(chan struct{})
+	u.installing = true
+	u.installVersion = version
+	u.installAbort = abort
 	if u.checking && u.quietDone != nil {
-		u.installing = true
 		u.waitingInstall = true
 		done := u.quietDone
+		if u.waitSignal != nil {
+			select {
+			case u.waitSignal <- struct{}{}:
+			default:
+			}
+		}
 		u.mu.Unlock()
 
 		timer := time.NewTimer(installRefreshTimeout)
@@ -190,24 +220,27 @@ func (u *Updater) Install(ctx context.Context) State {
 		select {
 		case <-done:
 			finished = true
+		case <-abort:
 		case <-ctx.Done():
-			u.mu.Lock()
-			u.waitingInstall = false
-			u.installing = false
-			s := u.state
-			u.mu.Unlock()
-			return s
 		case <-timer.C:
 		}
 
 		u.mu.Lock()
-		u.waitingInstall = false
+		select {
+		case <-abort:
+			u.clearInstallLocked()
+			s := u.state
+			u.mu.Unlock()
+			return s
+		default:
+		}
 		if ctx.Err() != nil {
-			u.installing = false
+			u.clearInstallLocked()
 			s := u.state
 			u.mu.Unlock()
 			return s
 		}
+		u.waitingInstall = false
 		if !finished && u.quietDone == done {
 			// The quiet check is still running; install the cached release
 			// now and let its late result be discarded.
@@ -218,7 +251,7 @@ func (u *Updater) Install(ctx context.Context) State {
 			return u.downloadLocked(ctx, rel)
 		}
 		if u.state.Status == UpToDate && u.release == nil {
-			u.installing = false
+			u.clearInstallLocked()
 			s := u.state
 			u.mu.Unlock()
 			return s
@@ -230,35 +263,62 @@ func (u *Updater) Install(ctx context.Context) State {
 		return u.downloadLocked(ctx, rel)
 	}
 	prev := u.state
-	u.installing = true
 	u.checking = true
 	ls := u.setLocked(State{Status: Checking})
 	u.mu.Unlock()
 	notify(ls, State{Status: Checking})
 
 	checkCtx, cancel := context.WithTimeout(ctx, installRefreshTimeout)
-	fresh, err := u.src.Check(checkCtx)
+	resCh := make(chan checkResult, 1)
+	go func() {
+		rel, err := u.src.Check(checkCtx)
+		resCh <- checkResult{rel, err}
+	}()
+	var fresh Release
+	var err error
+	select {
+	case r := <-resCh:
+		fresh, err = r.rel, r.err
+	case <-abort:
+	case <-ctx.Done():
+	case <-checkCtx.Done():
+		if ctx.Err() == nil {
+			err = checkCtx.Err()
+		}
+	}
 	cancel()
 
 	u.mu.Lock()
 	u.checking = false
-	if u.state.Status != Checking {
-		u.installing = false
+	aborted := false
+	select {
+	case <-abort:
+		aborted = true
+	default:
+	}
+	if aborted {
+		u.clearInstallLocked()
 		s := u.state
 		u.mu.Unlock()
 		return s
 	}
 	if ctx.Err() != nil {
-		u.installing = false
+		u.clearInstallLocked()
 		ls = u.setLocked(prev)
 		u.mu.Unlock()
 		notify(ls, prev)
 		return prev
 	}
+	if u.state.Status != Checking {
+		u.clearInstallLocked()
+		s := u.state
+		u.mu.Unlock()
+		return s
+	}
 	rel := cached
 	if err == nil {
 		if fresh == nil {
-			u.installing = false
+			u.clearInstallLocked()
 			u.release = nil
 			next := State{Status: UpToDate}
 			ls = u.setLocked(next)
@@ -272,9 +332,17 @@ func (u *Updater) Install(ctx context.Context) State {
 	return u.downloadLocked(ctx, rel)
 }
 
+type checkResult struct {
+	rel Release
+	err error
+}
+
 // downloadLocked starts installing rel and returns the final state. It
 // expects u.mu held and u.installing set.
 func (u *Updater) downloadLocked(ctx context.Context, rel Release) State {
+	u.waitingInstall = false
+	u.installAbort = nil
+	u.installVersion = ""
 	v, notes := rel.Version(), rel.Notes()
 	downloading := State{Status: Downloading, Version: v, Notes: notes}
 	ls := u.setLocked(downloading)
@@ -300,7 +368,7 @@ func (u *Updater) downloadLocked(ctx context.Context, rel Release) State {
 		}
 	})
 	u.mu.Lock()
-	u.installing = false
+	u.clearInstallLocked()
 	var next State
 	if err != nil {
 		next = State{Status: Failed, Message: l10n.L("The update did not install: %s", err.Error())}
@@ -372,6 +440,7 @@ func (u *Updater) BackgroundCheck(ctx context.Context) State {
 		}
 		u.release = rel
 		s := u.state
+		wasIdle := s.Status == Idle
 		if rel.Version() != prev.Version {
 			next := State{Status: Available, Version: rel.Version(), Notes: rel.Notes()}
 			ls := u.setLocked(next)
@@ -382,7 +451,7 @@ func (u *Updater) BackgroundCheck(ctx context.Context) State {
 			u.mu.Unlock()
 		}
 		close(done)
-		if waiting {
+		if waiting || wasIdle {
 			return u.State()
 		}
 		if s.Status != Available {
@@ -430,11 +499,29 @@ func (u *Updater) afterBackgroundAvailable(ctx context.Context, s State, rel Rel
 }
 
 // Skip keeps background checks from offering or installing version, as
-// Skip this version asks; a check by hand still offers it.
+// Skip this version asks; a check by hand still offers it. An Install that
+// is waiting for a quiet check or its preflight is canceled when Skip
+// names its version, but one already downloading is left alone.
 func (u *Updater) Skip(version string) {
 	u.mu.Lock()
 	u.skipped = version
+	aborted := false
+	if version != "" && u.installing && u.installAbort != nil &&
+		u.state.Status != Downloading && u.state.Status != Ready &&
+		(version == u.installVersion ||
+			u.state.Status == Available && u.state.Version == version ||
+			u.release != nil && u.release.Version() == version) {
+		close(u.installAbort)
+		u.installAbort = nil
+		aborted = true
+	}
 	if version != "" && u.state.Status == Available && u.state.Version == version {
+		ls := u.setLocked(State{Status: Idle})
+		u.mu.Unlock()
+		notify(ls, State{Status: Idle})
+		return
+	}
+	if aborted && u.state.Status == Checking {
 		ls := u.setLocked(State{Status: Idle})
 		u.mu.Unlock()
 		notify(ls, State{Status: Idle})

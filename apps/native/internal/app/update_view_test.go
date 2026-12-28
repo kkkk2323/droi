@@ -228,6 +228,50 @@ func TestUpdateClickDuringQuietBackgroundCheckInstalls(t *testing.T) {
 	h.assertClean()
 }
 
+// Clicking Skip while Install waits for the quiet background recheck
+// cancels that install; a newer release the check finds is offered again.
+func TestSkipDuringQuietBackgroundCheckCancelsInstall(t *testing.T) {
+	focused, relaunched := true, 0
+	src := &blockingCheckSource{
+		first:   versionedRelease{v: "9.9.8", notes: "- First change"},
+		second:  versionedRelease{v: "9.9.9", notes: "- Second change"},
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	u := updates.New(src)
+	h := newHarnessWith(t, fakedaemon.Scenario{}, "", func(cfg *Config) {
+		cfg.Updater = u
+		cfg.Relaunch = func() { relaunched++ }
+		cfg.Focused = func() bool { return focused }
+	})
+	u.Check(context.Background())
+	h.settle()
+	bgDone := make(chan updates.State, 1)
+	go func() { bgDone <- u.BackgroundCheck(context.Background()) }()
+	<-src.entered
+	h.settle()
+	h.click("Update")
+	h.settle()
+	h.click("Skip this version")
+	h.settle()
+	if s := u.State(); s.Status != updates.Idle {
+		t.Fatalf("state after Skip: %+v", s)
+	}
+	if h.hasText("Droi 9.9.8 is available") || h.hasText("Droi 9.9.8 is ready") {
+		t.Fatalf("skipped version stayed on the card: %q", h.tt.Texts())
+	}
+	close(src.release)
+	<-bgDone
+	h.settle()
+	if s := u.State(); s.Status != updates.Available || s.Version != "9.9.9" {
+		t.Fatalf("state after quiet check: %+v", s)
+	}
+	if !h.hasText("Droi 9.9.9 is available") || h.hasText("Droi 9.9.9 is ready") {
+		t.Fatalf("newer release was not offered for Update: %q", h.tt.Texts())
+	}
+	h.assertClean()
+}
+
 // Skipping one version still lets a newer one show the card again.
 func TestSkipOldVersionStillShowsANewerRelease(t *testing.T) {
 	focused, relaunched := true, 0

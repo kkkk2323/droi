@@ -317,17 +317,6 @@ func TestAutomaticBackgroundInstallDoesNotRecheck(t *testing.T) {
 	}
 }
 
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
 // Clicking Update while the quiet background recheck is still running
 // waits for it, installs the release it finds, and never installs twice
 // when automatic updates are on.
@@ -358,13 +347,10 @@ func TestInstallDuringQuietBackgroundCheckWaitsAndInstalls(t *testing.T) {
 		t.Fatalf("quiet check changed state: %+v", s)
 	}
 
+	u.waitSignal = make(chan struct{}, 1)
 	installDone := make(chan State, 1)
 	go func() { installDone <- u.Install(context.Background()) }()
-	waitFor(t, "Install to wait for the quiet check", func() bool {
-		u.mu.Lock()
-		defer u.mu.Unlock()
-		return u.waitingInstall
-	})
+	<-u.waitSignal
 	if s := u.State(); s.Status != Available {
 		t.Fatalf("state during wait: %+v", s)
 	}
@@ -380,6 +366,309 @@ func TestInstallDuringQuietBackgroundCheckWaitsAndInstalls(t *testing.T) {
 	if firstInstalls.Load() != 0 || secondInstalls.Load() != 1 {
 		t.Fatalf("installs first=%d second=%d, want 0 and 1", firstInstalls.Load(), secondInstalls.Load())
 	}
+	assertInstallFlagsClear(t, u)
+}
+
+func assertInstallFlagsClear(t *testing.T, u *Updater) {
+	t.Helper()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.installing || u.waitingInstall || u.installAbort != nil || u.installVersion != "" {
+		t.Fatalf("install flags left set: installing=%v waiting=%v abort=%v version=%q",
+			u.installing, u.waitingInstall, u.installAbort != nil, u.installVersion)
+	}
+}
+
+// Waiting for the quiet check handles the same version, nil and an error.
+func TestInstallDuringQuietWaitResults(t *testing.T) {
+	cases := []struct {
+		name    string
+		result  func(*atomic.Int32) (Release, error)
+		status  Status
+		version string
+		install int32
+	}{
+		{
+			name: "same version",
+			result: func(installs *atomic.Int32) (Release, error) {
+				return fakeRelease{v: "1.0.0", notes: "new notes", installs: installs}, nil
+			},
+			status:  Ready,
+			version: "1.0.0",
+			install: 1,
+		},
+		{
+			name:   "nil",
+			result: func(*atomic.Int32) (Release, error) { return nil, nil },
+			status: UpToDate,
+		},
+		{
+			name: "error",
+			result: func(*atomic.Int32) (Release, error) {
+				return nil, errors.New("offline")
+			},
+			status:  Ready,
+			version: "1.0.0",
+			install: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var installs atomic.Int32
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			src := &funcSource{fn: func(_ context.Context, n int) (Release, error) {
+				if n == 1 {
+					return fakeRelease{v: "1.0.0", installs: &installs}, nil
+				}
+				close(entered)
+				<-release
+				return tc.result(&installs)
+			}}
+			u := New(src)
+			u.Check(context.Background())
+			bgDone := make(chan State, 1)
+			go func() { bgDone <- u.BackgroundCheck(context.Background()) }()
+			<-entered
+
+			u.waitSignal = make(chan struct{}, 1)
+			installDone := make(chan State, 1)
+			go func() { installDone <- u.Install(context.Background()) }()
+			<-u.waitSignal
+			close(release)
+			final := <-installDone
+			<-bgDone
+			if final.Status != tc.status || final.Version != tc.version {
+				t.Fatalf("final=%+v, want %s %q", final, tc.status, tc.version)
+			}
+			if installs.Load() != tc.install {
+				t.Fatalf("installed %d times, want %d", installs.Load(), tc.install)
+			}
+			if src.Calls() != 2 {
+				t.Fatalf("source checked %d times, want 2", src.Calls())
+			}
+			assertInstallFlagsClear(t, u)
+		})
+	}
+}
+
+// Skipping the version while Install waits cancels it. A newer release
+// found by the same check is offered again, not installed automatically.
+func TestSkipDuringQuietWaitAbortsInstall(t *testing.T) {
+	t.Run("same version", func(t *testing.T) {
+		var installs atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		src := &funcSource{fn: func(_ context.Context, n int) (Release, error) {
+			if n == 1 {
+				return fakeRelease{v: "1.0.0", installs: &installs}, nil
+			}
+			close(entered)
+			<-release
+			return fakeRelease{v: "1.0.0", installs: &installs}, nil
+		}}
+		u := New(src)
+		u.SetAutomatic(true)
+		u.Check(context.Background())
+		bgDone := make(chan State, 1)
+		go func() { bgDone <- u.BackgroundCheck(context.Background()) }()
+		<-entered
+
+		u.waitSignal = make(chan struct{}, 1)
+		installDone := make(chan State, 1)
+		go func() { installDone <- u.Install(context.Background()) }()
+		<-u.waitSignal
+		u.Skip("1.0.0")
+		if s := <-installDone; s.Status != Idle {
+			t.Fatalf("install after skip: %+v", s)
+		}
+		close(release)
+		<-bgDone
+		if s := u.State(); s.Status != Idle {
+			t.Fatalf("state after quiet result: %+v", s)
+		}
+		if installs.Load() != 0 {
+			t.Fatalf("installed %d times", installs.Load())
+		}
+		assertInstallFlagsClear(t, u)
+	})
+	t.Run("newer version", func(t *testing.T) {
+		var installs atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		src := &funcSource{fn: func(_ context.Context, n int) (Release, error) {
+			if n == 1 {
+				return fakeRelease{v: "1.0.0", installs: &installs}, nil
+			}
+			close(entered)
+			<-release
+			return fakeRelease{v: "2.0.0", notes: "new", installs: &installs}, nil
+		}}
+		u := New(src)
+		u.SetAutomatic(true)
+		u.Check(context.Background())
+		bgDone := make(chan State, 1)
+		go func() { bgDone <- u.BackgroundCheck(context.Background()) }()
+		<-entered
+
+		u.waitSignal = make(chan struct{}, 1)
+		installDone := make(chan State, 1)
+		go func() { installDone <- u.Install(context.Background()) }()
+		<-u.waitSignal
+		u.Skip("1.0.0")
+		if s := <-installDone; s.Status != Idle {
+			t.Fatalf("install after skip: %+v", s)
+		}
+		close(release)
+		<-bgDone
+		if s := u.State(); s.Status != Available || s.Version != "2.0.0" || s.Notes != "new" {
+			t.Fatalf("newer release after skip: %+v", s)
+		}
+		if installs.Load() != 0 {
+			t.Fatalf("installed %d times", installs.Load())
+		}
+		assertInstallFlagsClear(t, u)
+	})
+}
+
+// Skipping during Install's preflight aborts it and leaves Idle, even if
+// the source ignores the canceled request.
+func TestSkipDuringPreflightAbortsInstall(t *testing.T) {
+	var installs atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	src := &funcSource{fn: func(_ context.Context, n int) (Release, error) {
+		if n == 1 {
+			return fakeRelease{v: "1.0.0", installs: &installs}, nil
+		}
+		close(entered)
+		<-release
+		return fakeRelease{v: "2.0.0", installs: &installs}, nil
+	}}
+	u := New(src)
+	u.Check(context.Background())
+	installDone := make(chan State, 1)
+	go func() { installDone <- u.Install(context.Background()) }()
+	<-entered
+	if s := u.State(); s.Status != Checking {
+		t.Fatalf("state during preflight: %+v", s)
+	}
+	u.Skip("1.0.0")
+	if s := u.State(); s.Status != Idle {
+		t.Fatalf("state after skip: %+v", s)
+	}
+	select {
+	case s := <-installDone:
+		if s.Status != Idle {
+			t.Fatalf("install after skip: %+v", s)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Install did not return after Skip")
+	}
+	close(release)
+	if installs.Load() != 0 {
+		t.Fatalf("installed %d times", installs.Load())
+	}
+	assertInstallFlagsClear(t, u)
+}
+
+// Two concurrent manual Install calls and a concurrent Check during the
+// quiet wait: only the first Install proceeds.
+func TestConcurrentInstallsAndCheckDuringQuietWait(t *testing.T) {
+	var firstInstalls, secondInstalls atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	src := &funcSource{fn: func(_ context.Context, n int) (Release, error) {
+		if n == 1 {
+			return fakeRelease{v: "1.0.0", installs: &firstInstalls}, nil
+		}
+		if n == 2 {
+			close(entered)
+			<-release
+			return fakeRelease{v: "2.0.0", installs: &secondInstalls}, nil
+		}
+		return fakeRelease{v: "2.0.0", installs: &secondInstalls}, nil
+	}}
+	u := New(src)
+	u.Check(context.Background())
+	bgDone := make(chan State, 1)
+	go func() { bgDone <- u.BackgroundCheck(context.Background()) }()
+	<-entered
+
+	u.waitSignal = make(chan struct{}, 1)
+	installDone := make(chan State, 1)
+	go func() { installDone <- u.Install(context.Background()) }()
+	<-u.waitSignal
+	if s := u.Install(context.Background()); s.Status != Available {
+		t.Fatalf("second Install=%+v, want Available", s)
+	}
+	if s := u.Check(context.Background()); s.Status != Available {
+		t.Fatalf("Check during wait=%+v, want Available", s)
+	}
+	if src.Calls() != 2 {
+		t.Fatalf("source checked %d times during wait, want 2", src.Calls())
+	}
+	close(release)
+	final := <-installDone
+	<-bgDone
+	if final.Status != Ready || final.Version != "2.0.0" {
+		t.Fatalf("final=%+v, want Ready 2.0.0", final)
+	}
+	if firstInstalls.Load() != 0 || secondInstalls.Load() != 1 {
+		t.Fatalf("installs first=%d second=%d, want 0 and 1", firstInstalls.Load(), secondInstalls.Load())
+	}
+	assertInstallFlagsClear(t, u)
+}
+
+// A quiet result arriving while the fallback download is still running is
+// discarded instead of clobbering Downloading.
+func TestLateQuietResultDuringDownloadingIsDiscarded(t *testing.T) {
+	old := installRefreshTimeout
+	installRefreshTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { installRefreshTimeout = old })
+
+	first := &blockingRelease{v: "1.0.0", entered: make(chan struct{}, 1), release: make(chan struct{})}
+	second := &blockingRelease{v: "2.0.0", entered: make(chan struct{}, 1), release: make(chan struct{})}
+	close(second.release)
+	entered := make(chan struct{})
+	bgRelease := make(chan struct{})
+	src := &funcSource{fn: func(_ context.Context, n int) (Release, error) {
+		if n == 1 {
+			return first, nil
+		}
+		close(entered)
+		<-bgRelease
+		return second, nil
+	}}
+	u := New(src)
+	u.Check(context.Background())
+	bgDone := make(chan State, 1)
+	go func() { bgDone <- u.BackgroundCheck(context.Background()) }()
+	<-entered
+
+	installDone := make(chan State, 1)
+	go func() { installDone <- u.Install(context.Background()) }()
+	<-first.entered
+	if s := u.State(); s.Status != Downloading || s.Version != "1.0.0" {
+		t.Fatalf("state while downloading: %+v", s)
+	}
+	close(bgRelease)
+	<-bgDone
+	if s := u.State(); s.Status != Downloading || s.Version != "1.0.0" {
+		t.Fatalf("late quiet result clobbered downloading: %+v", s)
+	}
+	if second.calls.Load() != 0 {
+		t.Fatalf("late release installed %d times", second.calls.Load())
+	}
+	close(first.release)
+	final := <-installDone
+	if final.Status != Ready || final.Version != "1.0.0" {
+		t.Fatalf("final=%+v, want Ready 1.0.0", final)
+	}
+	if first.calls.Load() != 1 {
+		t.Fatalf("first release installed %d times, want 1", first.calls.Load())
+	}
+	assertInstallFlagsClear(t, u)
 }
 
 // If the quiet background recheck takes longer than the install preflight
