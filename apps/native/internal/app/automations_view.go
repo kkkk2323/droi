@@ -667,9 +667,9 @@ func (a *App) loadDeliveries(id string, force bool) {
 	}()
 }
 
-// loadTargetSessions reads this computer's Workstreams, for the editor's
-// existing-session picker. A failure leaves the picker empty and the
-// session id can still be pasted.
+// loadTargetSessions reads this computer's Workstreams, so a bound
+// Automation shows a readable delivery target. A failure falls back to the
+// session title or a short id.
 func (a *App) loadTargetSessions() {
 	st := &a.automations
 	st.init()
@@ -692,6 +692,35 @@ func (a *App) loadTargetSessions() {
 			st.targetsSig.Set(list)
 		})
 	}()
+}
+
+// targetLabel is a delivery target's readable name: the Workstream and the
+// orchestrator or agent, else the Session's title, else a short id.
+func (a *App) targetLabel(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	for _, w := range a.automations.targetsSig.Get() {
+		title := trimOr(w.Title, w.ID)
+		if w.OrchestratorID == id {
+			return title + " · " + L("Orchestrator")
+		}
+		for _, ag := range w.Agents {
+			if ag.SessionID == id {
+				return title + " · " + trimOr(ag.Title, ag.SessionID)
+			}
+		}
+	}
+	if s := findSummary(a.allListed(), id); s != nil {
+		if title := strings.TrimSpace(s.Title); title != "" {
+			return title
+		}
+	}
+	if len(id) <= 12 {
+		return id
+	}
+	return id[:8] + "…"
 }
 
 // automationTrouble is what went wrong with a request of the Automation
@@ -1968,6 +1997,9 @@ func (a *App) automationView(id string) {
 	c.Post(func() {
 		a.loadRuns(id, false)
 		a.loadDeliveries(id, false)
+		if e := a.findAutomationNow(id); e != nil && e.TargetSessionID != "" {
+			a.loadTargetSessions()
+		}
 	})
 	if a.following() {
 		// Another computer's Host tells of no change: read the runs again
@@ -2191,21 +2223,14 @@ func (a *App) automationView(id string) {
 			a.daemonRunList(L("Earlier runs in Factory"), earlier)
 		})
 	})
-	a.fact(L("Deliver to"), func() {
-		ui.Show(func() bool { return cur().TargetSessionID == "" }, func() {
-			k.Text(L("New session each run"), 13, 20).Style(s.SingleLine(true))
-		}, func() {
-			ui.Column().Style(s.Gap(k.Px(2)), s.Grow(1), s.MinWidth(0)).Children(func() {
-				kit.TextOf(k, func() string { return cur().TargetSessionID }, 12, 18).Style(
-					s.Font(k.Mono), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
-				)
-				kit.TextOf(k, func() string {
-					if cur().DeliveryMode == automations.DeliveryModeNotice {
-						return L("Notice only")
-					}
-					return L("Wake the session")
-				}, 12, 18).Style(s.TextColor(t.MutedForeground), s.SingleLine(true))
-			})
+	ui.Show(func() bool { return cur().TargetSessionID != "" }, func() {
+		a.fact(L("Deliver to"), func() {
+			kit.TextOf(k, func() string { return a.targetLabel(cur().TargetSessionID) }, 13, 20).Style(
+				s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+			)
+		})
+		a.fact(L("Delivery"), func() {
+			kit.TextOf(k, func() string { return deliveryModeLabel(cur().DeliveryMode) }, 13, 20).Style(s.SingleLine(true))
 		})
 	})
 	a.deliveriesList(id)
@@ -2330,6 +2355,13 @@ func (a *App) deleteDialog() {
 					func() { a.Go(Route{Name: "automations"}) })
 			})
 	})
+}
+
+func deliveryModeLabel(mode string) string {
+	if mode == automations.DeliveryModeNotice {
+		return L("Notice only")
+	}
+	return L("Wake the session")
 }
 
 // deliveryStatusLabel is a delivery's status in the window's language.
@@ -2742,29 +2774,8 @@ func (a *App) automationEditor(id string) {
 		}
 	}
 	f := newAutomationForm(initial)
-	ui.Current().Post(func() { a.loadTargetSessions() })
-
-	targetOpts := func() []kit.Option {
-		opts := []kit.Option{}
-		for _, w := range a.automations.targetsSig.Get() {
-			if w.ArchivedAt != "" {
-				continue
-			}
-			title := trimOr(w.Title, w.ID)
-			if w.OrchestratorID != "" {
-				opts = append(opts, kit.Option{Value: w.OrchestratorID, Label: title + " · " + L("Orchestrator")})
-			}
-			for _, ag := range w.Agents {
-				if ag.SessionID != "" && ag.ArchivedAt == "" {
-					opts = append(opts, kit.Option{Value: ag.SessionID, Label: title + " · " + trimOr(ag.Title, ag.SessionID)})
-				}
-			}
-		}
-		cur := f.targetSig.Get()
-		if cur != "" && !slices.ContainsFunc(opts, func(o kit.Option) bool { return o.Value == cur }) {
-			opts = append(opts, kit.Option{Value: cur, Label: cur})
-		}
-		return opts
+	if initial != nil && initial.TargetSessionID != "" {
+		ui.Current().Post(func() { a.loadTargetSessions() })
 	}
 
 	choices := func() []models.Choice {
@@ -2878,43 +2889,17 @@ func (a *App) automationEditor(id string) {
 					kit.AreaStyle{Pad: [4]float32{8, 12, 8, 12}, Size: 14, Line: 20, MinLines: 5, Color: t.Foreground})
 			})
 		})
-		a.formField(L("Deliver to"), func() string {
-			if f.targetModeSig.Get() == "existing" {
-				return L("Only Workstream sessions on this computer can be delivered to. A handed-off session is followed to its current one.")
-			}
-			return L("Each run starts a new session of its own.")
-		}, problem("target"), func() {
-			ui.Row().Children(func() {
-				k.SegmentedWith(L("Deliver to"), f.targetModeSig.Get, func() []kit.Option {
-					return []kit.Option{
-						{Value: "new", Label: L("New session")},
-						{Value: "existing", Label: L("Existing session")},
-					}
-				}, func(next string) {
-					f.targetModeSig.Set(next)
-					if next == "new" {
-						f.targetSig.Set("")
-					}
-					f.errSig.Set("")
-					f.errOnSig.Set("")
-				})
-			})
-			ui.Show(func() bool { return f.targetModeSig.Get() == "existing" }, func() {
-				ui.Column().Style(s.Gap(k.Px(8)), s.MarginTop(k.Px(8))).Children(func() {
-					ui.Show(func() bool { return len(targetOpts()) > 0 }, func() {
-						ui.Row().Children(func() {
-							k.FieldSelectWith(L("Workstream session"), f.targetSig.Get, targetOpts, nil, func(next string) { f.targetSig.Set(next) })
-						})
-					})
-					ui.Row().Children(func() {
-						k.Field(f.targetSig, L("Session ID"), "Paste a Workstream session ID", false, false).Style(
-							s.When(func() bool { return f.errOnSig.Get() == "target" }, s.BorderColor(t.Destructive.Alpha(0.6))),
-						)
-					})
-				})
-			})
-		})
 		ui.Show(func() bool { return f.targetModeSig.Get() == "existing" }, func() {
+			a.formField(L("Deliver to"), nil, nil, func() {
+				ui.Row().Style(
+					s.Padding(k.Px(8), k.Px(12)), s.Radius(k.Px(8)),
+					s.Background(t.Muted.Alpha(0.5)), s.BorderWidth(1), s.BorderColor(t.Border),
+				).Children(func() {
+					kit.TextOf(k, func() string { return a.targetLabel(f.targetSig.Get()) }, 13, 20).Style(
+						s.SingleLine(true), s.Shrink(1), s.MinWidth(0), s.FontWeight(s.Medium),
+					)
+				})
+			})
 			a.formField(L("Delivery"), func() string {
 				if f.deliveryModeSig.Get() == automations.DeliveryModeNotice {
 					return L("Shows the event in the session’s transcript for you only. The model never sees it and no turn starts.")
@@ -3088,9 +3073,6 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	case prompt == "":
 		f.errSig.Set(L("Enter a prompt for the automation to run."))
 		f.errOnSig.Set("prompt")
-	case f.targetModeSig.Peek() == "existing" && target == "":
-		f.errSig.Set(L("Choose or paste a Workstream session ID."))
-		f.errOnSig.Set("target")
 	case !isWebhook && err != nil:
 		f.errSig.Set(err.Error())
 		f.errOnSig.Set("schedule")

@@ -349,10 +349,21 @@ func automationsHarness(t *testing.T, fake *fakeAutomations, with func(*Config))
 
 func automationsHarnessOn(t *testing.T, sc fakedaemon.Scenario, fake *fakeAutomations, with func(*Config)) *harness {
 	t.Helper()
+	return automationsHarnessWithWorkstreamsOn(t, sc, fake, nil, with)
+}
+
+func automationsHarnessWithWorkstreams(t *testing.T, fake *fakeAutomations, ws gateway.Workstreams, with func(*Config)) *harness {
+	t.Helper()
+	return automationsHarnessWithWorkstreamsOn(t, automationsScenario(), fake, ws, with)
+}
+
+func automationsHarnessWithWorkstreamsOn(t *testing.T, sc fakedaemon.Scenario, fake *fakeAutomations, ws gateway.Workstreams, with func(*Config)) *harness {
+	t.Helper()
 	h := startHarnessGateway(t, sc, "", "", func(o *gateway.Options) {
 		if fake != nil {
 			o.Automations = fake
 		}
+		o.Workstreams = ws
 	}, with)
 	h.until("the Session list", func() bool { return h.hasText("Fix the login race") })
 	return h
@@ -475,6 +486,9 @@ func TestTheAutomationsPageRunsPausesAndOpensAnAutomation(t *testing.T) {
 
 	h.click("Daily review")
 	h.until("the runs", func() bool { return h.hasText("Interrupted") })
+	if h.hasText("Deliver to") {
+		t.Fatal("a new-session Automation shows a delivery target")
+	}
 	for _, want := range []string{"Review yesterday's commits.", "Every day at 09:00", "0 9 * * *  Asia/Shanghai", "Don’t ask", "Its own folder in Droi’s data", "Catch-up", "Droi quit during the run.", "Succeeded"} {
 		if !h.hasText(want) {
 			t.Errorf("no %q in %q", want, h.tt.Texts())
@@ -504,6 +518,11 @@ func TestTheAutomationsPageRunsPausesAndOpensAnAutomation(t *testing.T) {
 
 	h.click("Edit automation")
 	h.until("the editor", func() bool { _, ok := h.tt.Find("Automation prompt"); return ok })
+	for _, gone := range []string{"Deliver to", "Existing session", "Session ID"} {
+		if h.hasText(gone) {
+			t.Errorf("ordinary editor shows %q: %q", gone, h.tt.Texts())
+		}
+	}
 	if !h.hasText("Every day at 09:00, in this computer’s time (Asia/Shanghai).") {
 		t.Errorf("no preview in the Host's time: %q", h.tt.Texts())
 	}
@@ -515,7 +534,7 @@ func TestTheAutomationsPageRunsPausesAndOpensAnAutomation(t *testing.T) {
 		return h.a.Route().Tab == "" && h.hasText("Saved.") && h.hasText("Daily review 2")
 	})
 	u, _ := fake.lastSaved()
-	if u.ID != "daily-review" || u.Name != "Daily review 2" || u.Schedule != "0 9 * * *" || u.Timezone != "" || u.Autonomy != "" {
+	if u.ID != "daily-review" || u.Name != "Daily review 2" || u.Schedule != "0 9 * * *" || u.Timezone != "" || u.Autonomy != "" || u.TargetSessionID != "" || u.DeliveryMode != "" {
 		t.Fatalf("saved %+v", u)
 	}
 
@@ -541,6 +560,14 @@ func TestCreatingAnAutomation(t *testing.T) {
 	h.openAutomations()
 	h.click("New automation")
 	h.until("the form", func() bool { _, ok := h.tt.Find("Automation name"); return ok })
+	for _, gone := range []string{"Deliver to", "Existing session", "Session ID"} {
+		if h.hasText(gone) {
+			t.Errorf("new Automation form shows %q: %q", gone, h.tt.Texts())
+		}
+	}
+	if _, ok := h.tt.Find("Paste a Workstream session ID"); ok {
+		t.Error("new Automation form has a session id input")
+	}
 	if h.hasText("UTC") {
 		t.Fatalf("the form speaks of UTC: %q", h.tt.Texts())
 	}
@@ -586,7 +613,7 @@ func TestCreatingAnAutomation(t *testing.T) {
 	})
 	p, _ := fake.lastSaved()
 	if p.ID != "" || p.Name != "Daily review" || p.Prompt != "List open pull requests." || p.Schedule != "0 9 * * *" || p.Timezone != "" ||
-		p.Model != "gpt-5" || p.ReasoningEffort != "high" || p.Autonomy != "medium" {
+		p.Model != "gpt-5" || p.ReasoningEffort != "high" || p.Autonomy != "medium" || p.TargetSessionID != "" || p.DeliveryMode != "" {
 		t.Fatalf("created %+v", p)
 	}
 	if !h.hasText("Medium autonomy") {
@@ -1014,6 +1041,9 @@ func TestCreatingAndViewingAWebhookPRReviewAutomation(t *testing.T) {
 	h.until("the created webhook page", func() bool {
 		return h.hasText("PR Auto-Review") && h.hasText("https://relay.example/c/test-relay/webhooks/pr-auto-review")
 	})
+	if h.hasText("Deliver to") {
+		t.Fatal("a new-session webhook Automation shows a delivery target")
+	}
 
 	// Copy webhook URL writes to clipboard.
 	h.click("Copy webhook URL")
@@ -1054,10 +1084,6 @@ func TestCreatingAndViewingAWebhookPRReviewAutomation(t *testing.T) {
 	h.until("the delivery records", func() bool {
 		return h.hasText("Dispatched") && h.hasText("Failed") && h.hasText("github: acme/web #7 (opened)") && h.hasText("daemon_unavailable")
 	})
-	h.tt.Resize(refW, 1700)
-	h.settle()
-	h.shoot("events-p0-automations")
-
 	// Leaving and returning hides the secret; only Rotate stays.
 	h.tt.Resize(refW, refH)
 	h.frame()
@@ -1082,41 +1108,126 @@ func TestCreatingAndViewingAWebhookPRReviewAutomation(t *testing.T) {
 	h.assertClean()
 }
 
-// An Automation can be set to deliver into an existing Workstream session:
-// the editor offers Deliver to and Delivery, and hides the fields a delivery
-// does not use.
-func TestEditingAnAutomationToDeliverIntoAnExistingSession(t *testing.T) {
+const (
+	boundTargetID    = "agent-sess-1234567890"
+	boundTargetLabel = "Payments · API"
+)
+
+func boundAutomationFake(t *testing.T) *fakeAutomations {
+	t.Helper()
 	fake := newFakeAutomations(t)
-	h := automationsHarness(t, fake, nil)
+	a := &fake.list[0]
+	a.TriggerMode = automations.TriggerModeWebhook
+	a.WebhookProvider = automations.WebhookProviderGit
+	a.WebhookPath = gateway.WebhookPrefix + "daily-review"
+	a.WebhookURL = "https://relay.example/c/test-relay/webhooks/daily-review"
+	a.TargetSessionID = boundTargetID
+	a.DeliveryMode = automations.DeliveryModeWake
+	a.Model = "gpt-5"
+	a.Autonomy = "medium"
+	a.WorkingDirectory = "/Users/dev/pay"
+	a.MaxConcurrency = 2
+	return fake
+}
+
+func boundAutomationWorkstreams() *fakeWorkstreams {
+	return &fakeWorkstreams{list: []gateway.Workstream{{
+		ID: "ws-pay", Title: "Payments", OrchestratorID: "orch-sess",
+		Agents: []gateway.WorkstreamAgent{{SessionID: boundTargetID, Title: "API"}},
+	}}}
+}
+
+// An Automation already bound to a Workstream session shows its target as a
+// readable read-only row, keeps Delivery editable, hides run-only fields,
+// and saves the original target unchanged. The detail page shows the target,
+// Delivery, a one-time secret and Events.
+func TestBoundAutomationShowsReadableTargetAndKeepsDeliverySwitch(t *testing.T) {
+	fake := boundAutomationFake(t)
+	h := automationsHarnessWithWorkstreams(t, fake, boundAutomationWorkstreams(), nil)
 	h.tt.Resize(refW, 1200)
-	h.openDailyReview()
+	h.click("Automations")
+	h.until("the webhook Automation row", func() bool { return h.hasText("Daily review") && h.hasText("On webhook") })
+	h.click("Daily review")
+	h.until("the bound Automation detail", func() bool {
+		return h.hasText(boundTargetLabel) && h.hasText("Delivery") && h.hasText("Wake the session")
+	})
 	h.click("Edit automation")
-	h.until("the editor", func() bool { _, ok := h.tt.Find("Deliver to"); return ok })
-	if !h.hasText("Model and reasoning effort") || !h.hasText("Permissions") || !h.hasText("Workspace") {
-		t.Fatalf("run fields missing for a new-session Automation: %q", h.tt.Texts())
+	h.until("the editor", func() bool { _, ok := h.tt.Find("Automation prompt"); return ok })
+	h.until("the readable target in the editor", func() bool {
+		return h.hasText(boundTargetLabel) && h.hasText("Delivery")
+	})
+	for _, gone := range []string{"Existing session", "Session ID"} {
+		if h.hasText(gone) {
+			t.Errorf("bound editor shows %q: %q", gone, h.tt.Texts())
+		}
 	}
-	h.click("Existing session")
-	h.until("the delivery fields", func() bool { return h.hasText("Delivery") && h.hasText("Session ID") })
-	if h.hasText("Model and reasoning effort") || h.hasText("Permissions") || h.hasText("Workspace") {
-		t.Fatalf("run-only fields still shown for a target Automation: %q", h.tt.Texts())
+	if _, ok := h.tt.Find("Session ID"); ok {
+		t.Error("bound editor has an editable Session ID field")
+	}
+	if _, ok := h.tt.Find("Paste a Workstream session ID"); ok {
+		t.Error("bound editor has a paste session id input")
+	}
+	for _, gone := range []string{"Model and reasoning effort", "Permissions", "Workspace", "Max parallel runs"} {
+		if h.hasText(gone) {
+			t.Errorf("run-only field %q shown for a bound Automation: %q", gone, h.tt.Texts())
+		}
+	}
+	if !h.hasText("Webhook provider") {
+		t.Errorf("webhook provider missing: %q", h.tt.Texts())
 	}
 	h.settle()
 	h.shoot("events-p0-deliver-to")
-	h.replaceText("Session ID", "orch-1")
+
 	h.click("Notice only")
+	h.until("the notice help", func() bool {
+		return h.hasText("Shows the event in the session’s transcript for you only.")
+	})
 	h.click("Save changes")
-	h.until("the saved target Automation", func() bool {
+	h.until("the saved bound Automation", func() bool {
 		return h.a.Route().Tab == "" && h.hasText("Saved.")
 	})
 	saved, ok := fake.lastSaved()
-	if !ok || saved.TargetSessionID != "orch-1" || saved.DeliveryMode != automations.DeliveryModeNotice {
+	if !ok || saved.TargetSessionID != boundTargetID || saved.DeliveryMode != automations.DeliveryModeNotice {
 		t.Fatalf("saved = %+v, ok=%v", saved, ok)
 	}
 	if saved.Model != "" || saved.Autonomy != "" || saved.WorkingDirectory != "" {
-		t.Fatalf("target save kept run-only fields: %+v", saved)
+		t.Fatalf("bound save kept run-only fields: %+v", saved)
 	}
-	// The detail page names where it delivers.
-	h.until("the delivery fact", func() bool { return h.hasText("orch-1") && h.hasText("Notice only") })
+	h.until("the bound detail after save", func() bool {
+		return h.hasText(boundTargetLabel) && h.hasText("Delivery") && h.hasText("Notice only")
+	})
+	at := time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+	fake.mu.Lock()
+	fake.deliveries["daily-review"] = []gateway.AutomationDelivery{
+		{ID: "d_2", At: at, Trigger: "webhook", Status: "dispatched", Summary: "github: acme/web #7 (opened)", TargetSessionID: boundTargetID, Mode: "notice"},
+		{ID: "d_1", At: at, Trigger: "webhook", Status: "failed", Reason: "daemon_unavailable"},
+	}
+	fake.mu.Unlock()
+	h.a.loadDeliveries("daily-review", true)
+	h.until("the delivery records", func() bool {
+		return h.hasText("Dispatched") && h.hasText("Failed") && h.hasText("github: acme/web #7 (opened)") && h.hasText("daemon_unavailable")
+	})
+	h.click("Rotate webhook secret")
+	h.until("the one-time secret", func() bool {
+		return h.hasText("Copy this secret now. It will not be shown again.") && h.hasText("whsec_rotated_secret_0002")
+	})
+	h.tt.Resize(refW, 1700)
+	h.settle()
+	h.shoot("events-p0-automations")
+	h.assertClean()
+}
+
+// A target the loaded Workstreams no longer name falls back to a short id.
+func TestBoundTargetFallsBackToShortSessionID(t *testing.T) {
+	const full = "0192ab34-cdef-7890-1234-567890abcdef"
+	fake := newFakeAutomations(t)
+	fake.list[0].TargetSessionID = full
+	h := automationsHarnessWithWorkstreams(t, fake, &fakeWorkstreams{}, nil)
+	h.openDailyReview()
+	h.until("the short target id", func() bool { return h.hasText("0192ab34…") })
+	if h.hasText(full) {
+		t.Fatalf("full target id shown: %q", h.tt.Texts())
+	}
 	h.assertClean()
 }
 
