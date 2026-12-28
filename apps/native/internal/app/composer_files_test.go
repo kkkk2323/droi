@@ -123,7 +123,9 @@ func TestDroppingDirectoryAddsItsPathToBothComposers(t *testing.T) {
 	}
 
 	h.openSession("Fix the login race")
-	h.until("the composer", func() bool { _, ok := h.tt.Find("Message"); return ok })
+	// MyGo beta.17 refuses drops on a disabled element, and the composer
+	// stays disabled until the Session has loaded.
+	h.until("the Session", func() bool { return h.hasText("regression test") })
 	r, _ = h.tt.Find("Message")
 	if op := h.tt.DropData(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}, data, transfer.Copy); op == transfer.None {
 		t.Fatal("the Session composer did not take the dropped directory")

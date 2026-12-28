@@ -33,7 +33,7 @@ func measureBadgePixels(t *testing.T, th theme.Name, density theme.Density, scal
 	m := linkTestMarkdown()
 	m.Local = func() bool { return true }
 	o := m.Options(k, MarkdownStyle{Size: 13, Roomy: 15})
-	o.OnLink = func(string) {}
+	o.OnLink = func(string) bool { return true }
 	var objR ui.Rect
 	var got markdown.InlineObject
 	var asked float32
@@ -136,7 +136,7 @@ func measureDotPixels(t *testing.T, th theme.Name, density theme.Density, scale 
 	})
 	m := linkTestMarkdown()
 	o := m.Options(k, MarkdownStyle{Size: 13, Roomy: 15})
-	o.OnLink = func(string) {}
+	o.OnLink = func(string) bool { return true }
 	var objR ui.Rect
 	var got markdown.InlineObject
 	var asked float32

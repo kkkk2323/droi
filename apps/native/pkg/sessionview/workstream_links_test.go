@@ -184,7 +184,7 @@ func renderWorkstreamLinks(t *testing.T, m *Markdown, src string) *ui.Tester {
 	theme.RegisterFonts()
 	k := kit.New(theme.Light, theme.FontChoice(""), theme.TextSize(""), 1)
 	o := m.Options(k, MarkdownStyle{Size: 13})
-	o.OnLink = func(string) {}
+	o.OnLink = func(string) bool { return true }
 	tt := ui.NewTester(func() {
 		k.BindTheme()
 		ui.Column().Style(s.Width(s.Fill), s.Padding(k.Px(16))).Children(func() {
@@ -312,7 +312,7 @@ func TestAgentLinkDotFollowsState(t *testing.T) {
 		WorkstreamRev: func() uint64 { return uint64(rev.Get()) },
 	}
 	o := m.Options(k, MarkdownStyle{Size: 13})
-	o.OnLink = func(string) {}
+	o.OnLink = func(string) bool { return true }
 	tt := ui.NewTester(func() {
 		k.BindTheme()
 		ui.Column().Style(s.Width(s.Fill), s.Padding(k.Px(16))).Children(func() {

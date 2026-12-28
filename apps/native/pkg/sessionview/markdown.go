@@ -52,8 +52,9 @@ type Markdown struct {
 	// Enlarge, with Load, makes the images Load read clickable: a click
 	// hands the image and its description to Enlarge.
 	Enlarge func(bm *ui.Bitmap, label string)
-	// OnLink handles link clicks when set.
-	OnLink func(url string)
+	// OnLink handles link clicks when set. Returning true keeps the
+	// Markdown view's built-in link handling from also running.
+	OnLink func(url string) bool
 	// CodeLink turns inline-code spans into links when set.
 	CodeLink func(code string) (string, bool)
 	// Agent tells of the Workstream agent whose Session is id, for agent://
@@ -145,7 +146,10 @@ func (m *Markdown) Options(k *kit.Kit, st MarkdownStyle) *markdown.Options {
 	math := &inlineMath{font: k.Sans, color: color}
 	onLink := m.OnLink
 	if onLink == nil && (m.Local != nil || m.OpenLocal != nil || m.RevealLocal != nil || m.Cwd != nil) {
-		onLink = m.openLink
+		onLink = func(raw string) bool {
+			m.openLink(raw)
+			return true
+		}
 	}
 	o := &markdown.Options{
 		Theme: &markdown.Theme{
