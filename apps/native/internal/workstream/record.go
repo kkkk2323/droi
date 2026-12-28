@@ -77,6 +77,10 @@ type Agent struct {
 	// UserRenamed records that the user manually changed the agent's title
 	// in a client, so rename_agent must preserve the user's title.
 	UserRenamed bool `json:"userRenamed,omitempty"`
+	// Unattended is true for a read-only listener Agent: no worktree or
+	// branch, read-only tools, no Awaiting report expectation, and its
+	// failed turns pause Automations targeting it.
+	Unattended bool `json:"unattended,omitempty"`
 }
 
 // Report is what an agent reported last.

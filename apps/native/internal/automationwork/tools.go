@@ -49,12 +49,15 @@ const (
 	orchestratorTarget  = "A Workstream orchestrator can only target its own Workstream and cannot create a global automation."
 	noCurrentSession    = "There is no current session to target."
 	clientTargetLimited = `target_session_id must be "current" or empty.`
-	clientTargetLive    = "target_session_id must name a live Workstream session; leave it empty to create a new-session automation, or use a Workstream session."
+	clientTargetLive    = "This session is not a Workstream session, so target_session_id can only be \"current\" or empty for a new-session automation."
 	targetUnavailable   = "Workstream sessions are not available yet."
-	orchestratorMissing = "No live Workstream session has that id on this computer; leave target_session_id empty to create a new-session automation, or choose a live Workstream session."
+	orchestratorMissing = "No live Workstream session has that id; choose a current or previous session of this Workstream."
 )
 
-const unavailableCaller = "Workstream session roles are not available; automation tools are unavailable until the Workstreams start."
+const (
+	unavailableCaller = "Workstream session roles are not available; automation tools are unavailable until the Workstreams start."
+	missingCaller     = "This call has no session id, so automation tools are unavailable."
+)
 
 func object(props map[string]any, required ...string) map[string]any {
 	s := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
@@ -189,6 +192,9 @@ type listed struct {
 func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[string]any, sessionID string) (mcpserver.Result, error) {
 	c := s.toolCaller(sessionID)
 	if c.Role == CallerUnavailable {
+		if sessionID == "" {
+			return mcpserver.Result{}, errors.New(missingCaller)
+		}
 		return mcpserver.Result{}, errors.New(unavailableCaller)
 	}
 	if c.Role == CallerAgent {

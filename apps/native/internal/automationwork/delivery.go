@@ -82,32 +82,35 @@ func (s *Scheduler) updateDelivery(id, deliveryID, status, reason, sessionID, ru
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.updateDeliveryLocked(id, deliveryID, status, reason, sessionID, runID)
+	changed := s.updateDeliveryLocked(id, deliveryID, status, reason, sessionID, runID)
+	s.unlock(changed)
 }
 
 // updateDeliveryLocked updates one delivery record; s.mu is held. A closed
 // Scheduler ignores late async OnStatus callbacks so nothing is written
 // after Close has returned.
-func (s *Scheduler) updateDeliveryLocked(id, deliveryID, status, reason, sessionID, runID string) {
+func (s *Scheduler) updateDeliveryLocked(id, deliveryID, status, reason, sessionID, runID string) bool {
 	if deliveryID == "" || s.closed {
-		return
+		return false
 	}
 	list, err := s.store.Deliveries(id)
 	if err != nil {
 		s.logf("automations: deliveries of %s: %v", id, err)
-		return
+		return false
 	}
 	i := slices.IndexFunc(list, func(d automations.Delivery) bool { return d.ID == deliveryID })
 	if i < 0 {
-		return
+		return false
 	}
 	d := list[i]
+	oldStatus := d.Status
+	statusChanged := false
 	if status != "" {
 		next := automations.DeliveryStatus(status)
 		// A finished delivery never changes again: a late synchronous return
 		// must not undo an OnStatus that already finished it.
 		if !deliveryFinished(d.Status) || d.Status == next {
+			statusChanged = d.Status != next
 			d.Status = next
 			d.Reason = reason
 		}
@@ -119,6 +122,22 @@ func (s *Scheduler) updateDeliveryLocked(id, deliveryID, status, reason, session
 		d.RunID = runID
 	}
 	s.saveDeliveryLocked(id, d)
+	changed := false
+	// Target deliveries are the automation's own outcome; new-session runs
+	// count their RunFailed once through noteRunOutcomeLocked instead.
+	if statusChanged && oldStatus != d.Status && d.TargetSessionID != "" && d.Trigger != automations.TriggerTest {
+		switch d.Status {
+		case automations.DeliveryDispatched:
+			s.clearFailuresLocked(id)
+			changed = true
+		case automations.DeliveryFailed:
+			if d.Reason != "host_stopped" {
+				s.noteFailureLocked(id)
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 // deliveryFinished reports whether status is a final delivery state.
@@ -317,7 +336,7 @@ func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Auto
 	// OnStatus may not have fired, as when no Coordinator is up yet; keep
 	// the record in step with the status returned.
 	s.updateDelivery(a.ID, d.ID, status, reason, lastSession, "")
-	if deliveryRecorded(status) && ev != nil {
+	if deliveryRecorded(status) && ev != nil && d.Trigger != automations.TriggerTest {
 		s.mu.Lock()
 		s.markWebhookRecordedLocked(a.ID, ev.EventKey, bodyHash, hasBody)
 		s.unlock(true)
@@ -393,6 +412,145 @@ func (s *Scheduler) DeliverNow(ctx context.Context, id string) (automations.Deli
 		}
 	}
 	return d, nil
+}
+
+// TestDeliveryPayload is the synthetic webhook body a test delivery runs
+// through payloadRegex and the delivery pipeline.
+var TestDeliveryPayload = []byte(`{"event":"test","message":"Droi test event"}`)
+
+// TestDelivery runs one test event for a webhook Automation, skipping its
+// signature, deduplication, paused check and hourly/daily caps while still
+// applying payloadRegex and the normal delivery path. The delivery record's
+// trigger is "test".
+func (s *Scheduler) TestDelivery(ctx context.Context, id string) (automations.Delivery, error) {
+	s.mu.Lock()
+	if s.stopped {
+		s.unlock(false)
+		return automations.Delivery{}, ErrUnavailable
+	}
+	a, err := s.store.Get(id)
+	if err != nil {
+		s.unlock(false)
+		return automations.Delivery{}, err
+	}
+	if !a.IsWebhook() {
+		s.unlock(false)
+		return automations.Delivery{}, ErrNotWebhook
+	}
+	const summary = "Test event"
+	if a.PayloadRegex != "" {
+		re, cerr := s.webhookRegexpLocked(a)
+		if cerr != nil {
+			d := s.newDeliveryLocked(a, automations.TriggerTest, automations.DeliveryFailed, "invalid payload regex", "", summary)
+			s.saveDeliveryLocked(id, d)
+			s.unlock(true)
+			return d, nil
+		}
+		if !re.Match(webhookRegexBody(TestDeliveryPayload)) {
+			d := s.newDeliveryLocked(a, automations.TriggerTest, automations.DeliveryFiltered, "payload did not match the filter", "", summary)
+			s.saveDeliveryLocked(id, d)
+			s.unlock(true)
+			return d, nil
+		}
+	}
+	ev := automations.WebhookEvent{
+		Platform: "test", EventType: "test", Action: "test", Summary: summary,
+		RawPayload: string(TestDeliveryPayload),
+	}
+	now := s.cfg.Now()
+	if a.TargetsSession() {
+		d := s.newDeliveryLocked(a, automations.TriggerTest, automations.DeliveryQueued, "", "", summary)
+		if !s.beginWorkLocked() {
+			s.unlock(false)
+			return automations.Delivery{}, ErrUnavailable
+		}
+		s.saveDeliveryLocked(id, d)
+		s.unlock(true)
+		defer s.wg.Done()
+		evCopy := ev
+		s.deliverTarget(ctx, a, d, &evCopy, "", false)
+		s.mu.Lock()
+		list, _ := s.store.Deliveries(id)
+		s.unlock(false)
+		for _, x := range list {
+			if x.ID == d.ID {
+				return x, nil
+			}
+		}
+		return d, nil
+	}
+	if len(s.active[id]) >= a.EffectiveConcurrency() {
+		s.unlock(false)
+		return automations.Delivery{}, ErrRunning
+	}
+	act := s.beginWebhookLocked(a, ev, 0, now, "")
+	act.run.Trigger = automations.TriggerTest
+	d := s.newDeliveryLocked(a, automations.TriggerTest, automations.DeliveryDispatched, "", "", summary)
+	d.RunID = act.run.RunID
+	act.deliveryID = d.ID
+	s.saveDeliveryLocked(id, d)
+	s.wg.Add(1)
+	s.unlock(true)
+	go func() {
+		defer s.wg.Done()
+		_, _ = s.start(s.webhookCtx(), a, act, time.Time{})
+	}()
+	return d, nil
+}
+
+// PausedAutomation is one Automation PauseByTargets paused.
+type PausedAutomation struct {
+	ID   string
+	Name string
+}
+
+// PauseByTargets pauses every active Automation whose target Session id is
+// in targets, recording reason in state.json and announcing each through
+// Config.AutoPaused. It returns the paused Automations.
+func (s *Scheduler) PauseByTargets(targets []string, reason string) []PausedAutomation {
+	if len(targets) == 0 {
+		return nil
+	}
+	wanted := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		if t != "" {
+			wanted[t] = true
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	var out []PausedAutomation
+	s.mu.Lock()
+	list, err := s.store.List()
+	if err != nil {
+		s.logf("automations: %v", err)
+		s.unlock(false)
+		return nil
+	}
+	changed := false
+	for _, a := range list {
+		if a.Paused || !a.TargetsSession() || !wanted[a.TargetSessionID] {
+			continue
+		}
+		if err := s.store.SetPaused(a.ID, true); err != nil {
+			s.logf("automations: pausing %s: %v", a.ID, err)
+			continue
+		}
+		if s.state.PausedReason == nil {
+			s.state.PausedReason = map[string]string{}
+		}
+		s.state.PausedReason[a.ID] = reason
+		a.Paused = true
+		s.autoPaused = append(s.autoPaused, autoPausedNotice{a: a, reason: reason})
+		out = append(out, PausedAutomation{ID: a.ID, Name: a.Name})
+		changed = true
+	}
+	if changed {
+		s.saveState()
+	}
+	s.unlock(changed)
+	return out
 }
 
 // Deliveries are an Automation's delivery records, newest first, at most

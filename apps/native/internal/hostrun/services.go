@@ -279,6 +279,7 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 		HiddenTools:  func() []string { return runHiddenTools(h.DroidVersion()) },
 		Changed:      s.automationsChanged,
 		RunEnded:     func(run automations.Run) { markAutomationRunEnded(h.Times, run) },
+		AutoPaused:   func(a automations.Automation, reason string) { logf("paused " + a.ID + ": " + reason) },
 		Deliver:      sessionDeliverer{s: s},
 		RelayAddress: s.relayURL,
 		Access:       s.automationToolAccess(),
@@ -496,6 +497,18 @@ func (s *Services) takeWorkstreams(ctx context.Context, h *host.Host, dir string
 			}
 			return workstream.VisualCaptureDroid
 		},
+		PauseByTargets: func(targets []string, reason string) []string {
+			sched := s.Scheduler()
+			if sched == nil {
+				return nil
+			}
+			paused := sched.PauseByTargets(targets, reason)
+			names := make([]string, 0, len(paused))
+			for _, p := range paused {
+				names = append(names, p.Name)
+			}
+			return names
+		},
 	})
 	unsub := c.OnChange(s.workstreamsChanged)
 	s.mu.Lock()
@@ -640,6 +653,14 @@ func (h *heldAutomations) Deliver(ctx context.Context, id string) (gateway.Autom
 		return gateway.AutomationDelivery{}, err
 	}
 	return au.Deliver(ctx, id)
+}
+
+func (h *heldAutomations) TestDelivery(ctx context.Context, id string) (gateway.AutomationDelivery, error) {
+	au, err := h.get()
+	if err != nil {
+		return gateway.AutomationDelivery{}, err
+	}
+	return au.TestDelivery(ctx, id)
 }
 
 var _ gateway.WebhookAutomations = (*heldAutomations)(nil)

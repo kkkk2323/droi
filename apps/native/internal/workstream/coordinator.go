@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,9 +22,11 @@ import (
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 	"github.com/kkkk2323/droid-sdk-go/session"
 
+	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/internal/automationwork"
 	"github.com/kkkk2323/droi/apps/native/internal/hostsession"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
+	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 )
 
@@ -45,6 +48,9 @@ type Config struct {
 	// VisualCapture reports what droid's visual capture gives the Sessions
 	// started here; nil means VisualCaptureDroid.
 	VisualCapture func() VisualCapture
+	// PauseByTargets, optional, pauses Automations delivering to any of the
+	// given Session ids and returns the paused Automations' names.
+	PauseByTargets func(targets []string, reason string) []string
 }
 
 // visualCapture is what droid's visual capture gives the Sessions started
@@ -57,6 +63,10 @@ func (c *Coordinator) visualCapture() VisualCapture {
 }
 
 const childWatchInterval = 2 * time.Second
+
+// maxListenerFailures is how many consecutive RunFailed turns pause an
+// unattended listener Agent's Automations.
+const maxListenerFailures = 5
 
 // Coordinator keeps the Host's Workstreams: it starts them, carries out
 // their tools, and forwards what the orchestrator must hear. Safe for use
@@ -94,6 +104,10 @@ type Coordinator struct {
 	// failedTurns counts consecutive failed turns per agent until a turn
 	// completes or the agent successfully reports.
 	failedTurns map[*Agent]int
+	// unattendedFailures counts consecutive RunFailed turns of unattended
+	// listener Agents; in memory only, reset on restart and on any other
+	// turn outcome.
+	unattendedFailures map[*Agent]int
 
 	sharedMu   map[string]*sync.Mutex
 	taskMu     map[string]*sync.Mutex
@@ -131,7 +145,7 @@ func New(cfg Config) *Coordinator {
 	c := &Coordinator{
 		cfg: cfg, links: newLineage(cfg.SessionsDir), all: loadAll(cfg.Dir, cfg.Log), activity: map[string]time.Time{},
 		queue: map[*Agent]chan struct{}{}, news: map[string]chan struct{}{}, claimed: map[string]bool{},
-		archiving: map[string]bool{}, failedTurns: map[*Agent]int{},
+		archiving: map[string]bool{}, failedTurns: map[*Agent]int{}, unattendedFailures: map[*Agent]int{},
 		sharedMu: map[string]*sync.Mutex{}, taskMu: map[string]*sync.Mutex{},
 		gates: map[string]*workstreamGate{}, childWatch: map[*Agent]context.CancelFunc{},
 		sessionQueue: map[string]chan struct{}{}, deliveryQueues: map[deliveryKey]*deliveryQueue{},
@@ -464,10 +478,19 @@ func agentHidden() []string {
 	return slices.Concat(automationwork.FactoryAutomationTools, automationwork.FactoryMissionTools, []string{"mcp:" + automationwork.ServerName}, hostToolsSelector(orchestratorOnlyTools...))
 }
 
-// listenerHidden is the tools a Listener Agent will have (Phase 2): an
-// agent's set without write or Execute tools, the automations tools,
-// shared-folder writes or questions to the user; it triages read-only and
-// reports to its orchestrator.
+// agentHiddenTools is the hidden tool set of an Agent's Session: listenerHidden
+// for an unattended listener Agent, agentHidden otherwise.
+func agentHiddenTools(a *Agent) []string {
+	if a != nil && a.Unattended {
+		return listenerHidden()
+	}
+	return agentHidden()
+}
+
+// listenerHidden is the tools of an unattended Listener Agent: an agent's
+// set without write or Execute tools, the automations tools, shared-folder
+// writes or questions to the user; it triages read-only and reports to its
+// orchestrator.
 func listenerHidden() []string {
 	return slices.Concat(agentHidden(), OrchestratorDisabledBuiltinTools, []string{"AskUser"}, hostToolsSelector(ToolWriteSharedFile))
 }
@@ -489,10 +512,18 @@ func orchestratorTag(w *Workstream) protocol.SessionTag {
 }
 
 func agentTag(workstreamID, orchestratorID, model, effort string) protocol.SessionTag {
-	return protocol.SessionTag{Name: sessions.WorkstreamTag, Metadata: map[string]string{
+	return agentTagFor(workstreamID, orchestratorID, model, effort, false)
+}
+
+func agentTagFor(workstreamID, orchestratorID, model, effort string, unattended bool) protocol.SessionTag {
+	md := map[string]string{
 		"workstreamId": workstreamID, "role": sessions.WorkstreamAgent, "orchestratorId": orchestratorID,
 		"agentModel": model, "agentReasoningEffort": effort,
-	}}
+	}
+	if unattended {
+		md["unattended"] = "true"
+	}
+	return protocol.SessionTag{Name: sessions.WorkstreamTag, Metadata: md}
 }
 
 // withTag is tags with tag in place of any of its name.
@@ -890,7 +921,7 @@ func (c *Coordinator) moveAgent(ctx context.Context, w *Workstream, a *Agent) er
 	}
 	model, effort, takenModel, takenEffort, orch := a.PendingModel, a.PendingReasoningEffort, a.Model, a.ReasoningEffort, w.OrchestratorID
 	c.mu.Unlock()
-	s, err := c.follow(ctx, id, agentHidden())
+	s, err := c.follow(ctx, id, agentHiddenTools(a))
 	if err != nil {
 		return err
 	}
@@ -928,7 +959,7 @@ func (c *Coordinator) moveAgent(ctx context.Context, w *Workstream, a *Agent) er
 		a.Model, a.ReasoningEffort = tookModel, tookEffort
 		a.PendingModel, a.PendingReasoningEffort = "", ""
 	})
-	return c.cfg.Sessions.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: id, Tags: withTag(s.Settings().Tags, agentTag(w.ID, orch, tookModel, tookEffort))})
+	return c.cfg.Sessions.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: id, Tags: withTag(s.Settings().Tags, agentTagFor(w.ID, orch, tookModel, tookEffort, a.Unattended))})
 }
 
 // settled waits, up to timeout, until current holds model and
@@ -1028,7 +1059,7 @@ func (c *Coordinator) branchHeld(repoDir, name string) bool {
 // spawn starts an agent of w: in a persistent worktree of the Workspace on
 // a branch of its own when it is a git repository, on the agent settings,
 // at the orchestrator's autonomy, with the task as its first message.
-func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task string) (*Agent, error) {
+func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task string, unattended bool) (*Agent, error) {
 	model, effort, err := c.agentSettings(ctx, w)
 	if err != nil {
 		return nil, err
@@ -1053,15 +1084,22 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 		c.update(w, func() { w.AutonomyLevel = string(autonomy) })
 	}
 	at := Place{Workspace: workspace}
-	repo := isGitRepo(ctx, workspace)
+	repo := false
 	base := ""
-	if repo {
-		base = currentBranch(ctx, workspace)
-		at.Repository, at.Subfolder = repositoryOf(ctx, workspace)
-		repoScope := cmp.Or(at.Repository, workspace)
-		var release func()
-		at.Branch, release = c.claimBranch(ctx, repoScope, title)
-		defer release()
+	if !unattended {
+		repo = isGitRepo(ctx, workspace)
+		if repo {
+			base = currentBranch(ctx, workspace)
+			at.Repository, at.Subfolder = repositoryOf(ctx, workspace)
+			repoScope := cmp.Or(at.Repository, workspace)
+			var release func()
+			at.Branch, release = c.claimBranch(ctx, repoScope, title)
+			defer release()
+		}
+	}
+	hidden := agentHidden()
+	if unattended {
+		hidden = listenerHidden()
 	}
 	started := c.startAgent(w.ID, title)
 	defer started()
@@ -1071,11 +1109,11 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 		ModelID:                  model,
 		ReasoningEffort:          protocol.ReasoningEffort(effort),
 		AutonomyLevel:            autonomy,
-		Tags:                     []protocol.SessionTag{agentTag(w.ID, orch, model, effort)},
-		SystemPrompt:             AgentPrompt(title, wsTitle, c.SharedFolder(w.ID), at, c.visualCapture()),
-		Worktree:                 repo,
+		Tags:                     []protocol.SessionTag{agentTagFor(w.ID, orch, model, effort, unattended)},
+		SystemPrompt:             AgentPrompt(title, wsTitle, c.SharedFolder(w.ID), at, c.visualCapture(), unattended),
+		Worktree:                 repo && !unattended,
 		WorktreeNewBranch:        at.Branch,
-		DisabledTools:            agentHidden(),
+		DisabledTools:            hidden,
 		DisableInactivityTimeout: true,
 	})
 	if err != nil {
@@ -1091,7 +1129,7 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 	a := &Agent{
 		SessionID: opened.SessionID, Title: title, WorktreePath: opened.WorktreePath, Branch: opened.WorktreeBranch,
 		Model: cmp.Or(opened.ModelID, model), ReasoningEffort: cmp.Or(opened.ReasoningEffort, effort),
-		CreatedAt: c.now(), Awaiting: true,
+		CreatedAt: c.now(), Awaiting: !unattended, Unattended: unattended,
 		ToolMode: opened.ToolMode, ToolModeModel: cmp.Or(opened.ModelID, model),
 	}
 	if a.WorktreePath != "" {
@@ -1099,7 +1137,7 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 	}
 	id, took, tookEffort := a.SessionID, a.Model, a.ReasoningEffort
 	if took != model || tookEffort != effort {
-		tags := withTag(c.tagsOf(id), agentTag(w.ID, orch, took, tookEffort))
+		tags := withTag(c.tagsOf(id), agentTagFor(w.ID, orch, took, tookEffort, unattended))
 		if err := c.cfg.Sessions.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: id, Tags: tags}); err != nil {
 			c.cfg.Log("tagging agent " + id + ": " + err.Error())
 		}
@@ -1156,7 +1194,7 @@ func (c *Coordinator) message(ctx context.Context, w *Workstream, a *Agent, text
 		if err := c.cfg.Sessions.Unarchive(ctx, id); err != nil {
 			return fmt.Errorf("Agent %q is archived and could not be restored: %w", title, err)
 		}
-		if _, err := c.follow(ctx, id, agentHidden()); err != nil {
+		if _, err := c.follow(ctx, id, agentHiddenTools(a)); err != nil {
 			return fmt.Errorf("Agent %q is archived (%v).", title, err)
 		}
 		c.update(w, func() { a.ArchivedAt = "" })
@@ -1172,7 +1210,7 @@ func (c *Coordinator) message(ctx context.Context, w *Workstream, a *Agent, text
 	a.Awaiting, a.ReportedSinceMessage = true, false
 	c.save(w)
 	c.mu.Unlock()
-	turnID, err := c.sendTurn(ctx, id, agentHidden(), fromOrchestrator(text))
+	turnID, err := c.sendTurn(ctx, id, agentHiddenTools(a), fromOrchestrator(text))
 	if err != nil {
 		c.update(w, func() { a.Awaiting = false })
 		return err
@@ -1221,7 +1259,7 @@ func (c *Coordinator) renameAgent(ctx context.Context, w *Workstream, a *Agent, 
 	oldTitle, userRenamed := a.Title, a.UserRenamed
 	c.mu.Unlock()
 
-	s, err := c.follow(ctx, id, agentHidden())
+	s, err := c.follow(ctx, id, agentHiddenTools(a))
 	if err != nil {
 		if userRenamed {
 			return "", fmt.Errorf("The user renamed agent %q (%s), so its title stays.", oldTitle, id)
@@ -1405,8 +1443,10 @@ func (c *Coordinator) archiveAgentInternal(ctx context.Context, w *Workstream, a
 	c.update(w, func() {
 		a.ArchivedAt = c.now()
 		delete(c.failedTurns, a)
+		delete(c.unattendedFailures, a)
 	})
 	c.clearDeliveryKey(deliveryKey{Workstream: w.ID, Agent: a}, "skipped", "target_archived")
+	c.pauseAutomationsForTargets(slices.Concat([]string{id}, earlier), l10n.N("The session it delivers to was archived."))
 	return removed, kept, nil
 }
 
@@ -1586,6 +1626,7 @@ func (c *Coordinator) Archive(ctx context.Context, id string) ([]string, error) 
 		}
 	})
 	c.clearDeliveryQueuesForWorkstream(w.ID, "skipped", "workstream_archived")
+	c.pauseAutomationsForWorkstream(w.ID, l10n.N("Its Workstream was archived."))
 	return kept, nil
 }
 
@@ -1773,11 +1814,35 @@ func (c *Coordinator) finalizeTurnEnded(w *Workstream, a *Agent, e hostsession.T
 	case e.Reason == protocol.AgentTurnCompletionReasonCompleted || e.Reason == protocol.AgentTurnCompletionReasonSpecHandoff:
 		delete(c.failedTurns, a)
 	}
+	var listenerPaused []string
+	if a.Unattended {
+		if status, _ := automationwork.Outcome(e); status == automations.RunFailed {
+			n := c.unattendedFailures[a] + 1
+			if n >= maxListenerFailures {
+				delete(c.unattendedFailures, a)
+				listenerPaused = slices.Concat([]string{a.SessionID}, a.PreviousSessionIDs)
+			} else {
+				c.unattendedFailures[a] = n
+			}
+		} else {
+			delete(c.unattendedFailures, a)
+		}
+	}
 	c.save(w)
 	title := a.Title
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(c.life, time.Minute)
 	defer cancel()
+	if len(listenerPaused) > 0 {
+		names := c.pauseAutomationsForTargets(listenerPaused, l10n.N("Paused because its listener Agent failed repeatedly."))
+		notice := fromAgent(title, e.SessionID) + " It failed " + strconv.Itoa(maxListenerFailures) + " turns in a row, so Droi paused its automations."
+		if len(names) > 0 {
+			notice += " Paused: " + strings.Join(names, ", ") + "."
+		}
+		if err := c.deliverAgentMessage(ctx, w, e.SessionID, "update", true, notice); err != nil {
+			c.cfg.Log("telling the orchestrator of listener " + e.SessionID + ": " + err.Error())
+		}
+	}
 	if msg := endNotice(title, e.SessionID, turnReason(e), failed, reported, advice, e.LastReply); awaiting && msg != "" {
 		if err := c.deliverAgentMessage(ctx, w, e.SessionID, "done", failed, msg); err != nil {
 			c.cfg.Log("telling the orchestrator of agent " + e.SessionID + ": " + err.Error())
@@ -1791,6 +1856,44 @@ func (c *Coordinator) finalizeTurnEnded(w *Workstream, a *Agent, e hostsession.T
 	// Awaiting is cleared above; a queued event may now go. The signal is
 	// asynchronous, so it never blocks this line or deadlocks on it.
 	c.signalFlush(e.SessionID)
+}
+
+// pauseAutomationsForTargets asks the Host to pause Automations delivering
+// to any of ids; it returns the paused Automations' names.
+func (c *Coordinator) pauseAutomationsForTargets(ids []string, reason string) []string {
+	if c.cfg.PauseByTargets == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var targets []string
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			targets = append(targets, id)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	return c.cfg.PauseByTargets(targets, reason)
+}
+
+// pauseAutomationsForWorkstream pauses Automations delivering to any current
+// or previous Session of the Workstream's orchestrator or agents.
+func (c *Coordinator) pauseAutomationsForWorkstream(id, reason string) []string {
+	c.mu.Lock()
+	w := c.all[id]
+	var ids []string
+	if w != nil {
+		ids = append(ids, w.OrchestratorID)
+		ids = append(ids, w.PreviousOrchestratorIDs...)
+		for _, a := range w.Agents {
+			ids = append(ids, a.SessionID)
+			ids = append(ids, a.PreviousSessionIDs...)
+		}
+	}
+	c.mu.Unlock()
+	return c.pauseAutomationsForTargets(ids, reason)
 }
 
 // agentGone records an agent whose Session id the Daemon no longer has,
@@ -1810,8 +1913,15 @@ func (c *Coordinator) agentGone(w *Workstream, a *Agent, id string) {
 		wasActive = a.ArchivedAt == ""
 		title = a.Title
 		a.Awaiting, a.ArchivedAt = false, c.now()
+		delete(c.failedTurns, a)
+		delete(c.unattendedFailures, a)
 	})
 	c.clearDeliveryKey(deliveryKey{Workstream: w.ID, Agent: a}, "skipped", "target_archived")
+	c.mu.Lock()
+	ids := slices.Clone(a.PreviousSessionIDs)
+	ids = append(ids, a.SessionID)
+	c.mu.Unlock()
+	c.pauseAutomationsForTargets(ids, l10n.N("The session it delivers to was archived."))
 	if wasActive {
 		_ = c.deliverAgentMessage(ctx, w, id, "done", true, externalArchiveNotice(title, id))
 	}
@@ -1859,7 +1969,7 @@ func (c *Coordinator) resume(ctx context.Context) {
 // waited on, notifies the orchestrator accurately, and applies pending settings.
 func (c *Coordinator) resumeAgent(ctx context.Context, w *Workstream, a *Agent) {
 	id := c.newest(ctx, w, a)
-	s, err := c.follow(ctx, id, agentHidden())
+	s, err := c.follow(ctx, id, agentHiddenTools(a))
 	switch {
 	case hostsession.IsSessionNotFound(err):
 		c.agentGone(w, a, id)

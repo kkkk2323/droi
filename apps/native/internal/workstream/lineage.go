@@ -332,7 +332,7 @@ func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next st
 	case w.OrchestratorID == prev:
 		hidden = orchestratorHidden()
 	case a != nil:
-		hidden = agentHidden()
+		hidden = agentHiddenTools(a)
 	default:
 		c.mu.Unlock()
 		return false

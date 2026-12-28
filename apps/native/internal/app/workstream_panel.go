@@ -316,6 +316,8 @@ func (a *App) agentsPanel(wsID, orchID string) {
 	k, t := a.kit, a.kit.T
 	ws := &a.workstreams
 	ws.ensure()
+	a.automations.init()
+	ui.Current().Post(func() { a.loadAutomations(false) })
 
 	a.watchWorkstreamPRs(wsID)
 
@@ -674,6 +676,18 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 		r := rowMemo.Get()
 		return a.agentPRsReactive(wsID, r.tab, r.id)
 	}, nil)
+	autosMemo := ui.NewMemoFunc(func() []gateway.Automation {
+		r := rowMemo.Get()
+		if r.tab == "" {
+			return nil
+		}
+		w := a.workstreamReactive(wsID)
+		if w == nil {
+			return nil
+		}
+		return wsAutomationsBySession(a.automations.listSig.Get(), *w)[r.tab]
+	}, nil)
+	autosOpen := ui.NewSignal(false)
 
 	ui.Column().Key(key).Role(ui.RoleListItem).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(4))).Children(func() {
@@ -841,6 +855,36 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 					a.agentRoleBadge()
 				})
 			})
+			ui.Show(func() bool { return len(autosMemo.Get()) > 0 }, func() {
+				allPaused := func() bool {
+					list := autosMemo.Get()
+					if len(list) == 0 {
+						return false
+					}
+					for _, e := range list {
+						if !e.Paused {
+							return false
+						}
+					}
+					return true
+				}
+				trigger := k.IconButton("repeat", L("Session automations"), 24).
+					Tooltip(func() string { return L("Automations") }).
+					Expanded(autosOpen).
+					OnClick(func() { autosOpen.Set(!autosOpen.Peek()) }).
+					Style(s.TextColor(func() s.Color {
+						if autosOpen.Get() {
+							return t.Foreground
+						}
+						if allPaused() {
+							return t.MutedForeground
+						}
+						return t.Tint
+					}))
+				ui.PopoverBase(trigger, autosOpen, func(pop ui.Element) {
+					a.agentAutomationPopover(pop, autosMemo, autosOpen)
+				}, ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: k.Px(6)})
+			})
 		})
 
 		ui.Show(func() bool { return len(prsMemo.Get()) > 0 }, func() {
@@ -874,6 +918,110 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 			a.subagentsToggleAndList(wsID, initial.tab, func() string { return rowMemo.Get().title }, subsMemo)
 		})
 	})
+}
+
+// agentAutomationPopover lists the Automations delivering to one agent
+// Session, with their status, source, latest delivery and next run.
+func (a *App) agentAutomationPopover(p ui.Element, autosMemo *ui.Memo[[]gateway.Automation], open *ui.Signal[bool]) {
+	k, t := a.kit, a.kit.T
+	p.Role(ui.RoleDialog).Label(L("Session automations")).Style(
+		s.Width(k.Px(320)), s.Padding(k.Px(4)),
+		theme.Surface(t.Popover, t.Border, k.Px(8)),
+		s.TextColor(t.PopoverForeground),
+		s.Shadow(s.BoxShadow{Y: k.Px(10), Blur: k.Px(15), Spread: -k.Px(3), Color: t.Shadow}),
+	)
+	ui.Column().Style(s.Gap(k.Px(2)), s.Padding(k.Px(4))).Children(func() {
+		ui.For(autosMemo.Get, func(e gateway.Automation) string { return e.ID }, func(initial gateway.Automation) {
+			a.agentAutomationPopoverRow(initial, open)
+		})
+	})
+}
+
+func (a *App) agentAutomationPopoverRow(initial gateway.Automation, open *ui.Signal[bool]) {
+	k, t := a.kit, a.kit.T
+	cur := func() gateway.Automation {
+		if e := a.findAutomation(initial.ID); e != nil {
+			return *e
+		}
+		return initial
+	}
+	name := func() string { return trimOr(cur().Name, cur().ID) }
+	detail := func() string {
+		e := cur()
+		if e.LastDelivery == nil {
+			return L("No deliveries yet")
+		}
+		return deliveryStatusLabel(e.LastDelivery.Status)
+	}
+	ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(4))).Children(func() {
+		main := ui.ButtonBase().Role(ui.RoleListItem).Label(name).OnClick(func() {
+			open.Set(false)
+			a.Go(Route{Name: "automations", Automation: initial.ID})
+		}).Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Grow(1), s.MinWidth(0),
+			s.Gap(k.Px(8)), s.Padding(k.Px(6), k.Px(6)), s.Radius(k.Px(8)),
+			s.Cursor(s.CursorPointer), s.Hover(s.Background(t.Muted.Alpha(0.6))),
+		)
+		main.Children(func() {
+			ui.DynamicOn(func() string {
+				if cur().Paused {
+					return "paused"
+				}
+				return "active"
+			}, func(state string) {
+				if state == "paused" {
+					kit.Dot(k.Px(7), t.MutedForeground)
+				} else {
+					kit.Dot(k.Px(7), t.Success)
+				}
+			})
+			ui.Column().Style(s.Gap(k.Px(1)), s.Grow(1), s.MinWidth(0)).Children(func() {
+				kit.TextOf(k, name, k.Dense(12, 13), k.Dense(17, 19)).Style(
+					s.SingleLine(true), s.Shrink(1), s.MinWidth(0), s.FontWeight(s.Medium),
+				)
+				ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+					kit.TextOf(k, func() string { return wsAutomationSourceLabel(cur()) }, 10, 15).Style(
+						s.TextColor(t.MutedForeground), s.NoShrink(true),
+					)
+					kit.TextOf(k, detail, 10, 15).Style(
+						s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+					)
+				})
+				ui.Show(func() bool { return a.automationNextRun(cur()) != "" }, func() {
+					kit.TextOf(k, func() string { return a.automationNextRun(cur()) }, 10, 15).Style(
+						s.TextColor(t.MutedForeground), s.SingleLine(true),
+					)
+				})
+			})
+		})
+		ui.DynamicOn(func() string {
+			if cur().Paused {
+				return "resume"
+			}
+			return "pause"
+		}, func(action string) {
+			if action == "resume" {
+				k.IconButton("play", L("Resume automation"), 24).
+					Tooltip(L("Resume")).
+					OnClick(func() { a.agentAutomationSetPaused(initial.ID, false) })
+			} else {
+				k.IconButton("pause", L("Pause automation"), 24).
+					Tooltip(L("Pause")).
+					OnClick(func() { a.agentAutomationSetPaused(initial.ID, true) })
+			}
+		})
+	})
+}
+
+func (a *App) agentAutomationSetPaused(id string, pause bool) {
+	gw := a.cfg.Gateway
+	if gw == nil {
+		return
+	}
+	go func() {
+		_ = gw.PauseAutomation(a.ctx, id, pause)
+		a.post(func() { a.loadAutomations(true) })
+	}()
 }
 
 func (a *App) orchSubagentsGroup(wsID, orchID string, subsMemo *ui.Memo[[]subagentTreeRow]) {

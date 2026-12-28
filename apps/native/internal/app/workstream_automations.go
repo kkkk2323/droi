@@ -71,6 +71,36 @@ func automationTargetsWorkstream(e gateway.Automation, w gateway.Workstream) boo
 	return false
 }
 
+// wsAutomationsBySession maps each Automation targeting a Session of w,
+// current or previous, to that Session's current id.
+func wsAutomationsBySession(list []gateway.Automation, w gateway.Workstream) map[string][]gateway.Automation {
+	out := map[string][]gateway.Automation{}
+	for _, e := range list {
+		t := strings.TrimSpace(e.TargetSessionID)
+		if t == "" {
+			continue
+		}
+		if t == w.OrchestratorID || slices.Contains(w.PreviousOrchestratorIDs, t) {
+			if w.OrchestratorID != "" {
+				out[w.OrchestratorID] = append(out[w.OrchestratorID], e)
+			}
+			continue
+		}
+		for _, ag := range w.Agents {
+			if ag.SessionID != "" && (t == ag.SessionID || slices.Contains(ag.PreviousSessionIDs, t)) {
+				out[ag.SessionID] = append(out[ag.SessionID], e)
+				break
+			}
+		}
+	}
+	for id := range out {
+		slices.SortFunc(out[id], func(x, y gateway.Automation) int {
+			return cmp.Or(cmp.Compare(strings.ToLower(x.Name), strings.ToLower(y.Name)), cmp.Compare(x.ID, y.ID))
+		})
+	}
+	return out
+}
+
 func wsAutomationSourceLabel(e gateway.Automation) string {
 	if e.TriggerMode != automations.TriggerModeWebhook {
 		return L("Schedule")
@@ -228,6 +258,33 @@ func (a *App) wsAutomationSetPaused(p *wsAutomationPanelState, id string, pause 
 			}
 			p.notice.Set(wsNotice{text: done, at: a.now()})
 			a.loadAutomations(true)
+		})
+	}()
+}
+
+func (a *App) wsAutomationTestDelivery(p *wsAutomationPanelState, id string) {
+	gw := a.cfg.Gateway
+	if gw == nil || p.acting.Peek() != "" {
+		return
+	}
+	name := id
+	if e := a.findAutomationNow(id); e != nil {
+		name = trimOr(e.Name, e.ID)
+	}
+	action := l10n.N("send test event")
+	p.acting.Set(id)
+	p.notice.Set(wsNotice{})
+	go func() {
+		d, err := gw.TestDelivery(a.ctx, id)
+		a.post(func() {
+			p.acting.Set("")
+			if err != nil {
+				p.notice.Set(wsNotice{text: a.failure(action, name, err), isErr: true, at: a.now()})
+				return
+			}
+			p.notice.Set(wsNotice{text: testDeliveryNotice(d.Status), isErr: d.Status == "skipped" || d.Status == "failed", at: a.now()})
+			a.loadAutomations(true)
+			a.loadDeliveries(id, true)
 		})
 	}()
 }
@@ -709,6 +766,28 @@ func (a *App) wsAutomationDetailView(p *wsAutomationPanelState, id string) {
 				kit.TextOf(k, func() string { return p.notice.Get().text }, 12, 18).Style(s.Grow(1), s.MinWidth(0))
 			})
 		})
+		ui.Show(func() bool {
+			cur := a.findAutomation(id)
+			return cur != nil && cur.Paused && cur.PausedReason != ""
+		}, func() {
+			ui.Row().Role(ui.RoleStatus).Label(func() string {
+				if cur := a.findAutomation(id); cur != nil {
+					return pausedReasonLabel(cur.PausedReason)
+				}
+				return ""
+			}).Style(
+				s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
+				s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
+			).Children(func() {
+				k.Icon("circle-pause", 14, t.MutedForeground)
+				kit.TextOf(k, func() string {
+					if cur := a.findAutomation(id); cur != nil {
+						return pausedReasonLabel(cur.PausedReason)
+					}
+					return ""
+				}, 12, 18).Style(s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0))
+			})
+		})
 		ui.Row().Style(s.Gap(k.Px(6)), s.Wrap(true)).Children(func() {
 			ui.DynamicOn(func() string {
 				if cur := a.findAutomation(id); cur != nil && cur.Paused {
@@ -723,6 +802,13 @@ func (a *App) wsAutomationDetailView(p *wsAutomationPanelState, id string) {
 					k.SmallButton(kit.Outline, L("Pause"), "pause").Label(L("Pause")).Disabled(func() bool { return p.acting.Get() != "" }).
 						OnClick(func() { a.wsAutomationSetPaused(p, id, true) })
 				}
+			})
+			ui.Show(func() bool {
+				cur := a.findAutomation(id)
+				return cur != nil && cur.TriggerMode == automations.TriggerModeWebhook
+			}, func() {
+				k.SmallButton(kit.Outline, L("Send test event"), "send").Label(L("Send test event")).Disabled(func() bool { return p.acting.Get() != "" }).
+					OnClick(func() { a.wsAutomationTestDelivery(p, id) })
 			})
 			k.SmallButton(kit.Outline, L("Edit"), "pencil").Label(L("Edit automation")).OnClick(func() {
 				a.Go(Route{Name: "automations", Automation: id, Tab: editAutomationTab})
@@ -773,6 +859,30 @@ func (a *App) wsAutomationDetailView(p *wsAutomationPanelState, id string) {
 						return ""
 					}
 					return cmp.Or(cur.WebhookURL, cur.WebhookPath)
+				})
+				a.formField(L("curl example"), nil, nil, func() {
+					ui.Column().Style(s.Gap(k.Px(4)), s.Grow(1), s.MinWidth(0)).Children(func() {
+						kit.TextOf(k, func() string {
+							cur := a.findAutomation(id)
+							if cur == nil {
+								return ""
+							}
+							return webhookCurlSnippet(*cur)
+						}, 11, 17).Style(s.Font(k.Mono), s.TextColor(t.Foreground))
+						k.IconButton("copy", L("Copy curl example"), 24).OnClick(func() {
+							cur := a.findAutomationNow(id)
+							if cur == nil {
+								return
+							}
+							if snippet := webhookCurlSnippet(*cur); snippet != "" {
+								a.copyToClipboard(snippet)
+								p.notice.Set(wsNotice{text: L("Copied curl example."), at: a.now()})
+							}
+						}).Style(s.AlignSelf(s.Start))
+						k.Text(L("Replace <secret> with the webhook secret. The real secret is never shown here."), 11, 16).Style(
+							s.TextColor(t.MutedForeground),
+						)
+					})
 				})
 			})
 			ui.Show(func() bool {

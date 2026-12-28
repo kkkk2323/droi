@@ -142,3 +142,68 @@ func (s *Scheduler) incrementHourLocked(id string, now time.Time) {
 	c.count++
 	s.hourCounts[id] = c
 }
+
+// dayKey is the local natural day of t, as an integer YYYYMMDD.
+func dayKey(t time.Time, loc *time.Location) int64 {
+	if loc == nil {
+		loc = time.Local
+	}
+	y, m, d := t.In(loc).Date()
+	return int64(y*10000 + int(m)*100 + d)
+}
+
+// restoreDailyCountsLocked seeds each webhook Automation's admission count
+// for the current local day from deliveries.jsonl; s.mu is held.
+func (s *Scheduler) restoreDailyCountsLocked() {
+	now := s.cfg.Now()
+	bucket := dayKey(now, s.cfg.Location)
+	list, err := s.store.List()
+	if err != nil {
+		s.logf("automations: %v", err)
+		return
+	}
+	for _, a := range list {
+		if !a.IsWebhook() {
+			continue
+		}
+		ds, err := s.store.Deliveries(a.ID)
+		if err != nil {
+			s.logf("automations: deliveries of %s: %v", a.ID, err)
+			continue
+		}
+		count := 0
+		for _, d := range ds {
+			if d.Trigger != automations.TriggerWebhook {
+				continue
+			}
+			if d.Status != automations.DeliveryQueued && d.Status != automations.DeliveryDispatched {
+				continue
+			}
+			if d.At.IsZero() || dayKey(d.At, s.cfg.Location) != bucket {
+				continue
+			}
+			count++
+		}
+		if count > 0 {
+			s.dayCounts[a.ID] = dayCount{day: bucket, count: count}
+		}
+	}
+}
+
+func (s *Scheduler) dayCountLocked(id string, now time.Time) int {
+	c := s.dayCounts[id]
+	if c.day != dayKey(now, s.cfg.Location) {
+		return 0
+	}
+	return c.count
+}
+
+func (s *Scheduler) incrementDayLocked(id string, now time.Time) {
+	bucket := dayKey(now, s.cfg.Location)
+	c := s.dayCounts[id]
+	if c.day != bucket {
+		c = dayCount{day: bucket}
+	}
+	c.count++
+	s.dayCounts[id] = c
+}

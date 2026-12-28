@@ -92,8 +92,14 @@ type Automation struct {
 	// PayloadRegex filters webhook deliveries by the first 1 MiB of the body.
 	PayloadRegex string `json:"payloadRegex,omitempty"`
 	// MaxRunsPerHour bounds webhook admissions an hour; 0 is no limit.
-	MaxRunsPerHour int  `json:"maxRunsPerHour,omitempty"`
-	Paused         bool `json:"paused"`
+	MaxRunsPerHour int `json:"maxRunsPerHour,omitempty"`
+	// MaxRunsPerDay bounds webhook admissions a local natural day; 0 is no
+	// limit.
+	MaxRunsPerDay int  `json:"maxRunsPerDay,omitempty"`
+	Paused        bool `json:"paused"`
+	// PausedReason says why Droi paused it automatically; a user pause,
+	// resume or a successful run clears it.
+	PausedReason string `json:"pausedReason,omitempty"`
 	// The rest is the Host's to answer; a save ignores it.
 	CreatedAt string `json:"createdAt,omitempty"`
 	// WebhookSecret, WebhookPath and WebhookURL are populated by the Host and
@@ -198,6 +204,9 @@ type Automations interface {
 	Deliveries(ctx context.Context, id string, limit int) ([]AutomationDelivery, error)
 	// Deliver delivers a target Automation once now.
 	Deliver(ctx context.Context, id string) (AutomationDelivery, error)
+	// TestDelivery sends one test webhook event through the filter and
+	// delivery pipeline, skipping signature, deduplication and rate limits.
+	TestDelivery(ctx context.Context, id string) (AutomationDelivery, error)
 }
 
 // automationTimeout bounds what an Automation request does on the Host
@@ -311,6 +320,11 @@ func (g *Gateway) answerAutomations(w http.ResponseWriter, r *http.Request, endp
 		if d, err = au.Deliver(ctx, id); err == nil {
 			return http.StatusOK, d
 		}
+	case AutomationTestDeliveryPath:
+		var d AutomationDelivery
+		if d, err = au.TestDelivery(ctx, id); err == nil {
+			return http.StatusOK, d
+		}
 	}
 	var refused *RefusedRequest
 	switch {
@@ -414,6 +428,13 @@ func (c *Client) AutomationDeliveries(ctx context.Context, id string, limit int)
 func (c *Client) DeliverAutomation(ctx context.Context, id string) (AutomationDelivery, error) {
 	var d AutomationDelivery
 	err := c.automationCall(ctx, http.MethodPost, AutomationDeliverPath, url.Values{AutomationIDQuery: {id}}, nil, &d)
+	return d, err
+}
+
+// TestDelivery sends one test webhook event for an Automation.
+func (c *Client) TestDelivery(ctx context.Context, id string) (AutomationDelivery, error) {
+	var d AutomationDelivery
+	err := c.automationCall(ctx, http.MethodPost, AutomationTestDeliveryPath, url.Values{AutomationIDQuery: {id}}, nil, &d)
 	return d, err
 }
 

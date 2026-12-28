@@ -93,11 +93,12 @@ func object(props map[string]any, required ...string) map[string]any {
 var toolList = []map[string]any{
 	{
 		"name":        ToolSpawnAgent,
-		"description": "Start an agent: a session of its own, in its own git worktree when the workspace is a git repository. It gets the prompt as its first message. Its report arrives later as a message in this session.",
+		"description": "Start an agent: a session of its own, in its own git worktree when the workspace is a git repository. With unattended: true it is a read-only listener working directly in the workspace, with no worktree, branch, edits, shell commands, shared-folder writes, questions or automation tools; it reports filtered new items only. It gets the prompt as its first message. Its report arrives later as a message in this session.",
 		"inputSchema": object(map[string]any{
-			"title":   map[string]any{"type": "string", "description": "A short title naming the agent's area of work."},
-			"prompt":  map[string]any{"type": "string", "description": "The area, the first task, the constraints and what done means."},
-			"task_id": map[string]any{"type": "string", "description": "Optional TASK-<n> id to prepend to the prompt and link to this agent."},
+			"title":      map[string]any{"type": "string", "description": "A short title naming the agent's area of work."},
+			"prompt":     map[string]any{"type": "string", "description": "The area, the first task, the constraints and what done means. For a listener: the source, how events arrive, the filter criteria and the report format."},
+			"task_id":    map[string]any{"type": "string", "description": "Optional TASK-<n> id to prepend to the prompt and link to this agent."},
+			"unattended": map[string]any{"type": "boolean", "description": "Start a read-only listener Agent: no worktree or branch, read-only tools, no questions, and no no-report notice. Defaults to false."},
 		}, "title", "prompt"),
 	},
 	{
@@ -111,7 +112,7 @@ var toolList = []map[string]any{
 	},
 	{
 		"name":        ToolListAgents,
-		"description": "List this workstream's agents: state, last activity, worktree, branch, transcript_path and last report.",
+		"description": "List this workstream's agents: state, last activity, worktree, branch, unattended, transcript_path and last report.",
 		"inputSchema": object(map[string]any{
 			"include_archived": map[string]any{"type": "boolean", "description": "Also list archived agents."},
 		}),
@@ -326,7 +327,8 @@ func (c *Coordinator) Call(ctx context.Context, tool string, args map[string]any
 			}
 			prompt = block + "\n\n" + prompt
 		}
-		a, err := c.spawn(ctx, w, title, prompt)
+		unattended, _ := args["unattended"].(bool)
+		a, err := c.spawn(ctx, w, title, prompt, unattended)
 		if err != nil && a != nil {
 			return mcpserver.Result{}, fmt.Errorf("Started agent %q (%s), but it did not get its task: %v. Send it with send_message.", a.Title, c.sessionOf(a), err)
 		}
@@ -620,6 +622,7 @@ type listedAgent struct {
 	LastActivity   string        `json:"last_activity"`
 	Worktree       string        `json:"worktree,omitempty"`
 	Branch         string        `json:"branch,omitempty"`
+	Unattended     bool          `json:"unattended"`
 	TranscriptPath string        `json:"transcript_path,omitempty"`
 	LastReport     *listedReport `json:"last_report,omitempty"`
 }
@@ -700,7 +703,7 @@ func (c *Coordinator) listAgents(ctx context.Context, w *Workstream, archived bo
 				last = t
 			}
 		}
-		l := listedAgent{AgentID: a.SessionID, Title: a.Title, Status: status, Worktree: a.WorktreePath, Branch: a.Branch}
+		l := listedAgent{AgentID: a.SessionID, Title: a.Title, Status: status, Worktree: a.WorktreePath, Branch: a.Branch, Unattended: a.Unattended}
 		if file := c.links.transcript(a.SessionID); file != "" {
 			if _, err := os.Stat(file); err == nil {
 				l.TranscriptPath = file

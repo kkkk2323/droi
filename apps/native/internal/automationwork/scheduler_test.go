@@ -74,7 +74,8 @@ type harness struct {
 	starter *fakeStarter
 	s       *Scheduler
 	// ended are the runs RunEnded reported.
-	ended []automations.Run
+	ended      []automations.Run
+	autoPaused []autoPausedNotice
 }
 
 var shanghai = func() *time.Location {
@@ -129,6 +130,11 @@ func (h *harness) open() {
 		Changed: func() {
 			h.mu.Lock()
 			h.changed++
+			h.mu.Unlock()
+		},
+		AutoPaused: func(a automations.Automation, reason string) {
+			h.mu.Lock()
+			h.autoPaused = append(h.autoPaused, autoPausedNotice{a: a, reason: reason})
 			h.mu.Unlock()
 		},
 		RunEnded: func(run automations.Run) {

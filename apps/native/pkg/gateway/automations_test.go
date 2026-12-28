@@ -92,6 +92,15 @@ func (f *fakeAutomations) Deliveries(_ context.Context, id string, limit int) ([
 	return []AutomationDelivery{{ID: "d_2", Status: "dispatched", TargetSessionID: "s-1"}, {ID: "d_1", Status: "skipped", Reason: "target_archived"}}, nil
 }
 
+func (f *fakeAutomations) TestDelivery(_ context.Context, id string) (AutomationDelivery, error) {
+	if d, err := f.Deliver(context.Background(), id); err != nil {
+		return AutomationDelivery{}, err
+	} else {
+		d.Trigger = "test"
+		return d, nil
+	}
+}
+
 func (f *fakeAutomations) Deliver(_ context.Context, id string) (AutomationDelivery, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -196,6 +205,10 @@ func TestTheAutomationEndpointsReachTheHost(t *testing.T) {
 	if err != nil || delivered.ID != "d_3" || delivered.Status != "dispatched" || !slices.Equal(f.delivered, []string{"daily-report"}) {
 		t.Fatalf("deliver %+v %v, host got %v", delivered, err, f.delivered)
 	}
+	tested, err := c.TestDelivery(ctx, "daily-report")
+	if err != nil || tested.ID != "d_3" || tested.Trigger != "test" || !slices.Equal(f.delivered, []string{"daily-report", "daily-report"}) {
+		t.Fatalf("test delivery %+v %v, host got %v", tested, err, f.delivered)
+	}
 	if err := c.DeleteAutomation(ctx, "daily-report"); err != nil || !slices.Equal(f.gone, []string{"daily-report"}) {
 		t.Fatalf("delete: %v %v", err, f.gone)
 	}
@@ -236,6 +249,11 @@ func TestTheAutomationEndpointsAskForTheTokenTheMethodAndTheID(t *testing.T) {
 		{http.MethodGet, AutomationDeliveriesPath, "token&id=a&limit=x", http.StatusBadRequest},
 		{http.MethodGet, AutomationDeliveriesPath, "token&id=gone", http.StatusGone},
 		{http.MethodGet, AutomationDeliveriesPath, "", http.StatusUnauthorized},
+		{http.MethodGet, AutomationTestDeliveryPath, "token&id=a", http.StatusMethodNotAllowed},
+		{http.MethodPost, AutomationTestDeliveryPath, "token", http.StatusBadRequest},
+		{http.MethodPost, AutomationTestDeliveryPath, "token&id=gone", http.StatusGone},
+		{http.MethodPost, AutomationTestDeliveryPath, "", http.StatusUnauthorized},
+		{http.MethodPost, AutomationTestDeliveryPath, "token&id=a", http.StatusGone},
 	} {
 		q := ""
 		if c.query != "" {

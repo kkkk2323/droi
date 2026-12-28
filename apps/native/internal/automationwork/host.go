@@ -105,8 +105,9 @@ func (h *GatewayHost) gatewayItem(it Item) gateway.Automation {
 		Model: it.Model, ReasoningEffort: it.ReasoningEffort, Autonomy: it.Autonomy,
 		WorkingDirectory: it.WorkingDirectory, Paused: it.Paused, CreatedAt: rfc3339(it.CreatedAt),
 		TargetSessionID: it.TargetSessionID, DeliveryMode: it.DeliveryMode,
-		PayloadRegex: it.PayloadRegex, MaxRunsPerHour: it.MaxRunsPerHour,
-		ForkedFrom: it.ForkedFrom, ForkedFromName: it.ForkedFromName,
+		PayloadRegex: it.PayloadRegex, MaxRunsPerHour: it.MaxRunsPerHour, MaxRunsPerDay: it.MaxRunsPerDay,
+		PausedReason: it.PausedReason,
+		ForkedFrom:   it.ForkedFrom, ForkedFromName: it.ForkedFromName,
 		Folder: h.Scheduler.Folder(it.ID), NextRunAt: rfc3339(it.NextRunAt), Running: it.Running, Invalid: it.Invalid,
 		Zone: it.Timezone,
 	}
@@ -150,7 +151,7 @@ func hostError(err error) error {
 		return fmt.Errorf("%w: %v", gateway.ErrAutomationNotFound, err)
 	case errors.Is(err, ErrRunning):
 		return fmt.Errorf("%w: %v", gateway.ErrAutomationRunning, err)
-	case errors.Is(err, ErrTargetAutomation), errors.Is(err, ErrUnavailable):
+	case errors.Is(err, ErrTargetAutomation), errors.Is(err, ErrUnavailable), errors.Is(err, ErrNotWebhook):
 		return &gateway.RefusedRequest{Reason: err.Error()}
 	case errors.As(err, &invalid), errors.Is(err, automations.ErrUnreadable):
 		return &gateway.RefusedRequest{Reason: err.Error()}
@@ -193,7 +194,7 @@ func (h *GatewayHost) Save(_ context.Context, in gateway.Automation) (gateway.Au
 		Model: in.Model, ReasoningEffort: in.ReasoningEffort, Autonomy: in.Autonomy,
 		WorkingDirectory: in.WorkingDirectory, Paused: in.Paused,
 		TargetSessionID: strings.TrimSpace(in.TargetSessionID), DeliveryMode: in.DeliveryMode,
-		PayloadRegex: in.PayloadRegex, MaxRunsPerHour: in.MaxRunsPerHour,
+		PayloadRegex: in.PayloadRegex, MaxRunsPerHour: in.MaxRunsPerHour, MaxRunsPerDay: in.MaxRunsPerDay,
 	}
 	if a.TargetsSession() {
 		if strings.EqualFold(strings.TrimSpace(a.TargetSessionID), "current") {
@@ -266,6 +267,15 @@ func (h *GatewayHost) RotateWebhookSecret(_ context.Context, id string) (string,
 // Deliver delivers a target Automation once now and answers its record.
 func (h *GatewayHost) Deliver(ctx context.Context, id string) (gateway.AutomationDelivery, error) {
 	d, err := h.Scheduler.DeliverNow(ctx, id)
+	if err != nil {
+		return gateway.AutomationDelivery{}, hostError(err)
+	}
+	return gatewayDelivery(d), nil
+}
+
+// TestDelivery sends one test webhook event for an Automation.
+func (h *GatewayHost) TestDelivery(ctx context.Context, id string) (gateway.AutomationDelivery, error) {
+	d, err := h.Scheduler.TestDelivery(ctx, id)
 	if err != nil {
 		return gateway.AutomationDelivery{}, hostError(err)
 	}
@@ -430,8 +440,9 @@ func (h *GatewayHost) Factory(ctx context.Context) ([]gateway.FactoryAutomation,
 // when the Automations page has a preset for it, and runs it as the Daemon
 // did, without asking; then has the Daemon delete the original. A failed
 // delete keeps the copy and says why in DeleteError; moved again, it is
-// not copied again, and the delete is tried again. One that posts into an
-// existing Session is refused: Droi's runs start their own.
+// not copied again, and the delete is tried again. One that posts into a
+// Factory Session is refused: Droi delivers only into live Workstream
+// Sessions.
 //
 // A copy keeps the original's uuid (its folder name when it has none): a
 // Factory automation made later may take a deleted one's folder name, and
@@ -454,7 +465,7 @@ func (h *GatewayHost) MoveFactory(ctx context.Context, id string) (gateway.Autom
 	}
 	f := factoryAutomation(*found)
 	if f.TargetsSession {
-		return gateway.AutomationMoved{}, &gateway.RefusedRequest{Reason: "This automation posts into an existing session, which Droi's automations cannot do."}
+		return gateway.AutomationMoved{}, &gateway.RefusedRequest{Reason: "This automation delivers into a Factory session. Droi's automations deliver only into live Workstream sessions, so it cannot move; create an automation for the Workstream instead."}
 	}
 	key := cmp.Or(found.Uuid, found.ID)
 	moved := gateway.AutomationMoved{}

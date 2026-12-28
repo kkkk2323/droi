@@ -1362,6 +1362,83 @@ func (a *App) automationMark(get func() gateway.Automation) {
 	})
 }
 
+// testAutomation sends one test webhook event for the Automation id through
+// the Host's delivery pipeline.
+func (a *App) testAutomation(id string) {
+	gw := a.cfg.Gateway
+	if gw == nil {
+		return
+	}
+	name := id
+	if e := a.findAutomationNow(id); e != nil {
+		name = trimOr(e.Name, e.ID)
+	}
+	action := l10n.N("send test event")
+	a.actWith(id, action, func() (string, bool) {
+		d, err := gw.TestDelivery(a.ctx, id)
+		if err != nil {
+			return a.failure(action, name, err), true
+		}
+		return testDeliveryNotice(d.Status), d.Status == "skipped" || d.Status == "failed"
+	}, func() { a.loadDeliveries(id, true) })
+}
+
+// testDeliveryNotice says how a test delivery ended.
+func testDeliveryNotice(status string) string {
+	switch status {
+	case "dispatched":
+		return L("Test event delivered.")
+	case "queued":
+		return L("Test event queued for the session.")
+	case "filtered":
+		return L("Test event was filtered by the payload filter.")
+	case "deduped":
+		return L("Test event was deduplicated.")
+	case "rate-capped":
+		return L("Test event was rate-capped.")
+	case "skipped":
+		return L("Test event was skipped.")
+	default:
+		return L("Test event failed.")
+	}
+}
+
+// webhookCurlSnippet is a copyable curl example for a webhook Automation,
+// always with the <secret> placeholder and never the real secret.
+func webhookCurlSnippet(e gateway.Automation) string {
+	endpoint := cmp.Or(e.WebhookURL, e.WebhookPath)
+	if endpoint == "" {
+		return ""
+	}
+	return "curl -X POST '" + endpoint + "' \\\n  -H 'Content-Type: application/json' \\\n  -H 'X-Webhook-Secret: <secret>' \\\n  -d '{\"event\":\"test\",\"message\":\"hello\"}'"
+}
+
+// automationNextRun is an Automation's next scheduled run in words, or "".
+func (a *App) automationNextRun(e gateway.Automation) string {
+	if e.NextRunAt == "" {
+		return ""
+	}
+	return L("Next run %s", automations.When(e.NextRunAt, a.now()))
+}
+
+// pausedReasonLabel says why an Automation was paused automatically.
+func pausedReasonLabel(reason string) string {
+	switch reason {
+	case "Paused automatically after repeated failures.":
+		return L("Paused automatically after repeated failures.")
+	case "The session it delivers to was archived.":
+		return L("The session it delivers to was archived.")
+	case "Its Workstream was archived.":
+		return L("Its Workstream was archived.")
+	case "Paused because its listener Agent failed repeatedly.":
+		return L("Paused because its listener Agent failed repeatedly.")
+	}
+	if reason == "" {
+		return L("Paused automatically.")
+	}
+	return reason
+}
+
 // runNow starts a run of the Automation id at once; the Host refuses one
 // while another works, and says so.
 func (a *App) runNow(id string) {
@@ -2096,6 +2173,11 @@ func (a *App) automationView(id string) {
 				a.runNow(id)
 			})
 		})
+		ui.Show(func() bool { return cur().TriggerMode == automations.TriggerModeWebhook }, func() {
+			k.SmallButton(kit.Outline, L("Send test event"), "send").Label(L("Send test event")).Disabled(busy).OnClick(func() {
+				a.testAutomation(id)
+			})
+		})
 		k.SmallButton(kit.Outline, L("Edit"), "pencil").Label(L("Edit automation")).Disabled(busy).OnClick(func() {
 			a.Go(Route{Name: "automations", Automation: id, Tab: editAutomationTab})
 		})
@@ -2119,6 +2201,17 @@ func (a *App) automationView(id string) {
 			k.Icon("circle-alert", 14, t.DestructiveForeground).Style(s.MarginTop(k.Px(3)))
 			kit.TextOf(k, func() string { return cur().Invalid }, 13, 20).Style(
 				s.TextColor(t.DestructiveForeground), s.Grow(1), s.MinWidth(0),
+			)
+		})
+	})
+	ui.Show(func() bool { e := cur(); return e.Paused && e.PausedReason != "" }, func() {
+		ui.Row().Role(ui.RoleStatus).Label(func() string { return pausedReasonLabel(cur().PausedReason) }).Style(
+			s.Gap(k.Px(8)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
+			s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
+		).Children(func() {
+			k.Icon("circle-pause", 14, t.MutedForeground).Style(s.MarginTop(k.Px(3)))
+			kit.TextOf(k, func() string { return pausedReasonLabel(cur().PausedReason) }, 12, 18).Style(
+				s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0),
 			)
 		})
 	})
@@ -2175,6 +2268,22 @@ func (a *App) automationView(id string) {
 					k.Text(L("Turn on Remote Access with a Relay in Settings to get a public URL for GitHub or Codeup."), 12, 18).Style(
 						s.TextColor(t.MutedForeground), s.Shrink(1), s.MinWidth(0),
 					)
+				})
+			})
+			a.fact(L("curl example"), func() {
+				ui.Column().Style(s.Gap(k.Px(4)), s.Grow(1), s.MinWidth(0)).Children(func() {
+					kit.TextOf(k, func() string { return webhookCurlSnippet(cur()) }, 11, 17).Style(
+						s.Font(k.Mono), s.TextColor(t.Foreground),
+					)
+					k.Text(L("Replace <secret> with the webhook secret. The real secret is never shown here."), 11, 16).Style(
+						s.TextColor(t.MutedForeground),
+					)
+				})
+				k.IconButton("copy", L("Copy curl example"), 24).OnClick(func() {
+					if snippet := webhookCurlSnippet(cur()); snippet != "" {
+						a.copyToClipboard(snippet)
+						st.noticeSig.Set(automationNoticeState{text: L("Copied curl example."), at: a.cfg.Now()})
+					}
 				})
 			})
 			a.fact(L("Secret"), func() {

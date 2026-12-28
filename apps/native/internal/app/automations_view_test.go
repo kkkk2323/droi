@@ -184,6 +184,25 @@ func (f *fakeAutomations) Deliver(_ context.Context, id string) (gateway.Automat
 	return d, nil
 }
 
+func (f *fakeAutomations) TestDelivery(_ context.Context, id string) (gateway.AutomationDelivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i := f.find(id)
+	if i < 0 {
+		return gateway.AutomationDelivery{}, gateway.ErrAutomationNotFound
+	}
+	d := gateway.AutomationDelivery{
+		ID: "d_test", Trigger: "test", Status: "dispatched", Summary: "Test event",
+		TargetSessionID: f.list[i].TargetSessionID, Mode: f.list[i].DeliveryMode,
+		At: time.Now().UTC().Format(time.RFC3339),
+	}
+	if f.deliveries == nil {
+		f.deliveries = map[string][]gateway.AutomationDelivery{}
+	}
+	f.deliveries[id] = append([]gateway.AutomationDelivery{d}, f.deliveries[id]...)
+	return d, nil
+}
+
 func (f *fakeAutomations) SetPaused(_ context.Context, id string, paused bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

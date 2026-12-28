@@ -52,6 +52,9 @@ const DefaultMaxRunsPerHour = 10
 // MaxAllowedRunsPerHour bounds MaxRunsPerHour.
 const MaxAllowedRunsPerHour = 60
 
+// MaxAllowedRunsPerDay bounds MaxRunsPerDay; zero means no daily limit.
+const MaxAllowedRunsPerDay = 1000
+
 // MaxAllowedConcurrency bounds an Automation's MaxConcurrency.
 const MaxAllowedConcurrency = 8
 
@@ -80,6 +83,9 @@ type Automation struct {
 	PayloadRegex string `json:"payloadRegex,omitempty"`
 	// MaxRunsPerHour limits webhook admissions per UTC hour; 0 is no limit.
 	MaxRunsPerHour int `json:"maxRunsPerHour,omitempty"`
+	// MaxRunsPerDay limits webhook admissions per local natural day;
+	// 0 is no limit.
+	MaxRunsPerDay int `json:"maxRunsPerDay,omitempty"`
 	// Timezone is an IANA name; "" is this computer's zone.
 	Timezone        string `json:"timezone,omitempty"`
 	Model           string `json:"model,omitempty"`
@@ -146,6 +152,9 @@ const (
 	TriggerCatchUp Trigger = "catch-up"
 	// TriggerWebhook is a run started by an inbound HTTP webhook.
 	TriggerWebhook Trigger = "webhook"
+	// TriggerTest is a one-off test delivery started from the Automations
+	// UI; it skips signature, deduplication and rate limits.
+	TriggerTest Trigger = "test"
 )
 
 // RunStatus is where a run stands.
@@ -210,6 +219,9 @@ type State struct {
 	// LastScheduled is, per Automation, the time up to which its scheduled
 	// times are handled.
 	LastScheduled map[string]time.Time `json:"lastScheduled"`
+	// PausedReason is, per Automation, why Droi paused it automatically.
+	// A user pause, resume or a successful run clears it.
+	PausedReason map[string]string `json:"pausedReason,omitempty"`
 }
 
 // MaxRuns is how many records runs.jsonl keeps.
@@ -416,12 +428,18 @@ func Validate(a Automation) error {
 		if a.MaxRunsPerHour < 0 || a.MaxRunsPerHour > MaxAllowedRunsPerHour {
 			return invalid("maxRunsPerHour %d must be between 1 and %d, or 0 for no limit", a.MaxRunsPerHour, MaxAllowedRunsPerHour)
 		}
+		if a.MaxRunsPerDay < 0 || a.MaxRunsPerDay > MaxAllowedRunsPerDay {
+			return invalid("maxRunsPerDay %d must be between 1 and %d, or 0 for no limit", a.MaxRunsPerDay, MaxAllowedRunsPerDay)
+		}
 	} else {
 		if a.PayloadRegex != "" {
 			return invalid("payloadRegex is only for webhook automations")
 		}
 		if a.MaxRunsPerHour != 0 {
 			return invalid("maxRunsPerHour is only for webhook automations")
+		}
+		if a.MaxRunsPerDay != 0 {
+			return invalid("maxRunsPerDay is only for webhook automations")
 		}
 	}
 	if a.Timezone != "" {
@@ -469,6 +487,7 @@ func Clean(a Automation) Automation {
 		a.MaxConcurrency = 0
 		a.PayloadRegex = ""
 		a.MaxRunsPerHour = 0
+		a.MaxRunsPerDay = 0
 	}
 	a.Schedule = strings.Join(strings.Fields(a.Schedule), " ")
 	a.Timezone = strings.TrimSpace(a.Timezone)
@@ -755,6 +774,9 @@ func (s Store) State() (State, error) {
 	if st.LastScheduled == nil {
 		st.LastScheduled = map[string]time.Time{}
 	}
+	if st.PausedReason == nil {
+		st.PausedReason = map[string]string{}
+	}
 	return st, nil
 }
 
@@ -1020,6 +1042,9 @@ func formatHeartbeat(a Automation) string {
 		if a.MaxRunsPerHour > 0 {
 			b.WriteString("maxRunsPerHour: " + strconv.Itoa(a.MaxRunsPerHour) + "\n")
 		}
+		if a.MaxRunsPerDay > 0 {
+			b.WriteString("maxRunsPerDay: " + strconv.Itoa(a.MaxRunsPerDay) + "\n")
+		}
 	}
 	field("schedule", a.Schedule)
 	field("timezone", a.Timezone)
@@ -1113,6 +1138,12 @@ func parseHeartbeat(text string) (Automation, error) {
 				return Automation{}, fmt.Errorf("maxRunsPerHour %q is not a number", v)
 			}
 			a.MaxRunsPerHour = n
+		case "maxRunsPerDay":
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return Automation{}, fmt.Errorf("maxRunsPerDay %q is not a number", v)
+			}
+			a.MaxRunsPerDay = n
 		case "schedule":
 			a.Schedule = v
 		case "timezone":
