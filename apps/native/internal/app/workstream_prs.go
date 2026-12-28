@@ -40,10 +40,13 @@ type workstreamPR struct {
 	URL        string
 	Number     int
 	Title      string
-	State      string // "open", "draft", "merged", "closed"
+	State      string // "open", "draft", "merged", "closed"; "" when unknown
 	SessionID  string
 	AgentTitle string
 	Branch     string
+	// LinkOnly marks a non-GitHub/GitLab link (such as Codeup /change/):
+	// the Daemon cannot resolve its state, so the row only opens the URL.
+	LinkOnly bool
 	// trusted marks a PR from an explicit source (Agent artifact or task
 	// pr_url link) rather than a URL quoted in an agent's prose.
 	trusted bool
@@ -303,7 +306,7 @@ func (pc *prCache) remoteSlugs(dir string, now time.Time) map[string]bool {
 	return slugs
 }
 
-var prURLRe = regexp.MustCompile(`https?://[^\s"<>)\]\\]+/(?:pull|merge_requests)/(\d+)`)
+var prURLRe = regexp.MustCompile(`https?://[^\s"<>)\]\\]+/(?:pull|merge_requests|change)/(\d+)`)
 
 func normalizePRURL(raw string) string {
 	m := prURLRe.FindString(raw)
@@ -347,6 +350,8 @@ func prRepoSlug(raw string) string {
 		repo = p[:strings.Index(lp, "/-/merge_requests/")]
 	case strings.Index(lp, "/merge_requests/") > 0:
 		repo = p[:strings.Index(lp, "/merge_requests/")]
+	case strings.Index(lp, "/change/") > 0:
+		repo = p[:strings.Index(lp, "/change/")]
 	}
 	repo = strings.Trim(repo, "/")
 	if host == "" || repo == "" {
@@ -1025,15 +1030,20 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 				continue
 			}
 			seenURL[cand.url] = true
+			linkOnly := !isPRStatusURL(cand.url)
 			plan.fallback = append(plan.fallback, workstreamPR{
 				URL:        cand.url,
 				Number:     prNumberFromURL(cand.url),
 				Title:      cand.title,
-				State:      "open",
+				LinkOnly:   linkOnly,
 				SessionID:  ag.SessionID,
 				AgentTitle: title,
 				trusted:    cand.trusted,
 			})
+			if linkOnly {
+				sigParts = append(sigParts, "u:"+sid+":"+cand.url)
+				continue
+			}
 			sub, err := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectURL{
 				Kind:      protocol.DaemonPullRequestSubjectKindURL,
 				SessionID: sid,
@@ -1110,14 +1120,18 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 				ownerResolved = true
 			}
 			seenURL[norm] = true
+			linkOnly := !isPRStatusURL(norm)
 			plan.fallback = append(plan.fallback, workstreamPR{
 				URL:        norm,
 				Number:     prNumberFromURL(norm),
-				State:      "open",
+				LinkOnly:   linkOnly,
 				SessionID:  ownerTab,
 				AgentTitle: ownerTitle,
 				trusted:    true,
 			})
+			if linkOnly {
+				continue
+			}
 			sub, err := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectURL{
 				Kind:      protocol.DaemonPullRequestSubjectKindURL,
 				SessionID: ownerSID,
@@ -1569,9 +1583,6 @@ func (a *App) localGHResolvedPRs(plan prQueryPlan, results []protocol.DaemonPull
 		if meta.Branch != "" {
 			pr.Branch = meta.Branch
 		}
-		if pr.State == "" {
-			pr.State = "open"
-		}
 		out = append(out, pr)
 	}
 	return out
@@ -1639,7 +1650,7 @@ func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallba
 		if outcomes.resolved[key] || outcomes.disproved[key] {
 			continue
 		}
-		if outcomes.legacyAllowed[key] || fb.trusted {
+		if outcomes.legacyAllowed[key] || fb.trusted || fb.LinkOnly {
 			upsert(fb)
 		}
 	}
@@ -1710,9 +1721,6 @@ func prFromResult(r protocol.DaemonPullRequestStatusResult, agents map[string]pr
 	if pr.URL == "" {
 		return workstreamPR{}, false
 	}
-	if pr.State == "" {
-		pr.State = "open"
-	}
 	return pr, true
 }
 
@@ -1733,6 +1741,8 @@ func (a *App) agentPRsReactive(wsID, tab, resolvedID string) []workstreamPR {
 
 func prStatusVisual(t *theme.Tokens, state string) (icon string, color s.Color, label string) {
 	switch state {
+	case "open":
+		return "git-pull-request", t.Success, L("Open")
 	case "draft":
 		return "git-pull-request", t.MutedForeground, L("Draft")
 	case "merged":
@@ -1740,7 +1750,7 @@ func prStatusVisual(t *theme.Tokens, state string) (icon string, color s.Color, 
 	case "closed":
 		return "circle-x", t.DestructiveForeground, L("Closed")
 	default:
-		return "git-pull-request", t.Success, L("Open")
+		return "external-link", t.MutedForeground, L("Link only")
 	}
 }
 
@@ -2005,6 +2015,21 @@ func isGitHubPRURL(raw string) bool {
 	}
 	host := strings.ToLower(u.Hostname())
 	return (host == "github.com" || strings.HasSuffix(host, ".github.com")) && strings.Contains(strings.ToLower(u.Path), "/pull/")
+}
+
+func isGitLabPRURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	lp := strings.ToLower(u.Path)
+	return strings.Contains(lp, "/-/merge_requests/") || strings.Contains(lp, "/merge_requests/")
+}
+
+// isPRStatusURL reports whether the Daemon can resolve the link's status:
+// GitHub pull requests and GitLab merge requests only.
+func isPRStatusURL(raw string) bool {
+	return isGitHubPRURL(raw) || isGitLabPRURL(raw)
 }
 
 func hasGitDir(dir string) bool {

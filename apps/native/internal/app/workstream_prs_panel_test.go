@@ -16,6 +16,7 @@ import (
 
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 func prTestRepo(t *testing.T, remote string) string {
@@ -115,9 +116,9 @@ func TestPRPanelShowsTaskPRLinkAndLoadsTasksWithoutTasksTab(t *testing.T) {
 
 	h.openOrchestrator()
 	h.click("PRs")
-	h.until("task PR link shown", func() bool { return h.finds("kkkk2323/droi#384, Open") })
+	h.until("task PR link shown", func() bool { return h.finds("kkkk2323/droi#384, Link only") })
 	h.settle()
-	if h.hasText("#219") || h.finds("acme/pay#219, Open") {
+	if h.hasText("#219") || h.finds("acme/pay#219, Link only") {
 		t.Fatalf("external task PR leaked: %q", h.tt.Texts())
 	}
 	mu.Lock()
@@ -258,10 +259,10 @@ func TestPRPanelKeepsTrustedFallbacksWhenDaemonUnavailableAndGHFails(t *testing.
 
 	h.click("PRs")
 	h.until("trusted fallbacks shown", func() bool {
-		return h.finds("kkkk2323/droi#384, Open") && h.finds("#338 Artifact fallback, Open")
+		return h.finds("kkkk2323/droi#384, Link only") && h.finds("#338 Artifact fallback, Link only")
 	})
 	h.settle()
-	if h.finds("kkkk2323/droi#337, Open") || h.hasText("#337") {
+	if h.finds("kkkk2323/droi#337, Link only") || h.hasText("#337") {
 		t.Fatalf("untrusted LastReport fallback leaked: %q", h.tt.Texts())
 	}
 	mu.Lock()
@@ -719,4 +720,119 @@ func TestGHPRStateAndBranchRefValidation(t *testing.T) {
 			t.Fatalf("invalid branch accepted: %q", bad)
 		}
 	}
+}
+
+func TestPRURLParsingSupportsCodeupChangeLinksAndLinkOnlyVisual(t *testing.T) {
+	const codeup = "https://codeup.example.com/example-org/example-repo/change/42?tab=notes#diff"
+	const normalized = "https://codeup.example.com/example-org/example-repo/change/42"
+	if got := normalizePRURL(codeup); got != normalized {
+		t.Fatalf("normalizePRURL codeup = %q, want %q", got, normalized)
+	}
+	if got := prNumberFromURL(codeup); got != 42 {
+		t.Fatalf("prNumberFromURL codeup = %d, want 42", got)
+	}
+	if got := prRepoSlug(codeup); got != "codeup.example.com/example-org/example-repo" {
+		t.Fatalf("prRepoSlug codeup = %q", got)
+	}
+	if got := extractPRURLs("Opened " + codeup); !slices.Equal(got, []string{normalized}) {
+		t.Fatalf("extractPRURLs codeup = %v, want [%s]", got, normalized)
+	}
+	if isPRStatusURL(codeup) {
+		t.Fatal("Codeup link must not be queried for status")
+	}
+	if !isPRStatusURL("https://github.com/example-org/example-repo/pull/7") {
+		t.Fatal("GitHub pull request must be queried for status")
+	}
+	if !isPRStatusURL("https://gitlab.example.com/example-org/example-repo/-/merge_requests/9") {
+		t.Fatal("GitLab merge request must be queried for status")
+	}
+
+	tokens := theme.Of(theme.Light)
+	if icon, color, label := prStatusVisual(tokens, "open"); icon != "git-pull-request" || color != tokens.Success || label != "Open" {
+		t.Fatalf("open visual = %q %v %q", icon, color, label)
+	}
+	for _, state := range []string{"", "unknown"} {
+		if icon, color, label := prStatusVisual(tokens, state); icon != "external-link" || color != tokens.MutedForeground || label != "Link only" {
+			t.Fatalf("state %q visual = %q %v %q", state, icon, color, label)
+		}
+	}
+}
+
+// A Codeup /change/ link is parsed, shown as a neutral Link only row, never
+// sent to the Daemon for status, and clicking it opens its original URL.
+func TestPRPanelShowsCodeupChangeLinkAsLinkOnlyWithoutDaemonLookup(t *testing.T) {
+	w := paymentWorkstream()
+	for i := range w.Agents {
+		w.Agents[i].Branch = ""
+		w.Agents[i].LastReport = nil
+	}
+	const (
+		githubURL = "https://github.com/example-org/example-repo/pull/7"
+		codeupURL = "https://codeup.example.com/example-org/example-repo/change/12"
+	)
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{w},
+		tasks: []gateway.WorkstreamTask{{
+			ID: "TASK-1", Title: "Ship changes", Status: "in_review",
+			Links: []gateway.WorkstreamTaskLink{
+				{Type: "pr_url", Value: githubURL, Label: "#7"},
+				{Type: "pr_url", Value: codeupURL, Label: "#12"},
+			},
+		}},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	var mu sync.Mutex
+	var lookedUp []string
+	num7 := float64(7)
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			switch s := sv.(type) {
+			case *protocol.DaemonPullRequestSubjectURL:
+				mu.Lock()
+				lookedUp = append(lookedUp, s.URL)
+				mu.Unlock()
+				if s.URL == githubURL {
+					statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+						Subject: lk.Subject,
+						Record: &protocol.DaemonPullRequestRecord{
+							State:  protocol.DaemonPullRequestStateOpen,
+							URL:    s.URL,
+							Title:  "Example change",
+							Number: &num7,
+						},
+					})
+				}
+			case *protocol.DaemonPullRequestSubjectBranch:
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record:  &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateNone},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+	h.tt.Resize(refW, 820)
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("GitHub PR and Codeup link shown", func() bool {
+		return h.finds("#7 Example change, Open") && h.finds("example-org/example-repo#12, Link only")
+	})
+	h.shot("workstream-pr-panel-link-only")
+	mu.Lock()
+	for _, u := range lookedUp {
+		if strings.Contains(u, "/change/") {
+			mu.Unlock()
+			t.Fatalf("Codeup link sent to Daemon: %v", lookedUp)
+		}
+	}
+	mu.Unlock()
+	h.click("example-org/example-repo#12, Link only")
+	h.until("Codeup link opened", func() bool {
+		return slices.Contains(h.tt.OpenedURLs(), codeupURL)
+	})
 }
