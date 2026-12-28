@@ -49,12 +49,15 @@ const (
 	orchestratorTarget  = "A Workstream orchestrator can only target its own Workstream and cannot create a global automation."
 	noCurrentSession    = "There is no current session to target."
 	clientTargetLimited = `target_session_id must be "current" or empty.`
-	clientTargetLive    = "target_session_id must name a live Workstream session; leave it empty to create a new-session automation, or use a Workstream session."
+	clientTargetLive    = "This session is not a Workstream session, so target_session_id can only be \"current\" or empty for a new-session automation."
 	targetUnavailable   = "Workstream sessions are not available yet."
-	orchestratorMissing = "No live Workstream session has that id on this computer; leave target_session_id empty to create a new-session automation, or choose a live Workstream session."
+	orchestratorMissing = "No live Workstream session has that id; choose a current or previous session of this Workstream."
 )
 
-const unavailableCaller = "Workstream session roles are not available; automation tools are unavailable until the Workstreams start."
+const (
+	unavailableCaller = "Workstream session roles are not available; automation tools are unavailable until the Workstreams start."
+	missingCaller     = "This call has no session id, so automation tools are unavailable."
+)
 
 func object(props map[string]any, required ...string) map[string]any {
 	s := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
@@ -91,6 +94,10 @@ func toolList(zone string) []map[string]any {
 			"max_runs_per_hour": map[string]any{
 				"type": "integer", "minimum": 0, "maximum": automations.MaxAllowedRunsPerHour,
 				"description": "Maximum webhook admissions per UTC hour (1-60; 0 means no limit). New webhook automations default to 10.",
+			},
+			"max_runs_per_day": map[string]any{
+				"type": "integer", "minimum": 0, "maximum": automations.MaxAllowedRunsPerDay,
+				"description": "Maximum webhook admissions per local natural day (1-1000; 0 means no limit). Webhook automations only.",
 			},
 			"workingDirectory": str("The folder runs work in, with its skills and settings. Leave it out for the automation's own folder in Droi's data."),
 			"model":            str("The model runs use; leave it out for the default."),
@@ -174,7 +181,9 @@ type listed struct {
 	WebhookProvider  string `json:"webhookProvider,omitempty"`
 	PayloadRegex     string `json:"payloadRegex,omitempty"`
 	MaxRunsPerHour   int    `json:"maxRunsPerHour"`
+	MaxRunsPerDay    int    `json:"maxRunsPerDay"`
 	Paused           bool   `json:"paused"`
+	PausedReason     string `json:"pausedReason,omitempty"`
 	Running          bool   `json:"running"`
 	Autonomy         string `json:"autonomy"`
 	Model            string `json:"model,omitempty"`
@@ -189,6 +198,9 @@ type listed struct {
 func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[string]any, sessionID string) (mcpserver.Result, error) {
 	c := s.toolCaller(sessionID)
 	if c.Role == CallerUnavailable {
+		if sessionID == "" {
+			return mcpserver.Result{}, errors.New(missingCaller)
+		}
 		return mcpserver.Result{}, errors.New(unavailableCaller)
 	}
 	if c.Role == CallerAgent {
@@ -216,6 +228,7 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 				ID: it.ID, Name: it.Name, Schedule: it.Schedule, Timezone: it.Timezone, Paused: it.Paused, Running: it.Running,
 				TriggerMode: trigger, TargetSessionID: it.TargetSessionID, DeliveryMode: it.EffectiveDeliveryMode(),
 				WebhookProvider: it.WebhookProvider, PayloadRegex: it.PayloadRegex, MaxRunsPerHour: it.MaxRunsPerHour,
+				MaxRunsPerDay: it.MaxRunsPerDay, PausedReason: it.PausedReason,
 				Autonomy: it.Autonomy, Model: it.Model, ReasoningEffort: it.ReasoningEffort, WorkingDirectory: it.WorkingDirectory,
 				NextRunAt: rfc3339(it.NextRunAt), Invalid: it.Invalid, Prompt: it.Prompt,
 			}
@@ -386,9 +399,9 @@ func argInt(args map[string]any, key string) (int, bool, error) {
 // and provider choices for caller c. Security policy is checked separately.
 func (s *Scheduler) prepareToolAutomation(c ToolCaller, args map[string]any, base automations.Automation, isUpdate bool, zone string) (automations.Automation, error) {
 	next := base
-	var scheduleSet, providerSet, targetSet, deliverySet, payloadSet, maxSet bool
+	var scheduleSet, providerSet, targetSet, deliverySet, payloadSet, maxSet, maxDaySet bool
 	var scheduleVal, providerVal, targetVal, deliveryVal, payloadVal string
-	var maxVal int
+	var maxVal, maxDayVal int
 	var err error
 	for _, key := range []string{"name", "prompt", "workingDirectory", "model", "reasoningEffort", "autonomy"} {
 		v, ok, err := argString(args, key)
@@ -448,6 +461,12 @@ func (s *Scheduler) prepareToolAutomation(c ToolCaller, args map[string]any, bas
 	}
 	if maxSet && (maxVal < 0 || maxVal > automations.MaxAllowedRunsPerHour) {
 		return automations.Automation{}, fmt.Errorf("max_runs_per_hour must be between 0 and %d.", automations.MaxAllowedRunsPerHour)
+	}
+	if maxDayVal, maxDaySet, err = argInt(args, "max_runs_per_day"); err != nil {
+		return automations.Automation{}, err
+	}
+	if maxDaySet && (maxDayVal < 0 || maxDayVal > automations.MaxAllowedRunsPerDay) {
+		return automations.Automation{}, fmt.Errorf("max_runs_per_day must be between 0 and %d.", automations.MaxAllowedRunsPerDay)
 	}
 	if v, ok := args["autonomy"].(string); ok && v != "low" && v != "medium" && v != "high" {
 		if _, present := args["autonomy"]; present {
@@ -509,6 +528,9 @@ func (s *Scheduler) prepareToolAutomation(c ToolCaller, args map[string]any, bas
 		} else if !isUpdate {
 			next.MaxRunsPerHour = automations.DefaultMaxRunsPerHour
 		}
+		if maxDaySet {
+			next.MaxRunsPerDay = maxDayVal
+		}
 	} else {
 		next.WebhookProvider = ""
 		if payloadSet && payloadVal != "" {
@@ -516,6 +538,9 @@ func (s *Scheduler) prepareToolAutomation(c ToolCaller, args map[string]any, bas
 		}
 		if maxSet && maxVal != 0 {
 			return automations.Automation{}, errors.New("max_runs_per_hour is only for webhook automations.")
+		}
+		if maxDaySet && maxDayVal != 0 {
+			return automations.Automation{}, errors.New("max_runs_per_day is only for webhook automations.")
 		}
 		if providerSet && strings.TrimSpace(providerVal) != "" {
 			return automations.Automation{}, errors.New("webhook_provider is only for webhook automations.")
@@ -531,6 +556,7 @@ func (s *Scheduler) prepareToolAutomation(c ToolCaller, args map[string]any, bas
 		}
 		next.PayloadRegex = ""
 		next.MaxRunsPerHour = 0
+		next.MaxRunsPerDay = 0
 	}
 	return next, nil
 }

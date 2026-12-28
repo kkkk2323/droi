@@ -179,6 +179,9 @@ type Config struct {
 	// Changed is called, outside the Scheduler's lock, when an Automation
 	// or a run changes.
 	Changed func()
+	// AutoPaused, optional, is called outside the Scheduler's lock when an
+	// Automation was paused after repeated failures.
+	AutoPaused func(a automations.Automation, reason string)
 	// RunEnded, optional, is called outside the Scheduler's lock when a
 	// started run ends as succeeded, failed or interrupted, with the run's
 	// SessionID set. Runs interrupted at startup and starts without a
@@ -207,6 +210,8 @@ type Item struct {
 	// LastRun is the newest run, nil before the first.
 	LastRun *automations.Run `json:"lastRun,omitempty"`
 	Running bool             `json:"running"`
+	// PausedReason says why Droi paused it automatically.
+	PausedReason string `json:"pausedReason,omitempty"`
 }
 
 // Scheduler starts the runs of Droi's Automations and records them. Its
@@ -256,6 +261,14 @@ type Scheduler struct {
 	// hourCounts counts webhook admissions in the current UTC hour per
 	// Automation, restored from deliveries.jsonl at startup.
 	hourCounts map[string]hourCount
+	// dayCounts counts webhook admissions in the current local day per
+	// Automation, restored from deliveries.jsonl at startup.
+	dayCounts map[string]dayCount
+	// failureCounts counts consecutive failed runs and target deliveries
+	// per Automation; it is cleared on success or a user resume and not
+	// persisted across restarts.
+	failureCounts map[string]int
+	autoPaused    []autoPausedNotice
 }
 
 type cachedRegexp struct {
@@ -267,6 +280,16 @@ type cachedRegexp struct {
 type hourCount struct {
 	hour  int64
 	count int
+}
+
+type dayCount struct {
+	day   int64
+	count int
+}
+
+type autoPausedNotice struct {
+	a      automations.Automation
+	reason string
 }
 
 type halfStarts struct {
@@ -333,20 +356,22 @@ func New(cfg Config) *Scheduler {
 	}
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Scheduler{
-		cfg:          cfg,
-		store:        automations.Store{Dir: cfg.Dir},
-		baseCtx:      baseCtx,
-		cancel:       cancel,
-		active:       map[string][]*active{},
-		pending:      map[string][]pendingWebhook{},
-		seen:         map[string][]string{},
-		prSessions:   map[string]map[string]automations.PRSession{},
-		orphans:      map[string]*active{},
-		halfStarts:   map[string]halfStarts{},
-		webhookTimes: map[string][]time.Time{},
-		regexps:      map[string]cachedRegexp{},
-		recentBodies: map[string][]automations.RecentBody{},
-		hourCounts:   map[string]hourCount{},
+		cfg:           cfg,
+		store:         automations.Store{Dir: cfg.Dir},
+		baseCtx:       baseCtx,
+		cancel:        cancel,
+		active:        map[string][]*active{},
+		pending:       map[string][]pendingWebhook{},
+		seen:          map[string][]string{},
+		prSessions:    map[string]map[string]automations.PRSession{},
+		orphans:       map[string]*active{},
+		halfStarts:    map[string]halfStarts{},
+		webhookTimes:  map[string][]time.Time{},
+		regexps:       map[string]cachedRegexp{},
+		recentBodies:  map[string][]automations.RecentBody{},
+		hourCounts:    map[string]hourCount{},
+		dayCounts:     map[string]dayCount{},
+		failureCounts: map[string]int{},
 	}
 	s.mu.Lock()
 	st, err := s.store.State()
@@ -357,6 +382,7 @@ func New(cfg Config) *Scheduler {
 	s.removeCutShort()
 	s.interruptLeftovers()
 	s.restoreHourlyCountsLocked()
+	s.restoreDailyCountsLocked()
 	s.failLeftoverDeliveries()
 	s.unlock(false)
 	return s
@@ -372,6 +398,8 @@ func (s *Scheduler) logf(format string, args ...any) {
 func (s *Scheduler) unlock(changed bool, releases ...func()) {
 	logs := s.logs
 	s.logs = nil
+	paused := s.autoPaused
+	s.autoPaused = nil
 	s.mu.Unlock()
 	for _, release := range releases {
 		if release != nil {
@@ -383,6 +411,11 @@ func (s *Scheduler) unlock(changed bool, releases ...func()) {
 	}
 	if changed {
 		s.cfg.Changed()
+	}
+	if s.cfg.AutoPaused != nil {
+		for _, p := range paused {
+			s.cfg.AutoPaused(p.a, p.reason)
+		}
 	}
 }
 
@@ -759,6 +792,7 @@ func (s *Scheduler) start(ctx context.Context, a automations.Automation, act *ac
 					failed := act.run
 					failed.Status, failed.EndedAt, failed.Error = automations.RunFailed, s.cfg.Now(), err.Error()
 					s.record(failed)
+					s.noteRunOutcomeLocked(id, failed.Trigger, failed.Status)
 					drained := s.drainPendingLocked(id)
 					s.unlock(true)
 					s.launchQueued(drained)
@@ -781,6 +815,7 @@ func (s *Scheduler) start(ctx context.Context, a automations.Automation, act *ac
 				s.markSeenLocked(id, act.run.EventKey)
 			}
 			s.record(failed)
+			s.noteRunOutcomeLocked(id, failed.Trigger, failed.Status)
 		}
 		drained := s.drainPendingLocked(id)
 		s.unlock(true)
@@ -838,6 +873,70 @@ func (s *Scheduler) record(r automations.Run) {
 	if err := s.store.SaveRun(r.AutomationID, r); err != nil {
 		s.logf("automations: run %s of %s: %v", r.RunID, r.AutomationID, err)
 	}
+}
+
+// autoPauseAfterFailures is how many failed runs or target deliveries in a
+// row pause an Automation automatically.
+const autoPauseAfterFailures = 5
+
+// noteRunOutcomeLocked counts a finished run's success or failure; s.mu is
+// held. Interrupted runs, cancellations and lost touch never count.
+func (s *Scheduler) noteRunOutcomeLocked(id string, trigger automations.Trigger, status automations.RunStatus) {
+	if id == "" || trigger == automations.TriggerTest {
+		return
+	}
+	switch status {
+	case automations.RunFailed:
+		s.noteFailureLocked(id)
+	case automations.RunSucceeded:
+		s.clearFailuresLocked(id)
+	}
+}
+
+// noteFailureLocked adds one consecutive failure and auto-pauses the
+// Automation at the threshold; s.mu is held.
+func (s *Scheduler) noteFailureLocked(id string) {
+	a, err := s.store.Get(id)
+	if err != nil || a.Paused {
+		return
+	}
+	n := s.failureCounts[id] + 1
+	s.failureCounts[id] = n
+	if n < autoPauseAfterFailures {
+		return
+	}
+	reason := l10n.N("Paused automatically after repeated failures.")
+	if err := s.store.SetPaused(id, true); err != nil {
+		s.logf("automations: pausing %s: %v", id, err)
+		return
+	}
+	if s.state.PausedReason == nil {
+		s.state.PausedReason = map[string]string{}
+	}
+	s.state.PausedReason[id] = reason
+	s.saveState()
+	a.Paused = true
+	s.autoPaused = append(s.autoPaused, autoPausedNotice{a: a, reason: reason})
+	s.logf("automations: paused %s after %d failures in a row", id, n)
+}
+
+// clearFailureStateLocked forgets an Automation's consecutive failures and
+// auto-pause reason; s.mu is held. It reports whether state.json changed.
+func (s *Scheduler) clearFailureStateLocked(id string) bool {
+	delete(s.failureCounts, id)
+	if _, ok := s.state.PausedReason[id]; !ok {
+		return false
+	}
+	delete(s.state.PausedReason, id)
+	s.saveState()
+	return true
+}
+
+// clearFailuresLocked clears a failed streak after a success; s.mu is
+// held. A success never changes the paused state or its reason: only the
+// user's explicit resume clears an automatic pause.
+func (s *Scheduler) clearFailuresLocked(id string) {
+	delete(s.failureCounts, id)
 }
 
 func (s *Scheduler) spec(a automations.Automation, act *active) RunSpec {
@@ -944,6 +1043,7 @@ func (s *Scheduler) end(act *active, ended automations.Run) (func(), automations
 	act.run = ended
 	if !act.deleted {
 		s.record(ended)
+		s.noteRunOutcomeLocked(ended.AutomationID, ended.Trigger, ended.Status)
 	}
 	s.drop(act)
 	return act.release, ended
@@ -1003,7 +1103,7 @@ func (s *Scheduler) Get(id string) (Item, error) {
 
 // item is a as a list shows it; s.mu is held.
 func (s *Scheduler) item(a automations.Automation, now time.Time) Item {
-	it := Item{Automation: a}
+	it := Item{Automation: a, PausedReason: s.state.PausedReason[a.ID]}
 	var newest *automations.Run
 	consider := func(r automations.Run) {
 		if newest == nil || r.StartedAt.After(newest.StartedAt) || (r.StartedAt.Equal(newest.StartedAt) && r.RunID > newest.RunID) {
@@ -1096,6 +1196,9 @@ func (s *Scheduler) Save(a automations.Automation) (automations.Automation, erro
 		delete(s.regexps, saved.ID)
 	}
 	if err == nil && old.ID != "" {
+		if old.Paused && !saved.Paused {
+			s.clearFailureStateLocked(saved.ID)
+		}
 		if old.Schedule != saved.Schedule || old.Timezone != saved.Timezone || old.Paused && !saved.Paused {
 			if s.markHandled(saved.ID, now) {
 				s.saveState()
@@ -1128,6 +1231,9 @@ func (s *Scheduler) Update(id string, edit func(old automations.Automation) (aut
 	var drained []queuedStart
 	if err == nil {
 		delete(s.regexps, saved.ID)
+		if old.Paused && !saved.Paused {
+			s.clearFailureStateLocked(saved.ID)
+		}
 		if old.Schedule != saved.Schedule || old.Timezone != saved.Timezone || old.Paused && !saved.Paused {
 			if s.markHandled(saved.ID, now) {
 				s.saveState()
@@ -1202,6 +1308,9 @@ func (s *Scheduler) SetPaused(id string, paused bool) error {
 		err = s.store.SetPaused(id, paused)
 	}
 	var drained []queuedStart
+	if err == nil && !paused {
+		s.clearFailureStateLocked(id)
+	}
 	if err == nil && a.Paused && !paused {
 		if s.markHandled(id, s.cfg.Now()) {
 			s.saveState()
@@ -1234,11 +1343,14 @@ func (s *Scheduler) Delete(id string) error {
 		delete(s.seen, id)
 		delete(s.prSessions, id)
 		delete(s.state.LastScheduled, id)
+		delete(s.state.PausedReason, id)
 		delete(s.halfStarts, id)
 		delete(s.webhookTimes, id)
 		delete(s.regexps, id)
 		delete(s.recentBodies, id)
 		delete(s.hourCounts, id)
+		delete(s.dayCounts, id)
+		delete(s.failureCounts, id)
 		s.saveState()
 	}
 	s.unlock(err == nil)

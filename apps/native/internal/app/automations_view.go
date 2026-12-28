@@ -362,6 +362,7 @@ type automationForm struct {
 	concurrencySig  *ui.Signal[string]
 	payloadRegexSig *ui.Signal[string]
 	maxRunsSig      *ui.Signal[string]
+	maxRunsDaySig   *ui.Signal[string]
 	clockSig        *ui.Signal[string]
 	minuteSig       *ui.Signal[string]
 	customSig       *ui.Signal[string]
@@ -392,6 +393,7 @@ func newAutomationForm(e *gateway.Automation) *automationForm {
 		concurrencySig:  ui.NewSignal(strconv.Itoa(automations.DefaultWebhookConcurrency)),
 		payloadRegexSig: ui.NewSignal(""),
 		maxRunsSig:      ui.NewSignal(strconv.Itoa(automations.DefaultMaxRunsPerHour)),
+		maxRunsDaySig:   ui.NewSignal(""),
 		clockSig:        ui.NewSignal("09:00"),
 		minuteSig:       ui.NewSignal("00"),
 		customSig:       ui.NewSignal(""),
@@ -439,6 +441,11 @@ func newAutomationForm(e *gateway.Automation) *automationForm {
 			maxRuns = strconv.Itoa(e.MaxRunsPerHour)
 		}
 		f.maxRunsSig = ui.NewSignal(maxRuns)
+		maxRunsDay := ""
+		if e.MaxRunsPerDay > 0 {
+			maxRunsDay = strconv.Itoa(e.MaxRunsPerDay)
+		}
+		f.maxRunsDaySig = ui.NewSignal(maxRunsDay)
 		f.modelSig = ui.NewSignal(e.Model)
 		f.effortSig = ui.NewSignal(e.ReasoningEffort)
 		f.autonomySig = ui.NewSignal(e.Autonomy)
@@ -1362,6 +1369,109 @@ func (a *App) automationMark(get func() gateway.Automation) {
 	})
 }
 
+// testAutomation sends one test webhook event for the Automation id through
+// the Host's delivery pipeline.
+func (a *App) testAutomation(id string) {
+	gw := a.cfg.Gateway
+	if gw == nil {
+		return
+	}
+	name := id
+	if e := a.findAutomationNow(id); e != nil {
+		name = trimOr(e.Name, e.ID)
+	}
+	action := l10n.N("send test event")
+	a.actWith(id, action, func() (string, bool) {
+		d, err := gw.TestDelivery(a.ctx, id)
+		if err != nil {
+			return a.failure(action, name, err), true
+		}
+		return testDeliveryNotice(d.Status), d.Status == "skipped" || d.Status == "failed"
+	}, func() { a.loadDeliveries(id, true) })
+}
+
+// testDeliveryNotice says how a test delivery ended.
+func testDeliveryNotice(status string) string {
+	switch status {
+	case "dispatched":
+		return L("Test event delivered.")
+	case "queued":
+		return L("Test event queued for the session.")
+	case "filtered":
+		return L("Test event was filtered by the payload filter.")
+	case "deduped":
+		return L("Test event was deduplicated.")
+	case "rate-capped":
+		return L("Test event was rate-capped.")
+	case "skipped":
+		return L("Test event was skipped.")
+	default:
+		return L("Test event failed.")
+	}
+}
+
+// webhookCurlExample is a copyable curl example and its help text for a
+// webhook Automation, always with placeholders and never the real secret.
+func webhookCurlExample(e gateway.Automation) (snippet, help string) {
+	endpoint := cmp.Or(e.WebhookURL, e.WebhookPath)
+	provider := strings.ToLower(strings.TrimSpace(e.WebhookProvider))
+	if provider == "" {
+		provider = automations.WebhookProviderGit
+	}
+	secretHelp := L("Replace <secret> with the webhook secret. The real secret is never shown here.")
+	if endpoint == "" {
+		return "", secretHelp
+	}
+	header := "curl -X POST '" + endpoint + "' \\\n  -H 'Content-Type: application/json' \\\n"
+	switch provider {
+	case automations.WebhookProviderGeneric:
+		return header + "  -H 'X-Webhook-Secret: <secret>' \\\n  -d '{\"event\":\"test\",\"message\":\"hello\"}'", secretHelp
+	case automations.WebhookProviderCodeup:
+		return header + "  -H 'X-Codeup-Token: <secret>' \\\n  -H 'Codeup-Event: Merge Request Hook' \\\n  -d '{\"object_kind\":\"merge_request\",\"object_attributes\":{\"action\":\"open\",\"local_id\":1,\"project_id\":1}}'", secretHelp
+	case automations.WebhookProviderGitHub:
+		return header + "  -H 'X-GitHub-Event: ping' \\\n  -H 'X-Hub-Signature-256: sha256=<hmac>' \\\n  -d '{\"zen\":\"ping\"}'",
+			L("X-Hub-Signature-256 is the HMAC-SHA256 of the request body using the webhook secret. Use Send test event to test without signing.")
+	case automations.WebhookProviderGit:
+		return header + "  -H 'X-GitHub-Event: ping' \\\n  -H 'X-Hub-Signature-256: sha256=<hmac>' \\\n  -d '{\"zen\":\"ping\"}'",
+			L("GitHub uses X-Hub-Signature-256 (HMAC-SHA256 of the request body with the webhook secret); Codeup uses X-Codeup-Token. Use Send test event to test without signing.")
+	default:
+		return "", L("This provider requires its own signature headers. Use Send test event to test without signing.")
+	}
+}
+
+// automationNextRun is an Automation's next scheduled run in words, or "".
+func (a *App) automationNextRun(e gateway.Automation) string {
+	return automationNextRunLabel(e, a.now())
+}
+
+func automationNextRunLabel(e gateway.Automation, now time.Time) string {
+	if e.Paused || e.TriggerMode == automations.TriggerModeWebhook || e.NextRunAt == "" {
+		return ""
+	}
+	if w := automations.When(e.NextRunAt, now); w != "" {
+		return L("Next run %s", w)
+	}
+	return ""
+}
+
+// pausedReasonLabel says why an Automation was paused automatically.
+func pausedReasonLabel(reason string) string {
+	switch reason {
+	case "Paused automatically after repeated failures.":
+		return L("Paused automatically after repeated failures.")
+	case "The session it delivers to was archived.":
+		return L("The session it delivers to was archived.")
+	case "Its Workstream was archived.":
+		return L("Its Workstream was archived.")
+	case "Paused because its listener Agent failed repeatedly.":
+		return L("Paused because its listener Agent failed repeatedly.")
+	}
+	if reason == "" {
+		return L("Paused automatically.")
+	}
+	return reason
+}
+
 // runNow starts a run of the Automation id at once; the Host refuses one
 // while another works, and says so.
 func (a *App) runNow(id string) {
@@ -2096,6 +2206,11 @@ func (a *App) automationView(id string) {
 				a.runNow(id)
 			})
 		})
+		ui.Show(func() bool { return cur().TriggerMode == automations.TriggerModeWebhook }, func() {
+			k.SmallButton(kit.Outline, L("Send test event"), "send").Label(L("Send test event")).Disabled(busy).OnClick(func() {
+				a.testAutomation(id)
+			})
+		})
 		k.SmallButton(kit.Outline, L("Edit"), "pencil").Label(L("Edit automation")).Disabled(busy).OnClick(func() {
 			a.Go(Route{Name: "automations", Automation: id, Tab: editAutomationTab})
 		})
@@ -2119,6 +2234,17 @@ func (a *App) automationView(id string) {
 			k.Icon("circle-alert", 14, t.DestructiveForeground).Style(s.MarginTop(k.Px(3)))
 			kit.TextOf(k, func() string { return cur().Invalid }, 13, 20).Style(
 				s.TextColor(t.DestructiveForeground), s.Grow(1), s.MinWidth(0),
+			)
+		})
+	})
+	ui.Show(func() bool { e := cur(); return e.Paused && e.PausedReason != "" }, func() {
+		ui.Row().Role(ui.RoleStatus).Label(func() string { return pausedReasonLabel(cur().PausedReason) }).Style(
+			s.Gap(k.Px(8)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
+			s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
+		).Children(func() {
+			k.Icon("circle-pause", 14, t.MutedForeground).Style(s.MarginTop(k.Px(3)))
+			kit.TextOf(k, func() string { return pausedReasonLabel(cur().PausedReason) }, 12, 18).Style(
+				s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0),
 			)
 		})
 	})
@@ -2146,8 +2272,15 @@ func (a *App) automationView(id string) {
 				})
 			})
 			ui.Show(func() bool { return cur().MaxRunsPerHour > 0 }, func() {
-				a.fact(L("Max runs per hour"), func() {
+				a.fact(L("Hourly limit"), func() {
 					kit.TextOf(k, func() string { return strconv.Itoa(cur().MaxRunsPerHour) }, 13, 20).Style(
+						s.SingleLine(true), s.FontFeatures("tnum"),
+					)
+				})
+			})
+			ui.Show(func() bool { return cur().MaxRunsPerDay > 0 }, func() {
+				a.fact(L("Daily limit"), func() {
+					kit.TextOf(k, func() string { return strconv.Itoa(cur().MaxRunsPerDay) }, 13, 20).Style(
 						s.SingleLine(true), s.FontFeatures("tnum"),
 					)
 				})
@@ -2175,6 +2308,34 @@ func (a *App) automationView(id string) {
 					k.Text(L("Turn on Remote Access with a Relay in Settings to get a public URL for GitHub or Codeup."), 12, 18).Style(
 						s.TextColor(t.MutedForeground), s.Shrink(1), s.MinWidth(0),
 					)
+				})
+			})
+			a.fact(L("curl example"), func() {
+				snippet := func() string {
+					s, _ := webhookCurlExample(cur())
+					return s
+				}
+				help := func() string {
+					_, h := webhookCurlExample(cur())
+					return h
+				}
+				ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
+					ui.Column().Style(s.Gap(k.Px(4)), s.Grow(1), s.MinWidth(0)).Children(func() {
+						ui.Show(func() bool { return snippet() != "" }, func() {
+							kit.TextOf(k, snippet, 11, 17).Style(
+								s.Font(k.Mono), s.TextColor(t.Foreground),
+							)
+						})
+						kit.TextOf(k, help, 11, 16).Style(s.TextColor(t.MutedForeground))
+					})
+					ui.Show(func() bool { return snippet() != "" }, func() {
+						k.IconButton("copy", L("Copy curl example"), 24).OnClick(func() {
+							if s := snippet(); s != "" {
+								a.copyToClipboard(s)
+								st.noticeSig.Set(automationNoticeState{text: L("Copied curl example."), at: a.cfg.Now()})
+							}
+						})
+					})
 				})
 			})
 			a.fact(L("Secret"), func() {
@@ -3128,6 +3289,13 @@ func (a *App) automationEditor(id string) {
 					s.When(func() bool { return f.errOnSig.Get() == "maxRunsPerHour" }, s.BorderColor(t.Destructive.Alpha(0.6))),
 				)
 			})
+			a.formField(L("Max runs per day"), func() string {
+				return L("Optional limit counted per local natural day: enter 1 to 1000, or leave empty for no limit.")
+			}, problem("maxRunsPerDay"), func() {
+				k.Field(f.maxRunsDaySig, L("Max runs per day"), L("No limit"), true, false).Style(
+					s.When(func() bool { return f.errOnSig.Get() == "maxRunsPerDay" }, s.BorderColor(t.Destructive.Alpha(0.6))),
+				)
+			})
 			ui.Show(func() bool { return f.targetModeSig.Get() != "existing" }, func() {
 				a.formField(L("Max parallel runs"), func() string {
 					return L("Different pull requests run in parallel up to this limit; new pushes on the same pull request wait and coalesce to the latest commit.")
@@ -3220,7 +3388,9 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	payloadRegex := f.payloadRegexSig.Peek()
 	maxRunsRaw := strings.TrimSpace(f.maxRunsSig.Peek())
 	maxRuns := 0
-	var regexErr, maxErr error
+	maxRunsDayRaw := strings.TrimSpace(f.maxRunsDaySig.Peek())
+	maxRunsDay := 0
+	var regexErr, maxErr, maxDayErr error
 	if isWebhook {
 		if payloadRegex != "" {
 			_, regexErr = regexp.Compile(payloadRegex)
@@ -3231,6 +3401,14 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 				maxErr = errors.New(L("Enter a number between 1 and 60, or leave empty for no limit."))
 			} else {
 				maxRuns = n
+			}
+		}
+		if maxRunsDayRaw != "" {
+			n, perr := strconv.Atoi(maxRunsDayRaw)
+			if perr != nil || n < 1 || n > automations.MaxAllowedRunsPerDay {
+				maxDayErr = errors.New(L("Enter a number between 1 and 1000, or leave empty for no limit."))
+			} else {
+				maxRunsDay = n
 			}
 		}
 	}
@@ -3250,6 +3428,9 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	case isWebhook && maxErr != nil:
 		f.errSig.Set(maxErr.Error())
 		f.errOnSig.Set("maxRunsPerHour")
+	case isWebhook && maxDayErr != nil:
+		f.errSig.Set(maxDayErr.Error())
+		f.errOnSig.Set("maxRunsPerDay")
 	}
 	if f.errSig.Peek() != "" {
 		return
@@ -3280,6 +3461,7 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 		in.PayloadRegex = payloadRegex
 		// An empty field means no limit; a new form is prefilled with 10.
 		in.MaxRunsPerHour = maxRuns
+		in.MaxRunsPerDay = maxRunsDay
 	} else {
 		in.Timezone = ui.Untrack(f.zone)
 	}

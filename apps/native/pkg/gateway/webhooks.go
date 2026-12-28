@@ -23,6 +23,9 @@ const (
 	// AutomationDeliverPath delivers a target Automation once now, to a POST
 	// with AutomationIDQuery; it answers AutomationDelivery.
 	AutomationDeliverPath = "/automations/deliver"
+	// AutomationTestDeliveryPath sends one test webhook event, to a POST
+	// with AutomationIDQuery; it answers AutomationDelivery.
+	AutomationTestDeliveryPath = "/automations/test-delivery"
 	// AutomationLimitQuery bounds AutomationDeliveriesPath's answer.
 	AutomationLimitQuery = "limit"
 

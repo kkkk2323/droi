@@ -176,17 +176,21 @@ func TestWorkstreamWebhookCreateClearingMaxRunsMeansUnlimited(t *testing.T) {
 	h.until("list", func() bool { return h.hasText("Alert triage") })
 	clickRole(t, h, ui.RoleButton, "New automation")
 	h.until("in-workstream create form", func() bool { return h.finds("Automation name") })
-	h.tt.Resize(1440, 1100)
+	h.tt.Resize(1440, 1400)
 	h.frame()
 	clickRole(t, h, ui.RoleTextField, "Automation name")
 	h.tt.Type("Unlimited hook")
 	clickRole(t, h, ui.RoleTextField, "Automation prompt")
 	h.tt.Type("Handle the event.")
 	h.click("Webhook")
-	h.until("webhook fields", func() bool { return h.finds("Payload filter (regex)") && h.finds("Max runs per hour") })
+	h.until("webhook fields", func() bool {
+		return h.finds("Payload filter (regex)") && h.finds("Max runs per hour") && h.finds("Max runs per day")
+	})
 	clickRole(t, h, ui.RoleTextField, "Max runs per hour")
 	h.tt.Key(ui.Cmd, ui.KeyA)
 	h.tt.Key(0, ui.KeyBackspace)
+	clickRole(t, h, ui.RoleTextField, "Max runs per day")
+	h.tt.Type("12")
 	h.frame()
 	clickRole(t, h, ui.RoleButton, "Create automation")
 	h.until("created unlimited", func() bool {
@@ -194,7 +198,7 @@ func TestWorkstreamWebhookCreateClearingMaxRunsMeansUnlimited(t *testing.T) {
 		return ok && saved.Name == "Unlimited hook"
 	})
 	saved, _ := auto.lastSaved()
-	if saved.MaxRunsPerHour != 0 || saved.TargetSessionID != "orch-1" || saved.TriggerMode != automations.TriggerModeWebhook {
+	if saved.MaxRunsPerHour != 0 || saved.MaxRunsPerDay != 12 || saved.TargetSessionID != "orch-1" || saved.TriggerMode != automations.TriggerModeWebhook {
 		t.Fatalf("saved unlimited = %+v", saved)
 	}
 }
@@ -275,7 +279,7 @@ func TestWorkstreamAutomationsCreateWebhookShowsOneTimeSecret(t *testing.T) {
 	h.until("webhook fields", func() bool {
 		return h.finds("Payload filter (regex)") && h.hasText("After saving, the webhook URL and a one-time secret appear here. Copy the secret then; it will not be shown again.")
 	})
-	h.tt.Resize(1440, 1100)
+	h.tt.Resize(1440, 1400)
 	h.frame()
 	h.click("GitHub & Codeup")
 	h.until("provider menu", func() bool { return h.hasText("Codeup") && h.hasText("Generic") })

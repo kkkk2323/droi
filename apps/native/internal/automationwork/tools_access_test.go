@@ -105,7 +105,7 @@ func TestToolSchemasExposeNewFieldsAndDynamicProviders(t *testing.T) {
 	}
 	for _, name := range []string{ToolCreate, ToolUpdate} {
 		props := byName[name]["properties"].(map[string]any)
-		for _, field := range []string{"trigger", "webhook_provider", "target_session_id", "delivery_mode", "payload_filter", "max_runs_per_hour"} {
+		for _, field := range []string{"trigger", "webhook_provider", "target_session_id", "delivery_mode", "payload_filter", "max_runs_per_hour", "max_runs_per_day"} {
 			if _, ok := props[field]; !ok {
 				t.Errorf("%s lacks %s: %v", name, field, props)
 			}
@@ -178,7 +178,7 @@ func TestToolCreateTargetRulesAndSecrets(t *testing.T) {
 	// A normal non-Workstream client session cannot target "current".
 	if _, err := callAs(t, h, "client-1", ToolCreate, map[string]any{
 		"name": "Client target", "prompt": "Triage.", "schedule": "0 9 * * *", "target_session_id": "current",
-	}); err == nil || !strings.Contains(err.Error(), "leave it empty") {
+	}); err == nil || !strings.Contains(err.Error(), "not a Workstream session") {
 		t.Fatalf("client current target = %v", err)
 	}
 
@@ -284,7 +284,7 @@ func TestToolUpdateFourLayers(t *testing.T) {
 	if it, _ := h.s.Get(globalSchedule.ID); it.Prompt != "Changed." || it.WorkingDirectory != "/tmp/b" || it.Model != "other-model" || it.Autonomy != "low" {
 		t.Fatalf("client schedule saved %+v", it)
 	}
-	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": globalSchedule.ID, "target_session_id": "current"}); err == nil || !strings.Contains(err.Error(), "leave it empty") {
+	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": globalSchedule.ID, "target_session_id": "current"}); err == nil || !strings.Contains(err.Error(), "not a Workstream session") {
 		t.Fatalf("client update target current = %v", err)
 	}
 	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": globalSchedule.ID, "autonomy": ""}); err == nil {
@@ -349,7 +349,7 @@ func TestToolUpdateFourLayers(t *testing.T) {
 
 	// Client ownership: a legacy target outside a Workstream no longer
 	// validates, and a Workstream automation is not the client's.
-	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": clientTarget.ID, "name": "My target"}); err == nil || !strings.Contains(err.Error(), "live Workstream session") {
+	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": clientTarget.ID, "name": "My target"}); err == nil || !strings.Contains(err.Error(), "not a Workstream session") {
 		t.Fatalf("client legacy target update = %v", err)
 	}
 	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": targetOwn.ID, "name": "Stolen"}); err == nil {

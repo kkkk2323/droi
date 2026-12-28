@@ -515,7 +515,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		reply(w, status, body)
 	case AutomationsPath, AutomationRunsPath, AutomationSavePath, AutomationPausePath, AutomationRunPath,
 		AutomationDeletePath, FactoryAutomationsPath, FactoryAutomationMovePath, AutomationZonePath,
-		AutomationDeliverPath, AutomationDeliveriesPath:
+		AutomationDeliverPath, AutomationDeliveriesPath, AutomationTestDeliveryPath:
 		status, body := g.answerAutomations(w, r, path, q)
 		reply(w, status, body)
 	case AutomationRotateSecretPath:

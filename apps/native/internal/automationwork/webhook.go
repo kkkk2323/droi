@@ -151,6 +151,10 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryRateCapped, "hourly limit reached", ev.EventKey, ev.Summary)
 		return record(d), nil
 	}
+	if a.MaxRunsPerDay > 0 && s.dayCountLocked(id, now) >= a.MaxRunsPerDay {
+		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryRateCapped, "daily limit reached", ev.EventKey, ev.Summary)
+		return record(d), nil
+	}
 	if a.Paused {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliverySkipped, "automation is paused", ev.EventKey, ev.Summary)
 		return record(d), nil
@@ -163,6 +167,7 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 		}
 		s.saveDeliveryLocked(id, d)
 		s.incrementHourLocked(id, now)
+		s.incrementDayLocked(id, now)
 		s.unlock(false)
 		defer s.wg.Done()
 		evCopy := ev
@@ -180,6 +185,7 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 		s.saveDeliveryLocked(id, d)
 		s.enqueuePendingLocked(id, pendingWebhook{ev: ev, deliveryID: d.ID})
 		s.incrementHourLocked(id, now)
+		s.incrementDayLocked(id, now)
 		s.markWebhookRecordedLocked(id, ev.EventKey, bodyHash, hasBody)
 		s.unlock(true)
 		base.Status, base.DeliveryID = string(d.Status), d.ID
@@ -191,6 +197,7 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 	act.deliveryID = d.ID
 	s.saveDeliveryLocked(id, d)
 	s.incrementHourLocked(id, now)
+	s.incrementDayLocked(id, now)
 	s.markWebhookRecordedLocked(id, ev.EventKey, bodyHash, hasBody)
 	runID := act.run.RunID
 	// Register with s.wg before unlocking so Close() cannot return while this start is pending.

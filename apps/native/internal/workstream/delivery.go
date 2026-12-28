@@ -73,7 +73,7 @@ type queuedEvent struct {
 // while inFlight was sending, for a retriable result that must not requeue.
 type deliveryQueue struct {
 	items         []*queuedEvent
-	inFlight      *queuedEvent
+	inFlight      []*queuedEvent
 	clearedStatus string
 	clearedReason string
 }
@@ -378,12 +378,12 @@ func (c *Coordinator) deliverOnLine(ctx context.Context, info targetInfo, d Even
 		return st, rs
 	}
 	q := c.queueLocked(key)
-	q.inFlight = item
+	q.inFlight = []*queuedEvent{item}
 	c.mu.Unlock()
 	st, rs := c.sendDelivery(ctx, info, d)
 	c.mu.Lock()
 	notifyStatus, notifyReason := st, rs
-	if q = c.deliveryQueues[key]; q != nil && q.inFlight == item {
+	if q = c.deliveryQueues[key]; q != nil && len(q.inFlight) == 1 && q.inFlight[0] == item {
 		q.inFlight = nil
 		if q.clearedStatus != "" && st == "queued" {
 			notifyStatus, notifyReason = q.clearedStatus, q.clearedReason
@@ -409,7 +409,7 @@ func (c *Coordinator) queueLocked(key deliveryKey) *deliveryQueue {
 
 func (c *Coordinator) queueBusyLocked(key deliveryKey) bool {
 	q := c.deliveryQueues[key]
-	return q != nil && (len(q.items) > 0 || q.inFlight != nil)
+	return q != nil && (len(q.items) > 0 || len(q.inFlight) > 0)
 }
 
 func (c *Coordinator) enqueueLocked(key deliveryKey, d EventDelivery) (string, string) {
@@ -438,7 +438,7 @@ func (c *Coordinator) enqueueDelivery(key deliveryKey, d EventDelivery) (string,
 }
 
 func (c *Coordinator) cleanupQueueLocked(key deliveryKey, q *deliveryQueue) {
-	if q.inFlight == nil && len(q.items) == 0 && c.deliveryQueues[key] == q {
+	if len(q.inFlight) == 0 && len(q.items) == 0 && c.deliveryQueues[key] == q {
 		delete(c.deliveryQueues, key)
 	}
 }
@@ -448,7 +448,7 @@ func (c *Coordinator) waitingItems(key deliveryKey) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	q := c.deliveryQueues[key]
-	return q != nil && len(q.items) > 0 && q.inFlight == nil
+	return q != nil && len(q.items) > 0 && len(q.inFlight) == 0
 }
 
 func (c *Coordinator) deliveryBusyReason(ctx context.Context, info targetInfo) string {
@@ -470,24 +470,43 @@ func (c *Coordinator) deliveryBusyReason(ctx context.Context, info targetInfo) s
 // a wake turn or a notice. It never goes through SessionStarter, Hold or
 // the PR sessions map.
 func (c *Coordinator) sendDelivery(ctx context.Context, info targetInfo, d EventDelivery) (string, string) {
+	return c.sendDeliveryBatch(ctx, info, []*queuedEvent{{d: d}})
+}
+
+// deliveryMode is d's effective mode: wake unless notice.
+func deliveryMode(d EventDelivery) string {
+	if d.Mode == "notice" {
+		return "notice"
+	}
+	return "wake"
+}
+
+// sendDeliveryBatch sends one or more queued events in one turn. Only an
+// unattended listener's contiguous wake events are batched; every event's
+// text is kept whole, so each <droi-event-data> block keeps its own bounds.
+func (c *Coordinator) sendDeliveryBatch(ctx context.Context, info targetInfo, items []*queuedEvent) (string, string) {
 	hidden := orchestratorHidden()
 	if info.Agent != nil {
-		hidden = agentHidden()
+		hidden = agentHiddenTools(info.Agent)
 	}
 	if _, err := c.follow(ctx, info.SessionID, hidden); err != nil {
 		return c.deliveryError(err)
 	}
-	mode := d.Mode
-	if mode == "" {
-		mode = "wake"
+	if len(items) == 0 {
+		return "dispatched", ""
 	}
+	mode := deliveryMode(items[0].d)
 	if mode == "notice" {
-		if err := c.cfg.Sessions.Notice(ctx, info.SessionID, d.NoticeText); err != nil {
+		if err := c.cfg.Sessions.Notice(ctx, info.SessionID, items[0].d.NoticeText); err != nil {
 			return c.deliveryError(err)
 		}
 		return "dispatched", ""
 	}
-	if _, err := c.cfg.Sessions.SendTurn(ctx, info.SessionID, d.WakeText); err != nil {
+	texts := make([]string, 0, len(items))
+	for _, item := range items {
+		texts = append(texts, item.d.WakeText)
+	}
+	if _, err := c.cfg.Sessions.SendTurn(ctx, info.SessionID, strings.Join(texts, "\n\n")); err != nil {
 		return c.deliveryError(err)
 	}
 	return "dispatched", ""
@@ -752,17 +771,27 @@ func (c *Coordinator) flushTarget(key deliveryKey) {
 	}
 }
 
-func (c *Coordinator) reserveHead(key deliveryKey) *queuedEvent {
+// reserveBatch moves the next event or batch to inFlight and returns it. A
+// listener Agent's consecutive wake events are taken together so one turn
+// handles them; an Orchestrator, an ordinary Agent and every notice keep one
+// event per turn.
+func (c *Coordinator) reserveBatch(key deliveryKey) []*queuedEvent {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	q := c.deliveryQueues[key]
-	if q == nil || len(q.items) == 0 || q.inFlight != nil {
+	if q == nil || len(q.items) == 0 || len(q.inFlight) > 0 {
 		return nil
 	}
-	item := q.items[0]
-	q.items = q.items[1:]
-	q.inFlight = item
-	return item
+	n := 1
+	if key.Agent != nil && key.Agent.Unattended && deliveryMode(q.items[0].d) == "wake" {
+		for n < len(q.items) && deliveryMode(q.items[n].d) == "wake" {
+			n++
+		}
+	}
+	batch := append([]*queuedEvent(nil), q.items[:n]...)
+	q.items = q.items[n:]
+	q.inFlight = batch
+	return batch
 }
 
 // flushOnLine delivers queued events in order while the target stays idle.
@@ -792,11 +821,11 @@ func (c *Coordinator) flushOnLine(ctx context.Context, key deliveryKey, info tar
 		if c.deliveryBusyReason(ctx, info) != "" {
 			return false
 		}
-		item := c.reserveHead(key)
-		if item == nil {
+		batch := c.reserveBatch(key)
+		if len(batch) == 0 {
 			return false
 		}
-		st, rs := c.sendDelivery(ctx, info, item.d)
+		st, rs := c.sendDeliveryBatch(ctx, info, batch)
 		var (
 			requeued bool
 			notify   bool
@@ -805,13 +834,16 @@ func (c *Coordinator) flushOnLine(ctx context.Context, key deliveryKey, info tar
 		)
 		c.mu.Lock()
 		q := c.deliveryQueues[key]
-		if q != nil && q.inFlight == item {
+		if q != nil && len(q.inFlight) == len(batch) && q.inFlight[0] == batch[0] {
 			q.inFlight = nil
+			first := batch[0]
 			retry := st == "queued" && rs == "daemon_unavailable"
 			switch {
-			case retry && item.retries+1 < maxDeliveryRetries && c.life.Err() == nil && q.clearedStatus == "":
-				item.retries++
-				q.items = append([]*queuedEvent{item}, q.items...)
+			case retry && first.retries+1 < maxDeliveryRetries && c.life.Err() == nil && q.clearedStatus == "":
+				for _, item := range batch {
+					item.retries++
+				}
+				q.items = append(batch, q.items...)
 				requeued = true
 			case retry && q.clearedStatus != "":
 				notify, status, reason = true, q.clearedStatus, q.clearedReason
@@ -837,11 +869,13 @@ func (c *Coordinator) flushOnLine(ctx context.Context, key deliveryKey, info tar
 			return false
 		}
 		if notify {
-			notifyDelivery(item.d.OnStatus, status, reason, info.SessionID)
+			for _, item := range batch {
+				notifyDelivery(item.d.OnStatus, status, reason, info.SessionID)
+			}
 		}
 		if status == "dispatched" {
 			// A notice starts no turn; another queued notice can follow at once.
-			if item.d.Mode == "notice" {
+			if deliveryMode(batch[0].d) == "notice" {
 				continue
 			}
 			return false
@@ -865,7 +899,7 @@ func (c *Coordinator) clearDeliveryKey(key deliveryKey, status, reason string) {
 	}
 	drained = q.items
 	q.items = nil
-	if q.inFlight != nil {
+	if len(q.inFlight) > 0 {
 		q.clearedStatus, q.clearedReason = status, reason
 	} else {
 		delete(c.deliveryQueues, key)
@@ -900,7 +934,7 @@ func (c *Coordinator) drainDeliveryQueues(status, reason string) {
 	for key, q := range c.deliveryQueues {
 		drained = append(drained, q.items...)
 		q.items = nil
-		if q.inFlight != nil {
+		if len(q.inFlight) > 0 {
 			q.clearedStatus, q.clearedReason = status, reason
 		} else {
 			delete(c.deliveryQueues, key)

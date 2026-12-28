@@ -18,7 +18,9 @@ func TestGlobalAutomationEditorWebhookFieldsAndValidation(t *testing.T) {
 	h.click("New automation")
 	h.until("the form", func() bool { return h.finds("Automation name") })
 	h.click("Webhook")
-	h.until("webhook fields", func() bool { return h.finds("Payload filter (regex)") && h.finds("Max runs per hour") })
+	h.until("webhook fields", func() bool {
+		return h.finds("Payload filter (regex)") && h.finds("Max runs per hour") && h.finds("Max runs per day")
+	})
 	if !h.finds("GitHub & Codeup") {
 		t.Fatalf("default webhook provider missing: %q", h.tt.Texts())
 	}
@@ -52,6 +54,16 @@ func TestGlobalAutomationEditorWebhookFieldsAndValidation(t *testing.T) {
 	clickRole(t, h, ui.RoleTextField, "Max runs per hour")
 	h.tt.Key(ui.Cmd, ui.KeyA)
 	h.tt.Type("5")
+	clickRole(t, h, ui.RoleTextField, "Max runs per day")
+	h.tt.Key(ui.Cmd, ui.KeyA)
+	h.tt.Type("1001")
+	h.frame()
+	h.click("Create automation")
+	h.until("max runs per day error", func() bool { return h.hasText("Enter a number between 1 and 1000, or leave empty for no limit.") })
+
+	clickRole(t, h, ui.RoleTextField, "Max runs per day")
+	h.tt.Key(ui.Cmd, ui.KeyA)
+	h.tt.Type("25")
 	h.frame()
 	h.click("Create automation")
 	h.until("saved", func() bool {
@@ -60,9 +72,30 @@ func TestGlobalAutomationEditorWebhookFieldsAndValidation(t *testing.T) {
 	})
 	saved, _ := fake.lastSaved()
 	if saved.TriggerMode != automations.TriggerModeWebhook || saved.WebhookProvider != automations.WebhookProviderCodeup ||
-		saved.PayloadRegex != "status" || saved.MaxRunsPerHour != 5 {
+		saved.PayloadRegex != "status" || saved.MaxRunsPerHour != 5 || saved.MaxRunsPerDay != 25 {
 		t.Fatalf("saved = %+v", saved)
 	}
+}
+
+func TestEditingWebhookAutomationPreservesMaxRunsPerDay(t *testing.T) {
+	fake := boundAutomationFake(t)
+	fake.list[0].MaxRunsPerHour = 5
+	fake.list[0].MaxRunsPerDay = 37
+	h := automationsHarnessWithWorkstreams(t, fake, boundAutomationWorkstreams(), nil)
+	h.tt.Resize(refW, 1400)
+	h.click("Automations")
+	h.until("the automation row", func() bool { return h.hasText("Daily review") })
+	h.click("Daily review")
+	h.until("detail limits", func() bool { return h.hasText("Hourly limit") && h.hasText("Daily limit") && h.hasText("37") })
+	h.click("Edit automation")
+	h.until("editor fields", func() bool { return h.finds("Max runs per day") && h.finds("Max runs per hour") })
+	h.click("Save changes")
+	h.until("saved", func() bool { return h.hasText("Saved.") })
+	saved, ok := fake.lastSaved()
+	if !ok || saved.MaxRunsPerHour != 5 || saved.MaxRunsPerDay != 37 {
+		t.Fatalf("saved limits = %+v", saved)
+	}
+	h.assertClean()
 }
 
 func TestClearingMaxRunsOnNewWebhookSavesUnlimited(t *testing.T) {
