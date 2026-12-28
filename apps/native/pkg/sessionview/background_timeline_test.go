@@ -496,6 +496,250 @@ func TestHistoryReopenBackgroundFailureCountsOnce(t *testing.T) {
 	}
 }
 
+func TestBackgroundWakeInLaterTurnCountsOnce(t *testing.T) {
+	bg := bgTestCall("bg1", "Build the app", "make all", 1500, 2000, true)
+	failed := []transcript.Job{bgTestJob("bg1", "Build the app", 1500, 2500, true, intPtr(1))}
+	wake := wakeTestEntry("wake:bg1", 4000, []transcript.Notice{{
+		ID: "n1", Kind: transcript.CommandEnded, Run: "bg1", ExitCode: intPtr(1), Summary: "Build the app",
+	}}, nil)
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 1500, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{bg}}}},
+		{ID: "u2", User: true, CreatedAt: 3000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u2:0", Text: "next"}}},
+		wake,
+	}
+	v := newBgTestView(failed)
+	rows := v.cachedRows(entries, "", false)
+	groups := activitySummaryRows(rows)
+	if len(groups) != 2 || groups[0].failed != 1 || groups[1].failed != 0 {
+		t.Fatalf("later turn groups failed = %+v, want 1/0", groups)
+	}
+	// Incremental cut with the wake appended to an already folded session
+	// seeds the earlier failed background step and still dedups it.
+	v2 := newBgTestView(failed)
+	rc := &rowCache{}
+	_ = v2.cutRows(rc, entries[:2], "", false)
+	rows, _, _, _ = v2.cutRowsIncremental(rc, entries, len(entries)-1, true, "", false)
+	groups = activitySummaryRows(rows)
+	if len(groups) != 2 || groups[0].failed != 1 || groups[1].failed != 0 {
+		t.Fatalf("incremental later turn groups failed = %+v, want 1/0", groups)
+	}
+}
+
+func TestWakeCountsEachFailedCommandNoticeOnce(t *testing.T) {
+	bg1 := bgTestCall("bg1", "Build the app", "make all", 1500, 2000, true)
+	jobs := []transcript.Job{bgTestJob("bg1", "Build the app", 1500, 2500, true, intPtr(1))}
+	entries := []*transcript.Entry{
+		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},
+		{ID: "a1", CreatedAt: 1500, Blocks: []transcript.Block{{Kind: transcript.Tools, ID: "a1:0", Calls: []*transcript.ToolCall{bg1}}}},
+		wakeTestEntry("wake:multi", 3000, []transcript.Notice{
+			{ID: "n2", Kind: transcript.CommandEnded, Run: "bg2", ExitCode: intPtr(1), Summary: "Other command"},
+			{ID: "n1", Kind: transcript.CommandEnded, Run: "bg1", ExitCode: intPtr(1), Summary: "Build the app"},
+			{ID: "n3", Kind: transcript.CommandEnded, Run: "bg3", ExitCode: intPtr(143), Summary: "Stopped command"},
+		}, nil),
+	}
+	rows := newBgTestView(jobs).cachedRows(entries, "", false)
+	groups := activitySummaryRows(rows)
+	if len(groups) != 1 || groups[0].failed != 2 {
+		t.Fatalf("multi-notice wake groups = %+v, want failed 2 (bg1 step + bg2 notice, 143 ignored)", groups)
+	}
+	// Only the bg1 notice is covered by the visible background step; the
+	// other failed command notice still counts once.
+	rows = newBgTestView(jobs).cachedRows(entries[:2], "", false)
+	if groups := activitySummaryRows(rows); len(groups) != 1 || groups[0].failed != 1 {
+		t.Fatalf("background step failed count = %+v, want 1", groups)
+	}
+	covered := wakeTestEntry("wake:covered", 3000, []transcript.Notice{
+		{ID: "n1", Kind: transcript.CommandEnded, Run: "bg1", ExitCode: intPtr(1), Summary: "Build the app"},
+	}, nil)
+	rows = newBgTestView(jobs).cachedRows(append(entries[:2:2], covered), "", false)
+	if groups := activitySummaryRows(rows); len(groups) != 1 || groups[0].failed != 1 {
+		t.Fatalf("covered wake count = %+v, want failed 1", groups)
+	}
+}
+
+func TestBackgroundStartPendingShowsRunningUntilJobRecordArrives(t *testing.T) {
+	call := bgTestCall("bg1", "Start service", "start-service", 1500, 2000, true)
+	entries := bgTestEntries([]*transcript.ToolCall{call}, "done")
+	v := newBgTestView(nil)
+	rows := v.cachedRows(entries, "", false)
+	groups := activitySummaryRows(rows)
+	if len(groups) != 1 {
+		t.Fatalf("groups = %+v", groups)
+	}
+	find := func(g *activityGroup) *thinkingStep {
+		for i := range g.steps {
+			if g.steps[i].background {
+				return &g.steps[i]
+			}
+		}
+		return nil
+	}
+	step := find(groups[0])
+	if step == nil || step.status != stepRunningStatus || !step.jobPending || !thinkingStepHighSignal(step) {
+		t.Fatalf("pending start step = %+v, want running and high signal", step)
+	}
+	if got := backgroundStepFallbackMark(call, step.jobPending); got != 0 {
+		t.Fatalf("pending start fallback mark = %d, want running (0), not success", got)
+	}
+
+	// The job record arrives running: the step keeps running without the
+	// pending fallback.
+	v.jobsChanged(v.setJobs([]transcript.Job{bgTestJob("bg1", "Start service", 1500, 0, false, nil)}))
+	rows = v.cachedRows(entries, "", false)
+	step = find(activitySummaryRows(rows)[0])
+	if step == nil || step.status != stepRunningStatus || step.jobPending || !step.hasJob {
+		t.Fatalf("running job step = %+v", step)
+	}
+
+	// Jobs have been read and the record is absent (a reopened history whose
+	// record never appears): do not stay running forever.
+	v.jobs.byID = map[string]int{}
+	v.jobsChanged(v.setJobs(nil))
+	rows = v.cachedRows(entries, "", false)
+	step = find(activitySummaryRows(rows)[0])
+	if step == nil || step.status == stepRunningStatus || step.jobPending || thinkingStepHighSignal(step) {
+		t.Fatalf("missing history job step = %+v, want done and not high signal", step)
+	}
+
+	// A failed start keeps its failed state, not running.
+	isErr := true
+	failedCall := bgTestCall("bgFail", "Bad start", "bad", 1500, 2000, false)
+	failedCall.Result = &protocol.ToolResult{IsError: &isErr, Content: json.RawMessage(`"permission denied"`)}
+	rows = newBgTestView(nil).cachedRows(bgTestEntries([]*transcript.ToolCall{failedCall}, "done"), "", false)
+	step = find(activitySummaryRows(rows)[0])
+	if step == nil || step.status != stepFailedStatus || step.jobPending {
+		t.Fatalf("failed start step = %+v, want failed", step)
+	}
+
+	// A rejected or cancelled start that finished without a start result
+	// keeps its done state, not running.
+	rejected := bgTestCall("bgReject", "Rejected start", "reject", 1500, 2000, false)
+	ok := false
+	rejected.Result = &protocol.ToolResult{IsError: &ok, Content: json.RawMessage(`"cancelled"`)}
+	rows = newBgTestView(nil).cachedRows(bgTestEntries([]*transcript.ToolCall{rejected}, "done"), "", false)
+	step = find(activitySummaryRows(rows)[0])
+	if step == nil || step.status != stepDoneStatus || step.jobPending || thinkingStepHighSignal(step) {
+		t.Fatalf("rejected start step = %+v, want original done state", step)
+	}
+}
+
+func TestScriptNestedBackgroundStartPendingStaysHighSignal(t *testing.T) {
+	var nested []*transcript.ToolCall
+	for i := range 4 {
+		id := "n" + strconv.Itoa(i)
+		c := doneCall(id, "Execute", map[string]any{"summary": "Command " + id, "command": "echo " + id}, false)
+		c.StartedAt, c.EndedAt = float64(2000+i*10), float64(2000+i*10+5)
+		nested = append(nested, c)
+	}
+	bg := bgTestCall("bgPend", "Start service", "start-service", 2500, 2550, true)
+	nested = append(nested, bg)
+	script := scriptTestCall("s1", "await tools.Execute({});", nested, scriptCompletedContent("s1", "completed"))
+	v := newBgTestView(nil)
+	rows := v.cachedRows(bgTestEntries([]*transcript.ToolCall{script}, "done"), "", false)
+	groups := activitySummaryRows(rows)
+	var scriptStep *thinkingStep
+	for i := range groups[0].steps {
+		if groups[0].steps[i].kind == stepScript {
+			scriptStep = &groups[0].steps[i]
+		}
+	}
+	if scriptStep == nil {
+		t.Fatalf("script step missing: %+v", groups[0].steps)
+	}
+	calls, _ := v.scriptSubstepsFor(scriptStep)
+	visible, _ := v.scriptSubstepsPage(calls, 0)
+	seen := map[string]bool{}
+	for _, c := range visible {
+		seen[c.Use.ID] = true
+	}
+	if !seen["bgPend"] {
+		t.Fatalf("pending nested background step hidden behind +N more: %v", seen)
+	}
+	if !v.scriptSubstepBackgroundHighSignal(bg) {
+		t.Fatal("pending nested background step is not high signal")
+	}
+	failed, running, terminated := v.scriptSubstepState(bg)
+	if failed || !running || terminated {
+		t.Fatalf("pending nested background state = failed %v running %v terminated %v, want running", failed, running, terminated)
+	}
+
+	// Once jobs have been read and the record is absent, the nested step
+	// falls back to its original done state and can page normally.
+	v.jobs.byID = map[string]int{}
+	if v.scriptSubstepBackgroundHighSignal(bg) {
+		t.Fatal("missing history nested job stayed high signal")
+	}
+	failed, running, terminated = v.scriptSubstepState(bg)
+	if failed || running || terminated {
+		t.Fatalf("missing history nested background state = failed %v running %v terminated %v, want done", failed, running, terminated)
+	}
+}
+
+func TestOnlyCommandToolsRecognizeBackgroundStart(t *testing.T) {
+	ok := false
+	raw, _ := json.Marshal("Background process started (PID: 1)\nCommand: x")
+	read := &transcript.ToolCall{
+		Use:    protocol.ToolUse{ID: "r1", Name: "Read"},
+		Input:  map[string]any{"file_path": "/repo/a.go"},
+		Result: &protocol.ToolResult{IsError: &ok, Content: raw},
+	}
+	v := newBgTestView([]transcript.Job{{ID: "r1", Summary: "x"}})
+	if isBackgroundExecuteCall(read) || v.isBackgroundExecute(read) {
+		t.Fatal("a non-command tool was recognized as a background Execute")
+	}
+	rows := v.cachedRows(bgTestEntries([]*transcript.ToolCall{read}, "done"), "", false)
+	groups := activitySummaryRows(rows)
+	for i := range groups[0].steps {
+		if groups[0].steps[i].background {
+			t.Fatalf("Read became a background step: %+v", groups[0].steps[i])
+		}
+	}
+	if groups[0].counts.reads != 1 {
+		t.Fatalf("Read counts = %+v", groups[0].counts)
+	}
+}
+
+func TestOnlyExit143OverridesStatusFailure(t *testing.T) {
+	v := newBgTestView(nil)
+	cases := []struct {
+		code       *int
+		status     string
+		failed     bool
+		terminated bool
+		state      string
+	}{
+		{intPtr(0), "failed", true, false, l10n.L("Failed")},
+		{intPtr(0), "cancelled", true, false, l10n.L("Cancelled")},
+		{intPtr(143), "failed", false, true, l10n.L("Terminated")},
+		{intPtr(143), "cancelled", false, true, l10n.L("Terminated")},
+		{intPtr(137), "cancelled", true, false, l10n.L("Exited with code %d", 137)},
+		{nil, "failed", true, false, l10n.L("Failed")},
+	}
+	for _, c := range cases {
+		j := transcript.Job{Done: true, ExitCode: c.code, Status: c.status}
+		if j.Failed() != c.failed || j.Terminated() != c.terminated || v.JobState(j) != c.state {
+			t.Errorf("job code=%v status=%q: failed=%v terminated=%v state=%q, want %v/%v/%q",
+				c.code, c.status, j.Failed(), j.Terminated(), v.JobState(j), c.failed, c.terminated, c.state)
+		}
+	}
+	wake := func(code *int, status string) transcript.Block {
+		return transcript.Block{Kind: transcript.Wake, Notices: []transcript.Notice{{Kind: transcript.CommandEnded, ExitCode: code, Status: status}}}
+	}
+	if !transcript.WakeFailed(wake(intPtr(0), "failed")) {
+		t.Fatal("exit 0 + status failed must stay failed")
+	}
+	if label, _ := transcript.WakeLabel(wake(intPtr(0), "failed")); label != l10n.L("Background command finished") {
+		t.Fatalf("exit 0 + failed wake label = %q, want main behavior", label)
+	}
+	if transcript.WakeFailed(wake(intPtr(143), "failed")) {
+		t.Fatal("143 + status failed must stay terminated, not failed")
+	}
+	if label, _ := transcript.WakeLabel(wake(intPtr(143), "failed")); label != l10n.L("Terminated") {
+		t.Fatalf("143 wake label = %q, want Terminated", label)
+	}
+}
+
 func TestSpacingAfterSummaryMatchesBodyNoticeAndStandaloneRow(t *testing.T) {
 	bodyEntries := []*transcript.Entry{
 		{ID: "u1", User: true, CreatedAt: 1000, Blocks: []transcript.Block{{Kind: transcript.Text, ID: "u1:0", Text: "go"}}},

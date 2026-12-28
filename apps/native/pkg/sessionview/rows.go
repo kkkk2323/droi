@@ -290,6 +290,12 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 	if cap(rows) == len(rows) && len(entries) > from {
 		rows = slices.Grow(rows, 64)
 	}
+	failedJobs := v.failedBackgroundJobs()
+	var bgFailed map[string]bool
+	if len(failedJobs) > 0 {
+		bgFailed = map[string]bool{}
+		v.collectFailedBackgroundIDs(rows, failedJobs, bgFailed)
+	}
 	turnRowStart := len(rows)
 	for i := from; i < len(entries); i++ {
 		e := entries[i]
@@ -298,7 +304,7 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		}
 		if isRealUser(e) {
 			if turnRowStart < len(rows) {
-				rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, false, false, waiting)
+				rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, false, false, waiting, failedJobs, bgFailed)
 			}
 			rc.starts = append(rc.starts, len(rows))
 			rc.turns = append(rc.turns, st)
@@ -342,7 +348,7 @@ func (v *View) cutRowsIncremental(rc *rowCache, entries []*transcript.Entry, dir
 		}
 	}
 	if turnRowStart < len(rows) {
-		rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, running, true, waiting)
+		rows = v.foldActivityTurn(rows, turnRowStart, streamingID, st.startedAt, running, true, waiting, failedJobs, bgFailed)
 	}
 	rc.rows, rc.entries, rc.streamingID, rc.running, rc.waiting, rc.gen = rows, entries, streamingID, running, waiting, v.rowsGen
 	return rows, rowDirtyFrom, true, false
@@ -660,12 +666,14 @@ func (v *View) callSlotRow(slot *rowSlot) {
 // Script wait polls, Workstream actions, background wakes and metadata all
 // become steps of one flat timeline. Only the final reply text, rich cards
 // (Task, Spec, pictures), notices and the turn end stay outside.
-func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64, running, lastTurn, waiting bool) []transcriptRow {
+func (v *View) foldActivityTurn(rows []transcriptRow, start int, streamingID string, turnStartedAt float64, running, lastTurn, waiting bool, failedJobs map[string]transcript.Job, bgFailed map[string]bool) []transcriptRow {
 	turn := slices.Clone(rows[start:])
 	out := rows[:start]
 	knownRuns := activityKnownScriptRuns(rows)
 	doneRuns := map[string]bool{}
-	bgFailed := v.activityFailedBackgroundIDs(rows)
+	if len(failedJobs) > 0 {
+		v.collectFailedBackgroundIDs(turn, failedJobs, bgFailed)
+	}
 	for _, r := range turn {
 		if r.kind == rowCall && r.call != nil && transcript.IsWaitTool(r.call.Use.Name) && r.call.Result != nil {
 			if runID, nested, ok := activityScriptWaitTarget(r.call, knownRuns); ok && !nested {

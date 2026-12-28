@@ -801,6 +801,7 @@ func activityTimelineKey(g *activityGroup) string {
 			b.WriteString(st.jobID)
 			b.WriteByte(':')
 			b.WriteString(strconv.FormatBool(st.hasJob))
+			b.WriteString(strconv.FormatBool(st.jobPending))
 			if st.hasJob {
 				b.WriteString(strconv.FormatBool(st.job.Done))
 				b.WriteString(strconv.FormatBool(st.job.Failed()))
@@ -1013,6 +1014,20 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 	})
 }
 
+// backgroundStepFallbackMark is the mark a background step shows when its job
+// record is not in jobsSig yet: 0 running, 1 failed, 2 succeeded. A start
+// result waiting for its job record stays running, not succeeded.
+func backgroundStepFallbackMark(call *transcript.ToolCall, pending bool) int {
+	switch {
+	case pending || (call != nil && call.Result == nil):
+		return 0
+	case call != nil && transcript.StateOf(call) == transcript.CallFailed:
+		return 1
+	default:
+		return 2
+	}
+}
+
 // backgroundStepContent draws a background Execute step: the tool name and
 // command summary, with the job's live state and duration at the end.
 func (v *View) backgroundStepContent(slot *rowSlot, step *thinkingStep, open *ui.Signal[bool]) {
@@ -1061,10 +1076,10 @@ func (v *View) backgroundStepContent(slot *rowSlot, step *thinkingStep, open *ui
 			return step.job
 		})
 	}, func() {
-		switch {
-		case call != nil && call.Result == nil:
+		switch backgroundStepFallbackMark(call, step.jobPending) {
+		case 0:
 			k.Spinner(14, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
-		case call != nil && transcript.StateOf(call) == transcript.CallFailed:
+		case 1:
 			k.Icon("circle-x", 14, t.DestructiveForeground).Label(l10n.L("Failed"))
 		default:
 			k.Icon("check", 14, t.Success).Label(l10n.L("Succeeded"))
@@ -1859,6 +1874,8 @@ func (v *View) backgroundStepDetail(call *transcript.ToolCall) {
 					)
 				}, func() {
 					switch {
+					case v.backgroundStartPending(call):
+						mono(l10n.L("Running"), t.MutedForeground)
 					case res.Status != nil:
 						color, icon, msg := t.Success, "check", l10n.L("Succeeded")
 						if !res.Status.Success {

@@ -363,10 +363,10 @@ func WakeFailed(b Block) bool {
 		return false
 	}
 	n := b.Notices[len(b.Notices)-1]
-	if n.ExitCode != nil {
-		return *n.ExitCode != 0 && *n.ExitCode != 143
+	if n.ExitCode != nil && *n.ExitCode == 143 {
+		return false
 	}
-	return n.Status == "failed" || n.Status == "cancelled"
+	return n.ExitCode != nil && *n.ExitCode != 0 || n.Status == "failed" || n.Status == "cancelled"
 }
 
 func callNames(calls []*ToolCall) string {

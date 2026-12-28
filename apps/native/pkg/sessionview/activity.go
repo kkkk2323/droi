@@ -169,6 +169,7 @@ type thinkingStep struct {
 	jobID      string
 	job        transcript.Job
 	hasJob     bool
+	jobPending bool
 }
 
 // thinkingArtifact is a picture a turn's tools or Scripts produced.
@@ -234,7 +235,7 @@ func sameActivityStep(x, y thinkingStep) bool {
 		x.e != y.e || x.block != y.block || x.call != y.call || x.error != y.error ||
 		x.wakeSig != y.wakeSig || x.hasNestedFailure != y.hasNestedFailure || len(x.items) != len(y.items) ||
 		x.background != y.background || x.jobID != y.jobID || x.hasJob != y.hasJob ||
-		(x.hasJob && !sameJob(x.job, y.job)) {
+		x.jobPending != y.jobPending || (x.hasJob && !sameJob(x.job, y.job)) {
 		return false
 	}
 	if x.kind == stepWake && !sameWakeBlockData(stepWakeBlock(&x), stepWakeBlock(&y)) {
@@ -347,54 +348,76 @@ func workstreamKindOf(call *transcript.ToolCall) workstreamKind {
 
 // isBackgroundExecuteCall reports whether call is an Execute that runs in the
 // background: it asks to with fireAndForget, or its answer says it started a
-// background process.
+// background process. Other tools never parse their result as a start.
 func isBackgroundExecuteCall(call *transcript.ToolCall) bool {
-	if call == nil {
+	if call == nil || !transcript.IsCommandTool(call.Use.Name) {
 		return false
 	}
-	if transcript.IsCommandTool(call.Use.Name) {
-		if b, _ := call.Input["fireAndForget"].(bool); b {
-			return true
-		}
+	if b, _ := call.Input["fireAndForget"].(bool); b {
+		return true
 	}
 	return transcript.StartedBackground(call)
 }
 
 func (v *View) isBackgroundExecute(call *transcript.ToolCall) bool {
-	if call == nil {
+	if call == nil || !transcript.IsCommandTool(call.Use.Name) {
 		return false
 	}
-	if transcript.IsCommandTool(call.Use.Name) {
-		if b, _ := call.Input["fireAndForget"].(bool); b {
-			return true
-		}
+	if b, _ := call.Input["fireAndForget"].(bool); b {
+		return true
 	}
 	return v.startedBackground(call)
 }
 
-// activityFailedBackgroundIDs are the background commands whose failure is
-// already visible in a background step of the rows, including calls nested in
-// Scripts and steps folded into earlier Thinking States.
-func (v *View) activityFailedBackgroundIDs(rows []transcriptRow) map[string]bool {
+// backgroundStartPending reports whether a background Execute's start result
+// arrived before its job entered jobsSig. Once the job list has been read, a
+// missing record is treated as absent so reopened history cannot stay running
+// forever.
+func (v *View) backgroundStartPending(call *transcript.ToolCall) bool {
+	if call == nil || call.Result == nil || !transcript.IsCommandTool(call.Use.Name) {
+		return false
+	}
+	if transcript.StateOf(call) == transcript.CallFailed {
+		return false
+	}
+	if !v.startedBackground(call) {
+		return false
+	}
+	return v.jobs.byID == nil
+}
+
+// failedBackgroundJobs are the failed jobs in the current jobs signal, nil
+// when none failed so row cuts skip all background scanning.
+func (v *View) failedBackgroundJobs() map[string]transcript.Job {
 	jobs := v.jobsSnapshot()
 	if len(jobs) == 0 {
 		return nil
 	}
-	byID := make(map[string]transcript.Job, len(jobs))
+	var out map[string]transcript.Job
 	for _, j := range jobs {
-		byID[j.ID] = j
+		if j.Failed() {
+			if out == nil {
+				out = map[string]transcript.Job{}
+			}
+			out[j.ID] = j
+		}
 	}
-	var failed map[string]bool
+	return out
+}
+
+// collectFailedBackgroundIDs adds the background commands whose failure is
+// already visible in rows (or calls nested in Scripts) to into.
+func (v *View) collectFailedBackgroundIDs(rows []transcriptRow, failedJobs map[string]transcript.Job, into map[string]bool) {
+	if len(failedJobs) == 0 || into == nil {
+		return
+	}
 	var visit func(c *transcript.ToolCall)
 	visit = func(c *transcript.ToolCall) {
 		if c == nil {
 			return
 		}
-		if j, ok := byID[c.Use.ID]; ok && j.Failed() && v.isBackgroundExecute(c) {
-			if failed == nil {
-				failed = map[string]bool{}
-			}
-			failed[j.ID] = true
+		if _, ok := failedJobs[c.Use.ID]; ok && transcript.IsCommandTool(c.Use.Name) && v.isBackgroundExecute(c) {
+			into[c.Use.ID] = true
 		}
 		for _, nested := range c.Nested {
 			visit(nested)
@@ -412,10 +435,7 @@ func (v *View) activityFailedBackgroundIDs(rows []transcriptRow) map[string]bool
 			for j := range r.activity.steps {
 				st := &r.activity.steps[j]
 				if st.background && st.hasJob && st.job.Failed() {
-					if failed == nil {
-						failed = map[string]bool{}
-					}
-					failed[st.job.ID] = true
+					into[st.job.ID] = true
 				}
 				for k := range st.items {
 					visit(st.items[k].call)
@@ -424,7 +444,6 @@ func (v *View) activityFailedBackgroundIDs(rows []transcriptRow) map[string]bool
 			}
 		}
 	}
-	return failed
 }
 
 // activityKnownScriptRuns collects the Script run ids this session's rows
@@ -852,9 +871,12 @@ func (v *View) scriptActivity(call *transcript.ToolCall) *scriptActivityState {
 }
 
 func (s *scriptActivityState) sync(nested []*transcript.ToolCall, jobs []transcript.Job) {
-	jobByID := make(map[string]transcript.Job, len(jobs))
-	for _, j := range jobs {
-		jobByID[j.ID] = j
+	var jobByID map[string]transcript.Job
+	if len(jobs) > 0 {
+		jobByID = make(map[string]transcript.Job, len(jobs))
+		for _, j := range jobs {
+			jobByID[j.ID] = j
+		}
 	}
 	n := len(s.calls)
 	if len(nested) < n {
@@ -1259,6 +1281,8 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 	}
 	running := false
 	askPending := false
+	var jobsByID map[string]transcript.Job
+	jobsLoaded := false
 
 	var acc *toolStepAcc
 	flushAcc := func() {
@@ -1281,8 +1305,8 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 			it.wakeSig = wakeBlockSignature(block)
 			wakeFailed := transcript.WakeFailed(block)
 			it.failed = wakeFailed
-			if wakeFailed && !activityWakeCountedByBackground(block, state.bgFailed) {
-				g.failed++
+			if n := activityWakeFailureCount(block, state.bgFailed); n > 0 {
+				g.failed += n
 			}
 			st := thinkingStep{
 				id: it.key, kind: stepWake, e: it.e, block: it.block,
@@ -1465,10 +1489,15 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				flushAcc()
 				it.background = true
 				callState := transcript.StateOf(it.call)
-				j, hasJob := v.jobPeek(it.call.Use.ID)
+				if !jobsLoaded {
+					jobsByID = v.jobMapSnapshot()
+					jobsLoaded = true
+				}
+				j, hasJob := jobsByID[it.call.Use.ID]
 				callRunning := liveTail && callState == transcript.CallRunning
 				jobRunning := hasJob && !j.Done
 				jobFailed := hasJob && j.Done && j.Failed()
+				pending := !hasJob && v.backgroundStartPending(it.call)
 				it.running = callRunning
 				it.failed = callState == transcript.CallFailed || jobFailed
 				if callRunning {
@@ -1478,7 +1507,8 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 					id: it.key, kind: stepTool, cat: catCommand, call: it.call,
 					items: []activityItem{*it}, startedAt: start, endedAt: end,
 					background: true, jobID: it.call.Use.ID, job: j, hasJob: hasJob,
-					counts: activityCounts{commands: 1},
+					jobPending: pending,
+					counts:     activityCounts{commands: 1},
 				}
 				g.counts.commands++
 				switch {
@@ -1489,7 +1519,7 @@ func (v *View) buildActivityGroup(key string, items []activityItem, streamingID 
 				case jobFailed:
 					g.failed++
 					st.status = stepFailedStatus
-				case callRunning || jobRunning:
+				case callRunning || jobRunning || pending:
 					// A running background job keeps its own live mark, but
 					// not the turn's active time: the turn no longer waits on it.
 					st.status = stepRunningStatus
@@ -2204,14 +2234,33 @@ func backgroundStepLabel(step *thinkingStep) string {
 	return name
 }
 
-// activityWakeCountedByBackground reports whether a Wake's failed command
-// already counts in its own background Execute step.
-func activityWakeCountedByBackground(block transcript.Block, bgFailed map[string]bool) bool {
-	if len(bgFailed) == 0 || len(block.Notices) == 0 {
-		return false
+// activityWakeFailureCount counts each failed CommandEnded notice in a Wake
+// that no visible background step already counted; 143 is not a failure.
+func activityWakeFailureCount(block transcript.Block, bgFailed map[string]bool) int {
+	if len(block.Notices) == 0 {
+		return 0
 	}
-	n := block.Notices[len(block.Notices)-1]
-	return n.Kind == transcript.CommandEnded && n.Run != "" && bgFailed[n.Run]
+	n := 0
+	seen := map[string]bool{}
+	for _, notice := range block.Notices {
+		if notice.Kind != transcript.CommandEnded {
+			continue
+		}
+		if notice.Run != "" {
+			if seen[notice.Run] {
+				continue
+			}
+			seen[notice.Run] = true
+		}
+		if notice.ExitCode != nil && *notice.ExitCode != 0 && *notice.ExitCode != 143 && !bgFailed[notice.Run] {
+			n++
+		}
+	}
+	last := block.Notices[len(block.Notices)-1]
+	if last.Kind != transcript.CommandEnded && transcript.WakeFailed(block) {
+		n++
+	}
+	return n
 }
 
 // activityStepLabel is a step's text: present tense while it runs, past tense

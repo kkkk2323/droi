@@ -58,10 +58,10 @@ func (j Job) Terminated() bool {
 
 // Failed is whether the job ended badly, as far as is known.
 func (j Job) Failed() bool {
-	if j.ExitCode != nil {
-		return *j.ExitCode != 0 && *j.ExitCode != 143
+	if j.Terminated() {
+		return false
 	}
-	return j.Status == "failed" || j.Status == "cancelled"
+	return j.ExitCode != nil && *j.ExitCode != 0 || j.Status == "failed" || j.Status == "cancelled"
 }
 
 // RunningJobs counts the jobs not done.

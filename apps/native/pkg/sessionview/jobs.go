@@ -68,6 +68,18 @@ func (v *View) jobsSnapshot() []transcript.Job {
 	return v.jobsSig.Peek()
 }
 
+func (v *View) jobMapSnapshot() map[string]transcript.Job {
+	jobs := v.jobsSnapshot()
+	if len(jobs) == 0 {
+		return nil
+	}
+	out := make(map[string]transcript.Job, len(jobs))
+	for _, j := range jobs {
+		out[j.ID] = j
+	}
+	return out
+}
+
 func sameJobs(a, b []transcript.Job) bool {
 	return slices.EqualFunc(a, b, sameJob)
 }
@@ -80,7 +92,9 @@ func (v *View) setJobs(list []transcript.Job) bool {
 	if sameJobs(v.jobsSig.Peek(), list) {
 		return false
 	}
-	v.jobsSig.Set(list)
+	// syncJobs mutates js.list in place when a local process is gone; the
+	// signal must own its slice so that write is detected as a change.
+	v.jobsSig.Set(slices.Clone(list))
 	return true
 }
 
@@ -284,16 +298,6 @@ func (v *View) job(id string) (transcript.Job, bool) {
 		return transcript.Job{}, false
 	}
 	for _, j := range v.jobsSig.Get() {
-		if j.ID == id {
-			return j, true
-		}
-	}
-	return transcript.Job{}, false
-}
-
-// jobPeek is job without subscribing, for building rows.
-func (v *View) jobPeek(id string) (transcript.Job, bool) {
-	for _, j := range v.jobsSnapshot() {
 		if j.ID == id {
 			return j, true
 		}

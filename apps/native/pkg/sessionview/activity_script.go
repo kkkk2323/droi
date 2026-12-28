@@ -167,23 +167,27 @@ func visibleScriptSubsteps(calls []*transcript.ToolCall, page int) ([]*transcrip
 // scriptSubstepBackgroundHighSignal reports whether a nested background
 // Execute is still running or failed, so paging never hides it.
 func (v *View) scriptSubstepBackgroundHighSignal(call *transcript.ToolCall) bool {
+	return v.scriptSubstepBackgroundHighSignalWithJobs(call, v.jobMapSnapshot())
+}
+
+func (v *View) scriptSubstepBackgroundHighSignalWithJobs(call *transcript.ToolCall, jobs map[string]transcript.Job) bool {
 	if !v.isBackgroundExecute(call) {
 		return false
 	}
-	j, ok := v.jobPeek(call.Use.ID)
-	if !ok {
-		return transcript.StateOf(call) == transcript.CallRunning
+	if j, ok := jobs[call.Use.ID]; ok {
+		return !j.Done || j.Failed()
 	}
-	return !j.Done || j.Failed()
+	return transcript.StateOf(call) == transcript.CallRunning || v.backgroundStartPending(call)
 }
 
 func (v *View) scriptSubstepsPage(calls []*transcript.ToolCall, page int) ([]*transcript.ToolCall, int) {
 	if page > 0 {
 		return calls, 0
 	}
+	jobs := v.jobMapSnapshot()
 	shown := make([]*transcript.ToolCall, 0, min(len(calls), scriptSubstepsDefault))
 	for i, call := range calls {
-		if i < scriptSubstepsDefault || scriptSubstepHighSignal(call) || v.scriptSubstepBackgroundHighSignal(call) {
+		if i < scriptSubstepsDefault || scriptSubstepHighSignal(call) || v.scriptSubstepBackgroundHighSignalWithJobs(call, jobs) {
 			shown = append(shown, call)
 		}
 	}
@@ -579,20 +583,26 @@ func (v *View) scriptSubstepExitPill(k *kit.Kit, t *theme.Tokens, code int) {
 	})
 }
 
-func (v *View) thinkingScriptSubstep(step *thinkingStep, call *transcript.ToolCall, now func() time.Time) {
-	k, t := v.look()
+func (v *View) scriptSubstepState(call *transcript.ToolCall) (failed, running, terminated bool) {
 	state := transcript.StateOf(call)
-	background := v.isBackgroundExecute(call)
-	failed := state == transcript.CallFailed
-	running := state == transcript.CallRunning
-	terminated := false
-	if background {
+	failed = state == transcript.CallFailed
+	running = state == transcript.CallRunning
+	if v.isBackgroundExecute(call) {
 		if j, ok := v.job(call.Use.ID); ok {
 			failed = j.Failed()
 			running = !j.Done
 			terminated = j.Done && j.Terminated()
+		} else if v.backgroundStartPending(call) {
+			running = true
 		}
 	}
+	return failed, running, terminated
+}
+
+func (v *View) thinkingScriptSubstep(step *thinkingStep, call *transcript.ToolCall, now func() time.Time) {
+	k, t := v.look()
+	background := v.isBackgroundExecute(call)
+	failed, running, terminated := v.scriptSubstepState(call)
 	text := scriptSubstepTextOf(call)
 	open := v.flag("substep:"+step.id+":"+call.Use.ID, false)
 	p := ui.CollapsibleBase(open)
@@ -673,9 +683,9 @@ func (v *View) thinkingScriptSubstep(step *thinkingStep, call *transcript.ToolCa
 						return j
 					})
 				}, func() {
-					if state == transcript.CallRunning {
+					if running {
 						k.Spinner(12, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
-					} else if state == transcript.CallFailed {
+					} else if failed {
 						k.Icon("circle-x", 12, t.DestructiveForeground).Label(l10n.L("Failed"))
 					}
 				})
@@ -737,7 +747,7 @@ func (v *View) scriptSubstepDetail(call *transcript.ToolCall) {
 					v.JobOutput(ui.Untrack(func() transcript.Job { return job.Get() }))
 				})
 			}, func() {
-				if res.Pending {
+				if res.Pending || v.backgroundStartPending(call) {
 					k.Text(l10n.L("Running"), 11, 16).Style(
 						s.Font(k.Mono), s.TextColor(t.MutedForeground.Alpha(scriptSecondaryAlpha(t, 0.85, 0.9))),
 					)
