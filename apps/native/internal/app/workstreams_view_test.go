@@ -1415,11 +1415,11 @@ func TestPRFallbackTightenedOnRPCError(t *testing.T) {
 	h.frame()
 
 	h.until("artifact fallback shown on RPC error", func() bool {
-		return h.finds("Pull request #338, Open")
+		return h.finds("Pull request #338, Link only")
 	})
 	h.settle()
-	if h.finds("Pull request #337, Open") {
-		t.Fatal("unverified LastReport URL should not fall back to green Open when Daemon RPC errors")
+	if h.finds("Pull request #337, Link only") {
+		t.Fatal("unverified LastReport URL should not fall back when Daemon RPC errors")
 	}
 }
 
@@ -1495,9 +1495,9 @@ func TestPRsDoNotResurrectDisprovedFallbackAndInvalidateOnChange(t *testing.T) {
 
 	h.openOrchestrator()
 	h.until("real and rate-limited PRs", func() bool {
-		return h.finds("Pull request #337, Open") && h.finds("Pull request #205, Open")
+		return h.finds("Pull request #337, Open") && h.finds("Pull request #205, Link only")
 	})
-	if h.finds("Pull request #219, Open") || h.finds("Pull request #210, Open") {
+	if h.finds("Pull request #219, Link only") || h.finds("Pull request #210, Link only") {
 		t.Fatalf("disproved PRs were resurrected via fallback: %q", h.tt.Texts())
 	}
 

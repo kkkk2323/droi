@@ -380,6 +380,7 @@ var zh = map[string]string{
 	"Leave empty to talk to Factory directly. Set it to route the Daemon through a local proxy such as droid-proxy (for example http://127.0.0.1:37650).": "留空直接连接 Factory。填写后，后台服务的请求会经由本地代理转发（如 droid-proxy，示例：http://127.0.0.1:37650）。",
 	"Lifecycle": "生命周期",
 	"Light":     "浅色",
+	"Link only": "仅链接",
 	"Light is the default. Kept on this device.":                       "默认使用浅色主题。此设置仅保存在这台设备上。",
 	"List archived sessions in the sidebar alongside the active ones.": "在侧边栏中一并显示已归档的会话。",
 	"Listening on 127.0.0.1:%d (pid %d).":                              "正在监听 127.0.0.1:%d（pid %d）。",
