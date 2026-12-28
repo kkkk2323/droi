@@ -367,35 +367,50 @@ func (a *App) agentsPanel(wsID, orchID string) {
 	})
 
 	ui.Show(func() bool { return len(rowsMemo.Get()) > 0 }, func() {
-		labelFn := func() string {
-			if ws.stopAllBusySig.Get() {
-				return L("Stopping…")
-			}
-			return L("Stop all")
+		stopSize := func() s.Attr {
+			return s.Of(s.Width(k.Px(24)), s.Height(k.Px(k.Dense(24, 26))), s.NoShrink(true))
 		}
 		ui.Row().Style(
-			s.NoShrink(true), s.Padding(0, k.Px(12), k.Px(4), k.Px(12)),
+			s.NoShrink(true), s.Padding(0, k.Px(8), k.Px(4), k.Px(12)),
 			s.Align(s.Center), s.Gap(k.Px(6)),
 		).Children(func() {
 			kit.TextOf(k, func() string { return agentCountsText(rowsMemo.Get()) }, k.Dense(11, 12), k.Dense(16, 18)).Role(ui.RoleStatus).Style(
 				s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0), s.SingleLine(true),
 			)
-			ui.ButtonBase().Label(labelFn).Disabled(func() bool {
-				return ws.stopAllBusySig.Get() || len(stoppableWorkingRows(rowsMemo.Get())) == 0
-			}).Style(
-				s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-				s.Height(k.Px(k.Dense(24, 26))), s.PaddingX(k.Px(8)), s.Radius(k.Px(7)),
-				theme.Border(t.Border), s.Background(s.Transparent), s.TextColor(t.MutedForeground),
-				s.Cursor(s.CursorPointer),
-				s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
-				s.Disabled(s.Opacity(0.45), s.Cursor(s.CursorDefault)),
-			).OnClick(func() {
-				if ws.stopAllBusySig.Peek() || len(stoppableWorkingRows(rowsMemo.Peek())) == 0 {
-					return
-				}
-				ws.stopAllOpenSig.Set(true)
-			}).Children(func() {
-				kit.TextOf(k, labelFn, k.Dense(11, 12), k.Dense(16, 18)).Style(s.FontWeight(s.Medium))
+			ui.Show(func() bool { return ws.stopAllBusySig.Get() }, func() {
+				ui.Box().Style(stopSize(), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					k.Spinner(12, t.MutedForeground).Label(func() string { return L("Stopping…") })
+				})
+			}, func() {
+				ui.Box().Style(stopSize(), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					hoverBg := t.Muted
+					if t.Dark {
+						hoverBg = hoverBg.Alpha(0.5)
+					}
+					b := ui.ButtonBase().
+						Label(func() string { return L("Stop all") }).
+						Tooltip(func() string { return L("Stop all") }).
+						Disabled(func() bool { return len(stoppableWorkingRows(rowsMemo.Get())) == 0 }).
+						Style(
+							s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+							s.Width(k.Px(24)), s.Height(k.Px(24)), s.Radius(k.Px(8)),
+							s.Background(s.Transparent), s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(hoverBg)),
+							s.Disabled(s.Cursor(s.CursorDefault)),
+						).
+						OnClick(func() {
+							if ws.stopAllBusySig.Peek() || len(stoppableWorkingRows(rowsMemo.Peek())) == 0 {
+								return
+							}
+							ws.stopAllOpenSig.Set(true)
+						})
+					b.Group().Children(func() {
+						ui.Box().Style(
+							s.Width(k.Px(10)), s.Height(k.Px(10)), s.Radius(k.Px(2)),
+							s.Background(t.MutedForeground), s.GroupHover(s.Background(t.Foreground)),
+						)
+					})
+				})
 			})
 		})
 	})
@@ -1545,7 +1560,11 @@ func (a *App) loadRemoteGoal(wsID string, force bool) {
 				var res gateway.SharedFileContent
 				res, uerr = gw.ReadWorkstreamFile(a.ctx, wsID, picked)
 				if uerr == nil {
-					content = res.Content
+					if text, ok := sharedFileText(res); ok {
+						content = text
+					} else {
+						picked, uerr = "", nil
+					}
 				} else if errors.Is(uerr, gateway.ErrNotFound) {
 					picked, uerr = "", nil
 				}
@@ -1966,30 +1985,60 @@ func (a *App) openRemoteFilePreview(wsID, rel string) {
 	}
 	ws := &a.workstreams
 	ws.ensure()
-	gen := uint64(1)
-	if ws.filePreview != nil {
-		gen = ws.filePreview.gen + 1
-	}
+	ws.filePreviewGen++
+	gen := ws.filePreviewGen
 	ws.filePreview = &filePreviewState{
-		wsID:    wsID,
-		path:    rel,
-		loading: true,
-		gen:     gen,
+		wsID:      wsID,
+		path:      rel,
+		localPath: a.localSharedFilePath(wsID, rel),
+		loading:   true,
+		gen:       gen,
 	}
 	ws.filePreviewVerSig.Set(ws.filePreviewVerSig.Peek() + 1)
 	ws.filePreviewOpenSig.Set(true)
 	go func() {
 		res, err := gw.ReadWorkstreamFile(a.ctx, wsID, rel)
+		tooLarge := err != nil && workstreamFileTooLarge(err)
+		var kind filePreviewKind
+		var content string
+		var bm *ui.Bitmap
+		imageFailed := false
+		if err == nil {
+			switch {
+			case isWorkstreamImagePath(rel):
+				data, derr := decodeSharedFileContent(res)
+				if derr == nil {
+					bm, derr = decodeWorkstreamImage(data)
+				}
+				if derr != nil {
+					imageFailed = true
+				} else {
+					kind = filePreviewImage
+				}
+			default:
+				if text, ok := sharedFileText(res); ok {
+					kind = filePreviewText
+					content = text
+				} else {
+					kind = filePreviewBinary
+				}
+			}
+		} else if tooLarge {
+			kind = filePreviewBinary
+		}
 		a.post(func() {
 			cur := ws.filePreview
 			if cur == nil || cur.gen != gen {
 				return
 			}
 			cur.loading = false
-			if err != nil {
+			switch {
+			case err != nil && !tooLarge:
 				cur.err = L("Could not read file: %s", err)
-			} else {
-				cur.content = res.Content
+			case imageFailed:
+				cur.err = L("Failed to load image")
+			default:
+				cur.kind, cur.content, cur.image = kind, content, bm
 			}
 			ws.filePreviewVerSig.Set(ws.filePreviewVerSig.Peek() + 1)
 		})
