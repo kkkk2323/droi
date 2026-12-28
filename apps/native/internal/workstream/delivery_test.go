@@ -50,6 +50,14 @@ func (f *fixture) setAwaiting(wsID, agentID string, v bool) {
 	f.c.mu.Lock()
 	w := f.c.all[wsID]
 	a := agentIn(w, agentID)
+	if a == nil {
+		for _, ag := range w.Agents {
+			if slices.Contains(ag.PreviousSessionIDs, agentID) {
+				a = ag
+				break
+			}
+		}
+	}
 	a.Awaiting = v
 	f.c.save(w)
 	f.c.mu.Unlock()
@@ -424,4 +432,121 @@ func TestLoopbackGatewayDeliversGenericWebhookIntoOrchestrator(t *testing.T) {
 		}
 		return p.SessionID == made.OrchestratorID && strings.HasPrefix(p.Text, "[Event \"Notify\"]") && p.SkipAgentLoop != nil && *p.SkipAgentLoop && p.Visibility == "user_only" && p.Role == "user"
 	})
+}
+
+func TestDeliverEventHandoffBusyQueueFlushesToCurrentSession(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+
+	next := f.handOff(agent)
+	f.waitFor("the handoff to be visible", func() bool {
+		cur, state := f.c.ResolveSession(agent)
+		return cur == next && state == TargetOK
+	})
+	f.setAwaiting(made.WorkstreamID, agent, true)
+	var log statusLog
+	if status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d-handoff", Target: agent, Mode: "wake", WakeText: "after handoff", OnStatus: log.on}); status != "queued" || reason != "" {
+		t.Fatalf("busy delivery after handoff = (%q, %q)", status, reason)
+	}
+	if slices.Contains(f.messages(next), "after handoff") {
+		t.Fatal("a busy target was sent the event at once")
+	}
+	// The turn ends: the signal names the current Session, and the queued
+	// event is flushed into it.
+	f.setAwaiting(made.WorkstreamID, next, false)
+	f.c.signalFlush(next)
+	f.waitFor("the queued event in the handed-off session", func() bool {
+		return slices.Contains(f.messages(next), "after handoff")
+	})
+	if got := log.count("dispatched:"); got != 1 {
+		t.Fatalf("statuses %v", log.all())
+	}
+}
+
+func TestDeliverEventHandoffMigratesQueuedEvents(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+	f.setAwaiting(made.WorkstreamID, agent, true)
+
+	var log statusLog
+	if status, _ := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d-before", Target: agent, Mode: "wake", WakeText: "queued before handoff", OnStatus: log.on}); status != "queued" {
+		t.Fatalf("delivery = %q", status)
+	}
+	// The Session is handed off while the event waits; the queue moves with
+	// it and an idle signal on the new Session flushes it there.
+	next := f.handOff(agent)
+	f.setAwaiting(made.WorkstreamID, agent, false)
+	f.c.signalFlush(next)
+	f.waitFor("the migrated event in the new session", func() bool {
+		return slices.Contains(f.messages(next), "queued before handoff")
+	})
+	f.c.mu.Lock()
+	left := 0
+	for _, q := range f.c.deliveryQueues {
+		left += len(q)
+	}
+	f.c.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d events left queued", left)
+	}
+}
+
+func TestDeliverEventNewEventQueuesBehindOlderOnes(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}, DelayMs: 100}})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+	f.setAwaiting(made.WorkstreamID, agent, true)
+
+	var log statusLog
+	if status, _ := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d0", Target: agent, Mode: "wake", WakeText: "first", OnStatus: log.on}); status != "queued" {
+		t.Fatalf("first delivery = %q", status)
+	}
+	// The target is idle now but its queue is not empty: the new event must
+	// join the queue behind the older one, not overtake it.
+	f.setAwaiting(made.WorkstreamID, agent, false)
+	if status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d1", Target: agent, Mode: "wake", WakeText: "second", OnStatus: log.on}); status != "queued" || reason != "" {
+		t.Fatalf("second delivery = (%q, %q)", status, reason)
+	}
+	f.waitFor("both events", func() bool {
+		msgs := f.messages(agent)
+		return slices.Contains(msgs, "first") && slices.Contains(msgs, "second")
+	})
+	msgs := f.messages(agent)
+	i0, i1 := slices.Index(msgs, "first"), slices.Index(msgs, "second")
+	if !(i0 >= 0 && i0 < i1) {
+		t.Fatalf("events out of order: %q", msgs)
+	}
+}
+
+func TestDeliverEventOrchestratorHandoffFlushesQueuedEvent(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: slices.Repeat([]string{"."}, 3), DelayMs: 150}})
+	made := f.create("", "")
+	var log statusLog
+	// The orchestrator is working its first turn: the event queues.
+	if status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: "d-orch", Target: made.OrchestratorID, Mode: "wake", WakeText: "orchestrator event", OnStatus: log.on}); status != "queued" || reason != "" {
+		t.Fatalf("busy orchestrator delivery = (%q, %q)", status, reason)
+	}
+	next := f.handOff(made.OrchestratorID)
+	f.waitFor("the orchestrator handoff", func() bool {
+		cur, state := f.c.ResolveSession(made.OrchestratorID)
+		return cur == next && state == TargetOK
+	})
+	f.waitFor("the queued event in the handed-off orchestrator session", func() bool {
+		return slices.Contains(f.messages(next), "orchestrator event")
+	})
+	if got := log.count("dispatched:"); got != 1 {
+		t.Fatalf("statuses %v", log.all())
+	}
 }

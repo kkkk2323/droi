@@ -32,6 +32,8 @@ const (
 	// webhook requests before their body is read.
 	webhookPerIDPerMinute  = 120
 	webhookGlobalPerMinute = 600
+	// maxWebhookRateIDs bounds the per-id rate buckets kept in memory.
+	maxWebhookRateIDs = 1024
 )
 
 // WebhookDelivery is the JSON answer to an inbound /webhooks/<id> POST.
@@ -98,21 +100,48 @@ func (g *Gateway) allowWebhookRate(id string, now time.Time) bool {
 	if len(g.webhookTotal) >= webhookGlobalPerMinute {
 		return false
 	}
-	perID := prune(g.webhookRate[id])
+	perID, seen := g.webhookRate[id]
+	if seen {
+		perID = prune(perID)
+	}
 	if len(perID) >= webhookPerIDPerMinute {
 		g.webhookRate[id] = perID
 		return false
 	}
+	if !seen && len(g.webhookRate) >= maxWebhookRateIDs {
+		g.evictWebhookRateLocked(cutoff)
+	}
 	g.webhookTotal = append(g.webhookTotal, now)
 	g.webhookRate[id] = append(perID, now)
-	if len(g.webhookRate) > 1024 {
-		for k, ts := range g.webhookRate {
-			if len(ts) == 0 {
-				delete(g.webhookRate, k)
-			}
+	return true
+}
+
+// evictWebhookRateLocked keeps the per-id buckets bounded: it drops ids
+// whose last hit has expired and, when still full, evicts the least
+// recently seen one. g.webhookRateMu is held.
+func (g *Gateway) evictWebhookRateLocked(cutoff time.Time) {
+	for k, ts := range g.webhookRate {
+		if len(ts) == 0 || !ts[len(ts)-1].After(cutoff) {
+			delete(g.webhookRate, k)
 		}
 	}
-	return true
+	if len(g.webhookRate) < maxWebhookRateIDs {
+		return
+	}
+	oldestKey := ""
+	var oldest time.Time
+	for k, ts := range g.webhookRate {
+		if len(ts) == 0 {
+			delete(g.webhookRate, k)
+			return
+		}
+		if oldestKey == "" || ts[len(ts)-1].Before(oldest) {
+			oldestKey, oldest = k, ts[len(ts)-1]
+		}
+	}
+	if oldestKey != "" {
+		delete(g.webhookRate, oldestKey)
+	}
 }
 
 func (g *Gateway) answerWebhook(w http.ResponseWriter, r *http.Request, path string) (int, any) {

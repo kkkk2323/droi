@@ -38,10 +38,11 @@ type EventDelivery struct {
 }
 
 const (
-	maxDeliveryQueue    = 32
-	maxDeliveryRetries  = 3
-	deliveryFlushBuffer = 64
-	deliveryRetryDelay  = time.Minute
+	maxDeliveryQueue     = 32
+	maxDeliveryRetries   = 3
+	maxDeliveryLineTries = 3
+	deliveryFlushBuffer  = 64
+	deliveryRetryDelay   = time.Minute
 )
 
 // targetInfo is what an id names: a Workstream's orchestrator or agent,
@@ -213,10 +214,17 @@ func (c *Coordinator) DeliverEvent(ctx context.Context, d EventDelivery) (status
 		notifyDelivery(d.OnStatus, status, reason, "")
 		return
 	}
-	var st, rs string
 	if info.Agent != nil {
+		var st, rs string
 		err := c.inOrder(ctx, info.Agent, func(ctx context.Context) error {
-			st, rs = c.deliverOnLine(ctx, d)
+			cur := c.resolveTarget(d.Target)
+			if cur.State != TargetOK {
+				st, rs = "skipped", string(cur.State)
+				notifyDelivery(d.OnStatus, st, rs, "")
+				return nil
+			}
+			cur = c.ensureCurrent(ctx, cur)
+			st, rs = c.deliverOnLine(ctx, cur, d)
 			return nil
 		})
 		if errors.Is(err, errClosed) {
@@ -226,47 +234,90 @@ func (c *Coordinator) DeliverEvent(ctx context.Context, d EventDelivery) (status
 			st, rs = c.deliveryError(err)
 			notifyDelivery(d.OnStatus, st, rs, "")
 		}
-	} else {
-		<-c.serialSession(info.SessionID, func() { st, rs = c.deliverOnLine(ctx, d) })
+		return st, rs
+	}
+	// An orchestrator is serialised by Session id. A handoff may move it to
+	// a new Session while this waits for the line, so it tries again on the
+	// new Session's line.
+	for range maxDeliveryLineTries {
+		info := c.resolveTarget(d.Target)
+		if info.State != TargetOK {
+			st, rs := "skipped", string(info.State)
+			notifyDelivery(d.OnStatus, st, rs, "")
+			return st, rs
+		}
+		key := info.SessionID
+		var st, rs string
+		var moved bool
+		<-c.serialSession(key, func() {
+			cur := c.resolveTarget(d.Target)
+			if cur.State != TargetOK {
+				st, rs = "skipped", string(cur.State)
+				notifyDelivery(d.OnStatus, st, rs, "")
+				return
+			}
+			cur = c.ensureCurrent(ctx, cur)
+			if cur.SessionID != key {
+				c.migrateDeliveryQueue(key, cur.SessionID)
+				moved = true
+				return
+			}
+			st, rs = c.deliverOnLine(ctx, cur, d)
+		})
+		if moved {
+			continue
+		}
 		if st == "" && rs == "" {
 			st, rs = "failed", "host_stopped"
 			notifyDelivery(d.OnStatus, st, rs, "")
 		}
-	}
-	return st, rs
-}
-
-// deliverOnLine runs on the target Session's line of work.
-func (c *Coordinator) deliverOnLine(ctx context.Context, d EventDelivery) (string, string) {
-	info := c.resolveTarget(d.Target)
-	if info.State != TargetOK {
-		st, rs := "skipped", string(info.State)
-		notifyDelivery(d.OnStatus, st, rs, "")
 		return st, rs
 	}
-	info = c.ensureCurrent(ctx, info)
+	status, reason = "failed", "host_stopped"
+	notifyDelivery(d.OnStatus, status, reason, "")
+	return status, reason
+}
+
+// deliverOnLine runs on the target Session's line of work, with info
+// resolved to its current Session. Older queued events go first: a new
+// event joins the queue and asks for a flush, so it never overtakes them.
+func (c *Coordinator) deliverOnLine(ctx context.Context, info targetInfo, d EventDelivery) (string, string) {
+	key := info.SessionID
+	if c.queueLen(key) > 0 {
+		st, rs := c.enqueueDelivery(key, d)
+		if st == "queued" {
+			c.signalFlush(key)
+		}
+		return st, rs
+	}
 	if c.deliveryBusyReason(ctx, info) != "" {
-		return c.enqueueDelivery(d, "queued", "")
+		return c.enqueueDelivery(key, d)
 	}
 	st, rs := c.sendDelivery(ctx, info, d)
 	notifyDelivery(d.OnStatus, st, rs, info.SessionID)
 	return st, rs
 }
 
-// enqueueDelivery adds d to the target's bounded FIFO queue; the initial
-// status is queued, or skipped when the queue is full.
-func (c *Coordinator) enqueueDelivery(d EventDelivery, status, reason string) (string, string) {
+func (c *Coordinator) queueLen(key string) int {
 	c.mu.Lock()
-	q := c.deliveryQueues[d.Target]
+	defer c.mu.Unlock()
+	return len(c.deliveryQueues[key])
+}
+
+// enqueueDelivery adds d to the target's bounded FIFO queue, by the current
+// Session id; the initial status is queued, or skipped when the queue is full.
+func (c *Coordinator) enqueueDelivery(key string, d EventDelivery) (string, string) {
+	c.mu.Lock()
+	q := c.deliveryQueues[key]
 	if len(q) >= maxDeliveryQueue {
 		c.mu.Unlock()
 		notifyDelivery(d.OnStatus, "skipped", "target_queue_full", "")
 		return "skipped", "target_queue_full"
 	}
-	c.deliveryQueues[d.Target] = append(q, &queuedEvent{d: d})
+	c.deliveryQueues[key] = append(q, &queuedEvent{d: d})
 	c.mu.Unlock()
-	notifyDelivery(d.OnStatus, status, reason, "")
-	return status, reason
+	notifyDelivery(d.OnStatus, "queued", "", "")
+	return "queued", ""
 }
 
 func (c *Coordinator) deliveryBusyReason(ctx context.Context, info targetInfo) string {
@@ -424,36 +475,44 @@ func (c *Coordinator) flushTarget(target string) {
 	defer cancel()
 	info := c.resolveTarget(target)
 	if info.State != TargetOK {
-		c.clearDeliveryQueue(target, "skipped", string(info.State))
+		c.clearDeliveryQueuesFor([]string{target, info.SessionID}, "skipped", string(info.State))
 		return
 	}
 	info = c.ensureCurrent(ctx, info)
+	key := info.SessionID
+	if target != key {
+		c.migrateDeliveryQueue(target, key)
+	}
 	if info.Agent != nil {
 		_ = c.inOrder(ctx, info.Agent, func(ctx context.Context) error {
-			c.flushOnLine(ctx, target)
+			c.flushOnLine(ctx, key)
 			return nil
 		})
 		return
 	}
-	<-c.serialSession(info.SessionID, func() { c.flushOnLine(ctx, target) })
+	<-c.serialSession(key, func() { c.flushOnLine(ctx, key) })
 }
 
 // flushOnLine delivers queued events in order while the target stays idle.
-func (c *Coordinator) flushOnLine(ctx context.Context, target string) {
+func (c *Coordinator) flushOnLine(ctx context.Context, key string) {
 	for {
-		info := c.resolveTarget(target)
+		info := c.resolveTarget(key)
 		if info.State != TargetOK {
-			c.clearDeliveryQueue(target, "skipped", string(info.State))
+			c.clearDeliveryQueuesFor([]string{key, info.SessionID}, "skipped", string(info.State))
 			return
 		}
 		info = c.ensureCurrent(ctx, info)
+		if info.SessionID != key {
+			c.migrateDeliveryQueue(key, info.SessionID)
+			key = info.SessionID
+		}
 		if c.deliveryBusyReason(ctx, info) != "" {
 			return
 		}
 		c.mu.Lock()
-		q := c.deliveryQueues[target]
+		q := c.deliveryQueues[key]
 		if len(q) == 0 {
-			delete(c.deliveryQueues, target)
+			delete(c.deliveryQueues, key)
 			c.mu.Unlock()
 			return
 		}
@@ -464,25 +523,33 @@ func (c *Coordinator) flushOnLine(ctx context.Context, target string) {
 			item.retries++
 			if item.retries < maxDeliveryRetries {
 				c.mu.Lock()
-				if cur := c.deliveryQueues[target]; len(cur) > 0 && cur[0] == item {
+				if cur := c.deliveryQueues[key]; len(cur) > 0 && cur[0] == item {
 					cur[0] = item
 				}
 				c.mu.Unlock()
-				c.scheduleFlushRetry(target)
+				c.scheduleFlushRetry(key)
 				return
 			}
 			st, rs = "failed", "daemon_unavailable"
 		}
+		popped := false
 		c.mu.Lock()
-		if cur := c.deliveryQueues[target]; len(cur) > 0 && cur[0] == item {
-			c.deliveryQueues[target] = cur[1:]
-			if len(c.deliveryQueues[target]) == 0 {
-				delete(c.deliveryQueues, target)
+		if cur := c.deliveryQueues[key]; len(cur) > 0 && cur[0] == item {
+			c.deliveryQueues[key] = cur[1:]
+			if len(c.deliveryQueues[key]) == 0 {
+				delete(c.deliveryQueues, key)
 			}
+			popped = true
 		}
 		c.mu.Unlock()
+		if !popped {
+			// Close's drain already reported this item.
+			return
+		}
 		if c.life.Err() != nil {
-			// Close drains the queues and reports them itself.
+			// Close drained the queues before this item was popped; report it
+			// here so no delivery stays queued.
+			notifyDelivery(item.d.OnStatus, "failed", "host_stopped", "")
 			return
 		}
 		notifyDelivery(item.d.OnStatus, st, rs, info.SessionID)
@@ -492,14 +559,20 @@ func (c *Coordinator) flushOnLine(ctx context.Context, target string) {
 	}
 }
 
-func (c *Coordinator) clearDeliveryQueue(target, status, reason string) {
-	c.mu.Lock()
-	q := c.deliveryQueues[target]
-	delete(c.deliveryQueues, target)
-	c.mu.Unlock()
-	for _, item := range q {
-		notifyDelivery(item.d.OnStatus, status, reason, "")
+// migrateDeliveryQueue moves queued events from one Session id to another,
+// as a handoff does; older events of prev stay ahead of any of next.
+func (c *Coordinator) migrateDeliveryQueue(prev, next string) {
+	if prev == "" || next == "" || prev == next {
+		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q, ok := c.deliveryQueues[prev]
+	if !ok {
+		return
+	}
+	c.deliveryQueues[next] = append(q, c.deliveryQueues[next]...)
+	delete(c.deliveryQueues, prev)
 }
 
 // clearDeliveryQueuesFor drops the queues of any of ids, such as the

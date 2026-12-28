@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -101,9 +102,14 @@ func (s *Scheduler) updateDeliveryLocked(id, deliveryID, status, reason, session
 	}
 	d := list[i]
 	if status != "" {
-		d.Status = automations.DeliveryStatus(status)
+		next := automations.DeliveryStatus(status)
+		// A finished delivery never changes again: a late synchronous return
+		// must not undo an OnStatus that already finished it.
+		if !deliveryFinished(d.Status) || d.Status == next {
+			d.Status = next
+			d.Reason = reason
+		}
 	}
-	d.Reason = reason
 	if sessionID != "" {
 		d.SessionID = sessionID
 	}
@@ -111,6 +117,37 @@ func (s *Scheduler) updateDeliveryLocked(id, deliveryID, status, reason, session
 		d.RunID = runID
 	}
 	s.saveDeliveryLocked(id, d)
+}
+
+// deliveryFinished reports whether status is a final delivery state.
+func deliveryFinished(st automations.DeliveryStatus) bool {
+	return st != "" && st != automations.DeliveryQueued
+}
+
+// deliveryTracker keeps the latest OnStatus reported for a delivery, safe
+// for the Coordinator's delivery loop to call while DeliverEvent runs.
+type deliveryTracker struct {
+	mu      sync.Mutex
+	status  string
+	reason  string
+	session string
+}
+
+func (t *deliveryTracker) set(status, reason, session string) {
+	t.mu.Lock()
+	if status != "" {
+		t.status, t.reason = status, reason
+	}
+	if session != "" {
+		t.session = session
+	}
+	t.mu.Unlock()
+}
+
+func (t *deliveryTracker) get() (status, reason, session string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.status, t.reason, t.session
 }
 
 // RecordWebhookSkipped records a webhook event the parser ignored on purpose.
@@ -214,20 +251,29 @@ func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Auto
 		base.Status, base.Reason = string(automations.DeliveryFailed), "session delivery is not available"
 		return base
 	}
+	// Close cancels an in-flight delivery with the Scheduler.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.baseCtx, cancel)
+	defer stop()
 	wake, notice := s.deliveryTexts(a, ev)
-	var (
-		lastStatus, lastReason, lastSession string
-	)
+	var tracker deliveryTracker
 	req := EventDelivery{
 		DeliveryID: d.ID, TargetSessionID: a.TargetSessionID, Mode: a.EffectiveDeliveryMode(),
 		WakeText: wake, NoticeText: notice,
 		OnStatus: func(status, reason, sessionID string) {
-			lastStatus, lastReason, lastSession = status, reason, sessionID
+			tracker.set(status, reason, sessionID)
 			s.updateDelivery(a.ID, d.ID, status, reason, sessionID, "")
 		},
 	}
 	status, reason := deliverer.DeliverEvent(ctx, req)
+	lastStatus, lastReason, lastSession := tracker.get()
 	if status == "" {
+		status, reason = lastStatus, lastReason
+	}
+	// An OnStatus that already finished the delivery wins over a queued
+	// return that arrived later.
+	if lastStatus != "" && deliveryFinished(automations.DeliveryStatus(lastStatus)) && !deliveryFinished(automations.DeliveryStatus(status)) {
 		status, reason = lastStatus, lastReason
 	}
 	if status == "" {
@@ -256,13 +302,17 @@ func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Auto
 // retryDelivery tries a delivery whose Daemon was unreachable after a
 // minute; Close stops it and waits for it.
 func (s *Scheduler) retryDelivery(a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent, attempt int) {
-	s.wg.Add(1)
+	if !s.beginWork() {
+		s.updateDelivery(a.ID, d.ID, string(automations.DeliveryFailed), "host_stopped", "", "")
+		return
+	}
 	go func() {
 		defer s.wg.Done()
 		timer := time.NewTimer(deliveryRetryWait)
 		defer timer.Stop()
 		select {
 		case <-s.baseCtx.Done():
+			s.updateDelivery(a.ID, d.ID, string(automations.DeliveryFailed), "host_stopped", "", "")
 			return
 		case <-timer.C:
 		}
@@ -270,6 +320,7 @@ func (s *Scheduler) retryDelivery(a automations.Automation, d automations.Delive
 		stopped := s.stopped
 		s.mu.Unlock()
 		if stopped {
+			s.updateDelivery(a.ID, d.ID, string(automations.DeliveryFailed), "host_stopped", "", "")
 			return
 		}
 		s.deliverTargetAttempt(s.baseCtx, a, d, ev, attempt)
@@ -290,8 +341,13 @@ func (s *Scheduler) DeliverNow(ctx context.Context, id string) (automations.Deli
 		return automations.Delivery{}, ErrTargetAutomation
 	}
 	d := s.newDeliveryLocked(a, automations.TriggerManual, automations.DeliveryQueued, "", "", "")
+	if !s.beginWorkLocked() {
+		s.unlock(false)
+		return automations.Delivery{}, ErrUnavailable
+	}
 	s.saveDeliveryLocked(id, d)
 	s.unlock(true)
+	defer s.wg.Done()
 	s.deliverTarget(ctx, a, d, nil)
 	s.mu.Lock()
 	list, _ := s.store.Deliveries(id)

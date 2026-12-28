@@ -164,17 +164,23 @@ func normalizeEvent(ev WebhookEvent) WebhookEvent {
 // existing Session. It holds only Host data: the automation's cleaned name
 // and id; the event's summary stays inside <droi-event-data>.
 func EventHeader(name, id string) string {
+	return `[Event "` + eventName(name) + `" (` + id + `)]`
+}
+
+// eventName cleans an Automation name for a one-line header, falling back
+// to "automation" when nothing usable is left.
+func eventName(name string) string {
 	name = cut(oneLine(strings.ReplaceAll(name, `"`, "")), 80)
 	if name == "" {
-		name = "automation"
+		return "automation"
 	}
-	return `[Event "` + name + `" (` + id + `)]`
+	return name
 }
 
 // NoticeText is the one-line text of a notice: the Host data and the
 // cleaned summary; it never carries the raw body.
 func NoticeText(name, summary string) string {
-	head := `[Event "` + cut(oneLine(strings.ReplaceAll(name, `"`, "")), 80) + `"]`
+	head := `[Event "` + eventName(name) + `"]`
 	if s := cut(oneLine(summary), 200); s != "" {
 		return head + " " + s
 	}
@@ -184,7 +190,7 @@ func NoticeText(name, summary string) string {
 // AutomationNotice is the one-line notice a schedule delivery leaves in
 // an existing Session: the Host data and the schedule in words.
 func AutomationNotice(name, detail string) string {
-	head := `[Automation "` + cut(oneLine(strings.ReplaceAll(name, `"`, "")), 80) + `"]`
+	head := `[Automation "` + eventName(name) + `"]`
 	if s := cut(oneLine(detail), 200); s != "" {
 		return head + " " + s
 	}
@@ -221,6 +227,8 @@ func (ev WebhookEvent) PromptHeader() string {
 	write("target_branch", ev.TargetBranch)
 	write("head_sha", ev.HeadSHA)
 	write("url", ev.URL)
+	write("summary", ev.Summary)
+	write("event_key", ev.EventKey)
 	if strings.TrimSpace(ev.CommentBody) != "" {
 		b.WriteString("\n### Triggering Comment\n")
 		b.WriteString(escapeEventData(cut(strings.TrimSpace(ev.CommentBody), 4000)))

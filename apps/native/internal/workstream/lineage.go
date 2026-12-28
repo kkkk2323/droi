@@ -362,11 +362,17 @@ func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next st
 		return false
 	}
 	c.activity[next] = c.activity[prev]
+	if q, ok := c.deliveryQueues[prev]; ok {
+		c.deliveryQueues[next] = append(q, c.deliveryQueues[next]...)
+		delete(c.deliveryQueues, prev)
+	}
 	c.save(w)
 	c.mu.Unlock()
 	c.cfg.Sessions.Unfollow(prev)
 	for _, mid := range intermediate {
 		c.cfg.Sessions.Unfollow(mid)
 	}
+	// Events queued before the handoff moved to next; flush them if it is idle.
+	c.signalFlush(next)
 	return true
 }

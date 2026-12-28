@@ -1304,17 +1304,22 @@ func (a *App) automationMark(get func() gateway.Automation) {
 func (a *App) runNow(id string) {
 	gw := a.cfg.Gateway
 	if e := a.findAutomationNow(id); e != nil && e.TargetSessionID != "" {
-		a.act(id, l10n.N("run"), L("Delivered to the session."), func() error {
+		name := trimOr(e.Name, e.ID)
+		a.actWith(id, l10n.N("run"), func() (string, bool) {
 			d, err := gw.DeliverAutomation(a.ctx, id)
 			if err != nil {
-				return err
+				return a.failure(l10n.N("run"), name, err), true
 			}
-			if d.Status == "queued" {
-				a.post(func() {
-					a.automations.noticeSig.Set(automationNoticeState{text: L("Queued for the session."), at: a.cfg.Now()})
-				})
+			switch d.Status {
+			case "dispatched":
+				return L("Delivered to the session."), false
+			case "queued":
+				return L("Queued for the session."), false
+			case "skipped":
+				return L("Skipped: the session is not available."), true
+			default:
+				return L("Delivery failed."), true
 			}
-			return nil
 		}, func() {
 			a.loadDeliveries(id, true)
 		})

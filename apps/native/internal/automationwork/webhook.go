@@ -37,7 +37,8 @@ func (s *Scheduler) webhookCtx() context.Context {
 	return s.baseCtx
 }
 
-// WebhookSecret returns the webhook secret for id, generating one if missing.
+// WebhookSecret returns the stored webhook secret for id without generating
+// one; an Automation without a secret is ErrNotWebhook.
 func (s *Scheduler) WebhookSecret(id string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -48,7 +49,14 @@ func (s *Scheduler) WebhookSecret(id string) (string, error) {
 	if !a.IsWebhook() {
 		return "", ErrNotWebhook
 	}
-	return s.store.EnsureWebhookSecret(id)
+	secret, err := s.store.WebhookSecret(id)
+	if err != nil {
+		return "", err
+	}
+	if secret == "" {
+		return "", ErrNotWebhook
+	}
+	return secret, nil
 }
 
 // RotateWebhookSecret replaces the webhook secret for id.
@@ -112,8 +120,13 @@ func (s *Scheduler) TriggerWebhookContext(ctx context.Context, id string, ev aut
 	}
 	if a.TargetsSession() {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryQueued, "", ev.EventKey, ev.Summary)
+		if !s.beginWorkLocked() {
+			s.unlock(false)
+			return WebhookResult{}, ErrUnavailable
+		}
 		s.saveDeliveryLocked(id, d)
 		s.unlock(false)
+		defer s.wg.Done()
 		evCopy := ev
 		return s.deliverTarget(ctx, a, d, &evCopy), nil
 	}
@@ -128,6 +141,7 @@ func (s *Scheduler) TriggerWebhookContext(ctx context.Context, id string, ev aut
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryQueued, "", ev.EventKey, ev.Summary)
 		s.saveDeliveryLocked(id, d)
 		s.enqueuePendingLocked(id, pendingWebhook{ev: ev, deliveryID: d.ID})
+		s.markSeenLocked(id, ev.EventKey)
 		s.unlock(false)
 		base.Status, base.DeliveryID = string(d.Status), d.ID
 		return base, nil
@@ -360,6 +374,9 @@ func platformCompatible(provider, platform string) bool {
 
 func (s *Scheduler) reconcilePendingLocked(old, saved automations.Automation) []queuedStart {
 	if !saved.IsWebhook() {
+		for _, item := range s.pending[saved.ID] {
+			s.updateDeliveryLocked(saved.ID, item.deliveryID, string(automations.DeliverySkipped), "automation no longer accepts webhooks", "", "")
+		}
 		delete(s.pending, saved.ID)
 		return nil
 	}
@@ -402,6 +419,9 @@ func (s *Scheduler) drainPendingLocked(id string) []queuedStart {
 		return nil
 	}
 	if !a.IsWebhook() {
+		for _, item := range q {
+			s.updateDeliveryLocked(id, item.deliveryID, string(automations.DeliverySkipped), "automation no longer accepts webhooks", "", "")
+		}
 		delete(s.pending, id)
 		return nil
 	}
@@ -431,10 +451,7 @@ func (s *Scheduler) drainPendingLocked(id string) []queuedStart {
 			kept = append(kept, item)
 			continue
 		}
-		if item.ev.EventKey != "" && s.isSeenLocked(id, item.ev.EventKey) {
-			s.updateDeliveryLocked(id, item.deliveryID, string(automations.DeliverySkipped), "event already processed", "", "")
-			continue
-		}
+		// Queued events were marked seen on admission; do not re-check here.
 		act := s.beginWebhookLocked(a, item.ev, item.retryCount, now, item.deliveryID)
 		out = append(out, queuedStart{a: a, act: act})
 	}

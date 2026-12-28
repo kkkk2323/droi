@@ -362,6 +362,13 @@ func TestPromptHeaderWrapsAndSanitizesUntrustedFields(t *testing.T) {
 	if !strings.Contains(h, "## Webhook Event") || !strings.Contains(h, "- platform: generic") || !strings.Contains(h, "### Triggering Comment") || !strings.Contains(h, "### Payload") {
 		t.Fatalf("missing headings:\n%.400s", h)
 	}
+	// Summary and event key stay inside the wrapped block.
+	if !strings.Contains(h, "- summary: a b") || !strings.Contains(h, "- event_key: k") {
+		t.Fatalf("summary or event key missing from the block:\n%.600s", h)
+	}
+	if before, _, _ := strings.Cut(h, eventDataOpen); strings.Contains(before, "summary") || strings.Contains(before, "event_key") {
+		t.Fatalf("summary or event key escaped the block:\n%.200s", before)
+	}
 	if len(h) > 24000 {
 		t.Fatalf("prompt not cut: %d bytes", len(h))
 	}
@@ -383,5 +390,14 @@ func TestPromptHeaderWrapsAndSanitizesUntrustedFields(t *testing.T) {
 	}
 	if got := AutomationNotice("Daily \"check\"", "Every day at 09:00"); got != "[Automation \"Daily check\"] Every day at 09:00" {
 		t.Fatalf("AutomationNotice %q", got)
+	}
+	if got := EventHeader("", "id-1"); got != "[Event \"automation\" (id-1)]" {
+		t.Fatalf("empty EventHeader %q", got)
+	}
+	if got := NoticeText("", ""); got != "[Event \"automation\"]" {
+		t.Fatalf("empty NoticeText %q", got)
+	}
+	if got := AutomationNotice("  ", ""); got != "[Automation \"automation\"]" {
+		t.Fatalf("empty AutomationNotice %q", got)
 	}
 }

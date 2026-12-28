@@ -175,6 +175,9 @@ func TestDeliverWebhookPostAuthRateLimitAndAsyncStatus(t *testing.T) {
 	if _, status, err := gh.DeliverWebhook(context.Background(), saved.ID, h, nil, body); err == nil || status != http.StatusTooManyRequests {
 		t.Fatalf("over the limit = (%d, %v)", status, err)
 	}
+	if recs, _ := s.Deliveries(saved.ID, 0); len(recs) != maxWebhookPerMinute {
+		t.Fatalf("the rate-limited request wrote a record: %d records", len(recs))
+	}
 
 	// The Coordinator reports a queued delivery's later dispatch through
 	// OnStatus, which updates the same record.
@@ -227,7 +230,7 @@ func TestDeliverNowRunRefusalAndTargetSave(t *testing.T) {
 		}
 		return id, ""
 	}
-	saved, err := gh.Save(context.Background(), gateway.Automation{Name: "On-call", Prompt: "Triage.", Schedule: "0 9 * * *", TargetSessionID: "prev-1"})
+	saved, err := gh.Save(context.Background(), gateway.Automation{Name: "On-call", Prompt: "Triage.", Schedule: "0 9 * * *", TargetSessionID: " prev-1 "})
 	if err != nil || saved.TargetSessionID != "cur-1" {
 		t.Fatalf("Save previous target = (%+v, %v)", saved, err)
 	}
@@ -414,7 +417,7 @@ func TestWebhookSecretIsShownOnceAndNeverListed(t *testing.T) {
 	created, err := gh.Save(context.Background(), gateway.Automation{
 		Name: "Hook", Prompt: "Go.", TriggerMode: automations.TriggerModeWebhook, WebhookProvider: automations.WebhookProviderGeneric,
 	})
-	if err != nil || created.WebhookSecret == "" {
+	if err != nil || created.WebhookSecret == "" || created.MaxRunsPerHour != automations.DefaultMaxRunsPerHour {
 		t.Fatalf("create = (%+v, %v)", created, err)
 	}
 	secretFile := filepath.Join(s.Folder(created.ID), ".webhook-secret")
@@ -435,6 +438,15 @@ func TestWebhookSecretIsShownOnceAndNeverListed(t *testing.T) {
 	if _, err := os.Stat(secretFile); !os.IsNotExist(err) {
 		t.Fatalf("an update generated a secret: %v", err)
 	}
+	// An inbound webhook with no stored secret is refused and generates none.
+	h := http.Header{}
+	h.Set("X-Webhook-Secret", created.WebhookSecret)
+	if _, status, err := gh.DeliverWebhook(context.Background(), created.ID, h, nil, []byte(`{}`)); err == nil || status != http.StatusUnauthorized {
+		t.Fatalf("missing secret inbound = (%d, %v)", status, err)
+	}
+	if _, err := os.Stat(secretFile); !os.IsNotExist(err) {
+		t.Fatalf("an inbound webhook generated a secret: %v", err)
+	}
 
 	list, err := gh.List(context.Background())
 	if err != nil || len(list) != 1 || list[0].WebhookSecret != "" {
@@ -446,5 +458,225 @@ func TestWebhookSecretIsShownOnceAndNeverListed(t *testing.T) {
 	}
 	if list, _ := gh.List(context.Background()); list[0].WebhookSecret != "" {
 		t.Fatalf("list after rotate %+v", list[0])
+	}
+}
+
+func TestTargetDeliveryAsyncDispatchedIsNotOverwrittenByQueuedReturn(t *testing.T) {
+	dir := t.TempDir()
+	del := &fakeDeliverer{fn: func(_ context.Context, d EventDelivery) (string, string) {
+		// The Coordinator's delivery loop may finish before DeliverEvent
+		// returns its first queued status.
+		d.OnStatus("dispatched", "", "sess-1")
+		return "queued", ""
+	}}
+	s := New(Config{Dir: dir, Starter: newWebhookTestStarter(), Deliver: del, Hold: func() func() { return func() {} }})
+	defer s.Close()
+	saved, err := s.Save(automations.Automation{Name: "On-call", Prompt: "Triage.", Schedule: "0 9 * * *", TargetSessionID: "sess-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.DeliverNow(context.Background(), saved.ID)
+	if err != nil || d.Status != automations.DeliveryDispatched || d.SessionID != "sess-1" {
+		t.Fatalf("DeliverNow = (%+v, %v)", d, err)
+	}
+	recs, _ := s.Deliveries(saved.ID, 0)
+	if len(recs) != 1 || recs[0].Status != automations.DeliveryDispatched || recs[0].SessionID != "sess-1" {
+		t.Fatalf("record was overwritten: %+v", recs)
+	}
+}
+
+func TestPendingWebhooksSkippedWhenAutomationStopsAcceptingWebhooks(t *testing.T) {
+	dir := t.TempDir()
+	st := newWebhookTestStarter()
+	s := New(Config{Dir: dir, Starter: st, Hold: func() func() { return func() {} }})
+	defer s.Close()
+	gh := &GatewayHost{Scheduler: s}
+	saved, err := s.Save(automations.Automation{
+		Name: "PR Review", Prompt: "Review.", TriggerMode: automations.TriggerModeWebhook,
+		WebhookProvider: automations.WebhookProviderGeneric, MaxConcurrency: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, _ := s.WebhookSecret(saved.ID)
+	body := []byte(`{"a":1}`)
+	send := func(id string) WebhookResult {
+		h := http.Header{}
+		h.Set("X-Webhook-Secret", secret)
+		h.Set("X-Delivery-ID", id)
+		res, status, err := gh.DeliverWebhook(context.Background(), saved.ID, h, nil, body)
+		if err != nil || status != http.StatusAccepted {
+			t.Fatalf("DeliverWebhook(%s) = (%+v, %d, %v)", id, res, status, err)
+		}
+		return WebhookResult{Status: res.Status, DeliveryID: res.DeliveryID, RunID: res.RunID}
+	}
+	r1 := send("d-1")
+	if r1.Status != string(automations.DeliveryDispatched) {
+		t.Fatalf("first = %+v", r1)
+	}
+	spec := st.waitStart(t)
+	r2 := send("d-2")
+	if r2.Status != string(automations.DeliveryQueued) {
+		t.Fatalf("second = %+v", r2)
+	}
+	// Switching the Automation to a schedule drops its pending webhook, but
+	// the delivery record says why instead of staying queued.
+	if _, err := s.Save(automations.Automation{
+		ID: saved.ID, Name: "PR Review", Prompt: "Review.", TriggerMode: automations.TriggerModeSchedule,
+		Schedule: "0 9 * * *",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recs, _ := s.Deliveries(saved.ID, 0)
+	for _, d := range recs {
+		if d.ID == r2.DeliveryID {
+			if d.Status != automations.DeliverySkipped || d.Reason != "automation no longer accepts webhooks" {
+				t.Fatalf("pending record after switch = %+v", d)
+			}
+			s.Finished(spec.RunID, automations.RunSucceeded, "")
+			return
+		}
+	}
+	t.Fatalf("no record %s in %+v", r2.DeliveryID, recs)
+}
+
+func TestSchedulerCloseWaitsForTickTargetDelivery(t *testing.T) {
+	dir := t.TempDir()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	del := &fakeDeliverer{fn: func(context.Context, EventDelivery) (string, string) {
+		once.Do(func() { close(entered) })
+		<-release
+		return "dispatched", ""
+	}}
+	var nowMu sync.Mutex
+	now := time.Date(2026, 4, 20, 8, 0, 0, 0, time.UTC)
+	s := New(Config{
+		Dir: dir, Starter: newWebhookTestStarter(), Deliver: del, Hold: func() func() { return func() {} },
+		Location: time.UTC,
+		Now: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		},
+	})
+	saved, err := s.Save(automations.Automation{
+		Name: "On-call", Prompt: "Triage.", Schedule: "0 9 * * *", TargetSessionID: "sess-1",
+		CreatedAt: time.Date(2026, 4, 20, 8, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowMu.Lock()
+	now = now.Add(time.Hour)
+	nowMu.Unlock()
+	wg := s.tick(context.Background())
+	<-entered
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a tick target delivery was running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not return after the delivery finished")
+	}
+	wg.Wait()
+	recs, _ := s.Deliveries(saved.ID, 0)
+	if len(recs) != 1 || recs[0].Status != automations.DeliveryDispatched {
+		t.Fatalf("records after Close %+v", recs)
+	}
+}
+
+func TestSchedulerCloseWaitsForHTTPAndRetryTargetDeliveries(t *testing.T) {
+	// An HTTP target delivery in flight makes Close wait for it.
+	dir := t.TempDir()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	del := &fakeDeliverer{fn: func(context.Context, EventDelivery) (string, string) {
+		once.Do(func() { close(entered) })
+		<-release
+		return "dispatched", ""
+	}}
+	s := New(Config{Dir: dir, Starter: newWebhookTestStarter(), Deliver: del, Hold: func() func() { return func() {} }})
+	gh := &GatewayHost{Scheduler: s}
+	saved, err := s.Save(automations.Automation{
+		Name: "On-call", Prompt: "Triage.", TriggerMode: automations.TriggerModeWebhook,
+		WebhookProvider: automations.WebhookProviderGeneric, TargetSessionID: "sess-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, _ := s.WebhookSecret(saved.ID)
+	headers := http.Header{}
+	headers.Set("X-Webhook-Secret", secret)
+	headers.Set("X-Delivery-ID", "d-1")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, status, err := gh.DeliverWebhook(context.Background(), saved.ID, headers, nil, []byte(`{}`)); err != nil || status != http.StatusAccepted {
+			t.Errorf("DeliverWebhook = (%d, %v)", status, err)
+		}
+	}()
+	<-entered
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while an HTTP target delivery was running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	<-done
+	recs, _ := s.Deliveries(saved.ID, 0)
+	if len(recs) != 1 || recs[0].Status != automations.DeliveryDispatched {
+		t.Fatalf("records after Close %+v", recs)
+	}
+	// Once closed, no new delivery is admitted.
+	if _, err := s.DeliverNow(context.Background(), saved.ID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("DeliverNow after Close = %v", err)
+	}
+	if _, _, err := gh.DeliverWebhook(context.Background(), saved.ID, headers, nil, []byte(`{}`)); err == nil {
+		t.Fatal("DeliverWebhook after Close was admitted")
+	}
+
+	// A retry waiting on its backoff is in s.wg too, and is failed when
+	// Close cancels it.
+	dir2 := t.TempDir()
+	retrying := &fakeDeliverer{fn: func(context.Context, EventDelivery) (string, string) {
+		return "queued", "daemon_unavailable"
+	}}
+	s2 := New(Config{Dir: dir2, Starter: newWebhookTestStarter(), Deliver: retrying, Hold: func() func() { return func() {} }})
+	saved2, err := s2.Save(automations.Automation{Name: "On-call", Prompt: "Triage.", Schedule: "0 9 * * *", TargetSessionID: "sess-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.DeliverNow(context.Background(), saved2.ID); err != nil {
+		t.Fatal(err)
+	}
+	s2.Close()
+	recs2, _ := s2.Deliveries(saved2.ID, 0)
+	if len(recs2) != 1 || recs2[0].Status != automations.DeliveryFailed || recs2[0].Reason != "host_stopped" {
+		t.Fatalf("retry record after Close %+v", recs2)
+	}
+	if got := len(retrying.calls()); got != 1 {
+		t.Fatalf("retry ran after Close: %d attempts", got)
 	}
 }

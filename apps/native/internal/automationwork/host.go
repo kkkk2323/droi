@@ -146,7 +146,7 @@ func hostError(err error) error {
 		return fmt.Errorf("%w: %v", gateway.ErrAutomationNotFound, err)
 	case errors.Is(err, ErrRunning):
 		return fmt.Errorf("%w: %v", gateway.ErrAutomationRunning, err)
-	case errors.Is(err, ErrTargetAutomation):
+	case errors.Is(err, ErrTargetAutomation), errors.Is(err, ErrUnavailable):
 		return &gateway.RefusedRequest{Reason: err.Error()}
 	case errors.As(err, &invalid), errors.Is(err, automations.ErrUnreadable):
 		return &gateway.RefusedRequest{Reason: err.Error()}
@@ -188,7 +188,7 @@ func (h *GatewayHost) Save(_ context.Context, in gateway.Automation) (gateway.Au
 		Schedule: in.Schedule, Timezone: in.Timezone,
 		Model: in.Model, ReasoningEffort: in.ReasoningEffort, Autonomy: in.Autonomy,
 		WorkingDirectory: in.WorkingDirectory, Paused: in.Paused,
-		TargetSessionID: in.TargetSessionID, DeliveryMode: in.DeliveryMode,
+		TargetSessionID: strings.TrimSpace(in.TargetSessionID), DeliveryMode: in.DeliveryMode,
 		PayloadRegex: in.PayloadRegex, MaxRunsPerHour: in.MaxRunsPerHour,
 	}
 	if a.TargetsSession() {
@@ -206,6 +206,9 @@ func (h *GatewayHost) Save(_ context.Context, in gateway.Automation) (gateway.Au
 		a.TargetSessionID = current
 	}
 	creating := in.ID == ""
+	if creating && a.IsWebhook() && a.MaxRunsPerHour == 0 {
+		a.MaxRunsPerHour = automations.DefaultMaxRunsPerHour
+	}
 	saved, err := h.Scheduler.Save(a)
 	if err != nil {
 		return gateway.Automation{}, hostError(err)
@@ -307,7 +310,7 @@ func (h *GatewayHost) DeliverWebhook(ctx context.Context, id string, headers htt
 		return gateway.WebhookDelivery{}, http.StatusUnauthorized, errors.New("invalid webhook signature or token")
 	}
 	if !h.Scheduler.AllowWebhook(id) {
-		h.Scheduler.RecordWebhookSkipped(id, "rate_limited", "")
+		// Rate-limited requests leave no delivery record.
 		return gateway.WebhookDelivery{}, http.StatusTooManyRequests, errors.New("too many webhook requests")
 	}
 	ev, relevant, reason, err := automations.ParseWebhookEvent(platform, headers, body)

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"testing"
+	"time"
 )
 
 type fakeWebhookAutomations struct {
@@ -229,5 +230,48 @@ func TestGatewayWebhookPreAuthLimitIsGlobalToo(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("over the global limit = %d, want 429", resp.StatusCode)
+	}
+}
+
+func TestGatewayWebhookPreAuthRateMapIsBounded(t *testing.T) {
+	gw := &Gateway{}
+	now := time.Now()
+	for minute := 0; minute < 5; minute++ {
+		for i := 0; i < webhookGlobalPerMinute; i++ {
+			id := "id-" + strconv.Itoa(minute) + "-" + strconv.Itoa(i)
+			if !gw.allowWebhookRate(id, now) {
+				t.Fatalf("minute %d request %d refused", minute, i)
+			}
+		}
+		gw.webhookRateMu.Lock()
+		n := len(gw.webhookRate)
+		gw.webhookRateMu.Unlock()
+		if n > maxWebhookRateIDs {
+			t.Fatalf("minute %d tracks %d ids, want at most %d", minute, n, maxWebhookRateIDs)
+		}
+		now = now.Add(time.Minute)
+	}
+	// A flood of new ids past the cap never grows the map past its bound,
+	// and one id's own minute limit still holds.
+	fresh := now
+	for i := 0; i < webhookGlobalPerMinute; i++ {
+		if !gw.allowWebhookRate("flood-"+strconv.Itoa(i), fresh) {
+			t.Fatalf("flood request %d refused", i)
+		}
+	}
+	gw.webhookRateMu.Lock()
+	n := len(gw.webhookRate)
+	gw.webhookRateMu.Unlock()
+	if n > maxWebhookRateIDs {
+		t.Fatalf("after the flood %d ids are tracked, want at most %d", n, maxWebhookRateIDs)
+	}
+	hotNow := fresh.Add(time.Minute)
+	for i := 0; i < webhookPerIDPerMinute; i++ {
+		if !gw.allowWebhookRate("hot", hotNow) {
+			t.Fatalf("hot request %d refused", i)
+		}
+	}
+	if gw.allowWebhookRate("hot", hotNow) {
+		t.Fatal("an id over its per-minute limit was allowed")
 	}
 }
