@@ -357,7 +357,7 @@ func TestAnArchiveCutShortByTheHostsBoundAnswers504AndTheClientSaysSo(t *testing
 
 func TestAWorkstreamRequestIsAnsweredWithinTheRelaysWait(t *testing.T) {
 	// The Relay answers 504 to a request its Host has not answered in 120 s
-	// (internal/relay's headTimeout); the Client waits for the Host's bound
+	// (pkg/relay's headTimeout); the Client waits for the Host's bound
 	// and a request's own time.
 	if relayWait := 120 * time.Second; workstreamTimeout > 100*time.Second || workstreamTimeout+requestTimeout >= relayWait {
 		t.Fatalf("the Host takes up to %v", workstreamTimeout)

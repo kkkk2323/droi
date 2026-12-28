@@ -13,6 +13,16 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessionview"
+	"github.com/kkkk2323/droi/apps/native/pkg/webhook"
+)
+
+// WebhookProvider, WebhookRequest and WebhookEvent let an app implement a
+// webhook provider importing only this package. They are aliases of package
+// webhook's types.
+type (
+	WebhookProvider = webhook.Provider
+	WebhookRequest  = webhook.Request
+	WebhookEvent    = webhook.Event
 )
 
 // Extension is one app's additions. Every field is optional.
@@ -57,6 +67,10 @@ type Extension struct {
 	// Icons are SVG icons drawn as Lucide's, by name, for Pages,
 	// SettingsTabs and ToolViews (package icons).
 	Icons map[string][]byte
+	// WebhookProviders are inbound webhook providers this app adds to Droi's
+	// Automations. Register fails for duplicate, empty, invalid or reserved
+	// names and skips that provider with a log line.
+	WebhookProviders []webhook.Provider
 	// Chinese are the Chinese words of its own texts, by English key (l10n.Add).
 	Chinese map[string]string
 	// SignIn mounts the sign-in view, in place of Droi's sign-in page, while

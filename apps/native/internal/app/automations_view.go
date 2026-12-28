@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -113,8 +114,9 @@ type automationsState struct {
 	// answered, by Automation, until the page is left; the list never holds it.
 	freshSecretSig *ui.Signal[map[string]string]
 	// deliveriesSig holds the delivery records read for a detail page.
-	deliveriesSig    *ui.Signal[map[string][]gateway.AutomationDelivery]
-	deliveriesErrSig *ui.Signal[map[string]string]
+	deliveriesSig     *ui.Signal[map[string][]gateway.AutomationDelivery]
+	deliveriesErrSig  *ui.Signal[map[string]string]
+	deliveryStatusSig *ui.Signal[string]
 	// targetsSig holds this computer's Workstreams, for the editor's
 	// existing-session picker.
 	targetsSig     *ui.Signal[[]gateway.Workstream]
@@ -181,6 +183,9 @@ func (st *automationsState) init() {
 	}
 	if st.deliveriesErrSig == nil {
 		st.deliveriesErrSig = ui.NewSignalFunc(map[string]string{}, nil)
+	}
+	if st.deliveryStatusSig == nil {
+		st.deliveryStatusSig = ui.NewSignal("")
 	}
 	if st.targetsSig == nil {
 		st.targetsSig = ui.NewSignalFunc[[]gateway.Workstream](nil, nil)
@@ -355,6 +360,8 @@ type automationForm struct {
 	triggerModeSig  *ui.Signal[string]
 	providerSig     *ui.Signal[string]
 	concurrencySig  *ui.Signal[string]
+	payloadRegexSig *ui.Signal[string]
+	maxRunsSig      *ui.Signal[string]
 	clockSig        *ui.Signal[string]
 	minuteSig       *ui.Signal[string]
 	customSig       *ui.Signal[string]
@@ -383,6 +390,8 @@ func newAutomationForm(e *gateway.Automation) *automationForm {
 		triggerModeSig:  ui.NewSignal(automations.TriggerModeSchedule),
 		providerSig:     ui.NewSignal(automations.WebhookProviderGit),
 		concurrencySig:  ui.NewSignal(strconv.Itoa(automations.DefaultWebhookConcurrency)),
+		payloadRegexSig: ui.NewSignal(""),
+		maxRunsSig:      ui.NewSignal(strconv.Itoa(automations.DefaultMaxRunsPerHour)),
 		clockSig:        ui.NewSignal("09:00"),
 		minuteSig:       ui.NewSignal("00"),
 		customSig:       ui.NewSignal(""),
@@ -424,6 +433,12 @@ func newAutomationForm(e *gateway.Automation) *automationForm {
 		f.triggerModeSig = ui.NewSignal(mode)
 		f.providerSig = ui.NewSignal(provider)
 		f.concurrencySig = ui.NewSignal(strconv.Itoa(conc))
+		f.payloadRegexSig = ui.NewSignal(e.PayloadRegex)
+		maxRuns := ""
+		if e.MaxRunsPerHour > 0 {
+			maxRuns = strconv.Itoa(e.MaxRunsPerHour)
+		}
+		f.maxRunsSig = ui.NewSignal(maxRuns)
 		f.modelSig = ui.NewSignal(e.Model)
 		f.effortSig = ui.NewSignal(e.ReasoningEffort)
 		f.autonomySig = ui.NewSignal(e.Autonomy)
@@ -452,6 +467,7 @@ func (a *App) enterAutomations(r Route) {
 	st.menuOpenSig.Set(false)
 	st.promptOpenSig.Set(false)
 	st.secretOpenSig.Set(false)
+	st.deliveryStatusSig.Set("")
 	st.noticeSig.Set(automationNoticeState{})
 	if r.Tab != "" {
 		st.formGen++
@@ -632,7 +648,7 @@ func (a *App) loadDeliveries(id string, force bool) {
 	st.deliveriesGen[id]++
 	gen := st.deliveriesGen[id]
 	go func() {
-		list, err := gw.AutomationDeliveries(a.ctx, id, 20)
+		list, err := gw.AutomationDeliveries(a.ctx, id, automations.MaxDeliveries)
 		a.post(func() {
 			if gw != a.cfg.Gateway || gen != st.deliveriesGen[id] {
 				return
@@ -1253,10 +1269,13 @@ func scheduleWords(expr, ownZone string) string {
 }
 
 func webhookProviderLabel(provider string) string {
-	if l, ok := automations.WebhookProviderLabels[provider]; ok {
+	if provider == "" {
+		provider = automations.WebhookProviderGit
+	}
+	if l, ok := automations.WebhookProviderLabel(provider); ok && l != "" {
 		return l10n.T(l)
 	}
-	return l10n.T(automations.WebhookProviderLabels[automations.WebhookProviderGit])
+	return provider
 }
 
 // summary is an Automation's trigger/schedule and its last run, in words.
@@ -2101,6 +2120,20 @@ func (a *App) automationView(id string) {
 					return L("Webhook · %s · up to %d parallel", webhookProviderLabel(e.WebhookProvider), conc)
 				}, 13, 20).Style(s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
 			})
+			ui.Show(func() bool { return cur().PayloadRegex != "" }, func() {
+				a.fact(L("Payload filter"), func() {
+					kit.TextOf(k, func() string { return cur().PayloadRegex }, 12, 20).Style(
+						s.Font(k.Mono), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+					)
+				})
+			})
+			ui.Show(func() bool { return cur().MaxRunsPerHour > 0 }, func() {
+				a.fact(L("Max runs per hour"), func() {
+					kit.TextOf(k, func() string { return strconv.Itoa(cur().MaxRunsPerHour) }, 13, 20).Style(
+						s.SingleLine(true), s.FontFeatures("tnum"),
+					)
+				})
+			})
 			a.fact(L("Webhook URL"), func() {
 				endpoint := func() string {
 					e := cur()
@@ -2183,28 +2216,30 @@ func (a *App) automationView(id string) {
 				}, 13, 20).Style(s.TextColor(t.MutedForeground), s.SingleLine(true))
 			})
 		})
-		a.fact(L("Model"), func() {
-			kit.TextOf(k, func() string { return a.modelName(cur().Model) }, 13, 20).Style(
-				s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
-			)
-			ui.Show(func() bool { return cur().ReasoningEffort != "" }, func() {
-				kit.TextOf(k, func() string { return settingsview.EffortLabel(cur().ReasoningEffort) }, 13, 20).Style(
-					s.TextColor(t.MutedForeground), s.SingleLine(true), s.NoShrink(true),
+		ui.Show(func() bool { return cur().TargetSessionID == "" }, func() {
+			a.fact(L("Model"), func() {
+				kit.TextOf(k, func() string { return a.modelName(cur().Model) }, 13, 20).Style(
+					s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
 				)
+				ui.Show(func() bool { return cur().ReasoningEffort != "" }, func() {
+					kit.TextOf(k, func() string { return settingsview.EffortLabel(cur().ReasoningEffort) }, 13, 20).Style(
+						s.TextColor(t.MutedForeground), s.SingleLine(true), s.NoShrink(true),
+					)
+				})
 			})
-		})
-		a.fact(L("Permissions"), func() {
-			kit.TextOf(k, func() string { return permissionsLabel(cur().Autonomy) }, 13, 20).Style(s.SingleLine(true))
-		})
-		a.fact(L("Workspace"), func() {
-			ui.Show(func() bool { return cur().WorkingDirectory != "" }, func() {
-				kit.TextOf(k, func() string { return cur().WorkingDirectory }, 12, 20).Style(
-					s.Font(k.Mono), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
-				)
-			}, func() {
-				k.Text(L("Its own folder in Droi’s data"), 13, 20).Tooltip(func() string { return cur().Folder }).Style(
-					s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
-				)
+			a.fact(L("Permissions"), func() {
+				kit.TextOf(k, func() string { return permissionsLabel(cur().Autonomy) }, 13, 20).Style(s.SingleLine(true))
+			})
+			a.fact(L("Workspace"), func() {
+				ui.Show(func() bool { return cur().WorkingDirectory != "" }, func() {
+					kit.TextOf(k, func() string { return cur().WorkingDirectory }, 12, 20).Style(
+						s.Font(k.Mono), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+					)
+				}, func() {
+					k.Text(L("Its own folder in Droi’s data"), 13, 20).Tooltip(func() string { return cur().Folder }).Style(
+						s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+					)
+				})
 			})
 		})
 	})
@@ -2385,14 +2420,42 @@ func deliveryStatusLabel(status string) string {
 	return status
 }
 
-// deliveriesList is an Automation's recent delivery records: when, how it
-// ended and what it carried.
+func deliveryFilterOptions() []kit.Option {
+	return []kit.Option{
+		{Value: "", Label: L("All statuses")},
+		{Value: "queued", Label: L("Queued")},
+		{Value: "dispatched", Label: L("Dispatched")},
+		{Value: "filtered", Label: L("Filtered")},
+		{Value: "deduped", Label: L("Deduped")},
+		{Value: "rate-capped", Label: L("Rate-capped")},
+		{Value: "skipped", Label: L("Skipped")},
+		{Value: "failed", Label: L("Failed")},
+	}
+}
+
+// deliveriesList is an Automation's delivery records: when, how they ended
+// and what they carried, with a status filter.
 func (a *App) deliveriesList(id string) {
 	k, t := a.kit, a.kit.T
 	st := &a.automations
 	deliveriesOf := func() ([]gateway.AutomationDelivery, bool) {
 		list, loaded := st.deliveriesSig.Get()[id]
 		return list, loaded
+	}
+	filter := func() string { return st.deliveryStatusSig.Get() }
+	shownOf := func() []gateway.AutomationDelivery {
+		list, _ := deliveriesOf()
+		want := filter()
+		if want == "" {
+			return list
+		}
+		var out []gateway.AutomationDelivery
+		for _, d := range list {
+			if d.Status == want {
+				out = append(out, d)
+			}
+		}
+		return out
 	}
 	ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
 		a.sectionTitle(L("Events"), func() string {
@@ -2401,6 +2464,14 @@ func (a *App) deliveriesList(id string) {
 				return strconv.Itoa(len(list))
 			}
 			return ""
+		})
+		ui.Show(func() bool {
+			list, loaded := deliveriesOf()
+			return loaded && len(list) > 0
+		}, func() {
+			ui.Row().Style(s.PaddingX(k.Px(8)), s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
+				k.FieldSelect(L("Event status"), st.deliveryStatusSig, deliveryFilterOptions())
+			})
 		})
 		ui.DynamicOn(func() string {
 			list, loaded := deliveriesOf()
@@ -2412,6 +2483,8 @@ func (a *App) deliveriesList(id string) {
 				return "loading"
 			case len(list) == 0:
 				return "empty"
+			case len(shownOf()) == 0:
+				return "nomatch"
 			default:
 				return "list"
 			}
@@ -2425,12 +2498,13 @@ func (a *App) deliveriesList(id string) {
 				k.Text(L("No events yet."), 13, 20).Style(
 					s.TextColor(t.MutedForeground), s.Padding(k.Px(8), 0),
 				)
+			case "nomatch":
+				k.Text(L("No events with this status."), 13, 20).Style(
+					s.TextColor(t.MutedForeground), s.Padding(k.Px(8), 0),
+				)
 			case "list":
 				ui.Column().Role(ui.RoleList).Label(L("Events")).Children(func() {
-					ui.For(func() []gateway.AutomationDelivery {
-						list, _ := deliveriesOf()
-						return list
-					}, func(d gateway.AutomationDelivery) string { return d.ID }, func(initial gateway.AutomationDelivery) {
+					ui.For(shownOf, func(d gateway.AutomationDelivery) string { return d.ID }, func(initial gateway.AutomationDelivery) {
 						a.deliveryRow(id, initial)
 					})
 				})
@@ -2724,6 +2798,78 @@ func (a *App) hostZone(e *gateway.Automation) string {
 	return ""
 }
 
+func repeatSelectOptions() []kit.Option {
+	opts := make([]kit.Option, len(automations.Repeats))
+	for i, r := range automations.Repeats {
+		opts[i] = kit.Option{Value: string(r), Label: l10n.T(automations.RepeatLabels[r])}
+	}
+	return opts
+}
+
+func weekdaySelectOptions() []kit.Option {
+	opts := make([]kit.Option, 7)
+	for i := range 7 {
+		d := time.Weekday((i + 1) % 7)
+		opts[i] = kit.Option{Value: strconv.Itoa(int(d)), Label: automations.WeekdayShort(d)}
+	}
+	return opts
+}
+
+// scheduleEditorField is the Schedule field shared by the Automations page
+// and a Workstream's New automation form.
+func (a *App) scheduleEditorField(f *automationForm, initial *gateway.Automation) {
+	k, t := a.kit, a.kit.T
+	problem := func() string {
+		if f.errOnSig.Get() == "schedule" {
+			return f.errSig.Get()
+		}
+		return ""
+	}
+	a.formField(L("Schedule"), func() string { return a.schedulePreview(f, a.hostZone(initial)) }, problem, func() {
+		ui.Row().Children(func() {
+			k.SegmentedWith(L("Repeat"), func() string { return string(f.repeatSig.Get()) }, repeatSelectOptions, func(next string) {
+				f.repeatSig.Set(automations.Repeat(next))
+				f.errSig.Set("")
+				f.errOnSig.Set("")
+			})
+		})
+		ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(2))).Children(func() {
+			ui.DynamicOn(f.repeatSig.Get, func(rep automations.Repeat) {
+				switch rep {
+				case automations.Hourly:
+					k.Text(L("At minute"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+					k.Field(f.minuteSig, L("Minute past the hour"), "00", true, false).Style(
+						s.Grow(0), s.Basis(k.Px(64)), s.NoShrink(true),
+					)
+					k.Text(L("past each hour"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+				case automations.Custom:
+					k.Field(f.customSig, L("Cron expression"), "0 9 * * 1-5", true, false)
+					ui.Show(func() bool { return f.timezoneSig.Get() != "" }, func() {
+						label := L("Use this computer’s time")
+						if a.following() {
+							label = L("Use %s’s time", a.computerName())
+						}
+						k.SmallButton(kit.Ghost, label, "").OnClick(func() {
+							f.timezoneSig.Set("")
+						}).Style(s.Height(k.Px(36)), s.NoShrink(true))
+					})
+				default:
+					if rep == automations.Weekly {
+						k.SegmentedWith(L("Day of the week"), func() string { return strconv.Itoa(int(f.weekdaySig.Get())) }, weekdaySelectOptions, func(next string) {
+							d, _ := strconv.Atoi(next)
+							f.weekdaySig.Set(time.Weekday(d))
+						})
+					}
+					k.Text(L("At"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+					k.Field(f.clockSig, L("Time of day"), "09:00", true, false).Style(
+						s.Grow(0), s.Basis(k.Px(88)), s.NoShrink(true),
+					)
+				}
+			})
+		})
+	})
+}
+
 // schedulePreview is the form's schedule in words, with the zone it is
 // read in, or the help of a Custom one not yet understood. Reactive.
 func (a *App) schedulePreview(f *automationForm, hostZone string) string {
@@ -2819,15 +2965,6 @@ func (a *App) automationEditor(id string) {
 		})
 	})
 	a.automationNotice()
-	repeats := make([]kit.Option, len(automations.Repeats))
-	for i, r := range automations.Repeats {
-		repeats[i] = kit.Option{Value: string(r), Label: l10n.T(automations.RepeatLabels[r])}
-	}
-	days := make([]kit.Option, 7)
-	for i := range 7 {
-		d := time.Weekday((i + 1) % 7)
-		days[i] = kit.Option{Value: strconv.Itoa(int(d)), Label: automations.WeekdayShort(d)}
-	}
 	permissionsHelp := func() string {
 		if f.autonomySig.Get() != "" {
 			return L("A run asks before tools above this level and waits until you answer in its session.")
@@ -2838,9 +2975,20 @@ func (a *App) automationEditor(id string) {
 		{Value: automations.TriggerModeSchedule, Label: L("Schedule")},
 		{Value: automations.TriggerModeWebhook, Label: L("Webhook")},
 	}
-	providers := make([]kit.Option, len(automations.WebhookProviders))
-	for i, p := range automations.WebhookProviders {
-		providers[i] = kit.Option{Value: p, Label: l10n.T(automations.WebhookProviderLabels[p])}
+	providerOptions := func() []kit.Option {
+		names := automations.WebhookProviderNames()
+		opts := make([]kit.Option, 0, len(names)+1)
+		for _, p := range names {
+			label := p
+			if l, ok := automations.WebhookProviderLabel(p); ok && l != "" {
+				label = l10n.T(l)
+			}
+			opts = append(opts, kit.Option{Value: p, Label: label})
+		}
+		if current := f.providerSig.Get(); current != "" && !slices.Contains(names, current) {
+			opts = append(opts, kit.Option{Value: current, Label: current})
+		}
+		return opts
 	}
 	concurrencyOpts := []kit.Option{
 		{Value: "1", Label: "1"},
@@ -2927,13 +3075,27 @@ func (a *App) automationEditor(id string) {
 		})
 		ui.Show(func() bool { return f.triggerModeSig.Get() == automations.TriggerModeWebhook }, func() {
 			a.formField(L("Webhook provider"), func() string {
-				return L("GitHub & Codeup automatically verifies X-Hub-Signature-256 or X-Codeup-Token and ignores drafts and non-push edits.")
+				return L("The provider verifies each request's signature or token before parsing its event.")
 			}, nil, func() {
 				ui.Row().Children(func() {
-					k.SegmentedWith(L("Webhook provider"), f.providerSig.Get, func() []kit.Option { return providers }, func(next string) {
+					k.FieldSelectWith(L("Webhook provider"), f.providerSig.Get, providerOptions, nil, func(next string) {
 						f.providerSig.Set(next)
 					})
 				})
+			})
+			a.formField(L("Payload filter (regex)"), func() string {
+				return L("Optional RE2 regular expression matched against the first 1 MiB of the webhook body; empty runs every delivery.")
+			}, problem("payloadRegex"), func() {
+				k.Field(f.payloadRegexSig, L("Payload filter (regex)"), `{"status":"firing"}`, false, false).Style(
+					s.When(func() bool { return f.errOnSig.Get() == "payloadRegex" }, s.BorderColor(t.Destructive.Alpha(0.6))),
+				)
+			})
+			a.formField(L("Max runs per hour"), func() string {
+				return L("Enter 1 to 60, or leave empty for no limit. New webhook automations default to 10.")
+			}, problem("maxRunsPerHour"), func() {
+				k.Field(f.maxRunsSig, L("Max runs per hour"), L("No limit"), true, false).Style(
+					s.When(func() bool { return f.errOnSig.Get() == "maxRunsPerHour" }, s.BorderColor(t.Destructive.Alpha(0.6))),
+				)
 			})
 			ui.Show(func() bool { return f.targetModeSig.Get() != "existing" }, func() {
 				a.formField(L("Max parallel runs"), func() string {
@@ -2947,49 +3109,7 @@ func (a *App) automationEditor(id string) {
 				})
 			})
 		}, func() {
-			a.formField(L("Schedule"), func() string { return a.schedulePreview(f, a.hostZone(initial)) }, problem("schedule"), func() {
-				ui.Row().Children(func() {
-					k.SegmentedWith(L("Repeat"), func() string { return string(f.repeatSig.Get()) }, func() []kit.Option { return repeats }, func(next string) {
-						f.repeatSig.Set(automations.Repeat(next))
-						f.errSig.Set("")
-						f.errOnSig.Set("")
-					})
-				})
-				ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(2))).Children(func() {
-					ui.DynamicOn(f.repeatSig.Get, func(rep automations.Repeat) {
-						switch rep {
-						case automations.Hourly:
-							k.Text(L("At minute"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
-							k.Field(f.minuteSig, L("Minute past the hour"), "00", true, false).Style(
-								s.Grow(0), s.Basis(k.Px(64)), s.NoShrink(true),
-							)
-							k.Text(L("past each hour"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
-						case automations.Custom:
-							k.Field(f.customSig, L("Cron expression"), "0 9 * * 1-5", true, false)
-							ui.Show(func() bool { return f.timezoneSig.Get() != "" }, func() {
-								label := L("Use this computer’s time")
-								if a.following() {
-									label = L("Use %s’s time", a.computerName())
-								}
-								k.SmallButton(kit.Ghost, label, "").OnClick(func() {
-									f.timezoneSig.Set("")
-								}).Style(s.Height(k.Px(36)), s.NoShrink(true))
-							})
-						default:
-							if rep == automations.Weekly {
-								k.SegmentedWith(L("Day of the week"), func() string { return strconv.Itoa(int(f.weekdaySig.Get())) }, func() []kit.Option { return days }, func(next string) {
-									d, _ := strconv.Atoi(next)
-									f.weekdaySig.Set(time.Weekday(d))
-								})
-							}
-							k.Text(L("At"), 13, 20).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
-							k.Field(f.clockSig, L("Time of day"), "09:00", true, false).Style(
-								s.Grow(0), s.Basis(k.Px(88)), s.NoShrink(true),
-							)
-						}
-					})
-				})
-			})
+			a.scheduleEditorField(f, initial)
 		})
 		ui.Show(func() bool { return f.targetModeSig.Get() != "existing" }, func() {
 			a.formField(L("Model and reasoning effort"), func() string { return L("Runs use your default model and reasoning effort unless you pick others.") }, nil, func() {
@@ -3066,6 +3186,23 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 			return struct{}{}
 		})
 	}
+	payloadRegex := f.payloadRegexSig.Peek()
+	maxRunsRaw := strings.TrimSpace(f.maxRunsSig.Peek())
+	maxRuns := 0
+	var regexErr, maxErr error
+	if isWebhook {
+		if payloadRegex != "" {
+			_, regexErr = regexp.Compile(payloadRegex)
+		}
+		if maxRunsRaw != "" {
+			n, perr := strconv.Atoi(maxRunsRaw)
+			if perr != nil || n < 1 || n > automations.MaxAllowedRunsPerHour {
+				maxErr = errors.New(L("Enter a number between 1 and 60, or leave empty for no limit."))
+			} else {
+				maxRuns = n
+			}
+		}
+	}
 	switch {
 	case name == "":
 		f.errSig.Set(L("Enter an automation name."))
@@ -3076,6 +3213,12 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	case !isWebhook && err != nil:
 		f.errSig.Set(err.Error())
 		f.errOnSig.Set("schedule")
+	case isWebhook && regexErr != nil:
+		f.errSig.Set(L("Payload filter is not a valid regular expression: %s", regexErr))
+		f.errOnSig.Set("payloadRegex")
+	case isWebhook && maxErr != nil:
+		f.errSig.Set(maxErr.Error())
+		f.errOnSig.Set("maxRunsPerHour")
 	}
 	if f.errSig.Peek() != "" {
 		return
@@ -3103,10 +3246,15 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 			}
 			in.MaxConcurrency = conc
 		}
-		if e != nil {
-			in.PayloadRegex, in.MaxRunsPerHour = e.PayloadRegex, e.MaxRunsPerHour
+		in.PayloadRegex = payloadRegex
+		if maxRunsRaw == "" {
+			if e == nil {
+				in.MaxRunsPerHour = automations.DefaultMaxRunsPerHour
+			} else {
+				in.MaxRunsPerHour = 0
+			}
 		} else {
-			in.MaxRunsPerHour = automations.DefaultMaxRunsPerHour
+			in.MaxRunsPerHour = maxRuns
 		}
 	} else {
 		in.Timezone = ui.Untrack(f.zone)

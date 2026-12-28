@@ -98,6 +98,9 @@ type Workstream struct {
 	// SharedFolder is the folder its Sessions share, on the Host's computer.
 	SharedFolder   string `json:"sharedFolder"`
 	OrchestratorID string `json:"orchestratorId"`
+	// PreviousOrchestratorIDs are Sessions the orchestrator was handed off
+	// from; automations targeting them still belong to this Workstream.
+	PreviousOrchestratorIDs []string `json:"previousOrchestratorIds,omitempty"`
 	// OrchestratorToolMode and OrchestratorScriptCapable are ToolMode and
 	// ScriptCapable of its orchestrator.
 	OrchestratorToolMode      string `json:"orchestratorToolMode,omitempty"`
@@ -118,7 +121,9 @@ type Workstream struct {
 // on the user, a Client reads from the Daemon.
 type WorkstreamAgent struct {
 	SessionID string `json:"sessionId"`
-	Title     string `json:"title"`
+	// PreviousSessionIDs are Sessions the agent was handed off from.
+	PreviousSessionIDs []string `json:"previousSessionIds,omitempty"`
+	Title              string   `json:"title"`
 	// WorktreePath and Branch are its worktree, "" when the Workspace is no
 	// git repository; BaseBranch is what its branch was cut from.
 	WorktreePath string `json:"worktreePath,omitempty"`

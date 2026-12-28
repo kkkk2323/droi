@@ -167,6 +167,31 @@ func (s *Scheduler) RecordWebhookSkipped(id, reason, summary string) {
 	s.saveDeliveryLocked(id, d)
 }
 
+// RecordWebhookFailed records a webhook delivery that failed before
+// admission, such as an unknown provider or a panicking one. A final failed
+// delivery records its event key or body hash for deduplication.
+func (s *Scheduler) RecordWebhookFailed(id, reason, summary, eventKey string, body []byte) {
+	s.mu.Lock()
+	if s.closed {
+		s.unlock(false)
+		return
+	}
+	a, err := s.store.Get(id)
+	if err != nil {
+		s.unlock(false)
+		return
+	}
+	d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryFailed, reason, eventKey, summary)
+	s.saveDeliveryLocked(id, d)
+	hasBody := body != nil
+	bodyHash := ""
+	if eventKey == "" && hasBody {
+		bodyHash = automations.BodyHash(body)
+	}
+	s.markWebhookRecordedLocked(id, eventKey, bodyHash, hasBody)
+	s.unlock(true)
+}
+
 // AllowWebhook is the authenticated per-Automation limit: 60 requests a
 // minute, counted on the Scheduler's clock.
 func (s *Scheduler) AllowWebhook(id string) bool {
@@ -241,11 +266,11 @@ func (s *Scheduler) scheduleNotice(a automations.Automation) string {
 
 // deliverTarget sends one delivery into a.targetSessionId through the
 // Coordinator and updates its record. It never holds s.mu across the call.
-func (s *Scheduler) deliverTarget(ctx context.Context, a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent) WebhookResult {
-	return s.deliverTargetAttempt(ctx, a, d, ev, 0)
+func (s *Scheduler) deliverTarget(ctx context.Context, a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent, bodyHash string, hasBody bool) WebhookResult {
+	return s.deliverTargetAttempt(ctx, a, d, ev, bodyHash, hasBody, 0)
 }
 
-func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent, attempt int) WebhookResult {
+func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent, bodyHash string, hasBody bool, attempt int) WebhookResult {
 	base := WebhookResult{DeliveryID: d.ID, EventSummary: d.Summary}
 	if ev != nil {
 		base.EventKey, base.EventSummary = ev.EventKey, ev.Summary
@@ -253,6 +278,11 @@ func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Auto
 	deliverer := s.cfg.Deliver
 	if deliverer == nil {
 		s.updateDelivery(a.ID, d.ID, string(automations.DeliveryFailed), "session delivery is not available", "", "")
+		if ev != nil {
+			s.mu.Lock()
+			s.markWebhookRecordedLocked(a.ID, ev.EventKey, bodyHash, hasBody)
+			s.unlock(true)
+		}
 		base.Status, base.Reason = string(automations.DeliveryFailed), "session delivery is not available"
 		return base
 	}
@@ -287,14 +317,14 @@ func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Auto
 	// OnStatus may not have fired, as when no Coordinator is up yet; keep
 	// the record in step with the status returned.
 	s.updateDelivery(a.ID, d.ID, status, reason, lastSession, "")
-	if deliveryRecorded(status) && ev != nil && ev.EventKey != "" {
+	if deliveryRecorded(status) && ev != nil {
 		s.mu.Lock()
-		s.markSeenLocked(a.ID, ev.EventKey)
+		s.markWebhookRecordedLocked(a.ID, ev.EventKey, bodyHash, hasBody)
 		s.unlock(true)
 	}
 	if status == string(automations.DeliveryQueued) && reason == "daemon_unavailable" {
 		if attempt < maxWebhookUnavailableRetries {
-			s.retryDelivery(a, d, ev, attempt+1)
+			s.retryDelivery(a, d, ev, bodyHash, hasBody, attempt+1)
 		} else {
 			status, reason = string(automations.DeliveryFailed), "daemon_unavailable"
 			s.updateDelivery(a.ID, d.ID, status, reason, "", "")
@@ -306,7 +336,7 @@ func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Auto
 
 // retryDelivery tries a delivery whose Daemon was unreachable after a
 // minute; Close stops it and waits for it.
-func (s *Scheduler) retryDelivery(a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent, attempt int) {
+func (s *Scheduler) retryDelivery(a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent, bodyHash string, hasBody bool, attempt int) {
 	if !s.beginWork() {
 		s.updateDelivery(a.ID, d.ID, string(automations.DeliveryFailed), "host_stopped", "", "")
 		return
@@ -328,7 +358,7 @@ func (s *Scheduler) retryDelivery(a automations.Automation, d automations.Delive
 			s.updateDelivery(a.ID, d.ID, string(automations.DeliveryFailed), "host_stopped", "", "")
 			return
 		}
-		s.deliverTargetAttempt(s.baseCtx, a, d, ev, attempt)
+		s.deliverTargetAttempt(s.baseCtx, a, d, ev, bodyHash, hasBody, attempt)
 	}()
 }
 
@@ -353,7 +383,7 @@ func (s *Scheduler) DeliverNow(ctx context.Context, id string) (automations.Deli
 	s.saveDeliveryLocked(id, d)
 	s.unlock(true)
 	defer s.wg.Done()
-	s.deliverTarget(ctx, a, d, nil)
+	s.deliverTarget(ctx, a, d, nil, "", false)
 	s.mu.Lock()
 	list, _ := s.store.Deliveries(id)
 	s.unlock(false)

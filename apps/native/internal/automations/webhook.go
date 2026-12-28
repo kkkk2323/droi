@@ -8,29 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
-
-	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 )
-
-// WebhookProviders are the provider choices offered in the editor.
-var WebhookProviders = []string{
-	WebhookProviderGit,
-	WebhookProviderGitHub,
-	WebhookProviderCodeup,
-	WebhookProviderGeneric,
-}
-
-// WebhookProviderLabels are the l10n catalog keys for each WebhookProvider.
-var WebhookProviderLabels = map[string]string{
-	WebhookProviderGit:     l10n.N("GitHub & Codeup"),
-	WebhookProviderGitHub:  l10n.N("GitHub"),
-	WebhookProviderCodeup:  l10n.N("Codeup"),
-	WebhookProviderGeneric: l10n.N("Generic"),
-}
 
 // PRReviewReviewMarkerPrefix is stamped into automated review comments so
 // incremental runs recognize their own comments and never trigger a loop.
@@ -147,6 +128,9 @@ func escapeEventData(s string) string {
 }
 
 func normalizeEvent(ev WebhookEvent) WebhookEvent {
+	ev.Platform = cut(oneLine(ev.Platform), 80)
+	ev.EventType = cut(oneLine(ev.EventType), 100)
+	ev.Action = cut(oneLine(ev.Action), 100)
 	ev.Title = cut(oneLine(ev.Title), 500)
 	ev.Author = cut(oneLine(ev.Author), 200)
 	ev.Repo = cut(oneLine(ev.Repo), 200)
@@ -281,47 +265,6 @@ func verifyGitHubHMAC(secret, header string, body []byte) bool {
 	return subtle.ConstantTimeCompare(got, mac.Sum(nil)) == 1
 }
 
-// VerifyWebhook checks the request's signature or secret token against secret
-// for provider ("git", "github", "codeup", or "generic") and returns the
-// detected concrete platform ("github", "codeup", or "generic"). Generic
-// also accepts ?secret= for services that cannot set a header.
-func VerifyWebhook(provider, secret string, headers http.Header, query url.Values, body []byte) (string, bool) {
-	if secret == "" {
-		return "", false
-	}
-	switch provider {
-	case "", WebhookProviderGit:
-		if headers.Get("X-Hub-Signature-256") != "" || headers.Get("X-GitHub-Event") != "" {
-			return WebhookProviderGitHub, verifyGitHubHMAC(secret, headers.Get("X-Hub-Signature-256"), body)
-		}
-		if headers.Get("Codeup-Event") != "" || headers.Get("X-Codeup-Token") != "" {
-			return WebhookProviderCodeup, sha256Equal(headers.Get("X-Codeup-Token"), secret)
-		}
-		return "", false
-	case WebhookProviderGitHub:
-		return WebhookProviderGitHub, verifyGitHubHMAC(secret, headers.Get("X-Hub-Signature-256"), body)
-	case WebhookProviderCodeup:
-		return WebhookProviderCodeup, sha256Equal(headers.Get("X-Codeup-Token"), secret)
-	case WebhookProviderGeneric:
-		if sig := headers.Get("X-Hub-Signature-256"); sig != "" {
-			return WebhookProviderGeneric, verifyGitHubHMAC(secret, sig, body)
-		}
-		if tok := strings.TrimSpace(headers.Get("X-Webhook-Secret")); tok != "" {
-			return WebhookProviderGeneric, sha256Equal(tok, secret)
-		}
-		auth := strings.TrimSpace(headers.Get("Authorization"))
-		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
-			return WebhookProviderGeneric, sha256Equal(strings.TrimSpace(auth[7:]), secret)
-		}
-		if tok := strings.TrimSpace(query.Get("secret")); tok != "" {
-			return WebhookProviderGeneric, sha256Equal(tok, secret)
-		}
-		return WebhookProviderGeneric, false
-	default:
-		return "", false
-	}
-}
-
 var (
 	reviewMentionRe = regexp.MustCompile(`(?i)(?:^|[\s(])(?:@droi\b|/review\b)`)
 	inlineCodeRe    = regexp.MustCompile("`[^`\n]*`")
@@ -365,22 +308,11 @@ func containsReviewMention(text string) bool {
 
 // ParseWebhookEvent normalizes a verified webhook payload into a WebhookEvent.
 // When relevant is false and err is nil, the event is intentionally ignored
-// (e.g. ping, draft PR, merged/closed PR, or unrelated comment).
+// (e.g. ping, draft PR, merged/closed PR, or unrelated comment). Built-in
+// platforms double as their provider names; use ParseWebhookEventFor for an
+// extension provider.
 func ParseWebhookEvent(platform string, headers http.Header, body []byte) (ev WebhookEvent, relevant bool, ignoreReason string, err error) {
-	switch platform {
-	case WebhookProviderGitHub:
-		ev, relevant, ignoreReason, err = parseGitHubWebhook(headers, body)
-	case WebhookProviderCodeup:
-		ev, relevant, ignoreReason, err = parseCodeupWebhook(headers, body)
-	case WebhookProviderGeneric:
-		ev, relevant, ignoreReason, err = parseGenericWebhook(headers, body)
-	default:
-		return WebhookEvent{}, false, "", fmt.Errorf("unsupported webhook platform %q", platform)
-	}
-	if err == nil && relevant {
-		ev = normalizeEvent(ev)
-	}
-	return ev, relevant, ignoreReason, err
+	return ParseWebhookEventFor(platform, platform, headers, nil, body)
 }
 
 func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, string, error) {

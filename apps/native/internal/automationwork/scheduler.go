@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -189,7 +190,11 @@ type Config struct {
 	// RelayAddress, optional, says where the Relay reaches the Host's
 	// Gateway, for the webhook URLs the Automation tools answer.
 	RelayAddress func() string
-	Log          func(string)
+	// Access resolves the role and Workstream ownership of droi-automations
+	// tool callers and their targets. hostrun fills it from the Workstreams'
+	// Coordinator.
+	Access ToolAccess
+	Log    func(string)
 }
 
 // Item is an Automation as a list shows it; Invalid also says why a
@@ -242,6 +247,26 @@ type Scheduler struct {
 	// webhookTimes are the authenticated webhook arrivals of the last
 	// minute, by Automation, for the 60 a minute limit.
 	webhookTimes map[string][]time.Time
+	// regexps caches compiled payloadRegex per Automation, keyed by its
+	// expression and invalidated on Save and Delete.
+	regexps map[string]cachedRegexp
+	// recentBodies caches body hashes for events without an EventKey,
+	// backed by recent-bodies.json.
+	recentBodies map[string][]automations.RecentBody
+	// hourCounts counts webhook admissions in the current UTC hour per
+	// Automation, restored from deliveries.jsonl at startup.
+	hourCounts map[string]hourCount
+}
+
+type cachedRegexp struct {
+	expr string
+	re   *regexp.Regexp
+	err  error
+}
+
+type hourCount struct {
+	hour  int64
+	count int
 }
 
 type halfStarts struct {
@@ -319,6 +344,9 @@ func New(cfg Config) *Scheduler {
 		orphans:      map[string]*active{},
 		halfStarts:   map[string]halfStarts{},
 		webhookTimes: map[string][]time.Time{},
+		regexps:      map[string]cachedRegexp{},
+		recentBodies: map[string][]automations.RecentBody{},
+		hourCounts:   map[string]hourCount{},
 	}
 	s.mu.Lock()
 	st, err := s.store.State()
@@ -328,6 +356,7 @@ func New(cfg Config) *Scheduler {
 	s.state = st
 	s.removeCutShort()
 	s.interruptLeftovers()
+	s.restoreHourlyCountsLocked()
 	s.failLeftoverDeliveries()
 	s.unlock(false)
 	return s
@@ -612,7 +641,7 @@ func (s *Scheduler) tick(ctx context.Context) *sync.WaitGroup {
 	for _, t := range targets {
 		wg.Go(func() {
 			defer s.wg.Done()
-			s.deliverTarget(ctx, t.a, t.d, nil)
+			s.deliverTarget(ctx, t.a, t.d, nil, "", false)
 		})
 	}
 	s.launchQueued(drained)
@@ -1063,6 +1092,9 @@ func (s *Scheduler) Save(a automations.Automation) (automations.Automation, erro
 	}
 	saved, err := s.store.Save(a)
 	var drained []queuedStart
+	if err == nil {
+		delete(s.regexps, saved.ID)
+	}
 	if err == nil && old.ID != "" {
 		if old.Schedule != saved.Schedule || old.Timezone != saved.Timezone || old.Paused && !saved.Paused {
 			if s.markHandled(saved.ID, now) {
@@ -1095,6 +1127,7 @@ func (s *Scheduler) Update(id string, edit func(old automations.Automation) (aut
 	saved, err := s.store.Save(next)
 	var drained []queuedStart
 	if err == nil {
+		delete(s.regexps, saved.ID)
 		if old.Schedule != saved.Schedule || old.Timezone != saved.Timezone || old.Paused && !saved.Paused {
 			if s.markHandled(saved.ID, now) {
 				s.saveState()
@@ -1203,6 +1236,9 @@ func (s *Scheduler) Delete(id string) error {
 		delete(s.state.LastScheduled, id)
 		delete(s.halfStarts, id)
 		delete(s.webhookTimes, id)
+		delete(s.regexps, id)
+		delete(s.recentBodies, id)
+		delete(s.hourCounts, id)
 		s.saveState()
 	}
 	s.unlock(err == nil)

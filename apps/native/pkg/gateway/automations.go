@@ -115,9 +115,10 @@ type Automation struct {
 	// Folder is the Automation's own folder on the Host's computer.
 	Folder string `json:"folder,omitempty"`
 	// NextRunAt is its next scheduled time, "" when paused or Invalid.
-	NextRunAt string         `json:"nextRunAt,omitempty"`
-	LastRun   *AutomationRun `json:"lastRun,omitempty"`
-	Running   bool           `json:"running"`
+	NextRunAt    string              `json:"nextRunAt,omitempty"`
+	LastRun      *AutomationRun      `json:"lastRun,omitempty"`
+	LastDelivery *AutomationDelivery `json:"lastDelivery,omitempty"`
+	Running      bool                `json:"running"`
 	// Invalid is why its HEARTBEAT.md, schedule or time zone cannot be read.
 	Invalid string `json:"invalid,omitempty"`
 }

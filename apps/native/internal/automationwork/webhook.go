@@ -82,13 +82,20 @@ func (s *Scheduler) TriggerWebhook(id string, ev automations.WebhookEvent) (Webh
 }
 
 // TriggerWebhookContext admits a verified, relevant webhook event for
-// Automation id: deduplicating by EventKey, coalescing pending code-update
-// events for the same PRKey so only the newest push runs (while keeping
-// comment triggers independent), enforcing MaxConcurrency and queue bounds,
-// and launching the run asynchronously under s.wg so Close() waits for all
-// in-flight starts. An Automation with a target Session delivers into it
-// instead of starting a run.
+// Automation id without a raw body (compatibility for callers that only
+// have the normalized event). New admissions use TriggerWebhookBody.
 func (s *Scheduler) TriggerWebhookContext(ctx context.Context, id string, ev automations.WebhookEvent) (WebhookResult, error) {
+	return s.TriggerWebhookBody(ctx, id, ev, nil)
+}
+
+// TriggerWebhookBody admits a verified, relevant webhook event for
+// Automation id: applying payloadRegex to the first 1 MiB, deduplicating by
+// EventKey or a body hash for events without one, enforcing maxRunsPerHour,
+// coalescing pending code-update events for the same PRKey, enforcing
+// MaxConcurrency and queue bounds, and launching the run asynchronously
+// under s.wg so Close() waits for all in-flight starts. An Automation with a
+// target Session delivers into it instead of starting a run.
+func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automations.WebhookEvent, body []byte) (WebhookResult, error) {
 	s.mu.Lock()
 	if s.stopped {
 		s.unlock(false)
@@ -104,19 +111,52 @@ func (s *Scheduler) TriggerWebhookContext(ctx context.Context, id string, ev aut
 		return WebhookResult{}, ErrNotWebhook
 	}
 	base := WebhookResult{EventKey: ev.EventKey, EventSummary: ev.Summary}
-	if a.Paused {
-		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliverySkipped, "automation is paused", ev.EventKey, ev.Summary)
+	now := s.cfg.Now()
+	hasBody := body != nil
+	bodyHash := ""
+	if ev.EventKey == "" && hasBody {
+		bodyHash = automations.BodyHash(body)
+	}
+	record := func(d automations.Delivery) WebhookResult {
 		s.saveDeliveryLocked(id, d)
 		s.unlock(false)
 		base.Status, base.Reason, base.DeliveryID = string(d.Status), d.Reason, d.ID
-		return base, nil
+		return base
+	}
+	if a.PayloadRegex != "" {
+		re, cerr := s.webhookRegexpLocked(a)
+		if cerr != nil {
+			d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryFailed, "invalid payload regex", ev.EventKey, ev.Summary)
+			s.saveDeliveryLocked(id, d)
+			s.markWebhookRecordedLocked(id, ev.EventKey, bodyHash, hasBody)
+			s.unlock(true)
+			base.Status, base.Reason, base.DeliveryID = string(d.Status), d.Reason, d.ID
+			return base, nil
+		}
+		match := body
+		if len(match) > automations.WebhookRegexLimit {
+			match = match[:automations.WebhookRegexLimit]
+		}
+		if !re.Match(match) {
+			d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryFiltered, "payload did not match the filter", ev.EventKey, ev.Summary)
+			return record(d), nil
+		}
 	}
 	if ev.EventKey != "" && s.isSeenLocked(id, ev.EventKey) {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDeduped, "event already processed", ev.EventKey, ev.Summary)
-		s.saveDeliveryLocked(id, d)
-		s.unlock(false)
-		base.Status, base.Reason, base.DeliveryID = string(d.Status), d.Reason, d.ID
-		return base, nil
+		return record(d), nil
+	}
+	if ev.EventKey == "" && bodyHash != "" && s.isRecentBodyLocked(id, bodyHash) {
+		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDeduped, "duplicate payload", ev.EventKey, ev.Summary)
+		return record(d), nil
+	}
+	if a.MaxRunsPerHour > 0 && s.hourCountLocked(id, now) >= a.MaxRunsPerHour {
+		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryRateCapped, "hourly limit reached", ev.EventKey, ev.Summary)
+		return record(d), nil
+	}
+	if a.Paused {
+		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliverySkipped, "automation is paused", ev.EventKey, ev.Summary)
+		return record(d), nil
 	}
 	if a.TargetsSession() {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryQueued, "", ev.EventKey, ev.Summary)
@@ -125,10 +165,11 @@ func (s *Scheduler) TriggerWebhookContext(ctx context.Context, id string, ev aut
 			return WebhookResult{}, ErrUnavailable
 		}
 		s.saveDeliveryLocked(id, d)
+		s.incrementHourLocked(id, now)
 		s.unlock(false)
 		defer s.wg.Done()
 		evCopy := ev
-		return s.deliverTarget(ctx, a, d, &evCopy), nil
+		return s.deliverTarget(ctx, a, d, &evCopy, bodyHash, hasBody), nil
 	}
 	limit := a.EffectiveConcurrency()
 	samePRBusy := ev.PRKey != "" && s.hasActivePRLocked(id, ev.PRKey)
@@ -141,16 +182,19 @@ func (s *Scheduler) TriggerWebhookContext(ctx context.Context, id string, ev aut
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryQueued, "", ev.EventKey, ev.Summary)
 		s.saveDeliveryLocked(id, d)
 		s.enqueuePendingLocked(id, pendingWebhook{ev: ev, deliveryID: d.ID})
-		s.markSeenLocked(id, ev.EventKey)
-		s.unlock(false)
+		s.incrementHourLocked(id, now)
+		s.markWebhookRecordedLocked(id, ev.EventKey, bodyHash, hasBody)
+		s.unlock(true)
 		base.Status, base.DeliveryID = string(d.Status), d.ID
 		return base, nil
 	}
-	act := s.beginWebhookLocked(a, ev, 0, s.cfg.Now(), "")
+	act := s.beginWebhookLocked(a, ev, 0, now, "")
 	d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDispatched, "", ev.EventKey, ev.Summary)
 	d.RunID = act.run.RunID
 	act.deliveryID = d.ID
 	s.saveDeliveryLocked(id, d)
+	s.incrementHourLocked(id, now)
+	s.markWebhookRecordedLocked(id, ev.EventKey, bodyHash, hasBody)
 	runID := act.run.RunID
 	// Register with s.wg before unlocking so Close() cannot return while this start is pending.
 	s.wg.Add(1)

@@ -396,7 +396,7 @@ func TestRunAutomationToolDeliversATargetAutomation(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := ToolServer(s, LocalZone)
-	res, err := srv.Call(context.Background(), ToolRun, map[string]any{"id": saved.ID}, "")
+	res, err := srv.Call(context.Background(), ToolRun, map[string]any{"id": saved.ID}, "sess-1")
 	if err != nil || !strings.Contains(resultText(res), "Queued delivery") || !strings.Contains(resultText(res), "sess-1") {
 		t.Fatalf("run_automation = (%+v, %v)", res, err)
 	}

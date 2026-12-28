@@ -222,6 +222,21 @@ const maxError = 4 << 10
 // Automation for delivery deduplication across restarts.
 const MaxSeenEvents = 500
 
+// RecentBody is one body hash remembered for events without an EventKey.
+type RecentBody struct {
+	Hash string    `json:"hash"`
+	At   time.Time `json:"at"`
+}
+
+// MaxRecentBodies bounds recent-bodies.json per Automation.
+const MaxRecentBodies = 1000
+
+// RecentBodyWindow is how long a body hash suppresses a duplicate event.
+const RecentBodyWindow = 10 * time.Minute
+
+// WebhookRegexLimit is how much of a webhook body payloadRegex matches.
+const WebhookRegexLimit = 1 << 20
+
 // MaxPRSessions is how many PRKey -> SessionID mappings are retained per
 // Automation so follow-up pushes and comments reuse the same Session for
 // prompt caching.
@@ -245,6 +260,7 @@ const (
 	stateFile         = "state.json"
 	webhookSecretFile = ".webhook-secret"
 	seenEventsFile    = "seen-events.json"
+	recentBodiesFile  = "recent-bodies.json"
 	prSessionsFile    = "pr-sessions.json"
 )
 
@@ -370,10 +386,8 @@ func Validate(a Automation) error {
 		if strings.TrimSpace(a.Schedule) != "" {
 			return invalid("a webhook automation cannot also have a cron schedule")
 		}
-		switch a.WebhookProvider {
-		case "", WebhookProviderGit, WebhookProviderGitHub, WebhookProviderCodeup, WebhookProviderGeneric:
-		default:
-			return invalid("webhook provider %q is not git, github, codeup or generic", a.WebhookProvider)
+		if a.WebhookProvider != "" && !ValidWebhookProvider(a.WebhookProvider) {
+			return invalid("webhook provider %q is not available; choose one of %s", a.WebhookProvider, strings.Join(WebhookProviderNames(), ", "))
 		}
 		if a.MaxConcurrency < 0 || a.MaxConcurrency > MaxAllowedConcurrency {
 			return invalid("max concurrency %d must be between 1 and %d", a.MaxConcurrency, MaxAllowedConcurrency)
@@ -845,6 +859,41 @@ func (s Store) SaveSeenEvents(id string, keys []string) error {
 		return err
 	}
 	return writeAtomic(filepath.Join(s.Folder(id), seenEventsFile), append(b, '\n'))
+}
+
+// RecentBodies reads the recent webhook body hashes of Automation id.
+func (s Store) RecentBodies(id string) ([]RecentBody, error) {
+	if err := checkID(id); err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(filepath.Join(s.Folder(id), recentBodiesFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var list []RecentBody
+	if err := json.Unmarshal(b, &list); err != nil {
+		return nil, nil
+	}
+	return list, nil
+}
+
+// SaveRecentBodies writes the recent webhook body hashes of id, keeping at
+// most MaxRecentBodies newest entries.
+func (s Store) SaveRecentBodies(id string, list []RecentBody) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	if len(list) > MaxRecentBodies {
+		list = list[len(list)-MaxRecentBodies:]
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(s.Folder(id), recentBodiesFile), append(b, '\n'))
 }
 
 // PRSessions reads the PRKey -> PRSession map recorded for Automation id.

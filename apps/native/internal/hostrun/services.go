@@ -200,6 +200,53 @@ func (s *Services) automationTools() hosttools.Server {
 	return automationwork.ToolServerOf(s.Scheduler, automationwork.LocalZone)
 }
 
+func (s *Services) workstreamsNow() *workstream.Coordinator {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Workstreams
+}
+
+// automationToolAccess resolves droi-automations callers and targets through
+// the Workstreams' Coordinator when it is up.
+func (s *Services) automationToolAccess() automationwork.ToolAccess {
+	return automationwork.ToolAccess{
+		Caller: func(sessionID string) automationwork.ToolCaller {
+			ws := s.workstreamsNow()
+			if ws == nil || sessionID == "" {
+				return automationwork.ToolCaller{Role: automationwork.CallerClient, CurrentSessionID: sessionID}
+			}
+			if wsID, ok := ws.IsOrchestrator(sessionID); ok {
+				current, _ := ws.ResolveSession(sessionID)
+				return automationwork.ToolCaller{Role: automationwork.CallerOrchestrator, WorkstreamID: wsID, CurrentSessionID: current}
+			}
+			if wsID, ok := ws.IsAgent(sessionID); ok {
+				current, _ := ws.ResolveSession(sessionID)
+				return automationwork.ToolCaller{Role: automationwork.CallerAgent, WorkstreamID: wsID, CurrentSessionID: current}
+			}
+			return automationwork.ToolCaller{Role: automationwork.CallerClient, CurrentSessionID: sessionID}
+		},
+		Member: func(wsID, sessionID string) bool {
+			ws := s.workstreamsNow()
+			return ws != nil && ws.WorkstreamMember(wsID, sessionID)
+		},
+		Resolve: func(sessionID string) (string, string) {
+			ws := s.workstreamsNow()
+			if ws == nil {
+				return "", "unavailable"
+			}
+			current, state := ws.ResolveSession(sessionID)
+			return current, string(state)
+		},
+		WorkstreamOf: func(sessionID string) string {
+			ws := s.workstreamsNow()
+			if ws == nil {
+				return ""
+			}
+			return ws.WorkstreamOf(sessionID)
+		},
+	}
+}
+
 // takeAutomations takes the Automations' lock and starts their Scheduler,
 // or notes why not; it reports whether it is done trying.
 func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string) bool {
@@ -234,6 +281,7 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 		RunEnded:     func(run automations.Run) { markAutomationRunEnded(h.Times, run) },
 		Deliver:      sessionDeliverer{s: s},
 		RelayAddress: s.relayURL,
+		Access:       s.automationToolAccess(),
 		Log:          logf,
 	})
 	starter.Attach(sched)
