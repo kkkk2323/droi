@@ -14,6 +14,7 @@ import (
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/pkg/defaults"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
@@ -308,8 +309,10 @@ func TestExperimentsSummaryNothingBeatsBaselineAndHidesSpent(t *testing.T) {
 	h.until("discarded hidden", func() bool { return !h.hasText("EXP-001") && h.hasText("EXP-000") })
 }
 
-func TestAgentsPanelCountsLeadWorkerAndStopAllKeepsWaiting(t *testing.T) {
+func TestAgentsPanelCountsLeadAndStopAllKeepsWaiting(t *testing.T) {
 	w := paymentWorkstream()
+	w.Agents[0].ToolMode = string(defaults.DirectOnly)
+	w.Agents[0].ScriptCapable = ptr(false)
 	w.Agents = append(w.Agents, gateway.WorkstreamAgent{
 		SessionID: "orch-1", Title: "Payment migration lead", CreatedAt: w.CreatedAt,
 	})
@@ -325,10 +328,11 @@ func TestAgentsPanelCountsLeadWorkerAndStopAllKeepsWaiting(t *testing.T) {
 	h.openOrchestrator()
 	h.notifyState("agent-1", "waiting_for_tool_confirmation")
 	h.notifyState("agent-2", "thinking")
-	h.until("counts, Lead/Worker and Stop all", func() bool {
+	h.until("counts, Lead, Direct and Stop all", func() bool {
 		_, stop := h.tt.AccessByRole(ui.RoleButton, "Stop all")
 		return h.hasText("1 waiting · 1 working · 1 idle") && stop &&
-			h.textCount("Lead") == 1 && h.textCount("Worker") == 2
+			h.textCount("Lead") == 1 && h.textCount("Direct") == 1 &&
+			h.textCount("Worker") == 0
 	})
 	h.settle()
 	btn := stopAllIcon(t, h)

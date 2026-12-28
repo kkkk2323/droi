@@ -839,7 +839,9 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 					)
 				})
 
-				a.agentRoleBadge(func() bool { return rowMemo.Get().lead })
+				ui.Show(func() bool { return rowMemo.Get().lead }, func() {
+					a.agentRoleBadge()
+				})
 			})
 		})
 

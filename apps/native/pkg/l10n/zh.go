@@ -2063,7 +2063,6 @@ var zh = map[string]string{
 	"%d waiting for input":             "%d 个等待输入",
 	"%d idle":                          "%d 个空闲",
 	"Lead":                             "主控",
-	"Worker":                           "子 Agent",
 	"Stopping…":                        "正在停止…",
 	"Stop all":                         "全部停止",
 	"Stop all working agents?":         "停止所有运行中的 Agent？",
