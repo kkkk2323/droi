@@ -20,12 +20,12 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
-const replyImagesShotReply = "**1. 清洁能源默认态（MMSI `636025511`）**\n" +
-	"![清洁能源默认态](document://evidence/clean-fuel-default.png)\n\n" +
-	"**2. 悬浮提示态（显示绿叶图标 + `燃料类型: LNG双燃料`）**\n" +
-	"![清洁能源悬浮提示态](document://evidence/clean-fuel-hover.png)\n\n" +
-	"**3. 传统燃油对照（MMSI `477765900` / 中远亚丁，`com_fuel_type: 传统燃油`，无树叶标识）**\n" +
-	"![传统燃油对照态](document://evidence/traditional-fuel.png)"
+const replyImagesShotReply = "**1. 默认状态（编号 `DEMO-001`）**\n" +
+	"![默认状态](document://evidence/demo-default.png)\n\n" +
+	"**2. 悬浮提示态（显示图标 + `状态: 示例`）**\n" +
+	"![悬浮提示态](document://evidence/demo-hover.png)\n\n" +
+	"**3. 对照状态（编号 `DEMO-002` / 示例项，`type: 示例`，无图标）**\n" +
+	"![对照状态](document://evidence/demo-compare.png)"
 
 func replyImagesPlaceholderPNG(c color.RGBA) []byte {
 	const w, h = 800, 400
@@ -125,9 +125,9 @@ func TestReplyImagesScreenshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	placeholders := map[string]color.RGBA{
-		"document://evidence/clean-fuel-default.png": {R: 72, G: 142, B: 198, A: 255},
-		"document://evidence/clean-fuel-hover.png":   {R: 76, G: 165, B: 132, A: 255},
-		"document://evidence/traditional-fuel.png":   {R: 170, G: 112, B: 82, A: 255},
+		"document://evidence/demo-default.png": {R: 72, G: 142, B: 198, A: 255},
+		"document://evidence/demo-hover.png":   {R: 76, G: 165, B: 132, A: 255},
+		"document://evidence/demo-compare.png": {R: 170, G: 112, B: 82, A: 255},
 	}
 	load := func(url string) (ui.ImageSource, error) {
 		c, ok := placeholders[url]
@@ -147,18 +147,18 @@ func TestReplyImagesScreenshot(t *testing.T) {
 		before.Frame()
 		after := renderReplyImagesShot(t, c.th, "修改后", false, load)
 		replyImageWait(t, after, "the three reply images", func() bool {
-			return replyImageButton(after, "清洁能源默认态") &&
-				replyImageButton(after, "清洁能源悬浮提示态") &&
-				replyImageButton(after, "传统燃油对照态")
+			return replyImageButton(after, "默认状态") &&
+				replyImageButton(after, "悬浮提示态") &&
+				replyImageButton(after, "对照状态")
 		})
 		after.Frame()
 		failed := renderReplyImagesShot(t, c.th, "加载失败", false, func(string) (ui.ImageSource, error) {
 			return nil, errors.New("not found")
 		})
 		replyImageWait(t, failed, "the three load failures", func() bool {
-			return failed.HasText("图片无法加载：清洁能源默认态") &&
-				failed.HasText("图片无法加载：清洁能源悬浮提示态") &&
-				failed.HasText("图片无法加载：传统燃油对照态")
+			return failed.HasText("图片无法加载：默认状态") &&
+				failed.HasText("图片无法加载：悬浮提示态") &&
+				failed.HasText("图片无法加载：对照状态")
 		})
 		failed.Frame()
 		out := replyImagesSideBySide(before.Image(), after.Image(), failed.Image())
