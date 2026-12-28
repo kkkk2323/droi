@@ -592,7 +592,16 @@ var errNotLocalImage = errors.New("not an image on the computer")
 // through the Daemon, so a reply's screenshot shows over any connection
 // to it. Other images stay their descriptions.
 func (v *View) loadImage(url string) (ui.ImageSource, error) {
-	if v.env.LoadImageFile != nil {
+	if v.env.LoadImage != nil {
+		if src, err := v.env.LoadImage(url); err == nil && src != nil {
+			if v.env.LoadImageFile != nil {
+				if data, name, err := v.env.LoadImageFile(url); err == nil && len(data) > 0 {
+					v.md.rememberImageDrag(url, name, data)
+				}
+			}
+			return src, nil
+		}
+	} else if v.env.LoadImageFile != nil {
 		if data, name, err := v.env.LoadImageFile(url); err == nil && len(data) > 0 {
 			bm, err := DecodeImageBitmap(data)
 			if err != nil {
@@ -600,11 +609,6 @@ func (v *View) loadImage(url string) (ui.ImageSource, error) {
 			}
 			v.md.rememberImageDrag(url, name, data)
 			return bm, nil
-		}
-	}
-	if v.env.LoadImage != nil {
-		if src, err := v.env.LoadImage(url); err == nil && src != nil {
-			return src, nil
 		}
 	}
 	path := attachments.LocalImagePath(url)
