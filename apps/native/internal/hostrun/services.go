@@ -213,7 +213,7 @@ func (s *Services) automationToolAccess() automationwork.ToolAccess {
 		Caller: func(sessionID string) automationwork.ToolCaller {
 			ws := s.workstreamsNow()
 			if ws == nil || sessionID == "" {
-				return automationwork.ToolCaller{Role: automationwork.CallerClient, CurrentSessionID: sessionID}
+				return automationwork.ToolCaller{Role: automationwork.CallerUnavailable}
 			}
 			if wsID, ok := ws.IsOrchestrator(sessionID); ok {
 				current, _ := ws.ResolveSession(sessionID)

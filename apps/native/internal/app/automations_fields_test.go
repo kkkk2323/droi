@@ -65,6 +65,61 @@ func TestGlobalAutomationEditorWebhookFieldsAndValidation(t *testing.T) {
 	}
 }
 
+func TestClearingMaxRunsOnNewWebhookSavesUnlimited(t *testing.T) {
+	fake := newFakeAutomations(t)
+	h := automationsHarness(t, fake, nil)
+	h.tt.Resize(refW, 1500)
+	h.openAutomations()
+	h.click("New automation")
+	h.until("the form", func() bool { return h.finds("Automation name") })
+	h.click("Webhook")
+	h.until("webhook fields", func() bool { return h.finds("Max runs per hour") })
+	clickRole(t, h, ui.RoleTextField, "Automation name")
+	h.tt.Type("Unlimited review")
+	clickRole(t, h, ui.RoleTextField, "Automation prompt")
+	h.tt.Type("Summarize.")
+	clickRole(t, h, ui.RoleTextField, "Max runs per hour")
+	h.tt.Key(ui.Cmd, ui.KeyA)
+	h.tt.Key(0, ui.KeyBackspace)
+	h.frame()
+	h.click("Create automation")
+	h.until("saved unlimited", func() bool {
+		saved, ok := fake.lastSaved()
+		return ok && saved.Name == "Unlimited review"
+	})
+	saved, _ := fake.lastSaved()
+	if saved.MaxRunsPerHour != 0 {
+		t.Fatalf("cleared max runs saved as %d, want unlimited (0)", saved.MaxRunsPerHour)
+	}
+}
+
+func TestGlobalBoundDetailResolvesPreviousIDAndLinksTarget(t *testing.T) {
+	fake := boundAutomationFake(t)
+	fake.list[0].TargetSessionID = "agent-old"
+	w := paymentWorkstream()
+	w.Title = "Payment migration"
+	w.Agents[0].PreviousSessionIDs = []string{"agent-old"}
+	h := automationsHarnessWithWorkstreamsOn(t, workstreamsScenario(), fake, &fakeWorkstreams{list: []gateway.Workstream{w}}, nil)
+	h.tt.Resize(refW, 1200)
+	h.click("Automations")
+	h.until("the automation row", func() bool { return h.hasText("Daily review") })
+	h.click("Daily review")
+	h.until("the resolved target link", func() bool {
+		_, ok := h.tt.AccessByRole(ui.RoleLink, "Payment migration · gRPC endpoints")
+		return ok && h.hasText("Deliver to") && h.hasText("Wake the session")
+	})
+	for _, unwanted := range []string{"up to 2 parallel", "Max parallel runs"} {
+		if h.hasText(unwanted) {
+			t.Errorf("bound target detail shows %q: %q", unwanted, h.tt.Texts())
+		}
+	}
+	clickRole(t, h, ui.RoleLink, "Payment migration · gRPC endpoints")
+	h.until("the target session opens", func() bool {
+		r := h.a.Route()
+		return r.Name == "session" && r.SessionID == "orch-1" && h.a.wsState("ws-1").Active == "agent-1"
+	})
+}
+
 func TestTheEventsStatusFilterNarrowsAndSaysWhenEmpty(t *testing.T) {
 	fake := newFakeAutomations(t)
 	at := time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)

@@ -331,7 +331,7 @@ func (a *App) wsAutomationCreate(p *wsAutomationPanelState) {
 	}
 	gw := a.cfg.Gateway
 	if gw == nil {
-		fail(L("Could not create: %s", "not connected"))
+		fail(L("Could not create: %s", L("not connected")))
 		return
 	}
 	p.acting.Set("create")
@@ -832,7 +832,7 @@ func (a *App) wsAutomationFactWrap(label string, value func() string) {
 func (a *App) wsAutomationFactStyle(label string, value func() string, singleLine bool) {
 	k, t := a.kit, a.kit.T
 	ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Start)).Children(func() {
-		k.Text(label, 12, 20).Style(s.Width(k.Px(98)), s.NoShrink(true), s.TextColor(t.MutedForeground))
+		k.Text(label, 12, 20).Style(s.Width(k.Px(112)), s.NoShrink(true), s.TextColor(t.MutedForeground))
 		kit.TextOf(k, value, 12, 20).Style(s.Grow(1), s.MinWidth(0), s.When(func() bool { return singleLine }, s.SingleLine(true)))
 	})
 }

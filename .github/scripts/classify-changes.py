@@ -62,7 +62,7 @@ RULES = {
         "apps/native/pkg/l10n/**",
         "apps/native/pkg/theme/**",
         "apps/native/internal/llmusage/**",
-        "apps/native/internal/relay/**",
+        "apps/native/pkg/relay/**",
         "apps/native/assets/**",
         "apps/native/go.mod",
         "apps/native/go.sum",

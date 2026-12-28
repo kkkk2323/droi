@@ -141,6 +141,7 @@ func normalizeEvent(ev WebhookEvent) WebhookEvent {
 	ev.URL = cut(oneLine(ev.URL), 500)
 	ev.Summary = cut(oneLine(ev.Summary), 200)
 	ev.EventKey = cut(oneLine(ev.EventKey), 200)
+	ev.PRKey = cut(oneLine(ev.PRKey), 200)
 	return ev
 }
 

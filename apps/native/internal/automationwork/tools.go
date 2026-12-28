@@ -49,7 +49,12 @@ const (
 	orchestratorTarget  = "A Workstream orchestrator can only target its own Workstream and cannot create a global automation."
 	noCurrentSession    = "There is no current session to target."
 	clientTargetLimited = `target_session_id must be "current" or empty.`
+	clientTargetLive    = "target_session_id must name a live Workstream session; leave it empty to create a new-session automation, or use a Workstream session."
+	targetUnavailable   = "Workstream sessions are not available yet."
+	orchestratorMissing = "No live Workstream session has that id on this computer; leave target_session_id empty to create a new-session automation, or choose a live Workstream session."
 )
+
+const unavailableCaller = "Workstream session roles are not available; automation tools are unavailable until the Workstreams start."
 
 func object(props map[string]any, required ...string) map[string]any {
 	s := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
@@ -183,6 +188,9 @@ type listed struct {
 
 func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[string]any, sessionID string) (mcpserver.Result, error) {
 	c := s.toolCaller(sessionID)
+	if c.Role == CallerUnavailable {
+		return mcpserver.Result{}, errors.New(unavailableCaller)
+	}
 	if c.Role == CallerAgent {
 		return mcpserver.Result{}, errors.New(agentsCannotManage)
 	}
@@ -291,10 +299,21 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 				return mcpserver.Result{}, toolError(id, err)
 			}
 			verb := "Delivered"
-			if d.Status == automations.DeliveryQueued {
+			switch d.Status {
+			case automations.DeliveryQueued:
 				verb = "Queued"
+			case automations.DeliveryDispatched:
+				verb = "Dispatched"
+			case automations.DeliverySkipped:
+				verb = "Skipped"
+			case automations.DeliveryFailed:
+				verb = "Failed"
 			}
-			return mcpserver.Text(fmt.Sprintf("%s delivery %s of %s to session %s.", verb, d.ID, id, d.TargetSessionID), false), nil
+			msg := fmt.Sprintf("%s delivery %s of %s to session %s.", verb, d.ID, id, d.TargetSessionID)
+			if (d.Status == automations.DeliverySkipped || d.Status == automations.DeliveryFailed) && d.Reason != "" {
+				msg += " Reason: " + d.Reason + "."
+			}
+			return mcpserver.Text(msg, false), nil
 		}
 		run, err := s.RunNow(ctx, id)
 		if err != nil {
@@ -458,6 +477,12 @@ func (s *Scheduler) prepareToolAutomation(c ToolCaller, args map[string]any, bas
 			return automations.Automation{}, err
 		}
 		next.TargetSessionID = target
+	} else if isUpdate && next.TargetsSession() {
+		// The saved target must still resolve like GatewayHost.Save's; keep a
+		// previous id as stored instead of rewriting an unrelated edit.
+		if _, err := s.resolveToolLiveTarget(next.TargetSessionID, c.Role == CallerClient); err != nil {
+			return automations.Automation{}, err
+		}
 	} else if !isUpdate && c.Role == CallerOrchestrator {
 		return automations.Automation{}, errors.New(orchestratorTarget)
 	}
@@ -525,14 +550,7 @@ func (s *Scheduler) resolveToolTarget(c ToolCaller, raw string) (string, error) 
 		} else if !s.targetInWorkstream(c.WorkstreamID, raw) {
 			return "", errors.New(orchestratorTarget)
 		}
-		if s.cfg.Access.Resolve != nil {
-			current, state := s.resolveTarget(target)
-			if state != "" || current == "" {
-				return "", errors.New("That session is not available for delivery.")
-			}
-			target = current
-		}
-		return target, nil
+		return s.resolveToolLiveTarget(target, false)
 	}
 	if raw == "" {
 		return "", nil
@@ -541,9 +559,29 @@ func (s *Scheduler) resolveToolTarget(c ToolCaller, raw string) (string, error) 
 		if c.CurrentSessionID == "" {
 			return "", errors.New(noCurrentSession)
 		}
-		return c.CurrentSessionID, nil
+		return s.resolveToolLiveTarget(c.CurrentSessionID, true)
 	}
 	return "", errors.New(clientTargetLimited)
+}
+
+// resolveToolLiveTarget checks a target through the same ResolveSession
+// path the Gateway uses; Phase 1 accepts only live Workstream sessions.
+func (s *Scheduler) resolveToolLiveTarget(target string, clientCurrent bool) (string, error) {
+	if s.cfg.Access.Resolve == nil {
+		return "", errors.New(targetUnavailable)
+	}
+	current, state := s.resolveTarget(target)
+	if state == "" && current != "" {
+		return current, nil
+	}
+	switch state {
+	case "target_archived", "workstream_archived", "unavailable":
+		return "", errors.New(targetRefusal(state))
+	}
+	if clientCurrent {
+		return "", errors.New(clientTargetLive)
+	}
+	return "", errors.New(orchestratorMissing)
 }
 
 // policyFields are the run-affecting fields a tool update must compare as

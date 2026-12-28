@@ -26,7 +26,7 @@ func p1bAccess() ToolAccess {
 		},
 		WorkstreamOf: func(id string) string {
 			switch id {
-			case "orch-1", "orch-old", "agent-1", "agent-old":
+			case "orch-1", "orch-old", "agent-1", "agent-old", "archived-1":
 				return "ws-1"
 			case "other-1":
 				return "ws-2"
@@ -36,7 +36,7 @@ func p1bAccess() ToolAccess {
 		Member: func(wsID, id string) bool {
 			if wsID == "ws-1" {
 				switch id {
-				case "orch-1", "orch-old", "agent-1", "agent-old":
+				case "orch-1", "orch-old", "agent-1", "agent-old", "archived-1":
 					return true
 				}
 			}
@@ -53,8 +53,10 @@ func p1bAccess() ToolAccess {
 				return "agent-1", ""
 			case "archived-1":
 				return "archived-1", "target_archived"
+			case "orch-1", "agent-1", "other-1":
+				return id, ""
 			}
-			return id, ""
+			return "", "not_found"
 		},
 	}
 }
@@ -149,7 +151,7 @@ func TestToolCreateTargetRulesAndSecrets(t *testing.T) {
 
 	text, err = callAs(t, h, "client-1", ToolCreate, map[string]any{
 		"name": "Client hook", "prompt": "Triage.", "trigger": "webhook", "webhook_provider": "generic",
-		"target_session_id": "current", "delivery_mode": "wake", "payload_filter": `"status":"firing"`, "max_runs_per_hour": float64(7),
+		"delivery_mode": "wake", "payload_filter": `"status":"firing"`, "max_runs_per_hour": float64(7),
 	})
 	if err != nil {
 		t.Fatalf("client webhook: %v", err)
@@ -169,18 +171,32 @@ func TestToolCreateTargetRulesAndSecrets(t *testing.T) {
 		t.Fatalf("response leaked secret? %q secret=%q err=%v", text, secret, err)
 	}
 	it, _ = h.s.Get("client-hook")
-	if it.TargetSessionID != "client-1" || it.TriggerMode != automations.TriggerModeWebhook || it.WebhookProvider != "generic" ||
+	if it.TargetSessionID != "" || it.TriggerMode != automations.TriggerModeWebhook || it.WebhookProvider != "generic" ||
 		it.PayloadRegex != `"status":"firing"` || it.MaxRunsPerHour != 7 || it.DeliveryMode != "" {
 		t.Fatalf("client webhook saved %+v", it)
 	}
+	// A normal non-Workstream client session cannot target "current".
+	if _, err := callAs(t, h, "client-1", ToolCreate, map[string]any{
+		"name": "Client target", "prompt": "Triage.", "schedule": "0 9 * * *", "target_session_id": "current",
+	}); err == nil || !strings.Contains(err.Error(), "leave it empty") {
+		t.Fatalf("client current target = %v", err)
+	}
 
-	// Default max runs per hour for tool-created webhook automations.
+	// Default max runs per hour for tool-created webhook automations; an
+	// explicit 0 means no limit.
 	text, err = callAs(t, h, "client-1", ToolCreate, map[string]any{"name": "Default cap", "prompt": "Go.", "trigger": "webhook", "webhook_provider": "generic"})
 	if err != nil {
 		t.Fatalf("default cap: %v", err)
 	}
 	if it, _ := h.s.Get("default-cap"); it.MaxRunsPerHour != 10 {
 		t.Fatalf("default max runs = %d", it.MaxRunsPerHour)
+	}
+	text, err = callAs(t, h, "client-1", ToolCreate, map[string]any{"name": "Unlimited", "prompt": "Go.", "trigger": "webhook", "webhook_provider": "generic", "max_runs_per_hour": float64(0)})
+	if err != nil {
+		t.Fatalf("explicit unlimited cap: %v", err)
+	}
+	if it, _ := h.s.Get("unlimited"); it.MaxRunsPerHour != 0 {
+		t.Fatalf("explicit unlimited max runs = %d", it.MaxRunsPerHour)
 	}
 	// Without Relay only the path appears and the hint points to the page.
 	h.s.cfg.RelayAddress = nil
@@ -222,8 +238,8 @@ func TestToolCreateTargetRulesAndSecrets(t *testing.T) {
 	if _, err := callAs(t, h, "orch-1", ToolCreate, map[string]any{"name": "Other target", "prompt": "P", "schedule": "0 9 * * *", "target_session_id": "other-1"}); err == nil {
 		t.Fatal("orchestrator targeted another Workstream")
 	}
-	if _, err := callAs(t, h, "orch-1", ToolCreate, map[string]any{"name": "Archived", "prompt": "P", "schedule": "0 9 * * *", "target_session_id": "archived-1"}); err == nil {
-		t.Fatal("orchestrator targeted an archived session")
+	if _, err := callAs(t, h, "orch-1", ToolCreate, map[string]any{"name": "Archived", "prompt": "P", "schedule": "0 9 * * *", "target_session_id": "archived-1"}); err == nil || !strings.Contains(err.Error(), "archived") {
+		t.Fatalf("orchestrator targeted an archived session: %v", err)
 	}
 	if _, err := callAs(t, h, "orch-1", ToolCreate, map[string]any{"name": "OrchNotice", "prompt": "P", "schedule": "0 9 * * *", "target_session_id": "current", "delivery_mode": "notice"}); err == nil {
 		t.Fatal("orchestrator set notice")
@@ -267,6 +283,9 @@ func TestToolUpdateFourLayers(t *testing.T) {
 	}
 	if it, _ := h.s.Get(globalSchedule.ID); it.Prompt != "Changed." || it.WorkingDirectory != "/tmp/b" || it.Model != "other-model" || it.Autonomy != "low" {
 		t.Fatalf("client schedule saved %+v", it)
+	}
+	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": globalSchedule.ID, "target_session_id": "current"}); err == nil || !strings.Contains(err.Error(), "leave it empty") {
+		t.Fatalf("client update target current = %v", err)
 	}
 	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": globalSchedule.ID, "autonomy": ""}); err == nil {
 		t.Fatal("client cleared autonomy")
@@ -328,9 +347,10 @@ func TestToolUpdateFourLayers(t *testing.T) {
 		}
 	}
 
-	// Client ownership: can manage its own target automation, not a Workstream one.
-	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": clientTarget.ID, "name": "My target"}); err != nil {
-		t.Fatalf("client own target: %v", err)
+	// Client ownership: a legacy target outside a Workstream no longer
+	// validates, and a Workstream automation is not the client's.
+	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": clientTarget.ID, "name": "My target"}); err == nil || !strings.Contains(err.Error(), "live Workstream session") {
+		t.Fatalf("client legacy target update = %v", err)
 	}
 	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": targetOwn.ID, "name": "Stolen"}); err == nil {
 		t.Fatal("client edited a Workstream automation")
@@ -371,6 +391,52 @@ func TestToolUpdateFourLayers(t *testing.T) {
 	// Notice cannot be changed by tools.
 	if _, err := callAs(t, h, "client-1", ToolUpdate, map[string]any{"id": targetOwn.ID, "delivery_mode": "wake"}); err == nil {
 		t.Fatal("notice changed or unowned target edited")
+	}
+}
+
+func TestUnavailableCallerIsRefused(t *testing.T) {
+	h := setupToolHarness(t)
+	h.s.cfg.Access = ToolAccess{Caller: func(string) ToolCaller { return ToolCaller{} }}
+	for _, tool := range []string{ToolList, ToolCreate, ToolUpdate, ToolPause, ToolRun} {
+		if _, err := callAs(t, h, "orch-1", tool, map[string]any{"id": "x", "name": "x", "prompt": "p", "schedule": "0 9 * * *", "paused": true}); err == nil ||
+			!strings.Contains(err.Error(), "roles are not available") {
+			t.Errorf("%s with unavailable caller = %v", tool, err)
+		}
+	}
+	h.s.cfg.Access = ToolAccess{Caller: func(string) ToolCaller {
+		return ToolCaller{Role: CallerClient, CurrentSessionID: "client-1"}
+	}}
+	if _, err := callAs(t, h, "client-1", ToolCreate, map[string]any{
+		"name": "No resolver", "prompt": "P", "schedule": "0 9 * * *", "target_session_id": "current",
+	}); err == nil || !strings.Contains(err.Error(), "not available") {
+		t.Fatalf("target without Resolve = %v", err)
+	}
+}
+
+func TestRunAutomationToolReportsTargetDeliveryStatus(t *testing.T) {
+	h := setupToolHarness(t)
+	a := h.save(automations.Automation{Name: "Target", Schedule: "0 9 * * *", Prompt: "Go.", TargetSessionID: "agent-1"})
+	for _, tc := range []struct {
+		status, reason, want, not string
+	}{
+		{"queued", "", "Queued delivery", ""},
+		{"dispatched", "", "Dispatched delivery", ""},
+		{"skipped", "not_found", "Skipped delivery", "Delivered"},
+		{"failed", "target_archived", "Failed delivery", "Delivered"},
+	} {
+		h.s.cfg.Deliver = &fakeDeliverer{fn: func(context.Context, EventDelivery) (string, string) {
+			return tc.status, tc.reason
+		}}
+		text, err := callAs(t, h, "orch-1", ToolRun, map[string]any{"id": a.ID})
+		if err != nil {
+			t.Fatalf("run %s: %v", tc.status, err)
+		}
+		if !strings.Contains(text, tc.want) || tc.not != "" && strings.Contains(text, tc.not) {
+			t.Errorf("run %s = %q", tc.status, text)
+		}
+		if tc.reason != "" && !strings.Contains(text, tc.reason) {
+			t.Errorf("run %s missing reason = %q", tc.status, text)
+		}
 	}
 }
 

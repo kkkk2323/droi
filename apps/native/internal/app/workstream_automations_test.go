@@ -170,6 +170,35 @@ func TestWorkstreamAutomationsTabListsFiltersAndQuickPause(t *testing.T) {
 	h.shot("events-p1b-workstream-automations")
 }
 
+func TestWorkstreamWebhookCreateClearingMaxRunsMeansUnlimited(t *testing.T) {
+	h, auto := workstreamAutomationsHarness(t)
+	openWsAutomationsTab(t, h)
+	h.until("list", func() bool { return h.hasText("Alert triage") })
+	clickRole(t, h, ui.RoleButton, "New automation")
+	h.until("in-workstream create form", func() bool { return h.finds("Automation name") })
+	h.tt.Resize(1440, 1100)
+	h.frame()
+	clickRole(t, h, ui.RoleTextField, "Automation name")
+	h.tt.Type("Unlimited hook")
+	clickRole(t, h, ui.RoleTextField, "Automation prompt")
+	h.tt.Type("Handle the event.")
+	h.click("Webhook")
+	h.until("webhook fields", func() bool { return h.finds("Payload filter (regex)") && h.finds("Max runs per hour") })
+	clickRole(t, h, ui.RoleTextField, "Max runs per hour")
+	h.tt.Key(ui.Cmd, ui.KeyA)
+	h.tt.Key(0, ui.KeyBackspace)
+	h.frame()
+	clickRole(t, h, ui.RoleButton, "Create automation")
+	h.until("created unlimited", func() bool {
+		saved, ok := auto.lastSaved()
+		return ok && saved.Name == "Unlimited hook"
+	})
+	saved, _ := auto.lastSaved()
+	if saved.MaxRunsPerHour != 0 || saved.TargetSessionID != "orch-1" || saved.TriggerMode != automations.TriggerModeWebhook {
+		t.Fatalf("saved unlimited = %+v", saved)
+	}
+}
+
 func TestWorkstreamAutomationsDetailLinksEditAndDelete(t *testing.T) {
 	h, auto := workstreamAutomationsHarness(t)
 	openWsAutomationsTab(t, h)

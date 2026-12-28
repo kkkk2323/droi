@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -133,11 +134,7 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 			base.Status, base.Reason, base.DeliveryID = string(d.Status), d.Reason, d.ID
 			return base, nil
 		}
-		match := body
-		if len(match) > automations.WebhookRegexLimit {
-			match = match[:automations.WebhookRegexLimit]
-		}
-		if !re.Match(match) {
+		if !re.Match(webhookRegexBody(body)) {
 			d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryFiltered, "payload did not match the filter", ev.EventKey, ev.Summary)
 			return record(d), nil
 		}
@@ -205,6 +202,19 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 	}()
 	base.Status, base.RunID, base.DeliveryID = string(d.Status), runID, d.ID
 	return base, nil
+}
+
+// webhookRegexBody is the first 1 MiB of body used by payloadRegex,
+// backed up to a UTF-8 rune boundary when the limit splits a multi-byte rune.
+func webhookRegexBody(body []byte) []byte {
+	if len(body) <= automations.WebhookRegexLimit {
+		return body
+	}
+	n := automations.WebhookRegexLimit
+	for n > 0 && automations.WebhookRegexLimit-n < 3 && !utf8.RuneStart(body[n]) {
+		n--
+	}
+	return body[:n]
 }
 
 // willQueueLocked reports whether ev can join the pending queue: a

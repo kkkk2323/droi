@@ -260,7 +260,7 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 						a.setWsState(wsID, func(u *workstreamUI) { u.Panel = name })
 					}).Children(func() {
 						if name == panelAutomations {
-							k.Icon(icon, 12, t.MutedForeground)
+							k.Icon(icon, 12, s.Color{})
 						}
 						k.Text(title, k.Dense(11, 12), k.Dense(16, 18)).Style(s.SingleLine(true), s.When(on, s.FontWeight(s.Medium)))
 					})

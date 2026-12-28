@@ -167,8 +167,8 @@ func (s *Scheduler) RecordWebhookSkipped(id, reason, summary string) {
 	s.saveDeliveryLocked(id, d)
 }
 
-// RecordWebhookFailed records a webhook delivery that failed before
-// admission, such as an unknown provider or a panicking one. A final failed
+// RecordWebhookFailed records a webhook delivery that failed after a
+// successful verification, such as a provider parse panic. A final failed
 // delivery records its event key or body hash for deduplication.
 func (s *Scheduler) RecordWebhookFailed(id, reason, summary, eventKey string, body []byte) {
 	s.mu.Lock()

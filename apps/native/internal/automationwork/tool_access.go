@@ -7,6 +7,9 @@ const (
 	CallerClient       CallerRole = "client"
 	CallerOrchestrator CallerRole = "orchestrator"
 	CallerAgent        CallerRole = "agent"
+	// CallerUnavailable is a caller whose Workstream role cannot be read:
+	// the Coordinator is not ready or the call has no session id.
+	CallerUnavailable CallerRole = "unavailable"
 )
 
 // ToolCaller is a tool call's caller as the Host knows it.
@@ -36,7 +39,7 @@ func (s *Scheduler) toolCaller(sessionID string) ToolCaller {
 	if s.cfg.Access.Caller != nil {
 		c := s.cfg.Access.Caller(sessionID)
 		if c.Role == "" {
-			c.Role = CallerClient
+			c.Role = CallerUnavailable
 		}
 		if c.CurrentSessionID == "" && c.Role == CallerClient {
 			c.CurrentSessionID = sessionID

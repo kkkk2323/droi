@@ -710,33 +710,48 @@ func (a *App) loadTargetSessions() {
 	}()
 }
 
-// targetLabel is a delivery target's readable name: the Workstream and the
-// orchestrator or agent, else the Session's title, else a short id.
-func (a *App) targetLabel(id string) string {
+// targetInfo is a delivery target's readable name and the current Session
+// to open for it: the Workstream and the orchestrator or agent (including
+// Previous IDs), else the Session's title, else a short id with no link.
+func (a *App) targetInfo(id string) (label, current string) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return ""
+		return "", ""
 	}
 	for _, w := range a.automations.targetsSig.Get() {
 		title := trimOr(w.Title, w.ID)
-		if w.OrchestratorID == id {
-			return title + " · " + L("Orchestrator")
+		if w.OrchestratorID == id || slices.Contains(w.PreviousOrchestratorIDs, id) {
+			current = w.OrchestratorID
+			if current == "" {
+				current = id
+			}
+			return title + " · " + L("Orchestrator"), current
 		}
 		for _, ag := range w.Agents {
-			if ag.SessionID == id {
-				return title + " · " + trimOr(ag.Title, ag.SessionID)
+			if ag.SessionID == id || slices.Contains(ag.PreviousSessionIDs, id) {
+				current = ag.SessionID
+				if current == "" {
+					current = id
+				}
+				return title + " · " + trimOr(ag.Title, ag.SessionID), current
 			}
 		}
 	}
 	if s := findSummary(a.allListed(), id); s != nil {
 		if title := strings.TrimSpace(s.Title); title != "" {
-			return title
+			return title, id
 		}
 	}
 	if len(id) <= 12 {
-		return id
+		return id, ""
 	}
-	return id[:8] + "…"
+	return id[:8] + "…", ""
+}
+
+// targetLabel is targetInfo's readable name alone.
+func (a *App) targetLabel(id string) string {
+	label, _ := a.targetInfo(id)
+	return label
 }
 
 // automationTrouble is what went wrong with a request of the Automation
@@ -2113,6 +2128,9 @@ func (a *App) automationView(id string) {
 			a.fact(L("Trigger"), func() {
 				kit.TextOf(k, func() string {
 					e := cur()
+					if e.TargetSessionID != "" {
+						return L("Webhook · %s", webhookProviderLabel(e.WebhookProvider))
+					}
 					conc := e.MaxConcurrency
 					if conc <= 0 {
 						conc = automations.DefaultWebhookConcurrency
@@ -2260,9 +2278,22 @@ func (a *App) automationView(id string) {
 	})
 	ui.Show(func() bool { return cur().TargetSessionID != "" }, func() {
 		a.fact(L("Deliver to"), func() {
-			kit.TextOf(k, func() string { return a.targetLabel(cur().TargetSessionID) }, 13, 20).Style(
-				s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
-			)
+			ui.DynamicOn(func() string {
+				label, current := a.targetInfo(cur().TargetSessionID)
+				return label + "\x00" + current
+			}, func(encoded string) {
+				label, current, _ := strings.Cut(encoded, "\x00")
+				if current == "" {
+					k.Text(label, 13, 20).Style(s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
+					return
+				}
+				b := ui.ButtonBase().Role(ui.RoleLink).Label(label).
+					OnClick(func() { a.Go(Route{Name: "session", SessionID: current}) }).
+					Style(s.Padding(0), s.Height(k.Px(20)), s.AlignSelf(s.Start), s.Cursor(s.CursorPointer))
+				b.Children(func() {
+					k.Text(label, 13, 20).Style(s.TextColor(t.Tint), s.SingleLine(true))
+				})
+			})
 		})
 		a.fact(L("Delivery"), func() {
 			kit.TextOf(k, func() string { return deliveryModeLabel(cur().DeliveryMode) }, 13, 20).Style(s.SingleLine(true))
@@ -3247,15 +3278,8 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 			in.MaxConcurrency = conc
 		}
 		in.PayloadRegex = payloadRegex
-		if maxRunsRaw == "" {
-			if e == nil {
-				in.MaxRunsPerHour = automations.DefaultMaxRunsPerHour
-			} else {
-				in.MaxRunsPerHour = 0
-			}
-		} else {
-			in.MaxRunsPerHour = maxRuns
-		}
+		// An empty field means no limit; a new form is prefilled with 10.
+		in.MaxRunsPerHour = maxRuns
 	} else {
 		in.Timezone = ui.Untrack(f.zone)
 	}
@@ -3281,7 +3305,7 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 	}
 	createdNotice := L("Created. It runs on its schedule, and Run now starts one at once.")
 	if isWebhook {
-		createdNotice = L("Created. Copy the webhook URL and secret below to connect GitHub or Codeup.")
+		createdNotice = L("Created. Copy the webhook URL and secret below to connect your webhook source.")
 	}
 	a.act("", l10n.N("create"), createdNotice, save, opened)
 }
