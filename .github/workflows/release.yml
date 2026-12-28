@@ -13,7 +13,7 @@ permissions:
 # the app to install itself. The Electron Desktop Shell is deprecated and gets no more updates.
 jobs:
   validate:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -50,10 +50,10 @@ jobs:
           node-version: 24
           cache: 'pnpm'
 
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go-fast
         with:
-          go-version-file: apps/native/go.mod
-          cache-dependency-path: apps/native/go.sum
+          cache-scope: native-macos
+          save-gocache: 'false'
 
       - run: pnpm install --frozen-lockfile
 
