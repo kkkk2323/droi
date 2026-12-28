@@ -42,6 +42,18 @@ type Config struct {
 	Log          func(string)
 	Now          func() time.Time
 	Wake         WakeConfig
+	// VisualCapture reports what droid's visual capture gives the Sessions
+	// started here; nil means VisualCaptureDroid.
+	VisualCapture func() VisualCapture
+}
+
+// visualCapture is what droid's visual capture gives the Sessions started
+// now.
+func (c *Coordinator) visualCapture() VisualCapture {
+	if c.cfg.VisualCapture == nil {
+		return VisualCaptureDroid
+	}
+	return c.cfg.VisualCapture()
 }
 
 const childWatchInterval = 2 * time.Second
@@ -363,7 +375,7 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 		ModelID:                  strings.TrimSpace(in.Model),
 		ReasoningEffort:          protocol.ReasoningEffort(strings.TrimSpace(in.ReasoningEffort)),
 		Tags:                     []protocol.SessionTag{orchestratorTag(w)},
-		SystemPrompt:             OrchestratorPrompt(title, workspace, shared, isGitRepo(ctx, workspace)),
+		SystemPrompt:             OrchestratorPrompt(title, workspace, shared, isGitRepo(ctx, workspace), c.visualCapture()),
 		DisabledTools:            orchestratorHidden(),
 		DisableInactivityTimeout: true,
 	})
@@ -1022,7 +1034,7 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 		ReasoningEffort:          protocol.ReasoningEffort(effort),
 		AutonomyLevel:            autonomy,
 		Tags:                     []protocol.SessionTag{agentTag(w.ID, orch, model, effort)},
-		SystemPrompt:             AgentPrompt(title, wsTitle, c.SharedFolder(w.ID), at),
+		SystemPrompt:             AgentPrompt(title, wsTitle, c.SharedFolder(w.ID), at, c.visualCapture()),
 		Worktree:                 repo,
 		WorktreeNewBranch:        at.Branch,
 		DisabledTools:            agentHidden(),
