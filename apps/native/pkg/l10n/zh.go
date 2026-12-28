@@ -129,6 +129,8 @@ var zh = map[string]string{
 	"Click to enlarge":                       "点击放大",
 	"Image":                                  "图片",
 	"Enlarged image":                         "放大的图片",
+	"Couldn't load image":                    "图片无法加载",
+	"Couldn't load image: %s":                "图片无法加载：%s",
 	"Automations did not load: %s":           "自动化加载失败：%s",
 	"Autonomy":                               "Autonomy",
 	"Autonomy after approval":                "批准后的 Autonomy",

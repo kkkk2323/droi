@@ -83,7 +83,7 @@ type Markdown struct {
 
 	appearance kit.Appearance
 	opts       map[MarkdownStyle]*markdown.Options
-	images     sync.Map // url → ui.ImageSource
+	images     sync.Map // url → *mdImageEntry
 	roomSig    *ui.Signal[mdRoom]
 
 	statMu    sync.Mutex
@@ -445,45 +445,46 @@ func (m *Markdown) enlargeableImage(k *kit.Kit, url, alt, title string, pending 
 			ui.Text(label).Style(s.TextColor(k.T.MutedForeground), s.FontSize(em*0.875))
 		})
 	}
-	if pending || url == "" {
+	failed := func() {
+		ui.Text(imageLoadFailureText(alt)).Style(
+			s.TextColor(k.T.MutedForeground), s.FontSize(em*0.875),
+		)
+	}
+	if pending || url == "" || !imageURLSupported(url) {
 		placeholder()
 		return
 	}
 	loaded := ui.NewAsync(func() string { return url }, func(_ context.Context, u string) (*ui.Bitmap, error) {
-		if cached, ok := m.images.Load(u); ok {
-			bm, _ := cached.(*ui.Bitmap)
-			return bm, nil
-		}
-		src, err := m.Load(u)
-		if err != nil {
-			m.images.Store(u, (*ui.Bitmap)(nil))
-			return nil, nil
-		}
-		bm, _ := src.(*ui.Bitmap)
-		m.images.Store(u, bm)
-		if bm != nil && o != nil {
+		bm, err := m.loadBitmap(u)
+		if err == nil && bm != nil && o != nil {
 			// Share the decoded bitmap with MyGo's markdown image cache so mixed
 			// paragraphs referencing the same URL render without reloading.
 			o.SetImage(u, bm)
 		}
-		return bm, nil
+		return bm, err
 	})
-	ui.DynamicOn(func() *ui.Bitmap { return loaded.Get() }, func(bm *ui.Bitmap) {
-		if bm == nil {
-			placeholder()
-			return
-		}
-		w, h := bm.Size()
-		tip := title
-		if tip == "" {
-			tip = l10n.L("Click to enlarge")
-		}
-		st := s.Of(s.Cursor(s.CursorPointer), s.Radius(em*0.3), s.MaxWidth(s.Percent(100)))
-		if w > 0 && h > 0 {
-			st = s.Of(st, s.Height(s.Auto), s.AspectRatio(float32(w)/float32(h)))
-		}
-		ui.Image(bm).Label(alt).Role(ui.RoleButton).Focusable().Tooltip(tip).Style(st).OnClick(func() {
-			m.Enlarge(bm, alt)
+	ui.Errored(func(_ error, _ func()) {
+		failed()
+	}, func() {
+		ui.Loading(placeholder, func() {
+			ui.DynamicOn(func() *ui.Bitmap { return loaded.Get() }, func(bm *ui.Bitmap) {
+				if bm == nil {
+					failed()
+					return
+				}
+				w, h := bm.Size()
+				tip := title
+				if tip == "" {
+					tip = l10n.L("Click to enlarge")
+				}
+				st := s.Of(s.Cursor(s.CursorPointer), s.Radius(em*0.3), s.MaxWidth(s.Percent(100)))
+				if w > 0 && h > 0 {
+					st = s.Of(st, s.Height(s.Auto), s.AspectRatio(float32(w)/float32(h)))
+				}
+				ui.Image(bm).Label(alt).Role(ui.RoleButton).Focusable().Tooltip(tip).Style(st).OnClick(func() {
+					m.Enlarge(bm, alt)
+				})
+			})
 		})
 	})
 }
@@ -512,10 +513,11 @@ func imagesOnly(in []parser.Inline) bool {
 // reply's entire lifetime (flipping done from false to true when complete),
 // or markdown.View for already-complete Markdown.
 func markdownText(src func() string, done func() bool, o *markdown.Options, startStreaming bool) *markdown.ViewElement {
+	wrapped := func() string { return splitStandaloneImageLines(src(), o.Extensions) }
 	if startStreaming {
-		return markdown.Stream(src, done, o)
+		return markdown.Stream(wrapped, done, o)
 	}
-	return markdown.View(src, o)
+	return markdown.View(wrapped, o)
 }
 
 type replySegItem struct {
@@ -551,7 +553,7 @@ func (v *View) reply(text string, style MarkdownStyle) {
 	k := v.kit()
 	o := v.md.Options(k, style)
 	if !jsonrender.NeedsSplit(text) {
-		markdown.View(text, o)
+		markdown.View(splitStandaloneImageLines(text, o.Extensions), o)
 		return
 	}
 	v.replySegments(text, o, false)
