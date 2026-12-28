@@ -728,8 +728,20 @@ func TestPRURLParsingSupportsCodeupChangeLinksAndLinkOnlyVisual(t *testing.T) {
 	if got := normalizePRURL(codeup); got != normalized {
 		t.Fatalf("normalizePRURL codeup = %q, want %q", got, normalized)
 	}
-	if got := prNumberFromURL(codeup); got != 42 {
-		t.Fatalf("prNumberFromURL codeup = %d, want 42", got)
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{codeup, 42},
+		{"https://codeup.example.com/example-org/example-repo/change/42?foo=/pull/7", 42},
+		{"https://github.com/example-org/example-repo/pull/7?x=/change/99", 7},
+	} {
+		if got := prNumberFromURL(tc.raw); got != tc.want {
+			t.Fatalf("prNumberFromURL(%q) = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+	if got := (workstreamPR{URL: normalized, RawURL: codeup}).openURL(); got != codeup {
+		t.Fatalf("openURL = %q, want original %q", got, codeup)
 	}
 	if got := prRepoSlug(codeup); got != "codeup.example.com/example-org/example-repo" {
 		t.Fatalf("prRepoSlug codeup = %q", got)
@@ -745,6 +757,12 @@ func TestPRURLParsingSupportsCodeupChangeLinksAndLinkOnlyVisual(t *testing.T) {
 	}
 	if !isPRStatusURL("https://gitlab.example.com/example-org/example-repo/-/merge_requests/9") {
 		t.Fatal("GitLab merge request must be queried for status")
+	}
+	if !isPRStatusURL("https://github.enterprise.example.com/example-org/example-repo/pull/7") {
+		t.Fatal("GitHub Enterprise pull request must be queried for status")
+	}
+	if !isCodeupURL("https://codeup.example.com/example-org/example-repo/change/42") || isCodeupURL("https://docs.example.com/guide/change/42") {
+		t.Fatal("Codeup host classification is wrong")
 	}
 
 	tokens := theme.Of(theme.Light)
@@ -768,7 +786,7 @@ func TestPRPanelShowsCodeupChangeLinkAsLinkOnlyWithoutDaemonLookup(t *testing.T)
 	}
 	const (
 		githubURL = "https://github.com/example-org/example-repo/pull/7"
-		codeupURL = "https://codeup.example.com/example-org/example-repo/change/12"
+		codeupURL = "https://codeup.example.com/example-org/example-repo/change/12?tab=notes#diff"
 	)
 	fake := &fakeWorkstreams{
 		list: []gateway.Workstream{w},
@@ -835,4 +853,121 @@ func TestPRPanelShowsCodeupChangeLinkAsLinkOnlyWithoutDaemonLookup(t *testing.T)
 	h.until("Codeup link opened", func() bool {
 		return slices.Contains(h.tt.OpenedURLs(), codeupURL)
 	})
+}
+
+// A GitHub Enterprise /pull/<n> link is still queried by the Daemon for its
+// status instead of becoming Link only.
+func TestPRPanelQueriesGitHubEnterprisePullRequest(t *testing.T) {
+	w := paymentWorkstream()
+	for i := range w.Agents {
+		w.Agents[i].Branch = ""
+		w.Agents[i].LastReport = nil
+	}
+	const enterpriseURL = "https://github.enterprise.example.com/example-org/example-repo/pull/7"
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{w},
+		tasks: []gateway.WorkstreamTask{{
+			ID: "TASK-1", Title: "Enterprise PR", Status: "in_review",
+			Links: []gateway.WorkstreamTaskLink{{Type: "pr_url", Value: enterpriseURL, Label: "#7"}},
+		}},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	var mu sync.Mutex
+	var lookedUp []string
+	num7 := float64(7)
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			switch s := sv.(type) {
+			case *protocol.DaemonPullRequestSubjectURL:
+				mu.Lock()
+				lookedUp = append(lookedUp, s.URL)
+				mu.Unlock()
+				if s.URL == enterpriseURL {
+					statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+						Subject: lk.Subject,
+						Record: &protocol.DaemonPullRequestRecord{
+							State:  protocol.DaemonPullRequestStateOpen,
+							URL:    s.URL,
+							Title:  "Enterprise change",
+							Number: &num7,
+						},
+					})
+				}
+			case *protocol.DaemonPullRequestSubjectBranch:
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record:  &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateNone},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("enterprise PR shown with Daemon state", func() bool {
+		return h.finds("#7 Enterprise change, Open")
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Contains(lookedUp, enterpriseURL) {
+		t.Fatalf("GitHub Enterprise URL not sent to Daemon: %v", lookedUp)
+	}
+}
+
+// Untrusted prose keeps Codeup /change/ links but never treats a docs
+// /change/<n> link as a pull request.
+func TestPRPanelProseIgnoresNonCodeupChangeLinks(t *testing.T) {
+	w := paymentWorkstream()
+	for i := range w.Agents {
+		w.Agents[i].Branch = ""
+		w.Agents[i].LastReport = nil
+	}
+	w.Agents[0].LastReport = &gateway.WorkstreamReport{
+		Kind: "done",
+		Text: "See https://codeup.example.com/example-org/example-repo/change/12 and https://docs.example.com/guide/change/42",
+		At:   w.CreatedAt,
+	}
+	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{w}}, nil)
+	var mu sync.Mutex
+	var lookedUp []string
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		var statuses []protocol.DaemonPullRequestStatusResult
+		for _, lk := range p.Lookups {
+			sv, err := lk.Subject.Value()
+			if err != nil {
+				continue
+			}
+			switch s := sv.(type) {
+			case *protocol.DaemonPullRequestSubjectURL:
+				mu.Lock()
+				lookedUp = append(lookedUp, s.URL)
+				mu.Unlock()
+			case *protocol.DaemonPullRequestSubjectBranch:
+				statuses = append(statuses, protocol.DaemonPullRequestStatusResult{
+					Subject: lk.Subject,
+					Record:  &protocol.DaemonPullRequestRecord{State: protocol.DaemonPullRequestStateNone},
+				})
+			}
+		}
+		return &protocol.ResolvePullRequestStatusesResult{Statuses: statuses}, nil
+	}
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("Codeup prose link shown", func() bool {
+		return h.finds("example-org/example-repo#12, Link only")
+	})
+	h.settle()
+	if h.hasText("guide#42") || h.finds("guide#42, Link only") {
+		t.Fatalf("non-Codeup /change/ prose link shown as PR: %q", h.tt.Texts())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(lookedUp) != 0 {
+		t.Fatalf("LinkOnly prose links sent to Daemon: %v", lookedUp)
+	}
 }

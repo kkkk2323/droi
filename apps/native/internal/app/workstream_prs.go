@@ -38,6 +38,7 @@ const (
 // workstreamPR is one pull request associated with a Workstream agent.
 type workstreamPR struct {
 	URL        string
+	RawURL     string // original link with query and fragment, when known
 	Number     int
 	Title      string
 	State      string // "open", "draft", "merged", "closed"; "" when unknown
@@ -50,6 +51,15 @@ type workstreamPR struct {
 	// trusted marks a PR from an explicit source (Agent artifact or task
 	// pr_url link) rather than a URL quoted in an agent's prose.
 	trusted bool
+}
+
+// openURL is the link to open or copy: the original when known, else the
+// canonical URL kept for deduplication.
+func (pr workstreamPR) openURL() string {
+	if pr.RawURL != "" {
+		return pr.RawURL
+	}
+	return pr.URL
 }
 
 type prSnapshot struct {
@@ -322,7 +332,7 @@ func normalizePRURL(raw string) string {
 }
 
 func prNumberFromURL(raw string) int {
-	m := prURLRe.FindStringSubmatch(raw)
+	m := prURLRe.FindStringSubmatch(normalizePRURL(raw))
 	if len(m) < 2 {
 		return 0
 	}
@@ -977,6 +987,7 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 		}
 		type candidatePR struct {
 			url     string
+			rawURL  string
 			title   string
 			trusted bool
 		}
@@ -986,6 +997,7 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			if norm == "" {
 				return
 			}
+			raw := strings.TrimSpace(u)
 			if len(remotes) > 0 {
 				if slug := prRepoSlug(norm); slug == "" || !remotes[slug] {
 					return
@@ -996,13 +1008,16 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 					if candidates[i].title == "" && prTitle != "" {
 						candidates[i].title = prTitle
 					}
+					if candidates[i].rawURL == norm && raw != norm {
+						candidates[i].rawURL = raw
+					}
 					if trusted {
 						candidates[i].trusted = true
 					}
 					return
 				}
 			}
-			candidates = append(candidates, candidatePR{url: norm, title: prTitle, trusted: trusted})
+			candidates = append(candidates, candidatePR{url: norm, rawURL: raw, title: prTitle, trusted: trusted})
 		}
 		ids := []string{sid}
 		if ag.SessionID != "" && ag.SessionID != sid {
@@ -1029,10 +1044,14 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			if seenURL[cand.url] {
 				continue
 			}
-			seenURL[cand.url] = true
 			linkOnly := !isPRStatusURL(cand.url)
+			if linkOnly && !cand.trusted && !isCodeupURL(cand.url) && len(remotes) == 0 {
+				continue
+			}
+			seenURL[cand.url] = true
 			plan.fallback = append(plan.fallback, workstreamPR{
 				URL:        cand.url,
+				RawURL:     cand.rawURL,
 				Number:     prNumberFromURL(cand.url),
 				Title:      cand.title,
 				LinkOnly:   linkOnly,
@@ -1100,6 +1119,7 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			if norm == "" {
 				continue
 			}
+			raw := strings.TrimSpace(ln.Value)
 			sigParts = append(sigParts, "t:"+norm)
 			if len(taskRemotes) > 0 {
 				if slug := prRepoSlug(norm); slug == "" || !taskRemotes[slug] {
@@ -1110,6 +1130,9 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 				for i := range plan.fallback {
 					if plan.fallback[i].URL == norm {
 						plan.fallback[i].trusted = true
+						if plan.fallback[i].RawURL == norm && raw != norm {
+							plan.fallback[i].RawURL = raw
+						}
 						break
 					}
 				}
@@ -1123,6 +1146,7 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			linkOnly := !isPRStatusURL(norm)
 			plan.fallback = append(plan.fallback, workstreamPR{
 				URL:        norm,
+				RawURL:     raw,
 				Number:     prNumberFromURL(norm),
 				LinkOnly:   linkOnly,
 				SessionID:  ownerTab,
@@ -1616,6 +1640,9 @@ func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallba
 			if pr.State == "" {
 				pr.State = prev.State
 			}
+			if pr.RawURL == "" {
+				pr.RawURL = prev.RawURL
+			}
 			byURL[key] = pr
 			return
 		}
@@ -1639,8 +1666,11 @@ func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallba
 		if cur, ok := byURL[key]; ok {
 			if cur.Title == "" && fb.Title != "" {
 				cur.Title = fb.Title
-				byURL[key] = cur
 			}
+			if fb.RawURL != "" && fb.RawURL != key {
+				cur.RawURL = fb.RawURL
+			}
+			byURL[key] = cur
 			continue
 		}
 		if offline {
@@ -1801,7 +1831,7 @@ func (a *App) agentPRBadge(prURL string, shownPRs *ui.Memo[[]workstreamPR], init
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(t.Muted.Alpha(0.4))),
 	).OnClick(func() {
-		c.OpenURL(prURL)
+		c.OpenURL(prMemo.Peek().openURL())
 	}).Children(func() {
 		k.DynamicIcon(func() string {
 			icon, _, _ := visual()
@@ -2017,19 +2047,26 @@ func isGitHubPRURL(raw string) bool {
 	return (host == "github.com" || strings.HasSuffix(host, ".github.com")) && strings.Contains(strings.ToLower(u.Path), "/pull/")
 }
 
-func isGitLabPRURL(raw string) bool {
+// isPRStatusURL reports whether the Daemon can resolve the link's status:
+// GitHub pull requests and GitLab merge requests on any host, including
+// GitHub Enterprise and self-hosted GitLab. Codeup /change/ links are not.
+func isPRStatusURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}
 	lp := strings.ToLower(u.Path)
-	return strings.Contains(lp, "/-/merge_requests/") || strings.Contains(lp, "/merge_requests/")
+	return strings.Contains(lp, "/pull/") || strings.Contains(lp, "/merge_requests/")
 }
 
-// isPRStatusURL reports whether the Daemon can resolve the link's status:
-// GitHub pull requests and GitLab merge requests only.
-func isPRStatusURL(raw string) bool {
-	return isGitHubPRURL(raw) || isGitLabPRURL(raw)
+// isCodeupURL reports whether raw is a Codeup link; the Daemon cannot query
+// Codeup merge requests, so untrusted prose keeps only Codeup hosts.
+func isCodeupURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(u.Hostname()), "codeup.")
 }
 
 func hasGitDir(dir string) bool {
@@ -2350,7 +2387,7 @@ func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initi
 				s.Gap(k.Px(8)), s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
 				s.Hover(s.Background(t.Muted.Alpha(0.6))),
 			).
-			OnClick(func() { c.OpenURL(prURL) }).
+			OnClick(func() { c.OpenURL(prMemo.Peek().openURL()) }).
 			Children(func() {
 				ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(16)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 					k.DynamicIcon(func() string {
@@ -2389,8 +2426,8 @@ func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initi
 			if sid := prMemo.Peek().SessionID; sid != "" {
 				m.Item(L("Open agent")).OnClick(func() { a.openAgent(wsID, sid) })
 			}
-			m.Item(L("Open in browser")).OnClick(func() { c.OpenURL(prURL) })
-			m.Item(L("Copy link")).OnClick(func() { c.WriteClipboard(prURL) })
+			m.Item(L("Open in browser")).OnClick(func() { c.OpenURL(prMemo.Peek().openURL()) })
+			m.Item(L("Copy link")).OnClick(func() { c.WriteClipboard(prMemo.Peek().openURL()) })
 		})
 	})
 }
