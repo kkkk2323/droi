@@ -383,16 +383,32 @@ func (a *App) agentsPanel(wsID, orchID string) {
 				})
 			}, func() {
 				ui.Box().Style(stopSize(), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					k.IconButton("square", "", 24).
+					hoverBg := t.Muted
+					if t.Dark {
+						hoverBg = hoverBg.Alpha(0.5)
+					}
+					b := ui.ButtonBase().
 						Label(func() string { return L("Stop all") }).
 						Tooltip(func() string { return L("Stop all") }).
 						Disabled(func() bool { return len(stoppableWorkingRows(rowsMemo.Get())) == 0 }).
+						Style(
+							s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+							s.Width(k.Px(24)), s.Height(k.Px(24)), s.Radius(k.Px(8)),
+							s.Background(s.Transparent), s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(hoverBg)),
+						).
 						OnClick(func() {
 							if ws.stopAllBusySig.Peek() || len(stoppableWorkingRows(rowsMemo.Peek())) == 0 {
 								return
 							}
 							ws.stopAllOpenSig.Set(true)
 						})
+					b.Group().Children(func() {
+						ui.Box().Style(
+							s.Width(k.Px(10)), s.Height(k.Px(10)), s.Radius(k.Px(2)),
+							s.Background(t.MutedForeground), s.GroupHover(s.Background(t.Foreground)),
+						)
+					})
 				})
 			})
 		})
