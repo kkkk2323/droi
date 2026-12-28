@@ -19,7 +19,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The suites run side by side after a lightweight API-only path filter.
+# The suites run side by side after a lightweight path filter.
 # One run stays within GitHub's 5-macOS cap (4 native shards + 1 phone-mygo
 # = 5). Push runs classify their own diff too; a release commit skips the
 # view-test matrix (version-check runs on Ubuntu instead) so it does not
@@ -37,6 +37,12 @@ jobs:
       phone_mygo: ${{ steps.filter.outputs.phone_mygo }}
       release_only: ${{ steps.filter.outputs.release_only }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+
       - name: Classify changed paths
         id: filter
         env:
@@ -46,205 +52,7 @@ jobs:
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_HEAD: ${{ github.sha }}
           REPO: ${{ github.repository }}
-        run: |
-          python3 - <<'PY'
-          import fnmatch, json, os, re, subprocess, sys
-
-          out_path = os.environ["GITHUB_OUTPUT"]
-          event = os.environ.get("EVENT_NAME", "")
-          repo = os.environ.get("REPO", "")
-
-          def emit(flags):
-              with open(out_path, "a") as f:
-                  for k, v in flags.items():
-                      val = "true" if v else "false"
-                      print(f"{k}={val}")
-                      f.write(f"{k}={val}\n")
-
-          all_true = {
-              "js": True,
-              "native": True,
-              "native_ui": True,
-              "windows_keypool": True,
-              "phone_e2e": True,
-              "phone_mygo": True,
-              "release_only": False,
-          }
-
-          def fail_open(message):
-              print(f"::warning::{message}; failing open to run all suites.")
-              emit(all_true)
-              sys.exit(0)
-
-          # A release commit (scripts/release.sh) changes only the changelog
-          # and the version constants/fields. Its identity tests run in
-          # version-check on Ubuntu, so it does not start the macOS view-test
-          # matrix beside the Release workflow's own macOS jobs.
-          release_files = {
-              "CHANGELOG.md",
-              "apps/native/main.go",
-              "apps/native/mygo.json",
-              "apps/native/phone/main.go",
-              "apps/native/phone/mygo.json",
-          }
-          release_go_re = re.compile(r'^[+-]const devVersion = "[^"]*"$')
-          release_json_re = re.compile(r'^[+-]\s*"version": "[^"]*",?\s*$')
-
-          def is_release_only(infos):
-              if not infos:
-                  return False
-              names = [f.get("filename", "") for f in infos]
-              if not all(name in release_files for name in names):
-                  return False
-              version_changed = False
-              for f in infos:
-                  name = f.get("filename", "")
-                  if name == "CHANGELOG.md":
-                      continue
-                  patch = f.get("patch")
-                  if not patch:
-                      return False
-                  changed = [
-                      line for line in patch.splitlines()
-                      if (line.startswith("+") or line.startswith("-"))
-                      and not line.startswith("+++")
-                      and not line.startswith("---")
-                  ]
-                  if not changed:
-                      return False
-                  pattern = release_go_re if name.endswith(".go") else release_json_re
-                  if not all(pattern.match(line) for line in changed):
-                      return False
-                  version_changed = True
-              return version_changed
-
-          files = []
-          release_only = False
-
-          if event == "pull_request":
-              pr = os.environ.get("PR_NUMBER", "")
-              try:
-                  raw = subprocess.check_output(
-                      ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/files", "--jq", ".[].filename"],
-                      text=True,
-                  )
-                  files = [line.strip() for line in raw.splitlines() if line.strip()]
-              except Exception as exc:
-                  fail_open(f"Failed to fetch PR files ({exc})")
-              if not files:
-                  fail_open("No PR files were returned")
-          elif event == "push":
-              before = os.environ.get("PUSH_BEFORE", "")
-              head = os.environ.get("PUSH_HEAD", "")
-              if not before or set(before) == {"0"} or not head:
-                  fail_open("The push has no usable before/head range")
-              try:
-                  raw = subprocess.check_output(
-                      ["gh", "api", f"repos/{repo}/compare/{before}...{head}"],
-                      text=True,
-                  )
-                  data = json.loads(raw)
-              except Exception as exc:
-                  fail_open(f"Failed to fetch the push comparison ({exc})")
-              status = data.get("status")
-              if status not in ("ahead", "identical"):
-                  fail_open(f"The push comparison is {status!r}")
-              files_info = data.get("files") or []
-              if len(files_info) >= 300:
-                  fail_open("The push comparison reached GitHub's 300-file limit")
-              files = [f.get("filename", "") for f in files_info if f.get("filename")]
-              if not files:
-                  fail_open("No changed files were returned for the push")
-              release_only = is_release_only(files_info)
-          else:
-              emit(all_true)
-              sys.exit(0)
-
-          def matches_any(path, patterns):
-              for pat in patterns:
-                  if pat.endswith("/**"):
-                      prefix = pat[:-3]
-                      if path == prefix or path.startswith(prefix + "/"):
-                          return True
-                  elif fnmatch.fnmatch(path, pat):
-                      return True
-              return False
-
-          rules = {
-              "js": [
-                  "apps/mobile/**",
-                  "packages/**",
-                  "tests/**",
-                  "package.json",
-                  "pnpm-lock.yaml",
-                  "pnpm-workspace.yaml",
-                  "tsconfig.json",
-                  "vitest.config.ts",
-                  ".oxlintrc.json",
-                  ".oxfmtrc.json",
-                  ".github/workflows/pr.yml",
-              ],
-              "native": [
-                  "apps/native/**",
-                  "go.work",
-                  ".github/workflows/pr.yml",
-                  ".github/actions/setup-go-fast/**",
-                  ".github/scripts/shard-go-tests.py",
-              ],
-              # Exact `go list -deps` closure of the 5 Windows-tested packages.
-              "windows_keypool": [
-                  "apps/native/pkg/droidhook/**",
-                  "apps/native/pkg/keypool/**",
-                  "apps/native/pkg/llmproxy/**",
-                  "apps/native/pkg/host/**",
-                  "apps/native/pkg/gateway/**",
-                  "apps/native/pkg/sessions/**",
-                  "apps/native/pkg/sessiontimes/**",
-                  "apps/native/pkg/brand/**",
-                  "apps/native/pkg/dashkit/**",
-                  "apps/native/pkg/icons/**",
-                  "apps/native/pkg/kit/**",
-                  "apps/native/pkg/l10n/**",
-                  "apps/native/pkg/theme/**",
-                  "apps/native/internal/llmusage/**",
-                  "apps/native/internal/relay/**",
-                  "apps/native/assets/**",
-                  "apps/native/go.mod",
-                  "apps/native/go.sum",
-                  "go.work",
-                  ".github/workflows/pr.yml",
-                  ".github/actions/setup-go-fast/**",
-              ],
-              # Includes apps/native/mygo.json because app.config.ts and fixtures.ts assert version parity.
-              "phone_e2e": [
-                  "apps/mobile/**",
-                  "packages/daemon-layer/**",
-                  "tests/**",
-                  "apps/native/mygo.json",
-                  "package.json",
-                  "pnpm-lock.yaml",
-                  "pnpm-workspace.yaml",
-                  ".github/workflows/pr.yml",
-              ],
-              # Go code in apps/native/phone is also type-checked by go-checks (`go vet ./apps/native/...`).
-              "phone_mygo": [
-                  "apps/native/phone/**",
-                  "apps/native/go.mod",
-                  "apps/native/go.sum",
-                  "go.work",
-                  ".github/workflows/pr.yml",
-                  ".github/actions/setup-go-fast/**",
-              ],
-          }
-
-          flags = {
-              key: any(matches_any(f, pats) for f in files)
-              for key, pats in rules.items()
-          }
-          flags["native_ui"] = flags["native"] and not release_only
-          flags["release_only"] = release_only
-          emit(flags)
-          PY
+        run: python3 .github/scripts/classify-changes.py
 
   check:
     needs: changes
@@ -255,6 +63,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Test CI path classifier
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
       - uses: pnpm/action-setup@v6
 
