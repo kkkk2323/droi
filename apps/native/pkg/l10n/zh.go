@@ -1649,7 +1649,6 @@ var zh = map[string]string{
 	"Workstreams did not load: %s":               "Workstream 加载失败：%s",
 	"Could not save the agent model: %s":         "无法保存 Agent 模型：%s",
 	"Could not archive the workstream: %s":       "无法归档 Workstream：%s",
-	"Orchestrator":                               "编排会话",
 	"Archived. Kept 1 worktree with changes: %s": "已归档。保留了 1 个有更改的 worktree：%s",
 	"Archiving took too long, and some agents are not archived yet. Archive the workstream again to finish.": "归档耗时过长，部分 Agent 还没有归档。请再次归档这个 Workstream 以完成。",
 	"1 agent working":   "1 个 Agent 运行中",

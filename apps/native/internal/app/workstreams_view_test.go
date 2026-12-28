@@ -273,10 +273,35 @@ func TestAnAgentOpensInATabOfTheOrchestratorPage(t *testing.T) {
 	h.shot("workstream-agent-tab")
 	h.click("Close gRPC endpoints")
 	h.until("the orchestrator back", func() bool {
-		return h.a.view("orch-1").workstreamPlaceholder() == "Message the orchestrator…" && h.finds("Orchestrator")
+		return h.a.view("orch-1").workstreamPlaceholder() == "Message the orchestrator…" && h.finds("Message composer")
 	})
+	if h.finds("Orchestrator") {
+		t.Fatal("the orchestrator's mark is on the orchestrator's composer")
+	}
 	if st := h.a.wsState("ws-1"); st.Active != "" || len(st.Tabs) != 0 {
 		t.Fatalf("state %+v", st)
+	}
+}
+
+// The orchestrator's composer has no Orchestrator mark, and keeps its
+// attachments, model and effort, Spec, autonomy, tools and send controls.
+func TestTheOrchestratorsComposerHasNoOrchestratorMark(t *testing.T) {
+	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
+	h.openOrchestrator()
+	h.until("the composer", func() bool { return h.finds("Message composer") })
+	h.settle()
+	if h.finds("Orchestrator") {
+		t.Fatalf("the Orchestrator mark is on the composer: %q", h.tt.Texts())
+	}
+	for _, s := range h.tt.Texts() {
+		if s == "Orchestrator" {
+			t.Fatalf("the Orchestrator mark is on the composer: %q", h.tt.Texts())
+		}
+	}
+	for _, label := range []string{"Add image", "Model and reasoning effort", "Spec mode", "Autonomy: Low autonomy", "Skills and MCP servers", "Send"} {
+		if !h.finds(label) {
+			t.Errorf("no %q in %q", label, h.tt.Texts())
+		}
 	}
 }
 
@@ -344,7 +369,10 @@ func TestTabsAndThePanelAreKept(t *testing.T) {
 func TestTheOrchestratorPageNotesWhatWaitsAndWorks(t *testing.T) {
 	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
-	h.until("the mark", func() bool { return h.finds("Orchestrator") })
+	h.until("the composer", func() bool { return h.finds("Message composer") })
+	if h.finds("Orchestrator") {
+		t.Fatal("the Orchestrator mark is on the composer")
+	}
 	if h.finds("View Agent") {
 		t.Fatal("an attention card before anything waits")
 	}
