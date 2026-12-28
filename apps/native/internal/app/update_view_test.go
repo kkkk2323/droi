@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/kkkk2323/droi/apps/native/internal/updates"
@@ -22,6 +23,34 @@ func (testRelease) Install(_ context.Context, p func(int64, int64)) error {
 type testSource struct{ rel updates.Release }
 
 func (s testSource) Check(context.Context) (updates.Release, error) { return s.rel, nil }
+
+type versionedRelease struct {
+	v, notes string
+}
+
+func (r versionedRelease) Version() string { return r.v }
+func (r versionedRelease) Notes() string   { return r.notes }
+func (r versionedRelease) Install(_ context.Context, p func(int64, int64)) error {
+	p(1, 1)
+	return nil
+}
+
+type mutableSource struct {
+	mu  sync.Mutex
+	rel updates.Release
+}
+
+func (s *mutableSource) Check(context.Context) (updates.Release, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rel, nil
+}
+
+func (s *mutableSource) Set(rel updates.Release) {
+	s.mu.Lock()
+	s.rel = rel
+	s.mu.Unlock()
+}
 
 func updateHarness(t *testing.T, focused *bool, relaunched *int) (*harness, *updates.Updater) {
 	t.Helper()
@@ -75,6 +104,58 @@ func TestTheCornerCardOffersTheUpdate(t *testing.T) {
 	h.settle()
 	if h.hasText("Droi 9.9.9 is ready") {
 		t.Fatal("Dismiss kept the card")
+	}
+	h.assertClean()
+}
+
+// A newer release found after an old one was available replaces the card
+// and About, even if the user closed the old card.
+func TestANewerReleaseUpdatesTheCardAndAbout(t *testing.T) {
+	focused, relaunched := true, 0
+	src := &mutableSource{rel: versionedRelease{v: "9.9.8", notes: "- First change"}}
+	u := updates.New(src)
+	h := newHarnessWith(t, fakedaemon.Scenario{}, "", func(cfg *Config) {
+		cfg.Updater = u
+		cfg.Relaunch = func() { relaunched++ }
+		cfg.Focused = func() bool { return focused }
+	})
+	u.Check(context.Background())
+	h.settle()
+	if !h.hasText("Droi 9.9.8 is available") {
+		t.Fatalf("no card for the first release: %q", h.tt.Texts())
+	}
+	h.a.Go(Route{Name: "settings", Tab: "about"})
+	h.settle()
+	if !h.hasText("9.9.8 is available") || !h.hasButton("Update to 9.9.8") || !h.hasText("First change") {
+		t.Fatalf("About does not show the first release: %q", h.tt.Texts())
+	}
+	h.a.Go(Route{Name: "home"})
+	h.settle()
+	h.click("Dismiss")
+	h.settle()
+	if h.hasText("Droi 9.9.8 is available") {
+		t.Fatal("Dismiss kept the old card")
+	}
+
+	src.Set(versionedRelease{v: "9.9.9", notes: "- Second change"})
+	if s := u.BackgroundCheck(context.Background()); s.Status != updates.Available || s.Version != "9.9.9" {
+		t.Fatalf("background recheck: %+v", s)
+	}
+	h.settle()
+	if !h.hasText("Droi 9.9.9 is available") || h.hasText("Droi 9.9.8 is available") {
+		t.Fatalf("card did not move to the newer release: %q", h.tt.Texts())
+	}
+	h.a.Go(Route{Name: "settings", Tab: "about"})
+	h.settle()
+	if !h.hasText("9.9.9 is available") || !h.hasButton("Update to 9.9.9") ||
+		!h.hasText("What’s new in 9.9.9") || !h.hasText("Second change") || h.hasText("First change") {
+		t.Fatalf("About did not move to the newer release: %q", h.tt.Texts())
+	}
+	h.click("Update to 9.9.9")
+	h.until("the newer update is installed", func() bool { return u.State().Status == updates.Ready })
+	h.settle()
+	if !h.hasText("9.9.9 is installed") {
+		t.Fatal("About does not say the newer release is installed")
 	}
 	h.assertClean()
 }

@@ -7,9 +7,14 @@ package updates
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 )
+
+// installRefreshTimeout bounds the check Install makes before downloading,
+// so a slow or offline network cannot block installing a cached release.
+var installRefreshTimeout = 8 * time.Second
 
 // Status is where an update is.
 type Status string
@@ -67,7 +72,12 @@ type Updater struct {
 	// the app to restart into once idle. Off, a release waits for the
 	// user's Update or Skip this version.
 	automatic bool
-	listeners []func(State)
+	// checking is whether a source Check is in flight (a manual Check, a
+	// background refresh or Install's preflight); installing is whether an
+	// Install is in flight, including its preflight.
+	checking   bool
+	installing bool
+	listeners  []func(State)
 }
 
 func New(src Source) *Updater { return &Updater{src: src, state: State{Status: Idle}} }
@@ -96,37 +106,43 @@ func notify(ls []func(State), s State) {
 	}
 }
 
-func (u *Updater) set(s State) {
-	u.mu.Lock()
-	ls := u.setLocked(s)
-	u.mu.Unlock()
-	notify(ls, s)
-}
-
 // Check looks for a release, unless one is downloading or installed.
 func (u *Updater) Check(ctx context.Context) State {
+	s, _ := u.check(ctx)
+	return s
+}
+
+func (u *Updater) check(ctx context.Context) (State, Release) {
 	u.mu.Lock()
+	if u.checking || u.installing {
+		s := u.state
+		u.mu.Unlock()
+		return s, nil
+	}
 	if st := u.state.Status; st == Checking || st == Downloading || st == Ready {
 		s := u.state
 		u.mu.Unlock()
-		return s
+		return s, nil
 	}
+	u.checking = true
 	ls := u.setLocked(State{Status: Checking})
 	u.mu.Unlock()
 	notify(ls, State{Status: Checking})
 
 	rel, err := u.src.Check(ctx)
 	u.mu.Lock()
+	u.checking = false
 	if u.state.Status != Checking {
 		s := u.state
 		u.mu.Unlock()
-		return s
+		return s, nil
 	}
 	var next State
 	switch {
 	case err != nil:
 		next = State{Status: Failed, Message: l10n.L("Could not check for updates: %s", err.Error())}
 	case rel == nil:
+		u.release = nil
 		next = State{Status: UpToDate}
 	default:
 		u.release = rel
@@ -135,19 +151,60 @@ func (u *Updater) Check(ctx context.Context) State {
 	ls = u.setLocked(next)
 	u.mu.Unlock()
 	notify(ls, next)
-	return next
+	return next, rel
 }
 
-// Install downloads the release Check found and puts it in place; the app
-// runs it after a relaunch.
+// Install checks once more for the latest release, then downloads it and
+// puts it in place; the app runs it after a relaunch. The check has a short
+// timeout and falls back to the cached release when it fails, so a network
+// hiccup does not block installing.
 func (u *Updater) Install(ctx context.Context) State {
 	u.mu.Lock()
-	rel := u.release
-	if rel == nil || u.state.Status == Checking || u.state.Status == Downloading || u.state.Status == Ready {
+	cached := u.release
+	if cached == nil || u.checking || u.installing ||
+		u.state.Status == Checking || u.state.Status == Downloading || u.state.Status == Ready {
 		s := u.state
 		u.mu.Unlock()
 		return s
 	}
+	u.installing = true
+	u.checking = true
+	ls := u.setLocked(State{Status: Checking})
+	u.mu.Unlock()
+	notify(ls, State{Status: Checking})
+
+	checkCtx, cancel := context.WithTimeout(ctx, installRefreshTimeout)
+	fresh, err := u.src.Check(checkCtx)
+	cancel()
+
+	u.mu.Lock()
+	u.checking = false
+	if u.state.Status != Checking {
+		u.installing = false
+		s := u.state
+		u.mu.Unlock()
+		return s
+	}
+	rel := cached
+	if err == nil {
+		if fresh == nil {
+			u.installing = false
+			u.release = nil
+			next := State{Status: UpToDate}
+			ls = u.setLocked(next)
+			u.mu.Unlock()
+			notify(ls, next)
+			return next
+		}
+		rel = fresh
+		u.release = fresh
+	}
+	return u.downloadLocked(ctx, rel)
+}
+
+// downloadLocked starts installing rel and returns the final state. It
+// expects u.mu held and u.installing set.
+func (u *Updater) downloadLocked(ctx context.Context, rel Release) State {
 	v, notes := rel.Version(), rel.Notes()
 	downloading := State{Status: Downloading, Version: v, Notes: notes}
 	ls := u.setLocked(downloading)
@@ -172,12 +229,18 @@ func (u *Updater) Install(ctx context.Context) State {
 			notify(ls, st)
 		}
 	})
+	u.mu.Lock()
+	u.installing = false
+	var next State
 	if err != nil {
-		u.set(State{Status: Failed, Message: l10n.L("The update did not install: %s", err.Error())})
-		return u.State()
+		next = State{Status: Failed, Message: l10n.L("The update did not install: %s", err.Error())}
+	} else {
+		next = State{Status: Ready, Version: v, Notes: notes}
 	}
-	u.set(State{Status: Ready, Version: v, Notes: notes})
-	return u.State()
+	ls = u.setLocked(next)
+	u.mu.Unlock()
+	notify(ls, next)
+	return next
 }
 
 // SetAutomatic turns automatic installs on or off.
@@ -197,11 +260,69 @@ func (u *Updater) Automatic() bool {
 // BackgroundCheck is a scheduled check. It passes over a skipped version
 // and installs the release it finds only when updates are automatic;
 // otherwise the release waits, Available, for the user.
+//
+// While a release is Available, the recheck stays quiet: a failure keeps
+// that release, and finding the same version changes nothing visible. A
+// newer version replaces it, so a long-running app catches up even if the
+// user has not installed the earlier one yet.
 func (u *Updater) BackgroundCheck(ctx context.Context) State {
-	s := u.Check(ctx)
-	if s.Status != Available {
+	u.mu.Lock()
+	if u.checking || u.installing ||
+		u.state.Status == Checking || u.state.Status == Downloading || u.state.Status == Ready {
+		s := u.state
+		u.mu.Unlock()
 		return s
 	}
+	if u.state.Status == Available {
+		u.checking = true
+		prev := u.state
+		u.mu.Unlock()
+
+		rel, err := u.src.Check(ctx)
+		u.mu.Lock()
+		u.checking = false
+		if err != nil {
+			s := u.state
+			u.mu.Unlock()
+			return s
+		}
+		if rel == nil {
+			u.release = nil
+			next := State{Status: UpToDate}
+			ls := u.setLocked(next)
+			u.mu.Unlock()
+			notify(ls, next)
+			return next
+		}
+		u.release = rel
+		s := u.state
+		if rel.Version() != prev.Version {
+			next := State{Status: Available, Version: rel.Version(), Notes: rel.Notes()}
+			ls := u.setLocked(next)
+			u.mu.Unlock()
+			notify(ls, next)
+			s = next
+		} else {
+			u.mu.Unlock()
+		}
+		if s.Status != Available {
+			return s
+		}
+		return u.afterBackgroundAvailable(ctx, s, rel)
+	}
+	u.mu.Unlock()
+
+	s, rel := u.check(ctx)
+	if s.Status != Available || rel == nil {
+		return s
+	}
+	return u.afterBackgroundAvailable(ctx, s, rel)
+}
+
+// afterBackgroundAvailable handles an Available release a background check
+// found: a skipped one goes back to Idle, and an automatic updater installs
+// the release the check just fetched without checking again.
+func (u *Updater) afterBackgroundAvailable(ctx context.Context, s State, rel Release) State {
 	u.mu.Lock()
 	skipped, automatic := s.Version == u.skipped, u.automatic
 	if skipped {
@@ -218,7 +339,14 @@ func (u *Updater) BackgroundCheck(ctx context.Context) State {
 	if !automatic {
 		return s
 	}
-	return u.Install(ctx)
+	u.mu.Lock()
+	if u.installing || u.checking || u.state.Status != Available || rel == nil {
+		st := u.state
+		u.mu.Unlock()
+		return st
+	}
+	u.installing = true
+	return u.downloadLocked(ctx, rel)
 }
 
 // Skip keeps background checks from offering or installing version, as
@@ -235,11 +363,12 @@ func (u *Updater) Skip(version string) {
 	u.mu.Unlock()
 }
 
-// ShouldRecheck is whether the hourly check may run: not while a release
-// waits for the user, downloads or is installed.
+// ShouldRecheck is whether the hourly check may run: not while a check,
+// download or install is under way, or an installed release waits for a
+// restart. An Available release is rechecked so it can move to a newer one.
 func ShouldRecheck(s State) bool {
 	switch s.Status {
-	case Available, Downloading, Ready, Checking:
+	case Downloading, Ready, Checking:
 		return false
 	}
 	return true
