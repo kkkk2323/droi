@@ -362,6 +362,11 @@ func TestAgentsPanelCountsLeadWorkerAndStopAllKeepsWaiting(t *testing.T) {
 	if _, ok := h.tt.AccessByRole(ui.RoleButton, "Stop all"); ok {
 		t.Fatal("the Stop all button is still active while stopping")
 	}
+	h.until("the interrupt started", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return len(fake.interrupted) == 1
+	})
 	spin, _ := h.tt.AccessByRole(ui.RoleProgress, "Stopping…")
 	h.tt.ClickAt(ui.Point{X: spin.Bounds.X + spin.Bounds.W/2, Y: spin.Bounds.Y + spin.Bounds.H/2})
 	h.frame()
