@@ -1,3 +1,24 @@
+## 1.109.0 - 2026-12-29
+
+### Added
+
+- Workstream events: webhook and scheduled automations can now deliver into existing Workstream sessions, either waking the session or showing a notice only, with ordered busy-time queueing and idle asynchronous delivery. External event fields stay isolated inside `<droi-event-data>`, and webhook secrets are shown only once when created or rotated.
+- Automations: payload filters (`payloadRegex`, RE2 over the first 1 MiB), 10-minute content deduplication when no event key exists, hourly and daily run limits (`maxRunsPerHour`, `maxRunsPerDay`), and a compile-time webhook provider registry in `pkg/webhook` and `pkg/extension` with built-in GitHub, Codeup and Generic providers.
+- Workstream panel: a new Automations tab lists automations bound to the Workstream's orchestrator or agents, including previous session ids, with a New automation entry that offers only the Workstream's orchestrator and active agents and shows the webhook URL and one-time secret after saving.
+- Listener agents: spawn read-only listener agents with `unattended: true`; they work without a worktree or branch, triage events read-only, stay quiet when nothing qualifies, and merge queued wake events while preserving every event boundary.
+- Automations safety and controls: one-click Send test event with provider-specific curl examples that never show the real secret, optional daily limits in the editor and automation tools, and an Agents panel Repeat icon with a lightweight popover for associated automations with pause/resume and details.
+
+### Changed
+
+- Automations: automatic pause after repeated run or delivery failures, archiving a session or Workstream, and listener failure pauses; the pause and its reason stay until you explicitly resume. Resume skips missed schedule times instead of catching up.
+- Automations tools: `droi-automations` permissions are tightened by caller role, and updates keep configured daily limits unless explicitly changed.
+- Webhook ingress and logging: stronger request limits, redacted tokens and secrets in logs, and unknown or failing providers return clear errors without accepting a delivery.
+
+### Fixed
+
+- Agents panel: paused or webhook automations no longer show a next run in the popover, and fully paused automation groups keep the Repeat icon muted.
+- Listener and automation notices: failed listeners with nothing to pause no longer claim an automatic pause, and messages to a listener no longer produce missing-report notices.
+
 ## 1.108.5 - 2026-12-28
 
 ### Added
