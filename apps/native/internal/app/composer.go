@@ -556,12 +556,6 @@ func (v *sessionView) inputBar(running func() bool) {
 
 				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Wrap(true), s.Gap(k.Px(2)), s.Align(s.Center)).Children(func() {
 					v.settingsBar(narrowBar.Get)
-					ui.Show(func() bool {
-						ws := v.wsSig.Get()
-						return ws != nil && !ws.agentShown
-					}, func() {
-						a.orchestratorChip(narrowBar.Get)
-					})
 				})
 
 				v.toolsButton(v.loaded)
