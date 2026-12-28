@@ -225,6 +225,15 @@ func TestTheSecondDroiTakesTheAutomationsOnceTheFirstQuits(t *testing.T) {
 	if list, err := second.GatewayAutomations().List(context.Background()); err != nil || list == nil {
 		t.Fatalf("list %v %v", list, err)
 	}
+	// Automations and Workstreams take their locks independently; the
+	// fail-closed tool access needs both before a tool call can succeed.
+	deadline := time.Now().Add(5 * time.Second)
+	for second.workstreamsNow() == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if second.workstreamsNow() == nil {
+		t.Fatal("the second never took the Workstreams")
+	}
 	if _, err := second.automationTools().Call(context.Background(), automationwork.ToolList, map[string]any{}, "s1"); err != nil {
 		t.Fatalf("a tool: %v", err)
 	}
