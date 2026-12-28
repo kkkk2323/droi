@@ -99,9 +99,14 @@ jobs:
               --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
           fi
 
+  # MyGo needs no cgo, so Ubuntu builds the macOS app too: rcodesign signs the
+  # bundle with the same self-signed certificate and the designated requirement
+  # in scripts/droi-macos.requirements, and hfsprogs + libdmg-hfsplus make the
+  # disk image. Setting runs-on back to macos-latest runs the codesign and
+  # hdiutil path instead; the macOS-only steps below are guarded by runner.os.
   build-native:
     needs: draft
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04-arm
     defaults:
       run:
         working-directory: apps/native
@@ -123,8 +128,10 @@ jobs:
 
       # Every release is signed with the same self-signed certificate, so macOS sees each
       # version as the same app and keeps what users granted it, such as Full Disk Access.
-      # Signed ad hoc, a new build is a new app to macOS and loses them.
+      # Signed ad hoc, a new build is a new app to macOS and loses them. The macOS keychain
+      # is only needed if this job runs on macos-latest again; Linux signs with rcodesign.
       - name: Import the code signing certificate
+        if: runner.os == 'macOS'
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -145,6 +152,35 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" login.keychain
 
+      - name: Install Linux packaging tools and decode the certificate
+        if: runner.os == 'Linux'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERTIFICATE" ] || [ -z "$MACOS_CERTIFICATE_PASSWORD" ]; then
+            echo "::error::the MACOS_CERTIFICATE or MACOS_CERTIFICATE_PASSWORD secret is missing"
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            hfsprogs cmake g++ make libssl-dev zlib1g-dev libbz2-dev liblzma-dev openssl
+          tools="$RUNNER_TEMP/droi-macos-tools"
+          mkdir -p "$tools"
+          git clone https://github.com/mozilla/libdmg-hfsplus "$tools/libdmg-hfsplus"
+          git -C "$tools/libdmg-hfsplus" checkout --detach fa1f1561cad074f5bd75811d3914a4d6191679e1
+          cmake -S "$tools/libdmg-hfsplus" -B "$tools/libdmg-build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$tools/libdmg-build" -j"$(nproc)"
+          cp "$tools/libdmg-build/dmg/dmg" "$tools/libdmg-build/hfs/hfsplus" "$tools/"
+          curl -fsSL -o "$tools/rcodesign.tar.gz" \
+            https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/0.29.0/apple-codesign-0.29.0-aarch64-unknown-linux-musl.tar.gz
+          echo "4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f  $tools/rcodesign.tar.gz" | sha256sum -c -
+          tar -xzf "$tools/rcodesign.tar.gz" -C "$tools"
+          cp "$tools/apple-codesign-0.29.0-aarch64-unknown-linux-musl/rcodesign" "$tools/rcodesign"
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/droi-macos.p12"
+          printf '%s' "$MACOS_CERTIFICATE_PASSWORD" > "$RUNNER_TEMP/droi-macos.p12.password"
+          chmod 600 "$RUNNER_TEMP/droi-macos.p12" "$RUNNER_TEMP/droi-macos.p12.password"
+
       # One app for both chips, so one update manifest (update-darwin-universal.json).
       - name: Build, sign the update and upload
         env:
@@ -155,7 +191,36 @@ jobs:
             echo "::error::the MYGO_UPDATER_PRIVATE_KEY secret is missing"
             exit 1
           fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            export DROI_MACOS_P12="$RUNNER_TEMP/droi-macos.p12"
+            export DROI_MACOS_P12_PASSWORD_FILE="$RUNNER_TEMP/droi-macos.p12.password"
+            export DROI_RCODESIGN="$RUNNER_TEMP/droi-macos-tools/rcodesign"
+            export DROI_HFSPLUS="$RUNNER_TEMP/droi-macos-tools/hfsplus"
+            export DROI_DMG="$RUNNER_TEMP/droi-macos-tools/dmg"
+          else
+            # macos-latest rollback: sign-macos.sh signs with codesign.
+            export DROI_SIGN_IDENTITY="Droi Code Signing"
+          fi
           go tool mygo build -platform darwin/universal -sign "Droi Code Signing" -upload
+
+      - name: Build and sign the disk image
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' mygo.json)
+          export DROI_MACOS_P12="$RUNNER_TEMP/droi-macos.p12"
+          export DROI_MACOS_P12_PASSWORD_FILE="$RUNNER_TEMP/droi-macos.p12.password"
+          export DROI_RCODESIGN="$RUNNER_TEMP/droi-macos-tools/rcodesign"
+          export DROI_HFSPLUS="$RUNNER_TEMP/droi-macos-tools/hfsplus"
+          export DROI_DMG="$RUNNER_TEMP/droi-macos-tools/dmg"
+          scripts/build-dmg.sh "build/darwin-universal/Droi.app" "build/darwin-universal/droi-$VERSION.dmg"
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+            "build/darwin-universal/droi-$VERSION.dmg" build/SHA256SUMS
+
+      - name: Clean up signing secrets
+        if: always()
+        run: rm -f "$RUNNER_TEMP/droi-macos.p12" "$RUNNER_TEMP/droi-macos.p12.password"
 
   # MyGo needs no cgo, so Ubuntu builds the Windows app; NSIS makes its installer.
   build-native-windows:

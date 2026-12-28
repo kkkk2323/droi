@@ -54,17 +54,56 @@ The certificate, its private key and the password of the `.p12` are in
 `~/Library/Application Support/mygo/signing` on the computer that made it
 (`droi-code-signing.p12`, `droi-code-signing.password`). Keep a copy in a password manager:
 a new certificate makes every installed Droi a new app again, and users grant it once more.
-The workflow imports it into a keychain of its own before `mygo build -sign "Droi Code
-Signing"`; give it to the workflow once:
+The workflow builds the macOS app on `ubuntu-24.04-arm` and signs it with `rcodesign`
+(`apps/native/scripts/sign-macos.sh`), which MyGo runs as `macos.signCommand`. Give the
+certificate and its password to the workflow once:
 
 ```sh
 base64 -i ~/Library/Application\ Support/mygo/signing/droi-code-signing.p12 | gh secret set MACOS_CERTIFICATE
 gh secret set MACOS_CERTIFICATE_PASSWORD < ~/Library/Application\ Support/mygo/signing/droi-code-signing.password
 ```
 
+The workflow decodes them into `$RUNNER_TEMP/droi-macos.p12` and
+`$RUNNER_TEMP/droi-macos.p12.password` (mode 600, removed by an `if: always()` step).
+`sign-macos.sh` turns the `.p12` into a temporary combined PEM with `openssl pkcs12`
+(trying `-legacy` too, so both OpenSSL 3 PBES2/AES-256 and legacy 3DES/SHA1 exports work),
+in a private directory removed on exit; the password stays in the file, never on a command
+line. It signs with the hardened runtime flag and the fixed designated requirement in
+`apps/native/scripts/droi-macos.requirements`, so `codesign -d -r -` on the result is
+identical to earlier releases. rcodesign 0.29.0 does not derive the same requirement for a
+self-signed certificate on its own: it would write `certificate root = H"…"` instead of
+`certificate leaf = H"…"`.
+
+If the certificate ever changes, regenerate the requirement file on a Mac with `csreq` from
+the new certificate's designated requirement, then commit it:
+
+```sh
+DR=$(codesign -d -r - /Applications/Droi.app | sed -n 's/^designated => //p')
+csreq -r "=$DR" -b apps/native/scripts/droi-macos.requirements
+csreq -r- -t < apps/native/scripts/droi-macos.requirements   # prints the same requirement
+```
+
+The disk image is made on Linux by `apps/native/scripts/build-dmg.sh`: `mkfs.hfsplus`
+(hfsprogs) and `hfsplus addall --symlinks clone_link` fill an HFS+ image with the app, an
+`Applications` link, `.DS_Store` (written by `scripts/gen-dsstore`, the same layout as
+MyGo's) and `.VolumeIcon.icns`; `dmg build` from libdmg-hfsplus compresses it to LZMA UDIF
+(`droi-<version>.dmg`), and `sign-macos.sh --dmg` signs it with the same certificate. The
+script adds the DMG's SHA-256 to `build/SHA256SUMS`, and the workflow uploads the DMG and
+the updated `SHA256SUMS`. The workflow builds libdmg-hfsplus at the pinned commit
+`fa1f1561cad074f5bd75811d3914a4d6191679e1` and downloads `rcodesign` 0.29.0 with its
+SHA-256 checked.
+
+To build the disk image on a Mac again, change `runs-on: ubuntu-24.04-arm` back to
+`runs-on: macos-latest` in `.github/workflows/release.yml`: the Linux-only steps are
+guarded by `if: runner.os == 'Linux'`, and the macOS keychain import step and MyGo's
+`hdiutil` disk image run again (the macOS job signs the app with `codesign` through
+`sign-macos.sh`'s local fallback, using `DROI_SIGN_IDENTITY`).
+
 macOS turns a grant off as soon as another build with the same bundle identifier runs,
 wherever it is, if that build does not meet the requirement. A local `mygo build` signs ad
-hoc unless `-sign` names the certificate: running that `Droi.app` turns Full Disk Access off
+hoc unless `DROI_SIGN_IDENTITY` names a certificate (or `macos.signingIdentity` is set):
+`macos.signCommand` replaces `codesign` for the app, so `-sign` does not reach it (it still
+signs the disk image on a Mac). Running that ad-hoc `Droi.app` turns Full Disk Access off
 for the installed one, and it has to be granted again. `mygo dev` builds `com.droi.app.dev`,
 and `go run` no bundle, so neither touches it.
 
@@ -102,3 +141,6 @@ To try a signed build locally:
 MYGO_UPDATER_PRIVATE_KEY="$(cat ~/Library/Application\ Support/mygo/update-keys/mygo-update.key)" \
   go tool -modfile=apps/native/go.mod mygo build apps/native
 ```
+
+The app signs ad hoc, as before; set `DROI_SIGN_IDENTITY="Droi Code Signing"` to sign with
+the certificate instead (and remember that running an ad-hoc `Droi.app` resets its grants).
