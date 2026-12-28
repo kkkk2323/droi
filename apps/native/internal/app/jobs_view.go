@@ -74,7 +74,30 @@ func (v *sessionView) jobList() {
 			s.Height(k.Px(30)), s.Gap(k.Px(8)),
 			s.Padding(0, k.Px(2), 0, k.Px(8)), s.Radius(k.Px(6)),
 		).Children(func() {
-			k.Spinner(12, t.Info)
+			ui.DynamicOn(func() int {
+				j := job()
+				if !j.Done {
+					return 0
+				}
+				if j.Failed() {
+					return 1
+				}
+				if j.Terminated() {
+					return 3
+				}
+				return 2
+			}, func(kind int) {
+				switch kind {
+				case 0:
+					k.Spinner(12, t.Info)
+				case 1:
+					k.Icon("circle-x", 12, t.DestructiveForeground)
+				case 3:
+					k.Icon("circle-slash", 12, t.MutedForeground)
+				default:
+					k.Icon("check", 12, t.Success)
+				}
+			})
 			summary := func() string {
 				j := job()
 				if j.Script {

@@ -796,6 +796,19 @@ func activityTimelineKey(g *activityGroup) string {
 			b.WriteString(";wake:")
 			b.WriteString(strconv.FormatUint(wakeBlockSignature(stepWakeBlock(st)), 16))
 		}
+		if st.background {
+			b.WriteString(";bg:")
+			b.WriteString(st.jobID)
+			b.WriteByte(':')
+			b.WriteString(strconv.FormatBool(st.hasJob))
+			b.WriteString(strconv.FormatBool(st.jobPending))
+			if st.hasJob {
+				b.WriteString(strconv.FormatBool(st.job.Done))
+				b.WriteString(strconv.FormatBool(st.job.Failed()))
+				b.WriteString(strconv.FormatBool(st.job.Terminated()))
+				b.WriteString(st.job.Summary)
+			}
+		}
 		if st.kind != stepScript && st.kind != stepWake {
 			c := st.counts
 			b.WriteByte(';')
@@ -874,6 +887,10 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 	custom, hasCustom := v.stepCustom(&step)
 	staticWake := step.kind == stepWake && !wakeHasDetail(stepWakeBlock(&step))
 	content := func() {
+		if step.background {
+			v.backgroundStepContent(slot, &step, open)
+			return
+		}
 		if hasCustom && custom.Icon != "" {
 			iconColor := t.MutedForeground
 			switch step.status {
@@ -997,6 +1014,80 @@ func (v *View) thinkingStepRow(slot *rowSlot, g *activityGroup, step thinkingSte
 	})
 }
 
+// backgroundStepFallbackMark is the mark a background step shows when its job
+// record is not in jobsSig yet: 0 running, 1 failed, 2 succeeded. A start
+// result waiting for its job record stays running, not succeeded.
+func backgroundStepFallbackMark(call *transcript.ToolCall, pending bool) int {
+	switch {
+	case pending || (call != nil && call.Result == nil):
+		return 0
+	case call != nil && transcript.StateOf(call) == transcript.CallFailed:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// backgroundStepContent draws a background Execute step: the tool name and
+// command summary, with the job's live state and duration at the end.
+func (v *View) backgroundStepContent(slot *rowSlot, step *thinkingStep, open *ui.Signal[bool]) {
+	k, t := v.look()
+	call := step.call
+	icon := "terminal"
+	if call != nil {
+		if ic := toolIcons[call.Use.Name]; ic != "" {
+			icon = ic
+		}
+	}
+	iconColor := t.MutedForeground
+	labelStyle := s.Of(
+		s.FontSize(k.Px(12.5)), s.FixedLineHeight(k.Px(18.75)), s.FontWeight(s.Medium),
+		s.TextColor(t.MutedForeground), s.NoShrink(true), s.GroupHover(s.TextColor(t.Foreground)),
+	)
+	if step.status == stepFailedStatus {
+		iconColor = t.DestructiveForeground
+		labelStyle = s.Of(labelStyle, s.TextColor(t.DestructiveForeground))
+	} else if step.status == stepRunningStatus {
+		iconColor = t.Tint
+	}
+	k.Icon(icon, 13, iconColor)
+	k.Text(backgroundStepName(step), 12.5, 18.75).Style(labelStyle)
+	if summary := backgroundStepSummary(step); summary != "" {
+		k.Text(summary, 11.5, 17.25).Style(
+			s.Font(k.Mono), s.TextColor(t.MutedForeground),
+			s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+		)
+	} else {
+		ui.Box().Style(s.Grow(1))
+	}
+	id := step.jobID
+	if id == "" && call != nil {
+		id = call.Use.ID
+	}
+	showJob := ui.NewMemo(func() bool {
+		_, ok := v.job(id)
+		return ok || step.hasJob
+	})
+	ui.Show(showJob, func() {
+		v.jobMark(func() transcript.Job {
+			if j, ok := v.job(id); ok {
+				return j
+			}
+			return step.job
+		})
+	}, func() {
+		switch backgroundStepFallbackMark(call, step.jobPending) {
+		case 0:
+			k.Spinner(14, t.MutedForeground).Role(ui.RoleStatus).Label(l10n.L("Running"))
+		case 1:
+			k.Icon("circle-x", 14, t.DestructiveForeground).Label(l10n.L("Failed"))
+		default:
+			k.Icon("check", 14, t.Success).Label(l10n.L("Succeeded"))
+		}
+	})
+	v.quietChevron(open, 14)
+}
+
 // stepCustom returns the ToolView entry for a step's tool, if the app
 // customised it: the step's own call, or its first call for a grouped step.
 func (v *View) stepCustom(step *thinkingStep) (ToolView, bool) {
@@ -1055,6 +1146,9 @@ func (v *View) stepOpenFor(step *thinkingStep) *ui.Signal[bool] {
 // stepTriggerLabel is a step's accessible name; a wake with work also names
 // what it was about.
 func (v *View) stepTriggerLabel(step *thinkingStep) string {
+	if step != nil && step.background {
+		return backgroundStepLabel(step)
+	}
 	label := v.stepLabel(step)
 	if step != nil && step.kind == stepWake {
 		if _, detail := transcript.WakeLabel(stepWakeBlock(step)); detail != "" {
@@ -1719,6 +1813,10 @@ func (v *View) thinkingStepDetail(g *activityGroup, step thinkingStep) {
 			})
 		case stepTool, stepAsk, stepMetadata:
 			for i := range step.items {
+				if step.background {
+					v.backgroundStepDetail(step.items[i].call)
+					continue
+				}
 				v.thinkingCallDetail(step.items[i].call)
 			}
 			if step.error != "" && len(step.items) == 0 {
@@ -1742,6 +1840,73 @@ func (v *View) thinkingStepDetail(g *activityGroup, step thinkingStep) {
 		case stepWake:
 			v.wakeDetail(stepWakeBlock(&step))
 		}
+	})
+}
+
+// backgroundStepDetail shows a background Execute's command, its job state
+// and its output preview; it follows a late job state reactively.
+func (v *View) backgroundStepDetail(call *transcript.ToolCall) {
+	if call == nil {
+		return
+	}
+	k, t := v.look()
+	res := v.result(call)
+	job := ui.NewMemo(func() transcript.Job {
+		j, _ := v.job(call.Use.ID)
+		return j
+	})
+	mono := func(text string, color s.Color) ui.Element {
+		return k.Text(text, 11.5, 20).Selectable().Style(s.Font(k.Mono), s.TextColor(color))
+	}
+	ui.Column().Style(
+		s.Margin(k.Px(2), 0, k.Px(4), 0),
+		theme.Surface(t.Card.Alpha(0.6), t.Border, k.Px(10)), s.Overflow(s.Clip),
+	).Children(func() {
+		input := transcript.InputText(call)
+		ui.ScrollView().Style(s.MaxHeight(k.Px(384))).Children(func() {
+			ui.Column().Style(s.Padding(k.Px(10))).Children(func() {
+				if input != "" {
+					mono(input, t.Foreground)
+				}
+				ui.Show(func() bool { return job.Get().ID != "" }, func() {
+					kit.TextOf(k, func() string { return v.JobState(job.Get()) }, 11.5, 20).Selectable().Style(
+						s.Font(k.Mono), s.TextColor(t.Foreground),
+					)
+				}, func() {
+					switch {
+					case v.backgroundStartPending(call):
+						mono(l10n.L("Running"), t.MutedForeground)
+					case res.Status != nil:
+						color, icon, msg := t.Success, "check", l10n.L("Succeeded")
+						if !res.Status.Success {
+							color, icon, msg = t.DestructiveForeground, "circle-x", l10n.L("Failed")
+						}
+						if res.Status.Message != "" {
+							msg = res.Status.Message
+						}
+						ui.Row().Style(s.Gap(k.Px(6)), s.MarginTop(k.Px(4)), s.Align(s.Center)).Children(func() {
+							k.Icon(icon, 14, color)
+							mono(msg, color)
+						})
+					case res.Text != "":
+						color := t.MutedForeground
+						if res.IsError {
+							color = t.DestructiveForeground
+						}
+						mono(transcript.TruncateLines(res.Text, resultPreviewLines), color)
+					case res.Pending:
+						mono(l10n.L("Running"), t.MutedForeground)
+					}
+				})
+			})
+		})
+		ui.Show(func() bool {
+			j := job.Get()
+			return j.ID != "" && v.ShowsOutput(j)
+		}, func() {
+			ui.Box().Style(theme.Hairline(t.Border))
+			v.JobOutput(ui.Untrack(func() transcript.Job { return job.Get() }))
+		})
 	})
 }
 

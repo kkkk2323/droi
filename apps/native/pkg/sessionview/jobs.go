@@ -61,17 +61,68 @@ func (js *jobsState) rebuildIndex() {
 
 func (v *View) local() bool { return v.env.Local != nil && v.env.Local() }
 
+func (v *View) jobsSnapshot() []transcript.Job {
+	if v.jobsSig == nil {
+		return nil
+	}
+	return v.jobsSig.Peek()
+}
+
+func (v *View) jobMapSnapshot() map[string]transcript.Job {
+	jobs := v.jobsSnapshot()
+	if len(jobs) == 0 {
+		return nil
+	}
+	out := make(map[string]transcript.Job, len(jobs))
+	for _, j := range jobs {
+		out[j.ID] = j
+	}
+	return out
+}
+
+func sameJobs(a, b []transcript.Job) bool {
+	return slices.EqualFunc(a, b, sameJob)
+}
+
+// setJobs updates the job signal and reports whether the list changed.
+func (v *View) setJobs(list []transcript.Job) bool {
+	if v.jobsSig == nil {
+		return false
+	}
+	if sameJobs(v.jobsSig.Peek(), list) {
+		return false
+	}
+	// syncJobs mutates js.list in place when a local process is gone; the
+	// signal must own its slice so that write is detected as a change.
+	v.jobsSig.Set(slices.Clone(list))
+	return true
+}
+
+// jobsChanged re-cuts the rows when a job's state changed so a late end or
+// failure reaches the Thinking State instead of leaving a stale cached row.
+func (v *View) jobsChanged(changed bool) {
+	if !changed {
+		return
+	}
+	v.rowsGen++
+	if v.rowCache.entries == nil || len(v.rowSlots) == 0 {
+		// Not mounted yet: the next cut sees the bumped rowsGen and rebuilds.
+		return
+	}
+	v.syncRows(0, false)
+}
+
 // syncJobs refreshes background job signals from the Store on the UI thread.
 func (v *View) syncJobs(msgsChanged bool) {
 	ctl := v.env.Controller
 	if ctl == nil {
-		v.jobsSig.Set(nil)
+		v.jobsChanged(v.setJobs(nil))
 		v.bgWorkSig.Set(bgWorkState{})
 		return
 	}
 	sess := ctl.Store().Session(v.id)
 	if sess == nil {
-		v.jobsSig.Set(nil)
+		v.jobsChanged(v.setJobs(nil))
 		v.bgWorkSig.Set(bgWorkState{})
 		return
 	}
@@ -104,13 +155,11 @@ func (v *View) syncJobs(msgsChanged bool) {
 	bgN, bgKnown := sess.BackgroundWork()
 	v.bgWorkSig.Set(bgWorkState{n: bgN, known: bgKnown, procCount: len(procs)})
 	combined := withProcesses(js.list, js.byID, js.gone, procs)
-	if !slices.EqualFunc(v.jobsSig.Peek(), combined, sameJob) {
-		v.jobsSig.Set(combined)
-	}
+	v.jobsChanged(v.setJobs(combined))
 }
 
 func sameJob(a, b transcript.Job) bool {
-	if a.ID != b.ID || a.Summary != b.Summary || a.Script != b.Script || a.Background != b.Background ||
+	if a.ID != b.ID || a.Summary != b.Summary || a.Command != b.Command || a.Script != b.Script || a.Background != b.Background ||
 		a.PID != b.PID || a.ProcessID != b.ProcessID || a.OutputFile != b.OutputFile ||
 		a.StartedAt != b.StartedAt || a.EndedAt != b.EndedAt || a.Done != b.Done || a.Status != b.Status {
 		return false
@@ -123,7 +172,12 @@ func sameJob(a, b transcript.Job) bool {
 
 // Jobs are the Session's background jobs, oldest first: commands an Execute
 // left running and Scripts still going after their first answer. Reactive.
-func (v *View) Jobs() []transcript.Job { return v.jobsSig.Get() }
+func (v *View) Jobs() []transcript.Job {
+	if v.jobsSig == nil {
+		return nil
+	}
+	return v.jobsSig.Get()
+}
 
 // withProcesses are jobs with the Daemon's list of the Session's background
 // processes: a job it lists can be stopped, and one whose start is not among
@@ -240,6 +294,9 @@ func (v *View) lastNotification(run string) (transcript.Notice, bool) {
 
 // job is the background job a tool call started, if any. Reactive.
 func (v *View) job(id string) (transcript.Job, bool) {
+	if v.jobsSig == nil {
+		return transcript.Job{}, false
+	}
 	for _, j := range v.jobsSig.Get() {
 		if j.ID == id {
 			return j, true
@@ -250,7 +307,7 @@ func (v *View) job(id string) (transcript.Job, bool) {
 
 // JobState is how a job reads: running for how long, or how it ended.
 func (v *View) JobState(j transcript.Job) string {
-	return v.jobStateAt(j, v.env.Now())
+	return v.jobStateAt(j, v.nowTime())
 }
 
 func (v *View) jobStateAt(j transcript.Job, now time.Time) string {
@@ -260,6 +317,8 @@ func (v *View) jobStateAt(j transcript.Job, now time.Time) string {
 	}
 	var state string
 	switch {
+	case j.Terminated():
+		state = l10n.L("Terminated")
 	case j.ExitCode != nil && *j.ExitCode != 0:
 		state = l10n.L("Exited with code %d", *j.ExitCode)
 	case j.Status == "failed":
@@ -280,7 +339,7 @@ func (v *View) jobStateAt(j transcript.Job, now time.Time) string {
 func (v *View) jobMark(getJob func() transcript.Job) {
 	k, t := v.look()
 	// Run a 1-second timer only while this job is running, stopping on unmount or completion.
-	tick := ui.NewSignal(v.env.Now())
+	tick := ui.NewSignal(v.nowTime())
 	c := ui.Current()
 	done := ui.NewMemo(func() bool { return getJob().Done })
 	ui.Effect(func() {
@@ -295,7 +354,7 @@ func (v *View) jobMark(getJob func() transcript.Job) {
 				if !alive {
 					return
 				}
-				tick.Set(v.env.Now())
+				tick.Set(v.nowTime())
 				if v.local() {
 					v.syncJobs(false)
 				}
@@ -315,7 +374,7 @@ func (v *View) jobMark(getJob func() transcript.Job) {
 		if !j.Done {
 			return v.jobStateAt(j, tick.Get())
 		}
-		return v.jobStateAt(j, v.env.Now())
+		return v.jobStateAt(j, v.nowTime())
 	}
 	ui.Row().Role(ui.RoleStatus).Label(stateText).Style(s.Gap(k.Px(6)), s.NoShrink(true)).Children(func() {
 		kit.TextOf(k, stateText, 11, 16.5).Style(
@@ -329,6 +388,9 @@ func (v *View) jobMark(getJob func() transcript.Job) {
 			if j.Failed() {
 				return 1
 			}
+			if j.Terminated() {
+				return 3
+			}
 			return 2
 		}, func(kind int) {
 			switch kind {
@@ -336,6 +398,8 @@ func (v *View) jobMark(getJob func() transcript.Job) {
 				k.Spinner(14, t.Info)
 			case 1:
 				k.Icon("circle-x", 14, t.DestructiveForeground)
+			case 3:
+				k.Icon("circle-slash", 14, t.MutedForeground)
 			default:
 				k.Icon("check", 14, t.Success)
 			}
