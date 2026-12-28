@@ -27,8 +27,12 @@ func TestUIThemeResolvesPaletteForAllThreeThemes(t *testing.T) {
 		if got := ut.Resolve(s.Palette.Danger); got != tok.Destructive {
 			t.Errorf("%s: Palette.Danger=%v want %v", name, got, tok.Destructive)
 		}
-		if got := ut.Resolve(s.Palette.MenuHighlight); got != tok.Accent {
-			t.Errorf("%s: Palette.MenuHighlight=%v want %v", name, got, tok.Accent)
+		highlight := tok.Accent.Over(tok.Popover)
+		if highlight.A != 255 {
+			t.Errorf("%s: opaque MenuHighlight alpha = %d, want 255", name, highlight.A)
+		}
+		if got := ut.Resolve(s.Palette.MenuHighlight); got != highlight {
+			t.Errorf("%s: Palette.MenuHighlight=%v want %v", name, got, highlight)
 		}
 		if got := ut.Resolve(s.Palette.MenuHighlightText); got != tok.AccentForeground {
 			t.Errorf("%s: Palette.MenuHighlightText=%v want %v", name, got, tok.AccentForeground)
@@ -40,8 +44,8 @@ func TestUIThemeResolvesPaletteForAllThreeThemes(t *testing.T) {
 		if got := mt.Resolve(s.Palette.Accent); got != tok.Accent {
 			t.Errorf("%s: MenuTheme Accent=%v want %v", name, got, tok.Accent)
 		}
-		if got := mt.Resolve(s.Palette.MenuHighlight); got != tok.Accent {
-			t.Errorf("%s: MenuTheme MenuHighlight=%v want %v", name, got, tok.Accent)
+		if got := mt.Resolve(s.Palette.MenuHighlight); got != highlight {
+			t.Errorf("%s: MenuTheme MenuHighlight=%v want %v", name, got, highlight)
 		}
 		if got := mt.Resolve(s.Palette.MenuHighlightText); got != tok.AccentForeground {
 			t.Errorf("%s: MenuTheme MenuHighlightText=%v want %v", name, got, tok.AccentForeground)
@@ -62,19 +66,20 @@ func TestMenuHighlightKeepsTextAndDestructiveItemsLegible(t *testing.T) {
 			if label == "window" {
 				base = tok.Popover
 			}
-			over := highlight.Over(base)
-			if got := contrastRatio(text, over); got < 4.5 {
+			if highlight.A != 255 {
+				t.Errorf("%s %s: MenuHighlight is translucent (alpha %d)", name, label, highlight.A)
+			}
+			// MyGo's legibleOn compares the resolved colors directly, without
+			// compositing alpha (ui/menu.go). Mirror that exact choice.
+			if got := contrastRatio(text, highlight); got < 4.5 {
 				t.Errorf("%s %s: highlighted text contrast %.2f < 4.5", name, label, got)
 			}
-			// MyGo keeps Danger on the highlight only when it is at least as
-			// legible as the highlight's own text; otherwise it uses the text
-			// color. Either way the item stays readable.
 			danger := th.Resolve(s.Palette.Danger)
 			chosen := danger
-			if contrastRatio(danger, over) < math.Min(4.5, contrastRatio(text, over)) {
+			if contrastRatio(danger, highlight) < math.Min(4.5, contrastRatio(text, highlight)) {
 				chosen = text
 			}
-			if got := contrastRatio(chosen, over); got < 4.5 {
+			if got := contrastRatio(chosen, highlight); got < 4.5 {
 				t.Errorf("%s %s: destructive item contrast on highlight %.2f < 4.5", name, label, got)
 			}
 			if got := contrastRatio(danger, base); got < 3 {
