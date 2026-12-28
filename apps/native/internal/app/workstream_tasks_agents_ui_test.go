@@ -7,7 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
@@ -458,7 +460,14 @@ func TestAgentsPanelStopAllListsFailuresAndDisablesWhenIdle(t *testing.T) {
 	if btn.Focusable {
 		t.Fatal("disabled Stop all is still focusable")
 	}
-	h.tt.ClickAt(ui.Point{X: btn.Bounds.X + btn.Bounds.W/2, Y: btn.Bounds.Y + btn.Bounds.H/2})
+	center := ui.Point{X: btn.Bounds.X + btn.Bounds.W/2, Y: btn.Bounds.Y + btn.Bounds.H/2}
+	h.tt.MoveTo(center)
+	h.tt.Advance(time.Second)
+	h.frame()
+	if got := h.tt.Cursor(); got != s.CursorDefault {
+		t.Fatalf("disabled Stop all cursor = %v, want default", got)
+	}
+	h.tt.ClickAt(center)
 	h.frame()
 	if h.hasText("Stop all working agents?") {
 		t.Fatal("dialog opened with no working agents")

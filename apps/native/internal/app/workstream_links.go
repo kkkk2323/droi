@@ -201,5 +201,5 @@ func (a *App) loadWorkstreamImage(sessionID, rawURL string) (ui.ImageSource, err
 	if err != nil {
 		return nil, err
 	}
-	return ui.DecodeBitmap(data)
+	return decodeWorkstreamImage(data)
 }

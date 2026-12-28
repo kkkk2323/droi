@@ -396,6 +396,7 @@ func (a *App) agentsPanel(wsID, orchID string) {
 							s.Width(k.Px(24)), s.Height(k.Px(24)), s.Radius(k.Px(8)),
 							s.Background(s.Transparent), s.Cursor(s.CursorPointer),
 							s.Hover(s.Background(hoverBg)),
+							s.Disabled(s.Cursor(s.CursorDefault)),
 						).
 						OnClick(func() {
 							if ws.stopAllBusySig.Peek() || len(stoppableWorkingRows(rowsMemo.Peek())) == 0 {
@@ -1997,6 +1998,7 @@ func (a *App) openRemoteFilePreview(wsID, rel string) {
 	ws.filePreviewOpenSig.Set(true)
 	go func() {
 		res, err := gw.ReadWorkstreamFile(a.ctx, wsID, rel)
+		tooLarge := err != nil && workstreamFileTooLarge(err)
 		var kind filePreviewKind
 		var content string
 		var bm *ui.Bitmap
@@ -2006,7 +2008,7 @@ func (a *App) openRemoteFilePreview(wsID, rel string) {
 			case isWorkstreamImagePath(rel):
 				data, derr := decodeSharedFileContent(res)
 				if derr == nil {
-					bm, derr = ui.DecodeBitmap(data)
+					bm, derr = decodeWorkstreamImage(data)
 				}
 				if derr != nil {
 					imageFailed = true
@@ -2021,6 +2023,8 @@ func (a *App) openRemoteFilePreview(wsID, rel string) {
 					kind = filePreviewBinary
 				}
 			}
+		} else if tooLarge {
+			kind = filePreviewBinary
 		}
 		a.post(func() {
 			cur := ws.filePreview
@@ -2029,7 +2033,7 @@ func (a *App) openRemoteFilePreview(wsID, rel string) {
 			}
 			cur.loading = false
 			switch {
-			case err != nil:
+			case err != nil && !tooLarge:
 				cur.err = L("Could not read file: %s", err)
 			case imageFailed:
 				cur.err = L("Failed to load image")

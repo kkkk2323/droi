@@ -47,6 +47,7 @@ type fakeWorkstreams struct {
 	ledgersErr     error
 	sharedFiles    []gateway.SharedFileEntry
 	sharedData     map[string]gateway.SharedFileContent
+	readErrs       map[string]error
 	readGates      map[string]chan struct{}
 	changed        func()
 }
@@ -179,6 +180,7 @@ func (f *fakeWorkstreams) ReadSharedFile(ctx context.Context, _ string, rel stri
 	f.mu.Lock()
 	gate := f.readGates[rel]
 	c, ok := f.sharedData[rel]
+	err := f.readErrs[rel]
 	f.mu.Unlock()
 	if gate != nil {
 		select {
@@ -186,6 +188,9 @@ func (f *fakeWorkstreams) ReadSharedFile(ctx context.Context, _ string, rel stri
 		case <-ctx.Done():
 			return gateway.SharedFileContent{}, ctx.Err()
 		}
+	}
+	if err != nil {
+		return gateway.SharedFileContent{}, err
 	}
 	if ok {
 		return c, nil

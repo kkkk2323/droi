@@ -599,7 +599,7 @@ func (v *View) loadImage(url string) (ui.ImageSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	bm, err := ui.DecodeBitmap(data)
+	bm, err := DecodeImageBitmap(data)
 	if err != nil {
 		return nil, err
 	}
