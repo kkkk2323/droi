@@ -1611,7 +1611,7 @@ func decodeBitmap(img transcript.Image) *ui.Bitmap {
 	if err != nil {
 		return nil
 	}
-	b, _ := ui.DecodeBitmap(data)
+	b, _ := DecodeImageBitmap(data)
 	return b
 }
 
