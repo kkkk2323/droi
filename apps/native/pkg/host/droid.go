@@ -1,6 +1,7 @@
 package host
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -35,6 +36,37 @@ func overlaySkills(version string, skills map[string]string) map[string]string {
 // OlderThanMinDroid reports that version, as `droid --version` prints it,
 // is older than MinDroid. A version it cannot read is not.
 func OlderThanMinDroid(version string) bool { return olderThan(version, MinDroid) }
+
+// visualCaptureDroid is the first droid that injects its own visual capture
+// rules and offers the capture skill to an ordinary Session. Confirmed
+// absent in 1.36.1 and present in 1.39.0; older versions get Droi's own
+// one-sentence trigger instead.
+const visualCaptureDroid = "1.39.0"
+
+// VisualCaptureRules reports that droid of version injects its own visual
+// capture rules and offers the capture skill; a version it cannot read is
+// taken for a newer one.
+func VisualCaptureRules(version string) bool { return !olderThan(version, visualCaptureDroid) }
+
+// ProactiveVisualCapture reports whether droid's visual capture is on: the
+// user's proactiveVisualCapture in the shared settings.json, or droid's
+// default (true) when the file or the key is absent or unreadable.
+func (h *Host) ProactiveVisualCapture() bool {
+	path := filepath.Join(h.SharedFactoryHome(), "settings.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return true
+	}
+	raw, ok, err := jsonKey(b, "proactiveVisualCapture")
+	if err != nil || !ok {
+		return true
+	}
+	var on bool
+	if err := json.Unmarshal(raw, &on); err != nil {
+		return true
+	}
+	return on
+}
 
 // olderThan reports that version is older than least; a version it cannot
 // read is not.

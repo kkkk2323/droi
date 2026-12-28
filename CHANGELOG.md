@@ -1,3 +1,16 @@
+## 1.108.4 - 2026-12-28
+
+### Changed
+
+- Workstream: the Agents panel's Stop all control is now an icon button with a solid square.
+
+### Fixed
+
+- Replies: images on their own line now display even without a blank line separating them from surrounding text, and a message appears when an image fails to load.
+- Workstream file preview: opening an image file now shows the image directly; files that cannot be previewed show an explanation, and local files offer Open with Default App. Oversized images are checked before full decoding so they do not use excessive memory.
+- Workstream file preview: files larger than the Host's size limit show the unpreviewable state instead of a read error, and PDF content is not shown as text.
+- Quotes: Quote to Input now quotes only the selected Markdown content.
+
 ## 1.108.3 - 2026-12-28
 
 ### Changed

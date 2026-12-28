@@ -1946,6 +1946,36 @@ func TestWorkstreamOutcomeEvidenceImageLoadsFromSharedFolder(t *testing.T) {
 	}
 }
 
+func TestWorkstreamOutcomeEvidenceImageWithoutBlankLineLoads(t *testing.T) {
+	const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	sc := workstreamsScenario()
+	sc.Sessions[1].Messages = []fakedaemon.Message{
+		{Role: "user", Text: "Show the new checkout page."},
+		{Role: "assistant", Text: "**Checkout screen**\n![Checkout screen](document://evidence/checkout.png)"},
+	}
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		sharedData: map[string]gateway.SharedFileContent{
+			"evidence/checkout.png": {
+				Path:     "evidence/checkout.png",
+				Content:  pngB64,
+				Encoding: "base64",
+			},
+		},
+	}
+	h := workstreamsHarnessOf(t, sc, fake, nil)
+	h.openOrchestrator()
+	h.until("evidence image rendered as enlargeable button without a blank line", func() bool {
+		_, ok := h.tt.AccessByRole(ui.RoleButton, "Checkout screen")
+		return ok
+	})
+	for _, text := range h.tt.Texts() {
+		if strings.Contains(text, "[Checkout screen]") {
+			t.Fatalf("the image stayed as text: %q", h.tt.Texts())
+		}
+	}
+}
+
 func TestLedgerTabListsLedgersAndOpensDocumentsAndAgents(t *testing.T) {
 	est := 0.65
 	fake := &fakeWorkstreams{

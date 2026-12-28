@@ -5,15 +5,43 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/pkg/defaults"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 )
+
+// stopAllIcon asserts the Agents panel's Stop all control is a 24px icon
+// button with the accessible name and tooltip, and that no text node shows
+// the words "Stop all".
+func stopAllIcon(t *testing.T, h *harness) ui.AccessInfo {
+	t.Helper()
+	btn, ok := h.tt.AccessByRole(ui.RoleButton, "Stop all")
+	if !ok {
+		t.Fatalf("no Stop all icon button in %+v", h.tt.AccessAll())
+	}
+	if btn.Name != "Stop all" || btn.Description != "Stop all" {
+		t.Fatalf("Stop all button name %q description %q", btn.Name, btn.Description)
+	}
+	if btn.Bounds.W != 24 || btn.Bounds.H != 24 {
+		t.Fatalf("Stop all button bounds %+v, want 24x24", btn.Bounds)
+	}
+	for _, a := range h.tt.AccessAll() {
+		if a.Role == ui.RoleText && a.Name == "Stop all" {
+			t.Fatalf("Stop all is still a text node: %+v", a)
+		}
+	}
+	return btn
+}
 
 type taskPRRecord struct {
 	state  protocol.DaemonPullRequestState
@@ -281,22 +309,46 @@ func TestExperimentsSummaryNothingBeatsBaselineAndHidesSpent(t *testing.T) {
 	h.until("discarded hidden", func() bool { return !h.hasText("EXP-001") && h.hasText("EXP-000") })
 }
 
-func TestAgentsPanelCountsLeadWorkerAndStopAllKeepsWaiting(t *testing.T) {
+func TestAgentsPanelCountsLeadAndStopAllKeepsWaiting(t *testing.T) {
 	w := paymentWorkstream()
+	w.Agents[0].ToolMode = string(defaults.DirectOnly)
+	w.Agents[0].ScriptCapable = ptr(false)
 	w.Agents = append(w.Agents, gateway.WorkstreamAgent{
 		SessionID: "orch-1", Title: "Payment migration lead", CreatedAt: w.CreatedAt,
 	})
-	fake := &fakeWorkstreams{list: []gateway.Workstream{w}}
+	gate := make(chan struct{})
+	var closeGate sync.Once
+	closeGateOnce := func() { closeGate.Do(func() { close(gate) }) }
+	t.Cleanup(closeGateOnce)
+	fake := &fakeWorkstreams{
+		list:           []gateway.Workstream{w},
+		interruptGates: map[string]chan struct{}{"agent-2": gate},
+	}
 	h := workstreamsHarness(t, fake, nil)
 	h.openOrchestrator()
 	h.notifyState("agent-1", "waiting_for_tool_confirmation")
 	h.notifyState("agent-2", "thinking")
-	h.until("counts, Lead/Worker and Stop all", func() bool {
-		return h.hasText("1 waiting · 1 working · 1 idle") && h.finds("Stop all") &&
-			h.textCount("Lead") == 1 && h.textCount("Worker") == 2
+	h.until("counts, Lead, no Direct/Worker badges and Stop all", func() bool {
+		_, stop := h.tt.AccessByRole(ui.RoleButton, "Stop all")
+		return h.hasText("1 waiting · 1 working · 1 idle") && stop &&
+			h.textCount("Lead") == 1 && h.textCount("Direct") == 0 &&
+			h.textCount("Worker") == 0
 	})
+	h.settle()
+	btn := stopAllIcon(t, h)
+	if btn.Disabled || !btn.Focusable {
+		t.Fatalf("Stop all button disabled=%v focusable=%v, want enabled and focusable", btn.Disabled, btn.Focusable)
+	}
 	h.shot("agents-panel-v2")
-	h.click("Stop all")
+	if err := h.tt.Focus("Stop all"); err != nil {
+		t.Fatal(err)
+	}
+	h.frame()
+	if !h.tt.Focused("Stop all") {
+		t.Fatal("the Stop all button did not take keyboard focus")
+	}
+	h.tt.Key(0, ui.KeyEnter)
+	h.frame()
 	h.until("stop all dialog", func() bool {
 		return h.hasText("Stop all working agents?") &&
 			h.hasText("1 working agent will stop: Client switch") &&
@@ -309,6 +361,31 @@ func TestAgentsPanelCountsLeadWorkerAndStopAllKeepsWaiting(t *testing.T) {
 		t.Fatalf("agents interrupted before confirming: %v", before)
 	}
 	h.click("Stop all")
+	h.until("stopping spinner", func() bool {
+		_, ok := h.tt.AccessByRole(ui.RoleProgress, "Stopping…")
+		return ok
+	})
+	if _, ok := h.tt.AccessByRole(ui.RoleButton, "Stop all"); ok {
+		t.Fatal("the Stop all button is still active while stopping")
+	}
+	h.until("the interrupt started", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return len(fake.interrupted) == 1
+	})
+	spin, _ := h.tt.AccessByRole(ui.RoleProgress, "Stopping…")
+	h.tt.ClickAt(ui.Point{X: spin.Bounds.X + spin.Bounds.W/2, Y: spin.Bounds.Y + spin.Bounds.H/2})
+	h.frame()
+	if h.hasText("Stop all working agents?") {
+		t.Fatal("the confirm dialog reopened while stopping")
+	}
+	fake.mu.Lock()
+	attempts := len(fake.interrupted)
+	fake.mu.Unlock()
+	if attempts != 1 {
+		t.Fatalf("Stop all interrupted %d times while stopping, want 1", attempts)
+	}
+	closeGateOnce()
 	h.until("working agent stopped", func() bool {
 		fake.mu.Lock()
 		defer fake.mu.Unlock()
@@ -369,14 +446,79 @@ func TestAgentsPanelStopAllListsFailuresAndDisablesWhenIdle(t *testing.T) {
 		t.Fatalf("waiting agent interrupted: %v", got)
 	}
 
-	// With no working agents the Stop all button does nothing.
+	// With no working agents the Stop all button is disabled and does nothing.
 	h.notifyState("agent-1", "idle")
 	h.notifyState("agent-2", "idle")
 	h.notifyState("agent-4", "idle")
-	h.until("all idle", func() bool { return h.hasText("3 idle") && !h.hasText("working") })
-	_ = h.tt.Click("Stop all")
+	h.until("all idle", func() bool {
+		if !h.hasText("3 idle") || h.hasText("working") {
+			return false
+		}
+		btn, ok := h.tt.AccessByRole(ui.RoleButton, "Stop all")
+		return ok && btn.Disabled
+	})
+	btn := stopAllIcon(t, h)
+	if !btn.Disabled {
+		t.Fatal("Stop all is enabled with no working agents")
+	}
+	if btn.Focusable {
+		t.Fatal("disabled Stop all is still focusable")
+	}
+	center := ui.Point{X: btn.Bounds.X + btn.Bounds.W/2, Y: btn.Bounds.Y + btn.Bounds.H/2}
+	h.tt.MoveTo(center)
+	h.tt.Advance(time.Second)
+	h.frame()
+	if got := h.tt.Cursor(); got != s.CursorDefault {
+		t.Fatalf("disabled Stop all cursor = %v, want default", got)
+	}
+	h.tt.ClickAt(center)
 	h.frame()
 	if h.hasText("Stop all working agents?") {
 		t.Fatal("dialog opened with no working agents")
 	}
+}
+
+// The Stop all icon button's right edge lines up with the agent rows, and
+// the counts keep clear of it at the narrowest panel width and in the
+// narrow-window drawer.
+func TestAgentsPanelStopAllIconAlignsAndFitsNarrowPanel(t *testing.T) {
+	w := paymentWorkstream()
+	fake := &fakeWorkstreams{list: []gateway.Workstream{w}}
+	h := workstreamsHarness(t, fake, func(cfg *Config) { prefs.WorkstreamPane.Set(cfg.Prefs, 300) })
+	h.openOrchestrator()
+	h.notifyState("agent-1", "waiting_for_tool_confirmation")
+	h.notifyState("agent-2", "thinking")
+	const counts = "1 waiting · 1 working"
+	check := func(where string) {
+		t.Helper()
+		h.until(where+" counts and Stop all", func() bool {
+			_, stop := h.tt.AccessByRole(ui.RoleButton, "Stop all")
+			return h.hasText(counts) && stop
+		})
+		btn := stopAllIcon(t, h)
+		count, ok := h.tt.Find(counts)
+		if !ok {
+			t.Fatalf("%s: no counts text", where)
+		}
+		if count.X+count.W > btn.Bounds.X+0.5 {
+			t.Fatalf("%s: counts %+v overlap the Stop all button %+v", where, count, btn.Bounds)
+		}
+		row, ok := h.tt.AccessByRole(ui.RoleButton, "Client switch, Working")
+		if !ok {
+			t.Fatalf("%s: no working agent row", where)
+		}
+		right := btn.Bounds.X + btn.Bounds.W
+		rowRight := row.Bounds.X + row.Bounds.W
+		if d := right - rowRight; d < -0.5 || d > 0.5 {
+			t.Fatalf("%s: Stop all right edge %.1f, agent row right edge %.1f", where, right, rowRight)
+		}
+	}
+	check("300px panel")
+
+	h.tt.Resize(312, 700)
+	h.frame()
+	h.until("the Show panel button", func() bool { return h.finds("Show panel") })
+	h.click("Show panel")
+	h.until("the drawer", func() bool { return h.finds("Workstream panel") && h.hasText(counts) })
+	check("narrow drawer")
 }

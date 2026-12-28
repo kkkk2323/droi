@@ -192,6 +192,7 @@ type workstreamsState struct {
 	remoteGoal               remoteGoalCache
 	ledgers                  ledgersCache
 	filePreview              *filePreviewState
+	filePreviewGen           uint64
 	renameAgent              *renameAgentState
 	editTask                 *editTaskState
 	pendingEditTaskWS        string

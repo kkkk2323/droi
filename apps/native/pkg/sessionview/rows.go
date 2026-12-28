@@ -560,29 +560,30 @@ func (v *View) row(slot *rowSlot) {
 	}
 	if slot.kind == rowBlock && slot.blockKind == transcript.Text && !isPRNotice {
 		c := ui.Current()
-		col.Selectable().CopyData(markdown.CopyData).ContextMenu(func(m *ui.Menu) {
+		col.ContextMenu(func(m *ui.Menu) {
 			r := slot.data.Peek()
 			if r.block < 0 || r.e == nil || r.block >= len(r.e.Blocks) {
 				return
 			}
 			text := r.e.Blocks[r.block].Text
+			selected := func() string {
+				if parts := col.SelectedTexts(); len(parts) > 0 {
+					if md := markdown.CopyMarkdown(parts); md != "" {
+						return md
+					}
+				}
+				return jsonrender.StripVisualizationTags(text)
+			}
 			m.EditItems()
 			m.Separator()
 			m.Item(l10n.L("Copy as Markdown")).OnClick(func() {
-				md := ""
-				if parts := col.SelectedTexts(); len(parts) > 0 {
-					md = markdown.CopyMarkdown(parts)
-				}
-				if md == "" {
-					md = jsonrender.StripVisualizationTags(text)
-				}
-				c.WriteClipboard(md)
+				c.WriteClipboard(selected())
 				c.Toast(l10n.L("Copied as Markdown"))
 			})
 			m.Item(l10n.L("Quote in message")).OnClick(func() {
-				v.quote(text)
+				v.quote(selected())
 			})
-		})
+		}).Selectable().CopyData(markdown.CopyData)
 	}
 	draw := func() {
 		switch slot.kind {

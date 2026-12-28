@@ -10,15 +10,20 @@ permissions:
   contents: read
   pull-requests: read
 
-# A newer push to a pull request's branch cancels the run it replaces;
-# main keeps every run.
+# A newer push to a pull request's branch cancels the run it replaces.
+# On main, GitHub keeps the running run and only one pending run; a newer
+# push replaces an older pending run. We do not cancel a running main run:
+# a later docs-only or release-only push must not cancel the coverage of a
+# native change that is still running.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The suites run side by side after a lightweight API-only path filter.
-# Total concurrent macOS runners stay <= 5 even when phone-mygo runs
-# (4 native shards + 1 phone-mygo = 5), avoiding GitHub's 5-macOS queue cap.
+# The suites run side by side after a lightweight path filter.
+# One run stays within GitHub's 5-macOS cap (4 native shards + 1 phone-mygo
+# = 5). Push runs classify their own diff too; a release commit skips the
+# view-test matrix (version-check runs on Ubuntu instead) so it does not
+# fill the macOS cap beside the Release workflow.
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -26,143 +31,28 @@ jobs:
     outputs:
       js: ${{ steps.filter.outputs.js }}
       native: ${{ steps.filter.outputs.native }}
+      native_ui: ${{ steps.filter.outputs.native_ui }}
       windows_keypool: ${{ steps.filter.outputs.windows_keypool }}
       phone_e2e: ${{ steps.filter.outputs.phone_e2e }}
       phone_mygo: ${{ steps.filter.outputs.phone_mygo }}
+      release_only: ${{ steps.filter.outputs.release_only }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+
       - name: Classify changed paths
         id: filter
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.sha }}
           REPO: ${{ github.repository }}
-        run: |
-          python3 - <<'PY'
-          import fnmatch, os, subprocess, sys
-
-          out_path = os.environ["GITHUB_OUTPUT"]
-          event = os.environ.get("EVENT_NAME", "")
-
-          def emit(flags):
-              with open(out_path, "a") as f:
-                  for k, v in flags.items():
-                      val = "true" if v else "false"
-                      print(f"{k}={val}")
-                      f.write(f"{k}={val}\n")
-
-          all_true = {
-              "js": True,
-              "native": True,
-              "windows_keypool": True,
-              "phone_e2e": True,
-              "phone_mygo": True,
-          }
-
-          if event != "pull_request":
-              emit(all_true)
-              sys.exit(0)
-
-          pr = os.environ.get("PR_NUMBER", "")
-          repo = os.environ.get("REPO", "")
-          try:
-              raw = subprocess.check_output(
-                  ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/files", "--jq", ".[].filename"],
-                  text=True,
-              )
-              files = [line.strip() for line in raw.splitlines() if line.strip()]
-          except Exception as exc:
-              print(f"::warning::Failed to fetch PR files ({exc}); failing open to run all suites.")
-              emit(all_true)
-              sys.exit(0)
-
-          if not files:
-              emit(all_true)
-              sys.exit(0)
-
-          def matches_any(path, patterns):
-              for pat in patterns:
-                  if pat.endswith("/**"):
-                      prefix = pat[:-3]
-                      if path == prefix or path.startswith(prefix + "/"):
-                          return True
-                  elif fnmatch.fnmatch(path, pat):
-                      return True
-              return False
-
-          rules = {
-              "js": [
-                  "apps/mobile/**",
-                  "packages/**",
-                  "tests/**",
-                  "package.json",
-                  "pnpm-lock.yaml",
-                  "pnpm-workspace.yaml",
-                  "tsconfig.json",
-                  "vitest.config.ts",
-                  ".oxlintrc.json",
-                  ".oxfmtrc.json",
-                  ".github/workflows/pr.yml",
-              ],
-              "native": [
-                  "apps/native/**",
-                  "go.work",
-                  ".github/workflows/pr.yml",
-                  ".github/actions/setup-go-fast/**",
-                  ".github/scripts/shard-go-tests.py",
-              ],
-              # Exact `go list -deps` closure of the 5 Windows-tested packages.
-              "windows_keypool": [
-                  "apps/native/pkg/droidhook/**",
-                  "apps/native/pkg/keypool/**",
-                  "apps/native/pkg/llmproxy/**",
-                  "apps/native/pkg/host/**",
-                  "apps/native/pkg/gateway/**",
-                  "apps/native/pkg/sessions/**",
-                  "apps/native/pkg/sessiontimes/**",
-                  "apps/native/pkg/brand/**",
-                  "apps/native/pkg/dashkit/**",
-                  "apps/native/pkg/icons/**",
-                  "apps/native/pkg/kit/**",
-                  "apps/native/pkg/l10n/**",
-                  "apps/native/pkg/theme/**",
-                  "apps/native/internal/llmusage/**",
-                  "apps/native/internal/relay/**",
-                  "apps/native/assets/**",
-                  "apps/native/go.mod",
-                  "apps/native/go.sum",
-                  "go.work",
-                  ".github/workflows/pr.yml",
-                  ".github/actions/setup-go-fast/**",
-              ],
-              # Includes apps/native/mygo.json because app.config.ts and fixtures.ts assert version parity.
-              "phone_e2e": [
-                  "apps/mobile/**",
-                  "packages/daemon-layer/**",
-                  "tests/**",
-                  "apps/native/mygo.json",
-                  "package.json",
-                  "pnpm-lock.yaml",
-                  "pnpm-workspace.yaml",
-                  ".github/workflows/pr.yml",
-              ],
-              # Go code in apps/native/phone is also type-checked by go-checks (`go vet ./apps/native/...`).
-              "phone_mygo": [
-                  "apps/native/phone/**",
-                  "apps/native/go.mod",
-                  "apps/native/go.sum",
-                  "go.work",
-                  ".github/workflows/pr.yml",
-                  ".github/actions/setup-go-fast/**",
-              ],
-          }
-
-          flags = {
-              key: any(matches_any(f, pats) for f in files)
-              for key, pats in rules.items()
-          }
-          emit(flags)
-          PY
+        run: python3 .github/scripts/classify-changes.py
 
   check:
     needs: changes
@@ -173,6 +63,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Test CI path classifier
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
       - uses: pnpm/action-setup@v6
 
@@ -273,7 +166,7 @@ jobs:
   native:
     name: native (${{ matrix.run.name }}, shard ${{ matrix.shard }} of 2)
     needs: changes
-    if: needs.changes.outputs.native == 'true'
+    if: needs.changes.outputs.native_ui == 'true'
     runs-on: macos-latest
     timeout-minutes: 15
     strategy:
@@ -391,6 +284,28 @@ jobs:
             echo "$pkgs"
             go test -timeout 3m $pkgs
           fi
+
+  # A release commit changes only the version constants and fields, so its
+  # parity checks run on Ubuntu instead of the macOS view-test matrix.
+  version-check:
+    needs: changes
+    if: needs.changes.outputs.release_only == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-go-fast
+        with:
+          cache-scope: gochecks
+          save-gocache: 'false'
+
+      - name: Check version identity
+        run: |
+          go test -count=1 ./apps/native -run '^TestIdentityIsTheReleaseAndTheInstalledApp$'
+          go test -count=1 ./apps/native/phone -run '^TestIdentityIsTheReleaseAndTheInstalledApp$'
 
   # Droi's droid and its Key Hook, the Key Pool and its LLM Proxy on Windows,
   # where paths, file locks and process signals differ (ADR 0033).

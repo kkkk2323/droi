@@ -404,6 +404,15 @@ func (s *Services) takeWorkstreams(ctx context.Context, h *host.Host, dir string
 		Sessions:     s.Sessions,
 		ScriptModels: h.ScriptModelList,
 		Log:          func(m string) { log.Println("[workstreams]", m) },
+		VisualCapture: func() workstream.VisualCapture {
+			if !h.ProactiveVisualCapture() {
+				return workstream.VisualCaptureOff
+			}
+			if !host.VisualCaptureRules(h.DroidVersion()) {
+				return workstream.VisualCaptureLegacy
+			}
+			return workstream.VisualCaptureDroid
+		},
 	})
 	unsub := c.OnChange(s.workstreamsChanged)
 	s.mu.Lock()
