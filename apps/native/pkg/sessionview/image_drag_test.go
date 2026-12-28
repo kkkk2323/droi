@@ -159,7 +159,7 @@ func TestImageDragRejectsBadAndOversizedImages(t *testing.T) {
 	if _, err := (&imageDragFile{raw: hugePNGHeader()}).prepare(); !errors.Is(err, errImageTooLarge) {
 		t.Fatalf("oversized image error = %v, want errImageTooLarge", err)
 	}
-	if _, err := decodeImageWithinPixelLimit(hugePNGHeader()); !errors.Is(err, errImageTooLarge) {
+	if _, err := DecodeImageBitmap(hugePNGHeader()); !errors.Is(err, errImageTooLarge) {
 		t.Fatalf("display decode of oversized image = %v, want errImageTooLarge", err)
 	}
 }

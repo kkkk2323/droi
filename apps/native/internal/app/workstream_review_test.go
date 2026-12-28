@@ -104,32 +104,18 @@ func TestEveryGroupOfTheAgentsFolds(t *testing.T) {
 	h.until("open again", func() bool { return h.finds("gRPC endpoints, Idle") })
 }
 
-// An agent that works only in Direct is marked when this device wants
-// Script; while following another computer, the device's default is that
-// computer's, which the window does not know, so only the agent's own mode
-// counts.
-func TestTheDirectMarkNeedsNoLocalDefaultWhileFollowing(t *testing.T) {
-	no := false
-	if on, _ := directMarkFor("direct_only", &no, true, false); on {
-		t.Fatal("marked while this device asks for Direct")
-	}
-	if on, _ := directMarkFor("direct_only", &no, true, true); !on {
-		t.Fatal("not marked while following, though the agent is in Direct")
-	}
-	if on, _ := directMarkFor("script_only", &no, false, true); on {
-		t.Fatal("marked a Script agent")
-	}
-}
-
-// The orchestrator in Direct is marked too.
-func TestADirectOrchestratorWearsTheMark(t *testing.T) {
+// The orchestrator in Direct wears no Direct badge in the Workstream tab.
+func TestADirectOrchestratorWearsNoBadge(t *testing.T) {
 	w := paymentWorkstream()
 	w.OrchestratorToolMode = "direct_only"
 	no := false
 	w.OrchestratorScriptCapable = &no
 	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{w}}, nil)
 	h.openOrchestrator()
-	h.until("the mark", func() bool { return h.hasText("Direct") })
+	h.settle()
+	if h.hasText("Direct") {
+		t.Fatalf("a Direct badge is shown: %q", h.tt.Texts())
+	}
 }
 
 // What the window keeps of Workstreams that are gone, and of agent tabs for

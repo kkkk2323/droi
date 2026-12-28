@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/base64"
 	"errors"
 	"net/url"
 	"path"
@@ -198,14 +197,9 @@ func (a *App) loadWorkstreamImage(sessionID, rawURL string) (ui.ImageSource, err
 	if err != nil {
 		return nil, err
 	}
-	var data []byte
-	if strings.EqualFold(file.Encoding, "base64") {
-		data, err = base64.StdEncoding.DecodeString(file.Content)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		data = []byte(file.Content)
+	data, err := decodeSharedFileContent(file)
+	if err != nil {
+		return nil, err
 	}
-	return ui.DecodeBitmap(data)
+	return decodeWorkstreamImage(data)
 }

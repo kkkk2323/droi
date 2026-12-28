@@ -23,10 +23,7 @@ type FileDragStart func(ctx context.Context, files []transfer.FilePromise, optio
 
 const imageDragThreshold = 4
 
-var (
-	errImageUnavailable = errors.New("image unavailable")
-	errImageTooLarge    = errors.New("image exceeds the pixel limit")
-)
+var errImageUnavailable = errors.New("image unavailable")
 
 // imageDragFile is one picture offered as a promised file. Its bytes are
 // written only when the destination asks for them.
@@ -113,24 +110,6 @@ func writeImageStream(ctx context.Context, w io.Writer, r io.Reader) error {
 			return err
 		}
 	}
-}
-
-// decodeImageWithinPixelLimit decodes an image for display after checking
-// its declared dimensions against the shared pixel limit.
-func decodeImageWithinPixelLimit(data []byte) (bm *ui.Bitmap, err error) {
-	defer func() {
-		if recover() != nil {
-			bm, err = nil, errImageUnavailable
-		}
-	}()
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > imageDecodeMaxPixels {
-		return nil, errImageTooLarge
-	}
-	return ui.DecodeBitmap(data)
 }
 
 func imageFormatExtension(format string) string {
