@@ -444,11 +444,12 @@ func New(id string, env Env) *View {
 	}, func(a, b *subagents.Links) bool { return a == b })
 	v.md.Load = v.loadImage
 	onLink := env.OnLink
-	v.md.OnLink = func(u string) {
+	v.md.OnLink = func(u string) bool {
 		if onLink != nil && onLink(u) {
-			return
+			return true
 		}
 		v.md.openLink(u)
+		return true
 	}
 	v.md.Local = env.Local
 	v.md.Cwd = v.sessionCwd

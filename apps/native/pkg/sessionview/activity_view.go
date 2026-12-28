@@ -1768,8 +1768,7 @@ func (v *View) openChip(chip thinkingChip) {
 
 func (v *View) openChipLink(u string) bool {
 	if v.md.OnLink != nil {
-		v.md.OnLink(u)
-		return true
+		return v.md.OnLink(u)
 	}
 	return v.env.OnLink != nil && v.env.OnLink(u)
 }

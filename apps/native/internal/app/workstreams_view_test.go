@@ -1588,7 +1588,7 @@ func TestAgentRowContextMenuInterruptRenameAndForceArchive(t *testing.T) {
 	h.until("rename dialog", func() bool { return h.finds("Agent name") })
 	h.replaceText("Agent name", "Web client v2")
 	h.click("Save")
-	h.until("renamed in list", func() bool { return h.hasText("Web client v2") })
+	h.until("renamed in list", func() bool { return h.finds("Web client v2, Working") })
 
 	// Archive hitting 409 conflict then Force archive.
 	if err := h.tt.RightClick("Web client v2, Working"); err != nil {
