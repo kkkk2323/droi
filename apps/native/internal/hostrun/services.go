@@ -845,6 +845,9 @@ func (s *Services) Stop() {
 	stopAutos := s.stopAutos
 	s.stopAutos = nil
 	s.mu.Unlock()
+	// Workstreams stop first so their delivery queues drain and report
+	// final statuses while the Scheduler still records them; the Scheduler
+	// then closes and ignores any late OnStatus callback.
 	if stopWS != nil {
 		stopWS()
 	}

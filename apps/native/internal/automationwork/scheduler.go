@@ -217,6 +217,7 @@ type Scheduler struct {
 
 	mu      sync.Mutex
 	stopped bool
+	closed  bool
 	runCtx  context.Context
 	state   automations.State
 	active  map[string][]*active
@@ -405,13 +406,17 @@ func (s *Scheduler) interruptLeftovers() {
 // all started ticks before returning.
 // Close stops accepting new webhook runs and target deliveries, cancels
 // in-flight work, and waits for every background start and delivery
-// goroutine to finish before returning.
+// goroutine to finish before returning. Once it returns, a late OnStatus
+// callback from a Session deliverer no longer writes deliveries.jsonl.
 func (s *Scheduler) Close() {
 	s.mu.Lock()
 	s.stopped = true
 	s.mu.Unlock()
 	s.cancel()
 	s.wg.Wait()
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 }
 
 // beginWorkLocked counts a background delivery or start Close waits for; it

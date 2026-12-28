@@ -104,10 +104,11 @@ type Coordinator struct {
 	// (see serialSession), by Session id.
 	sessionQueue map[string]chan struct{}
 	// deliveryQueues are the event deliveries waiting for a busy target, by
-	// the Session id the delivery named.
-	deliveryQueues map[string][]*queuedEvent
+	// the stable target key (Workstream orchestrator or Agent), so a handoff
+	// never moves or strands them.
+	deliveryQueues map[deliveryKey]*deliveryQueue
 	// flushPending are targets whose queues are to be flushed; guarded by mu.
-	flushPending map[string]bool
+	flushPending map[deliveryKey]bool
 	// deliveryFlush wakes deliveryLoop; it never blocks a caller.
 	deliveryFlush chan struct{}
 
@@ -133,8 +134,8 @@ func New(cfg Config) *Coordinator {
 		archiving: map[string]bool{}, failedTurns: map[*Agent]int{},
 		sharedMu: map[string]*sync.Mutex{}, taskMu: map[string]*sync.Mutex{},
 		gates: map[string]*workstreamGate{}, childWatch: map[*Agent]context.CancelFunc{},
-		sessionQueue: map[string]chan struct{}{}, deliveryQueues: map[string][]*queuedEvent{},
-		flushPending: map[string]bool{}, deliveryFlush: make(chan struct{}, deliveryFlushBuffer),
+		sessionQueue: map[string]chan struct{}{}, deliveryQueues: map[deliveryKey]*deliveryQueue{},
+		flushPending: map[deliveryKey]bool{}, deliveryFlush: make(chan struct{}, deliveryFlushBuffer),
 		subs: map[int]func(){}, dirty: make(chan struct{}, 1),
 	}
 	c.life, c.end = context.WithCancel(context.Background())
@@ -1403,10 +1404,7 @@ func (c *Coordinator) archiveAgentInternal(ctx context.Context, w *Workstream, a
 		a.ArchivedAt = c.now()
 		delete(c.failedTurns, a)
 	})
-	c.mu.Lock()
-	ids := slices.Concat([]string{a.SessionID, id}, a.PreviousSessionIDs)
-	c.mu.Unlock()
-	c.clearDeliveryQueuesFor(ids, "skipped", "target_archived")
+	c.clearDeliveryKey(deliveryKey{Workstream: w.ID, Agent: a}, "skipped", "target_archived")
 	return removed, kept, nil
 }
 
@@ -1585,14 +1583,7 @@ func (c *Coordinator) Archive(ctx context.Context, id string) ([]string, error) 
 			w.ArchivedAt = c.now()
 		}
 	})
-	c.mu.Lock()
-	ids := slices.Concat([]string{w.OrchestratorID}, w.PreviousOrchestratorIDs)
-	for _, a := range w.Agents {
-		ids = append(ids, a.SessionID)
-		ids = append(ids, a.PreviousSessionIDs...)
-	}
-	c.mu.Unlock()
-	c.clearDeliveryQueuesFor(ids, "skipped", "workstream_archived")
+	c.clearDeliveryQueuesForWorkstream(w.ID, "skipped", "workstream_archived")
 	return kept, nil
 }
 
@@ -1818,10 +1809,7 @@ func (c *Coordinator) agentGone(w *Workstream, a *Agent, id string) {
 		title = a.Title
 		a.Awaiting, a.ArchivedAt = false, c.now()
 	})
-	c.mu.Lock()
-	ids := slices.Concat([]string{id, a.SessionID}, a.PreviousSessionIDs)
-	c.mu.Unlock()
-	c.clearDeliveryQueuesFor(ids, "skipped", "target_archived")
+	c.clearDeliveryKey(deliveryKey{Workstream: w.ID, Agent: a}, "skipped", "target_archived")
 	if wasActive {
 		_ = c.deliverAgentMessage(ctx, w, id, "done", true, externalArchiveNotice(title, id))
 	}

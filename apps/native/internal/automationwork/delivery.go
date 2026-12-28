@@ -86,9 +86,11 @@ func (s *Scheduler) updateDelivery(id, deliveryID, status, reason, sessionID, ru
 	s.updateDeliveryLocked(id, deliveryID, status, reason, sessionID, runID)
 }
 
-// updateDeliveryLocked updates one delivery record; s.mu is held.
+// updateDeliveryLocked updates one delivery record; s.mu is held. A closed
+// Scheduler ignores late async OnStatus callbacks so nothing is written
+// after Close has returned.
 func (s *Scheduler) updateDeliveryLocked(id, deliveryID, status, reason, sessionID, runID string) {
-	if deliveryID == "" {
+	if deliveryID == "" || s.closed {
 		return
 	}
 	list, err := s.store.Deliveries(id)
@@ -154,6 +156,9 @@ func (t *deliveryTracker) get() (status, reason, session string) {
 func (s *Scheduler) RecordWebhookSkipped(id, reason, summary string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	a, err := s.store.Get(id)
 	if err != nil {
 		return

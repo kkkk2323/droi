@@ -23,14 +23,47 @@ import (
 )
 
 type statusLog struct {
-	mu  sync.Mutex
-	got []string
+	mu   sync.Mutex
+	got  []string
+	cond *sync.Cond
+}
+
+func (l *statusLog) initLocked() {
+	if l.cond == nil {
+		l.cond = sync.NewCond(&l.mu)
+	}
 }
 
 func (l *statusLog) on(status, reason, sessionID string) {
 	l.mu.Lock()
+	l.initLocked()
 	l.got = append(l.got, status+":"+reason)
+	l.cond.Broadcast()
 	l.mu.Unlock()
+}
+
+// wait blocks until the status recorded is, or fails at the deadline.
+func (l *statusLog) wait(t *testing.T, want string) {
+	t.Helper()
+	l.mu.Lock()
+	l.initLocked()
+	expired := false
+	timer := time.AfterFunc(5*time.Second, func() {
+		l.mu.Lock()
+		expired = true
+		l.cond.Broadcast()
+		l.mu.Unlock()
+	})
+	defer timer.Stop()
+	for !slices.Contains(l.got, want) && !expired {
+		l.cond.Wait()
+	}
+	found := slices.Contains(l.got, want)
+	got := slices.Clone(l.got)
+	l.mu.Unlock()
+	if !found {
+		t.Fatalf("no status %q; got %v", want, got)
+	}
 }
 
 func (l *statusLog) has(want string) bool {
@@ -459,6 +492,7 @@ func TestDeliverEventHandoffBusyQueueFlushesToCurrentSession(t *testing.T) {
 	// event is flushed into it.
 	f.setAwaiting(made.WorkstreamID, next, false)
 	f.c.signalFlush(next)
+	log.wait(t, "dispatched:")
 	f.waitFor("the queued event in the handed-off session", func() bool {
 		return slices.Contains(f.messages(next), "after handoff")
 	})
@@ -485,13 +519,17 @@ func TestDeliverEventHandoffMigratesQueuedEvents(t *testing.T) {
 	next := f.handOff(agent)
 	f.setAwaiting(made.WorkstreamID, agent, false)
 	f.c.signalFlush(next)
+	log.wait(t, "dispatched:")
 	f.waitFor("the migrated event in the new session", func() bool {
 		return slices.Contains(f.messages(next), "queued before handoff")
 	})
 	f.c.mu.Lock()
 	left := 0
 	for _, q := range f.c.deliveryQueues {
-		left += len(q)
+		left += len(q.items)
+		if q.inFlight != nil {
+			left++
+		}
 	}
 	f.c.mu.Unlock()
 	if left != 0 {
@@ -543,10 +581,276 @@ func TestDeliverEventOrchestratorHandoffFlushesQueuedEvent(t *testing.T) {
 		cur, state := f.c.ResolveSession(made.OrchestratorID)
 		return cur == next && state == TargetOK
 	})
+	log.wait(t, "dispatched:")
 	f.waitFor("the queued event in the handed-off orchestrator session", func() bool {
 		return slices.Contains(f.messages(next), "orchestrator event")
 	})
 	if got := log.count("dispatched:"); got != 1 {
 		t.Fatalf("statuses %v", log.all())
 	}
+}
+
+// With no queued event, a handoff is not taken over by idle signals or a
+// flush request: only action on real queued work may move the record.
+func TestHandoffWithoutQueuedEventsIsNotTakenOverByFlush(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+	nextOrch := f.handOff(made.OrchestratorID)
+	nextAgent := f.handOff(agent)
+
+	f.c.signalFlush(made.OrchestratorID)
+	f.c.signalFlush(nextOrch)
+	f.c.signalFlush(agent)
+	f.c.signalFlush(nextAgent)
+	f.c.mu.Lock()
+	if len(f.c.flushPending) != 0 || len(f.c.deliveryQueues) != 0 {
+		f.c.mu.Unlock()
+		t.Fatal("a signal with no queued event asked for a flush")
+	}
+	w := f.c.all[made.WorkstreamID]
+	a := w.Agents[0]
+	keyOrch := deliveryKey{Workstream: made.WorkstreamID}
+	keyAgent := deliveryKey{Workstream: made.WorkstreamID, Agent: a}
+	f.c.mu.Unlock()
+
+	f.c.flushTarget(keyOrch)
+	f.c.flushTarget(keyAgent)
+	f.c.mu.Lock()
+	defer f.c.mu.Unlock()
+	if w.OrchestratorID != made.OrchestratorID || a.SessionID != agent {
+		t.Fatalf("empty flush took over: orchestrator %s -> %s, agent %s -> %s", made.OrchestratorID, w.OrchestratorID, agent, a.SessionID)
+	}
+}
+
+type deliveryRecorder struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	statuses map[string][]string
+	terminal int
+}
+
+func newDeliveryRecorder() *deliveryRecorder {
+	r := &deliveryRecorder{statuses: map[string][]string{}}
+	r.cond = sync.NewCond(&r.mu)
+	return r
+}
+
+func (r *deliveryRecorder) on(id string) func(status, reason, sessionID string) {
+	return func(status, reason, _ string) {
+		s := status
+		if reason != "" {
+			s += ":" + reason
+		}
+		r.mu.Lock()
+		r.statuses[id] = append(r.statuses[id], s)
+		if status != "queued" {
+			r.terminal++
+		}
+		r.cond.Broadcast()
+		r.mu.Unlock()
+	}
+}
+
+func (r *deliveryRecorder) waitTerminal(t *testing.T, n int) map[string][]string {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	expired := false
+	timer := time.AfterFunc(10*time.Second, func() {
+		r.mu.Lock()
+		expired = true
+		r.cond.Broadcast()
+		r.mu.Unlock()
+	})
+	defer timer.Stop()
+	for r.terminal < n && !expired {
+		r.cond.Wait()
+	}
+	out := map[string][]string{}
+	for id, statuses := range r.statuses {
+		out[id] = slices.Clone(statuses)
+	}
+	if expired || r.terminal < n {
+		t.Fatalf("terminal statuses %d/%d: %v", r.terminal, n, out)
+	}
+	return out
+}
+
+// Queuing, flushing and taking over a handoff run concurrently: no event
+// may be delivered twice, left queued, or finish without exactly one
+// terminal status.
+func TestDeliverEventConcurrentHandoffFlushDeliversExactlyOnce(t *testing.T) {
+	f := newFixture(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}, DelayMs: 5}})
+	made := f.create("", "")
+	agent := f.spawn(made.OrchestratorID, "API", "Move /pay.")
+	f.waitFor("the agent's turn to end", func() bool { return !f.agent(made.WorkstreamID, agent).Awaiting })
+	f.idle(agent)
+	f.setAwaiting(made.WorkstreamID, agent, true)
+
+	const total = 8
+	rec := newDeliveryRecorder()
+	texts := make([]string, total)
+	for i := 0; i < 3; i++ {
+		texts[i] = fmt.Sprintf("concurrent event %d", i)
+		id := fmt.Sprintf("dc-%d", i)
+		if status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: id, Target: agent, Mode: "wake", WakeText: texts[i], OnStatus: rec.on(id)}); status != "queued" || reason != "" {
+			t.Fatalf("queued delivery %d = (%q, %q)", i, status, reason)
+		}
+	}
+	f.setAwaiting(made.WorkstreamID, agent, false)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []string
+	report := func(format string, args ...any) {
+		mu.Lock()
+		errs = append(errs, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 3; i < total; i++ {
+			texts[i] = fmt.Sprintf("concurrent event %d", i)
+			id := fmt.Sprintf("dc-%d", i)
+			status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: id, Target: agent, Mode: "wake", WakeText: texts[i], OnStatus: rec.on(id)})
+			if reason != "" || (status != "queued" && status != "dispatched") {
+				report("event %d = (%q, %q)", i, status, reason)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			f.c.signalFlush(agent)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	next := f.handOff(agent)
+	sessions := []string{agent, next}
+	for j := 0; j < 6; j++ {
+		if _, err := f.c.List(f.ctx); err != nil {
+			report("List: %v", err)
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+	wg.Wait()
+	if len(errs) > 0 {
+		t.Fatalf("concurrent deliveries: %v", errs)
+	}
+	snap := rec.waitTerminal(t, total)
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("dc-%d", i)
+		var terminals []string
+		for _, st := range snap[id] {
+			if !strings.HasPrefix(st, "queued") {
+				terminals = append(terminals, st)
+			}
+		}
+		if len(terminals) != 1 || terminals[0] != "dispatched" {
+			t.Errorf("%s statuses %v", id, snap[id])
+		}
+	}
+	counts := map[string]int{}
+	for _, sid := range sessions {
+		for _, msg := range f.messages(sid) {
+			counts[msg]++
+		}
+	}
+	for i := 0; i < total; i++ {
+		if counts[texts[i]] != 1 {
+			t.Errorf("%q delivered %d times", texts[i], counts[texts[i]])
+		}
+	}
+	f.waitFor("the queues to drain", func() bool {
+		f.c.mu.Lock()
+		defer f.c.mu.Unlock()
+		for _, q := range f.c.deliveryQueues {
+			if len(q.items) > 0 || q.inFlight != nil {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func TestDeliverEventOrchestratorConcurrentHandoffFlushDeliversExactlyOnce(t *testing.T) {
+	f := newFixture(t, fakedaemon.Scenario{Turn: &fakedaemon.Turn{Kind: "reply", Deltas: slices.Repeat([]string{"."}, 3), DelayMs: 30}})
+	made := f.create("", "")
+	rec := newDeliveryRecorder()
+	const total = 4
+	texts := make([]string, total)
+	for i := 0; i < 2; i++ {
+		texts[i] = fmt.Sprintf("orchestrator concurrent %d", i)
+		id := fmt.Sprintf("oc-%d", i)
+		status, reason := f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: id, Target: made.OrchestratorID, Mode: "wake", WakeText: texts[i], OnStatus: rec.on(id)})
+		if reason != "" || (status != "queued" && status != "dispatched") {
+			t.Fatalf("orchestrator delivery %d = (%q, %q)", i, status, reason)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 2; i < total; i++ {
+			texts[i] = fmt.Sprintf("orchestrator concurrent %d", i)
+			id := fmt.Sprintf("oc-%d", i)
+			_, _ = f.c.DeliverEvent(f.ctx, EventDelivery{DeliveryID: id, Target: made.OrchestratorID, Mode: "wake", WakeText: texts[i], OnStatus: rec.on(id)})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			f.c.signalFlush(made.OrchestratorID)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	next := f.handOff(made.OrchestratorID)
+	sessions := []string{made.OrchestratorID, next}
+	for j := 0; j < 6; j++ {
+		if _, err := f.c.List(f.ctx); err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+	wg.Wait()
+	snap := rec.waitTerminal(t, total)
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("oc-%d", i)
+		var terminals []string
+		for _, st := range snap[id] {
+			if !strings.HasPrefix(st, "queued") {
+				terminals = append(terminals, st)
+			}
+		}
+		if len(terminals) != 1 || terminals[0] != "dispatched" {
+			t.Errorf("%s statuses %v", id, snap[id])
+		}
+	}
+	counts := map[string]int{}
+	for _, sid := range sessions {
+		for _, msg := range f.messages(sid) {
+			counts[msg]++
+		}
+	}
+	for i := 0; i < total; i++ {
+		if counts[texts[i]] != 1 {
+			t.Errorf("%q delivered %d times", texts[i], counts[texts[i]])
+		}
+	}
+	f.waitFor("the queues to drain", func() bool {
+		f.c.mu.Lock()
+		defer f.c.mu.Unlock()
+		for _, q := range f.c.deliveryQueues {
+			if len(q.items) > 0 || q.inFlight != nil {
+				return false
+			}
+		}
+		return true
+	})
 }

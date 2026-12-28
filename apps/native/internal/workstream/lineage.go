@@ -343,6 +343,7 @@ func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next st
 		c.cfg.Log("following " + next + ": " + err.Error())
 		return false
 	}
+	var key deliveryKey
 	c.mu.Lock()
 	switch a := agentIn(w, prev); {
 	case w.OrchestratorID == prev:
@@ -351,28 +352,27 @@ func (c *Coordinator) takeOver(ctx context.Context, w *Workstream, prev, next st
 			w.PreviousOrchestratorIDs = append(w.PreviousOrchestratorIDs, intermediate[i])
 		}
 		w.OrchestratorID = next
+		key = deliveryKey{Workstream: w.ID}
 	case a != nil:
 		a.PreviousSessionIDs = append(a.PreviousSessionIDs, prev)
 		for i := len(intermediate) - 1; i >= 0; i-- {
 			a.PreviousSessionIDs = append(a.PreviousSessionIDs, intermediate[i])
 		}
 		a.SessionID = next
+		key = deliveryKey{Workstream: w.ID, Agent: a}
 	default:
 		c.mu.Unlock()
 		return false
 	}
 	c.activity[next] = c.activity[prev]
-	if q, ok := c.deliveryQueues[prev]; ok {
-		c.deliveryQueues[next] = append(q, c.deliveryQueues[next]...)
-		delete(c.deliveryQueues, prev)
-	}
 	c.save(w)
 	c.mu.Unlock()
 	c.cfg.Sessions.Unfollow(prev)
 	for _, mid := range intermediate {
 		c.cfg.Sessions.Unfollow(mid)
 	}
-	// Events queued before the handoff moved to next; flush them if it is idle.
-	c.signalFlush(next)
+	// Waiting events stay under the target's stable key; flush only when
+	// something is actually queued.
+	c.signalFlushKey(key)
 	return true
 }

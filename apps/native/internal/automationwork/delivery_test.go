@@ -1,6 +1,7 @@
 package automationwork
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -678,5 +679,52 @@ func TestSchedulerCloseWaitsForHTTPAndRetryTargetDeliveries(t *testing.T) {
 	}
 	if got := len(retrying.calls()); got != 1 {
 		t.Fatalf("retry ran after Close: %d attempts", got)
+	}
+}
+
+func TestOnStatusAfterCloseDoesNotWriteDeliveries(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var callback func(status, reason, sessionID string)
+	del := &fakeDeliverer{fn: func(_ context.Context, d EventDelivery) (string, string) {
+		mu.Lock()
+		callback = d.OnStatus
+		mu.Unlock()
+		return "queued", ""
+	}}
+	s := New(Config{Dir: dir, Starter: newWebhookTestStarter(), Deliver: del, Hold: func() func() { return func() {} }})
+	saved, err := s.Save(automations.Automation{Name: "On-call", Prompt: "Triage.", Schedule: "0 9 * * *", TargetSessionID: "sess-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.DeliverNow(context.Background(), saved.ID)
+	if err != nil || d.Status != automations.DeliveryQueued {
+		t.Fatalf("DeliverNow = (%+v, %v)", d, err)
+	}
+	mu.Lock()
+	late := callback
+	mu.Unlock()
+	if late == nil {
+		t.Fatal("deliverer got no OnStatus")
+	}
+	s.Close()
+	file := filepath.Join(s.Folder(saved.ID), "deliveries.jsonl")
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A Coordinator queue flushing after Close must not write the file.
+	late("dispatched", "", "sess-1")
+	late("failed", "host_stopped", "")
+	after, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("deliveries.jsonl changed after Close:\n%s\n->\n%s", before, after)
+	}
+	recs, _ := s.Deliveries(saved.ID, 0)
+	if len(recs) != 1 || recs[0].Status != automations.DeliveryQueued {
+		t.Fatalf("records after late OnStatus: %+v", recs)
 	}
 }
