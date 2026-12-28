@@ -36,6 +36,7 @@ type fakeWorkstreams struct {
 	archiveErr     error
 	interrupted    []string
 	interruptFail  map[string]error
+	interruptGates map[string]chan struct{}
 	renamed        []gateway.WorkstreamAgentAction
 	agentArch      []gateway.WorkstreamAgentAction
 	archConflict   *gateway.ConflictError
@@ -57,10 +58,20 @@ func (f *fakeWorkstreams) OnChange(fn func()) func() {
 	return func() {}
 }
 
-func (f *fakeWorkstreams) InterruptAgent(_ context.Context, wsID, agentID string) error {
+func (f *fakeWorkstreams) InterruptAgent(ctx context.Context, wsID, agentID string) error {
+	f.mu.Lock()
+	f.interrupted = append(f.interrupted, wsID+"/"+agentID)
+	gate := f.interruptGates[agentID]
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.interrupted = append(f.interrupted, wsID+"/"+agentID)
 	if f.interruptFail != nil {
 		return f.interruptFail[agentID]
 	}

@@ -367,35 +367,33 @@ func (a *App) agentsPanel(wsID, orchID string) {
 	})
 
 	ui.Show(func() bool { return len(rowsMemo.Get()) > 0 }, func() {
-		labelFn := func() string {
-			if ws.stopAllBusySig.Get() {
-				return L("Stopping…")
-			}
-			return L("Stop all")
+		stopSize := func() s.Attr {
+			return s.Of(s.Width(k.Px(24)), s.Height(k.Px(k.Dense(24, 26))), s.NoShrink(true))
 		}
 		ui.Row().Style(
-			s.NoShrink(true), s.Padding(0, k.Px(12), k.Px(4), k.Px(12)),
+			s.NoShrink(true), s.Padding(0, k.Px(8), k.Px(4), k.Px(12)),
 			s.Align(s.Center), s.Gap(k.Px(6)),
 		).Children(func() {
 			kit.TextOf(k, func() string { return agentCountsText(rowsMemo.Get()) }, k.Dense(11, 12), k.Dense(16, 18)).Role(ui.RoleStatus).Style(
 				s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0), s.SingleLine(true),
 			)
-			ui.ButtonBase().Label(labelFn).Disabled(func() bool {
-				return ws.stopAllBusySig.Get() || len(stoppableWorkingRows(rowsMemo.Get())) == 0
-			}).Style(
-				s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-				s.Height(k.Px(k.Dense(24, 26))), s.PaddingX(k.Px(8)), s.Radius(k.Px(7)),
-				theme.Border(t.Border), s.Background(s.Transparent), s.TextColor(t.MutedForeground),
-				s.Cursor(s.CursorPointer),
-				s.Hover(s.Background(t.Muted), s.TextColor(t.Foreground)),
-				s.Disabled(s.Opacity(0.45), s.Cursor(s.CursorDefault)),
-			).OnClick(func() {
-				if ws.stopAllBusySig.Peek() || len(stoppableWorkingRows(rowsMemo.Peek())) == 0 {
-					return
-				}
-				ws.stopAllOpenSig.Set(true)
-			}).Children(func() {
-				kit.TextOf(k, labelFn, k.Dense(11, 12), k.Dense(16, 18)).Style(s.FontWeight(s.Medium))
+			ui.Show(func() bool { return ws.stopAllBusySig.Get() }, func() {
+				ui.Box().Style(stopSize(), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					k.Spinner(12, t.MutedForeground).Label(func() string { return L("Stopping…") })
+				})
+			}, func() {
+				ui.Box().Style(stopSize(), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					k.IconButton("square", "", 24).
+						Label(func() string { return L("Stop all") }).
+						Tooltip(func() string { return L("Stop all") }).
+						Disabled(func() bool { return len(stoppableWorkingRows(rowsMemo.Get())) == 0 }).
+						OnClick(func() {
+							if ws.stopAllBusySig.Peek() || len(stoppableWorkingRows(rowsMemo.Peek())) == 0 {
+								return
+							}
+							ws.stopAllOpenSig.Set(true)
+						})
+				})
 			})
 		})
 	})
