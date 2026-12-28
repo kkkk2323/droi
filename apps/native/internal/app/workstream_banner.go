@@ -178,7 +178,7 @@ func (a *App) workingRow(wsID string, state *ui.Memo[wsBannerState]) {
 
 // composerCompactBelow is the width of the page, in DIPs, under which the
 // composer's bar shows icons: the model, Spec, autonomy and the tools with
-// the Orchestrator's mark and the send button do not fit one row in words.
+// the send button do not fit one row in words.
 const composerCompactBelow = 760
 
 // composerCompact is whether the composer is on a phone, or on a
@@ -215,32 +215,6 @@ func (a *App) composerCompact(v *sessionView) bool {
 		}
 	}
 	return w < a.kit.Px(composerCompactBelow)
-}
-
-// orchestratorChip marks the composer of the orchestrator's page.
-func (a *App) orchestratorChip(tight func() bool) {
-	k, t := a.kit, a.kit.T
-	ui.Row().Role(ui.RoleImage).Label(L("Orchestrator")).Style(
-		s.Height(k.Px(22)),
-		s.PaddingX(func() float32 {
-			if tight != nil && tight() {
-				return k.Px(6)
-			}
-			return k.Px(8)
-		}),
-		s.MarginLeft(k.Px(2)), s.Align(s.Center), s.Radius(k.Px(6)), s.NoShrink(true),
-		s.Background(t.Info.Alpha(0.12)),
-	).Children(func() {
-		k.Text(L("Orchestrator"), 12, 16).Style(
-			s.FontSize(func() float32 {
-				if tight != nil && tight() {
-					return k.Px(11)
-				}
-				return k.Px(12)
-			}),
-			s.FontWeight(s.Medium), s.TextColor(t.InfoForeground), s.SingleLine(true),
-		)
-	})
 }
 
 // workspaceBranch is the current branch of the repository dir, "" for none

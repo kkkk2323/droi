@@ -154,21 +154,26 @@ func TestNoScriptHintWhenTheHostCannotSay(t *testing.T) {
 	}
 }
 
-// Beside the panel the page is narrow, and the composer's settings, the
-// Orchestrator's mark and the tools stay on one row, as icons.
+// Beside the panel the page is narrow, and the composer's settings and
+// the tools stay on one row, as icons; the orchestrator's composer has no
+// Orchestrator mark.
 func TestTheComposerBarStaysOneRowBesideThePanel(t *testing.T) {
 	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{paymentWorkstream()}}, nil)
 	h.openOrchestrator()
+	bar := []string{"Model and reasoning effort", "Spec mode", "Autonomy: Low autonomy", "Skills and MCP servers", "Send"}
 	h.until("the bar", func() bool {
-		for _, label := range []string{"Model and reasoning effort", "Spec mode", "Autonomy: Low autonomy", "Orchestrator", "Skills and MCP servers", "Send"} {
+		for _, label := range bar {
 			if !h.finds(label) {
 				return false
 			}
 		}
 		return true
 	})
+	if h.finds("Orchestrator") {
+		t.Fatal("the Orchestrator mark is on the composer")
+	}
 	var ys []float32
-	for _, label := range []string{"Model and reasoning effort", "Spec mode", "Autonomy: Low autonomy", "Orchestrator", "Skills and MCP servers", "Send"} {
+	for _, label := range bar {
 		r, ok := h.tt.Find(label)
 		if !ok {
 			t.Fatalf("no %q in %q", label, h.tt.Texts())
