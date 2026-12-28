@@ -11,6 +11,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/kkkk2323/droi/apps/native/internal/gitprovider"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
@@ -251,10 +252,13 @@ func samePRURL(a, b string) bool {
 }
 
 type taskPRRef struct {
-	url    string
-	number int
-	state  string
-	title  string
+	url      string
+	number   int
+	state    string
+	title    string
+	provider gitprovider.ProviderID
+	reason   gitprovider.Reason
+	stale    bool
 }
 
 func (a *App) taskPRRef(wsID, raw, label string) taskPRRef {
@@ -263,7 +267,7 @@ func (a *App) taskPRRef(wsID, raw, label string) taskPRRef {
 	if norm == "" {
 		norm = u
 	}
-	ref := taskPRRef{url: cmp.Or(norm, u), number: prNumberFromURL(norm)}
+	ref := taskPRRef{url: cmp.Or(norm, u), number: prNumberFromURL(norm), provider: prProviderOf(norm)}
 	ws := &a.workstreams
 	if snap := ws.prsSig.Get(); snap.wsID == wsID {
 		for _, pr := range snap.list {
@@ -271,6 +275,9 @@ func (a *App) taskPRRef(wsID, raw, label string) taskPRRef {
 				ref.number = pr.Number
 				ref.state = pr.State
 				ref.title = pr.Title
+				ref.provider = pr.Provider
+				ref.reason = pr.Reason
+				ref.stale = pr.Stale
 				break
 			}
 		}
@@ -392,12 +399,25 @@ func (a *App) renderTaskChip(wsID string, ch taskChip) {
 	case taskChipPR:
 		pr := ch.pr
 		icon, color, statusLabel := "git-pull-request", t.MutedForeground, L("Status unknown")
-		if pr.state != "" {
+		if pr.provider == gitprovider.Unknown {
+			icon, color, statusLabel = "globe", t.MutedForeground, L("Link only")
+		} else if pr.reason != "" {
+			if ic, col, lbl := prReasonVisual(t, pr.reason); lbl != "" {
+				icon, color, statusLabel = ic, col, lbl
+			}
+		} else if pr.state != "" {
 			icon, color, statusLabel = prStatusVisual(t, pr.state)
+		}
+		if pr.stale {
+			statusLabel += " · " + L("Stale")
 		}
 		num := L("PR")
 		if pr.number > 0 {
-			num = "#" + strconv.Itoa(pr.number)
+			if prefix := gitprovider.Info(pr.provider).Prefix; prefix != "" {
+				num = prefix + strconv.Itoa(pr.number)
+			} else if pr.provider == gitprovider.Unknown {
+				num = L("Link")
+			}
 		}
 		label := L("Open PR %s, %s", num, statusLabel)
 		second := L("Click to open")

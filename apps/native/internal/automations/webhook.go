@@ -242,6 +242,211 @@ func containsReviewMention(text string) bool {
 	return reviewMentionRe.MatchString(stripQuotedAndCode(text))
 }
 
+// PRTerminalEvent is a verified pull request merged, closed or reopened
+// webhook event. It is used for Workstream notices, never to start an
+// Automation run.
+type PRTerminalEvent struct {
+	Platform     string
+	Repo         string
+	RepoName     string
+	Number       int
+	Title        string
+	URL          string
+	SourceBranch string
+	// State is "merged", "closed" or "open" (reopened).
+	State string
+}
+
+// ParsePRTerminalEvent reads the merged/closed/reopened event of a verified
+// GitHub or Codeup webhook. Official Codeup examples document only
+// object_attributes.action = "open"; the merge/close/reopen action strings
+// are matched by their common names and, when the action is absent, by the
+// merge request's state.
+func ParsePRTerminalEvent(platform string, headers http.Header, body []byte) (PRTerminalEvent, bool, error) {
+	switch platform {
+	case WebhookProviderGitHub:
+		return parseGitHubTerminalEvent(headers, body)
+	case WebhookProviderCodeup:
+		return parseCodeupTerminalEvent(headers, body)
+	}
+	return PRTerminalEvent{}, false, nil
+}
+
+func parseGitHubTerminalEvent(headers http.Header, body []byte) (PRTerminalEvent, bool, error) {
+	if strings.ToLower(strings.TrimSpace(headers.Get("X-GitHub-Event"))) != "pull_request" {
+		return PRTerminalEvent{}, false, nil
+	}
+	var p struct {
+		Action      string `json:"action"`
+		Number      int    `json:"number"`
+		PullRequest struct {
+			Number  int    `json:"number"`
+			Title   string `json:"title"`
+			HTMLURL string `json:"html_url"`
+			Merged  bool   `json:"merged"`
+			Head    struct {
+				Ref string `json:"ref"`
+			} `json:"head"`
+		} `json:"pull_request"`
+		Repository struct {
+			FullName string `json:"full_name"`
+			Name     string `json:"name"`
+		} `json:"repository"`
+	}
+	if err := json.Unmarshal(body, &p); err != nil {
+		return PRTerminalEvent{}, false, fmt.Errorf("invalid GitHub pull_request JSON: %w", err)
+	}
+	action := strings.ToLower(strings.TrimSpace(p.Action))
+	var state string
+	switch action {
+	case "closed":
+		if p.PullRequest.Merged {
+			state = "merged"
+		} else {
+			state = "closed"
+		}
+	case "reopened":
+		state = "open"
+	default:
+		return PRTerminalEvent{}, false, nil
+	}
+	num := p.PullRequest.Number
+	if num == 0 {
+		num = p.Number
+	}
+	if p.Repository.FullName == "" || num <= 0 {
+		return PRTerminalEvent{}, false, nil
+	}
+	return PRTerminalEvent{
+		Platform: WebhookProviderGitHub, Repo: p.Repository.FullName, RepoName: p.Repository.Name,
+		Number: num, Title: p.PullRequest.Title, URL: p.PullRequest.HTMLURL,
+		SourceBranch: p.PullRequest.Head.Ref, State: state,
+	}, true, nil
+}
+
+func parseCodeupTerminalEvent(headers http.Header, body []byte) (PRTerminalEvent, bool, error) {
+	var envelope struct {
+		ObjectKind string `json:"object_kind"`
+		Repository struct {
+			Name     string `json:"name"`
+			Homepage string `json:"homepage"`
+		} `json:"repository"`
+		ObjectAttributes json.RawMessage `json:"object_attributes"`
+		MergeRequest     *struct {
+			LocalID         int    `json:"local_id"`
+			IID             int    `json:"iid"`
+			ProjectID       int64  `json:"project_id"`
+			TargetProjectID int64  `json:"target_project_id"`
+			Title           string `json:"title"`
+			State           string `json:"state"`
+			Action          string `json:"action"`
+			SourceBranch    string `json:"source_branch"`
+			URL             string `json:"url"`
+			WebURL          string `json:"web_url"`
+		} `json:"merge_request"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return PRTerminalEvent{}, false, fmt.Errorf("invalid Codeup webhook JSON: %w", err)
+	}
+	eventHeader := strings.TrimSpace(headers.Get("Codeup-Event"))
+	kind := strings.ToLower(strings.TrimSpace(envelope.ObjectKind))
+	if !(kind == "merge_request" || strings.EqualFold(eventHeader, "Merge Request Hook")) {
+		return PRTerminalEvent{}, false, nil
+	}
+	var mr struct {
+		Action          string `json:"action"`
+		State           string `json:"state"`
+		LocalID         int    `json:"local_id"`
+		IID             int    `json:"iid"`
+		ProjectID       int64  `json:"project_id"`
+		TargetProjectID int64  `json:"target_project_id"`
+		Title           string `json:"title"`
+		SourceBranch    string `json:"source_branch"`
+		URL             string `json:"url"`
+		WebURL          string `json:"web_url"`
+	}
+	if len(envelope.ObjectAttributes) > 0 && string(envelope.ObjectAttributes) != "null" {
+		if err := json.Unmarshal(envelope.ObjectAttributes, &mr); err != nil {
+			return PRTerminalEvent{}, false, fmt.Errorf("invalid Codeup merge_request attributes: %w", err)
+		}
+	}
+	if m := envelope.MergeRequest; m != nil {
+		if mr.Action == "" {
+			mr.Action = m.Action
+		}
+		if mr.State == "" {
+			mr.State = m.State
+		}
+		if mr.LocalID == 0 {
+			mr.LocalID = m.LocalID
+		}
+		if mr.IID == 0 {
+			mr.IID = m.IID
+		}
+		if mr.ProjectID == 0 {
+			mr.ProjectID = m.ProjectID
+		}
+		if mr.TargetProjectID == 0 {
+			mr.TargetProjectID = m.TargetProjectID
+		}
+		if mr.Title == "" {
+			mr.Title = m.Title
+		}
+		if mr.SourceBranch == "" {
+			mr.SourceBranch = m.SourceBranch
+		}
+		if mr.URL == "" {
+			mr.URL = m.URL
+		}
+		if mr.WebURL == "" {
+			mr.WebURL = m.WebURL
+		}
+	}
+	action := strings.ToLower(strings.TrimSpace(mr.Action))
+	stateField := strings.ToLower(strings.TrimSpace(mr.State))
+	state := ""
+	switch action {
+	case "merge", "merged", "accept", "accepted":
+		state = "merged"
+	case "close", "closed":
+		state = "closed"
+	case "reopen", "reopened":
+		state = "open"
+	case "":
+		switch stateField {
+		case "merged":
+			state = "merged"
+		case "closed":
+			state = "closed"
+		}
+	default:
+		return PRTerminalEvent{}, false, nil
+	}
+	if state == "" {
+		return PRTerminalEvent{}, false, nil
+	}
+	localID := mr.LocalID
+	if localID == 0 {
+		localID = mr.IID
+	}
+	projID := mr.ProjectID
+	if projID == 0 {
+		projID = mr.TargetProjectID
+	}
+	if projID <= 0 || localID <= 0 {
+		return PRTerminalEvent{}, false, nil
+	}
+	url := mr.WebURL
+	if url == "" {
+		url = mr.URL
+	}
+	return PRTerminalEvent{
+		Platform: WebhookProviderCodeup, Repo: strconv.FormatInt(projID, 10),
+		RepoName: envelope.Repository.Name, Number: localID, Title: mr.Title,
+		URL: url, SourceBranch: mr.SourceBranch, State: state,
+	}, true, nil
+}
+
 // ParseWebhookEvent normalizes a verified webhook payload into a WebhookEvent.
 // When relevant is false and err is nil, the event is intentionally ignored
 // (e.g. ping, draft PR, merged/closed PR, or unrelated comment).

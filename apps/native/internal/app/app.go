@@ -23,6 +23,7 @@ import (
 
 	"github.com/kkkk2323/droi/apps/native/internal/activity"
 	"github.com/kkkk2323/droi/apps/native/internal/computer"
+	"github.com/kkkk2323/droi/apps/native/internal/gitprovider"
 	"github.com/kkkk2323/droi/apps/native/internal/updates"
 	"github.com/kkkk2323/droi/apps/native/pkg/compaction"
 	"github.com/kkkk2323/droi/apps/native/pkg/defaults"
@@ -110,6 +111,9 @@ type Config struct {
 	// Host is the Daemon's supervisor and the login, for Settings; nil in
 	// tests, which leaves out the sections that need it.
 	Host *host.Host
+	// GitProviders is this computer's Codeup settings and token service;
+	// nil leaves the Git services settings section out.
+	GitProviders *gitprovider.Service
 	// Version is the app's version, for About.
 	Version string
 	// Env reads the environment, for settings it can override.

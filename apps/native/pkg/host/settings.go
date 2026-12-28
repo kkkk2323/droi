@@ -61,6 +61,23 @@ type Settings struct {
 	// VisibleOrgsAdded are the organization ids Droi put in droid's
 	// sessionVisibleOrganizationIds, the ones it may take out again.
 	VisibleOrgsAdded []string `json:"visibleOrgsAdded,omitempty"`
+	// Git holds Git hosting services' non-secret settings. Tokens never go
+	// here: they stay in the system keychain or in memory.
+	Git *GitSettings `json:"git,omitempty"`
+}
+
+// GitSettings are the configured Git hosting services.
+type GitSettings struct {
+	Codeup *CodeupSettings `json:"codeup,omitempty"`
+}
+
+// CodeupSettings are Codeup's non-secret settings. Edition is "central" or
+// "region"; Domain is the OpenAPI domain; OrganizationID is required by the
+// central edition and filled from a Codeup repository URL when possible.
+type CodeupSettings struct {
+	Edition        string `json:"edition,omitempty"`
+	Domain         string `json:"domain,omitempty"`
+	OrganizationID string `json:"organizationId,omitempty"`
 }
 
 // SettingsStore keeps Settings in a JSON file created mode 0600; like the
@@ -70,6 +87,59 @@ type SettingsStore struct {
 	file string
 	env  func(string) string
 	cur  Settings
+}
+
+// Codeup returns Codeup's non-secret settings, with defaults filled in.
+func (s *SettingsStore) Codeup() CodeupSettings {
+	st := s.Get()
+	if st.Git == nil || st.Git.Codeup == nil {
+		return CodeupSettings{Edition: "central", Domain: "openapi-rdc.aliyuncs.com"}
+	}
+	c := *st.Git.Codeup
+	if c.Edition == "" {
+		c.Edition = "central"
+	}
+	if c.Domain == "" {
+		if c.Edition == "region" {
+			c.Domain = ""
+		} else {
+			c.Domain = "openapi-rdc.aliyuncs.com"
+		}
+	}
+	return c
+}
+
+// SaveCodeup replaces Codeup's non-secret settings.
+func (s *SettingsStore) SaveCodeup(c CodeupSettings) error {
+	return s.Update(func(st *Settings) {
+		if st.Git == nil {
+			st.Git = &GitSettings{}
+		}
+		cc := c
+		st.Git.Codeup = &cc
+	})
+}
+
+// SetCodeupOrganizationID fills Codeup's organization ID when it is empty,
+// as a repository URL provides it.
+func (s *SettingsStore) SetCodeupOrganizationID(org string) error {
+	org = strings.TrimSpace(org)
+	if org == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cur.Git != nil && s.cur.Git.Codeup != nil && strings.TrimSpace(s.cur.Git.Codeup.OrganizationID) != "" {
+		return nil
+	}
+	if s.cur.Git == nil {
+		s.cur.Git = &GitSettings{}
+	}
+	if s.cur.Git.Codeup == nil {
+		s.cur.Git.Codeup = &CodeupSettings{Edition: "central", Domain: "openapi-rdc.aliyuncs.com"}
+	}
+	s.cur.Git.Codeup.OrganizationID = org
+	return s.saveLocked()
 }
 
 // OpenSettings loads the file, creating it with a Pairing Token and a

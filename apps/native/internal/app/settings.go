@@ -38,6 +38,7 @@ var settingsTabs = []settingsTab{
 	{"worktrees", l10n.N("Worktrees"), "git-fork", false, l10n.N("Sessions")},
 	{"computer", l10n.N("Computer"), "laptop", false, l10n.N("Devices")},
 	{"remote", l10n.N("Remote Access"), "smartphone", true, l10n.N("Devices")},
+	{"git", l10n.N("Git services"), "git-branch", true, l10n.N("Devices")},
 	{"usage", l10n.N("Usage"), "key-round", true, l10n.N("System")},
 	{"advanced", l10n.N("Advanced"), "wrench", true, l10n.N("System")},
 	{"about", l10n.N("About"), "info", false, l10n.N("System")},
@@ -70,6 +71,7 @@ type settingsState struct {
 	wsAgentPicker pickerState
 	wsOrchOpen    *ui.Signal[bool]
 	wsAgentOpen   *ui.Signal[bool]
+	git           gitSettingsState
 }
 
 func (st *settingsState) init() {
@@ -127,6 +129,9 @@ func (a *App) visibleSettingsTabs() []settingsTab {
 	var tabs []settingsTab
 	for _, tab := range withExtensionTabs(a.droiSettingsTabs(), a.cfg.SettingsTabs) {
 		if tab.id == "usage" && !a.settingHidden("usage") && !a.usageTabShown() {
+			continue
+		}
+		if tab.id == "git" && (a.cfg.GitProviders == nil || a.following()) {
 			continue
 		}
 		if a.cfg.Host != nil || !tab.needsHost {
@@ -334,6 +339,8 @@ func (a *App) settingsPage() {
 						a.memoryTab()
 					case "worktrees":
 						a.worktreesTab()
+					case "git":
+						a.gitTab()
 					case "notifications":
 						a.notificationsTab()
 					case "remote":

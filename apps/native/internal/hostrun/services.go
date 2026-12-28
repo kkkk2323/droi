@@ -15,6 +15,7 @@ import (
 
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/internal/automationwork"
+	"github.com/kkkk2323/droi/apps/native/internal/gitprovider"
 	"github.com/kkkk2323/droi/apps/native/internal/hostsession"
 	"github.com/kkkk2323/droi/apps/native/internal/hosttools"
 	"github.com/kkkk2323/droi/apps/native/internal/keepawake"
@@ -42,6 +43,11 @@ type Services struct {
 	heldWS *heldWorkstreams
 	// Workstreams runs the Host's Workstreams (ADR 0036).
 	Workstreams *workstream.Coordinator
+
+	// gitSvc answers Codeup lookups and holds Codeup settings and token.
+	gitSvc *gitprovider.Service
+	// gitNotices deduplicates merged/closed pull request notices.
+	gitNotices *gitprovider.NoticeStore
 
 	// lockTried is whether takeAutomations ran before; it runs first at
 	// start, then on the one goroutine that retries.
@@ -91,6 +97,23 @@ func StartServices(h *host.Host) *Services {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.stop = cancel
 	s.Sessions.Start(ctx)
+	s.gitSvc = gitprovider.NewService(gitprovider.Config{
+		Settings: h.Settings,
+		Secrets:  h.Secrets,
+		Log:      func(m string) { log.Println("[git providers]", m) },
+	})
+	s.gitNotices = gitprovider.OpenNoticeStore(filepath.Join(h.UserData(), "git-pr-notices.json"))
+	poller := gitprovider.NewPoller(gitprovider.PollerConfig{
+		Targets: s.gitTargets,
+		Lookup:  s.gitLookup,
+		Notify: func(ctx context.Context, orchestratorID string, notice gitprovider.Notice) error {
+			notice.OrchestratorID = orchestratorID
+			return s.notifyPRNotice(ctx, notice)
+		},
+		Store: s.gitNotices,
+		Log:   func(m string) { log.Println("[git providers]", m) },
+	})
+	go poller.Run(ctx)
 	s.startAutomations(ctx, h, filepath.Join(h.UserData(), "automations"))
 	s.startWorkstreams(ctx, h, filepath.Join(h.UserData(), "workstreams"))
 	return s
@@ -208,8 +231,9 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 	}
 	s.mu.Unlock()
 	s.held.set(&automationwork.GatewayHost{
-		Scheduler: sched,
-		Log:       logf,
+		Scheduler:  sched,
+		PRTerminal: s.gitTerminalFromWebhook,
+		Log:        logf,
 		Daemon: func() (automationwork.FactoryDaemon, error) {
 			cl, err := s.Sessions.Client()
 			if err != nil {
@@ -400,6 +424,16 @@ func (s *Services) takeWorkstreams(ctx context.Context, h *host.Host, dir string
 	s.heldWS.set(c, nil)
 	c.Start(ctx)
 	return true
+}
+
+// GitProviders is this Host's Codeup settings, token and lookup service.
+func (s *Services) GitProviders() *gitprovider.Service {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gitSvc
 }
 
 // GatewayAutomations is gateway.Options.Automations: the Automations once

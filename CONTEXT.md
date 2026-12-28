@@ -235,6 +235,14 @@ _Avoid_: trial, run (on its own), test
 How a new Workstream sets out, chosen as it is started: Research has its Orchestrator begin an Autoresearch Run with the user's first message.
 _Avoid_: template, preset, Starter (on its own: those are the New session page's commands)
 
+**Git Provider**:
+A service whose pull requests a Workstream shows: GitHub, GitLab or Codeup (ADR 0044). Droi reads their state, checks, review, conflict and unresolved comment count, never writes to them. GitHub and GitLab are read through the Daemon; Codeup is read by the Host, whose token stays in the system keychain and never crosses the Gateway. A link on another service is Link only.
+_Avoid_: source control, repo host, PR service
+
+**PR Notice**:
+The muted system line the Host writes into an Orchestrator's Session when a pull request linked to its Workstream is merged or closed (ADR 0044). It is not a user message and starts no turn; a model-only reminder tells the Orchestrator on its next turn.
+_Avoid_: merge notification, alert, webhook run
+
 **Workspace**:
 The directory on the computer that a Session operates in.
 _Avoid_: project, project dir, cwd, repo

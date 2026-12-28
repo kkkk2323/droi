@@ -21,6 +21,7 @@ func startGateway(h *host.Host, version, localToken string, moveToTrash func(str
 	opts.SessionList = list
 	opts.Automations = svc.GatewayAutomations()
 	opts.Workstreams = svc.GatewayWorkstreams()
+	opts.GitProviders = svc.GatewayGitProviders()
 	opts.Changed = changed
 	opts.Port = brand.Current().Port
 	opts.RemoteAccess = h.Settings.Get().RemoteAccess

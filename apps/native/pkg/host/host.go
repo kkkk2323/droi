@@ -72,14 +72,21 @@ type Config struct {
 	// Session start: the app's choice, such as a web search of its own in
 	// place of droid's WebSearch.
 	HiddenTools func() []string
+	// Secrets is where Git providers' tokens are kept; nil uses the system
+	// keychain (macOS Keychain, Windows Credential Manager, Linux Secret
+	// Service). Tests pass an in-memory store.
+	Secrets SecretStore
 }
 
 // Host starts and watches the Daemon and supplies the Factory credential.
 type Host struct {
 	cfg      Config
 	Settings *SettingsStore
-	Auth     *FactoryAuth
-	Daemon   *Supervisor
+	// Secrets keeps Git provider tokens in the system keychain, or in memory
+	// when the keychain is unavailable.
+	Secrets SecretStore
+	Auth    *FactoryAuth
+	Daemon  *Supervisor
 	// Times are the Session Times (ADR 0032), which the Gateway writes and
 	// serves.
 	Times *sessiontimes.Store
@@ -132,6 +139,11 @@ func New(cfg Config) *Host {
 	}
 	h := &Host{cfg: cfg, listeners: map[int]func(){}, readers: map[string]*CliLoginReader{}, usage: map[string]*usageEntry{}}
 	h.Settings = OpenSettings(filepath.Join(cfg.UserData, "settings.json"), cfg.Env)
+	if cfg.Secrets != nil {
+		h.Secrets = cfg.Secrets
+	} else {
+		h.Secrets = SystemSecretStore()
+	}
 	timesFile := ""
 	if cfg.UserData != "" {
 		timesFile = filepath.Join(cfg.UserData, "session-times.json")

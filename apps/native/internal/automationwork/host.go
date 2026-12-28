@@ -36,6 +36,10 @@ type GatewayHost struct {
 	// LocalZone, optional, names this computer's time zone; the package's
 	// LocalZone when nil.
 	LocalZone func() string
+	// PRTerminal, optional, delivers a verified merged/closed/reopened pull
+	// request webhook event to the Workstreams that own it. It starts no
+	// Automation run.
+	PRTerminal func(ctx context.Context, ev automations.PRTerminalEvent) error
 	// Log, optional, hears what the Gateway's answers leave out.
 	Log func(string)
 
@@ -202,7 +206,7 @@ func (h *GatewayHost) RotateWebhookSecret(_ context.Context, id string) (string,
 	return sec, nil
 }
 
-func (h *GatewayHost) DeliverWebhook(_ context.Context, id string, headers http.Header, body []byte) (gateway.WebhookDelivery, int, error) {
+func (h *GatewayHost) DeliverWebhook(ctx context.Context, id string, headers http.Header, body []byte) (gateway.WebhookDelivery, int, error) {
 	it, err := h.Scheduler.Get(id)
 	if err != nil {
 		if errors.Is(err, automations.ErrNotFound) {
@@ -220,6 +224,16 @@ func (h *GatewayHost) DeliverWebhook(_ context.Context, id string, headers http.
 	platform, ok := automations.VerifyWebhook(it.WebhookProvider, secret, headers, body)
 	if !ok {
 		return gateway.WebhookDelivery{}, http.StatusUnauthorized, errors.New("invalid webhook signature or token")
+	}
+	if h.PRTerminal != nil {
+		if tev, isTerminal, err := automations.ParsePRTerminalEvent(platform, headers, body); err != nil {
+			return gateway.WebhookDelivery{}, http.StatusBadRequest, err
+		} else if isTerminal {
+			if err := h.PRTerminal(ctx, tev); err != nil {
+				return gateway.WebhookDelivery{}, http.StatusInternalServerError, err
+			}
+			return gateway.WebhookDelivery{Status: "notified", EventSummary: tev.State + " pull request"}, http.StatusAccepted, nil
+		}
 	}
 	ev, relevant, reason, err := automations.ParseWebhookEvent(platform, headers, body)
 	if err != nil {

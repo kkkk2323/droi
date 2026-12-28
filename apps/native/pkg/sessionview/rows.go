@@ -550,7 +550,15 @@ func (v *View) row(slot *rowSlot) {
 	if slot.kind != rowCall && slot.kind != rowActivitySummary {
 		col.Role(ui.RoleGroup).Label(l10n.L("Assistant"))
 	}
+	prNotice, isPRNotice := transcript.PRNotice{}, false
 	if slot.kind == rowBlock && slot.blockKind == transcript.Text {
+		if r := slot.data.Peek(); r.block >= 0 && r.e != nil && r.block < len(r.e.Blocks) {
+			if b := r.e.Blocks[r.block]; b.Notice {
+				prNotice, isPRNotice = transcript.ReadPRNotice(b.Text)
+			}
+		}
+	}
+	if slot.kind == rowBlock && slot.blockKind == transcript.Text && !isPRNotice {
 		c := ui.Current()
 		col.Selectable().CopyData(markdown.CopyData).ContextMenu(func(m *ui.Menu) {
 			r := slot.data.Peek()
@@ -587,6 +595,10 @@ func (v *View) row(slot *rowSlot) {
 		case rowBlock:
 			switch slot.blockKind {
 			case transcript.Text:
+				if isPRNotice {
+					v.prNoticeRow(prNotice)
+					return
+				}
 				init := slot.data.Peek()
 				mdStyle := mdReply
 				if init.e != nil && init.e.IsError {
@@ -615,6 +627,52 @@ func (v *View) row(slot *rowSlot) {
 		}
 	}
 	col.Children(draw)
+}
+
+// prNoticeRow draws a pull request merged or closed notice as a muted
+// system line: an icon, the pull request and its title as plain text, and a
+// click that opens the pull request in the browser.
+func (v *View) prNoticeRow(n transcript.PRNotice) {
+	k, t := v.look()
+	prefix := "!"
+	icon := "cloud"
+	switch n.Provider {
+	case "github":
+		prefix, icon = "#", "git-branch"
+	case "gitlab":
+		prefix, icon = "!", "git-fork"
+	case "codeup":
+		prefix, icon = "!", "cloud"
+	default:
+		icon = "globe"
+	}
+	num := prefix + strconv.Itoa(n.Number)
+	state := l10n.L("Closed")
+	if n.State == "merged" {
+		state = l10n.L("Merged")
+	}
+	text := num + " " + state
+	if n.Title != "" {
+		text += " · " + n.Title
+	}
+	label := l10n.L("Pull request %s, %s", num, state)
+	if n.Title != "" {
+		label += ", " + n.Title
+	}
+	b := ui.ButtonBase().Role(ui.RoleLink).Label(label).Tooltip(label).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.AlignSelf(s.Start),
+		s.Gap(k.Px(6)), s.Padding(k.Px(2), k.Px(4)), s.Radius(k.Px(6)),
+		s.Cursor(s.CursorPointer), s.TextColor(t.MutedForeground),
+		s.Hover(s.TextColor(t.Foreground), s.Background(t.Muted)),
+	).OnClick(func() {
+		if n.URL != "" {
+			v.md.OnLink(n.URL)
+		}
+	})
+	b.Children(func() {
+		k.Icon(icon, 14, t.MutedForeground)
+		kit.TextOf(k, func() string { return text }, 12, 16)
+	})
 }
 
 func (v *View) turnEndRow(slot *rowSlot) {

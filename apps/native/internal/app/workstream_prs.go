@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/internal/gitprovider"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
@@ -40,10 +41,18 @@ type workstreamPR struct {
 	URL        string
 	Number     int
 	Title      string
-	State      string // "open", "draft", "merged", "closed"
+	State      string // "open", "draft", "merged", "closed", "unavailable", "unknown"
 	SessionID  string
 	AgentTitle string
 	Branch     string
+	// Provider is GitHub, GitLab, Codeup or Unknown (link only).
+	Provider           gitprovider.ProviderID
+	Reason             gitprovider.Reason
+	Checks             gitprovider.Checks
+	Review             gitprovider.Review
+	Conflict           gitprovider.Conflict
+	UnresolvedComments *int
+	Stale              bool
 	// trusted marks a PR from an explicit source (Agent artifact or task
 	// pr_url link) rather than a URL quoted in an agent's prose.
 	trusted bool
@@ -303,56 +312,24 @@ func (pc *prCache) remoteSlugs(dir string, now time.Time) map[string]bool {
 	return slugs
 }
 
-var prURLRe = regexp.MustCompile(`https?://[^\s"<>)\]\\]+/(?:pull|merge_requests)/(\d+)`)
+var prURLRe = regexp.MustCompile(`https?://[^\s"<>)\]\\]+/(?:pull|merge_requests|change)/(\d+)`)
 
 func normalizePRURL(raw string) string {
-	m := prURLRe.FindString(raw)
-	if m == "" {
-		return ""
-	}
-	u, err := url.Parse(m)
-	if err != nil {
-		return m
-	}
-	u.RawQuery, u.Fragment = "", ""
-	return strings.TrimRight(u.String(), "/")
+	return gitprovider.NormalizePRURL(raw)
 }
 
 func prNumberFromURL(raw string) int {
-	m := prURLRe.FindStringSubmatch(raw)
-	if len(m) < 2 {
-		return 0
+	if ref, ok := gitprovider.ParseURL(raw); ok {
+		return ref.Number
 	}
-	n, _ := strconv.Atoi(m[1])
-	return n
+	return 0
 }
 
 func prRepoSlug(raw string) string {
-	norm := normalizePRURL(raw)
-	if norm == "" {
-		return ""
+	if ref, ok := gitprovider.ParseURL(raw); ok {
+		return ref.RepoSlug()
 	}
-	u, err := url.Parse(norm)
-	if err != nil {
-		return ""
-	}
-	host := strings.ToLower(u.Hostname())
-	p := strings.Trim(u.Path, "/")
-	lp := strings.ToLower(p)
-	var repo string
-	switch {
-	case strings.Index(lp, "/pull/") > 0:
-		repo = p[:strings.Index(lp, "/pull/")]
-	case strings.Index(lp, "/-/merge_requests/") > 0:
-		repo = p[:strings.Index(lp, "/-/merge_requests/")]
-	case strings.Index(lp, "/merge_requests/") > 0:
-		repo = p[:strings.Index(lp, "/merge_requests/")]
-	}
-	repo = strings.Trim(repo, "/")
-	if host == "" || repo == "" {
-		return ""
-	}
-	return strings.ToLower(host + "/" + repo)
+	return ""
 }
 
 func prRepoShort(raw string) string {
@@ -461,17 +438,7 @@ func extractPRURLs(text string) []string {
 		return nil
 	}
 	cleaned := stripMarkdownCode(text)
-	matches := prURLRe.FindAllString(cleaned, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-	var out []string
-	for _, m := range matches {
-		if norm := normalizePRURL(m); norm != "" && !slices.Contains(out, norm) {
-			out = append(out, norm)
-		}
-	}
-	return out
+	return gitprovider.ExtractPRURLs(cleaned)
 }
 
 func findGitConfigPaths(dir string) []string {
@@ -765,8 +732,20 @@ func agentCurrentBranch(ag gateway.WorkstreamAgent, cwd string) string {
 type prQueryPlan struct {
 	sig      string
 	subjects []protocol.DaemonPullRequestSubject
+	// codeup are the Host Gateway lookups (Codeup URLs and branches).
+	codeup   []gateway.GitPRQuery
 	fallback []workstreamPR
 	agents   map[string]prAgentMeta
+}
+
+func (p *prQueryPlan) addCodeup(q gateway.GitPRQuery) {
+	key := q.URL + "|" + q.Provider + "|" + q.Host + "|" + q.Repo + "|" + q.Branch
+	for _, old := range p.codeup {
+		if old.URL+"|"+old.Provider+"|"+old.Host+"|"+old.Repo+"|"+old.Branch == key {
+			return
+		}
+	}
+	p.codeup = append(p.codeup, q)
 }
 
 type prAgentMeta struct {
@@ -960,15 +939,33 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 		}
 		sigParts = append(sigParts, "a:"+ag.SessionID+":"+sid+":"+ag.ArchivedAt+":"+ag.LastActivityAt+":"+reportAt)
 		if ag.Branch != "" || branch != "" || cwd != "" {
-			sub, err := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectBranch{
-				Kind:      protocol.DaemonPullRequestSubjectKindBranch,
-				SessionID: sid,
-				Cwd:       cwd,
-			})
-			if err == nil {
-				plan.subjects = append(plan.subjects, sub)
-				sigParts = append(sigParts, "b:"+sid+":"+ag.Branch+":"+branch)
+			daemonBranch := len(remotes) == 0
+			codeupBranch := cmp.Or(branch, ag.Branch)
+			for slug := range remotes {
+				host, repo, ok := strings.Cut(slug, "/")
+				if !ok {
+					continue
+				}
+				switch gitprovider.ProviderForHost(host) {
+				case gitprovider.Codeup:
+					if codeupBranch != "" && !isLikelyDefaultBranch(cwd, codeupBranch) {
+						plan.addCodeup(gateway.GitPRQuery{Provider: "codeup", Host: host, Repo: repo, Branch: codeupBranch})
+					}
+				case gitprovider.GitHub, gitprovider.GitLab:
+					daemonBranch = true
+				}
 			}
+			if daemonBranch {
+				sub, err := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectBranch{
+					Kind:      protocol.DaemonPullRequestSubjectKindBranch,
+					SessionID: sid,
+					Cwd:       cwd,
+				})
+				if err == nil {
+					plan.subjects = append(plan.subjects, sub)
+				}
+			}
+			sigParts = append(sigParts, "b:"+sid+":"+ag.Branch+":"+branch)
 		}
 		type candidatePR struct {
 			url     string
@@ -1025,15 +1022,30 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 				continue
 			}
 			seenURL[cand.url] = true
+			provider := prProviderOf(cand.url)
+			state := "open"
+			if provider == gitprovider.Unknown {
+				state = string(gitprovider.StateUnknown)
+			}
 			plan.fallback = append(plan.fallback, workstreamPR{
 				URL:        cand.url,
 				Number:     prNumberFromURL(cand.url),
 				Title:      cand.title,
-				State:      "open",
+				State:      state,
 				SessionID:  ag.SessionID,
 				AgentTitle: title,
+				Provider:   provider,
 				trusted:    cand.trusted,
 			})
+			if provider == gitprovider.Codeup {
+				plan.addCodeup(gateway.GitPRQuery{Provider: "codeup", URL: cand.url})
+				sigParts = append(sigParts, "u:"+sid+":"+cand.url)
+				continue
+			}
+			if provider == gitprovider.Unknown {
+				sigParts = append(sigParts, "u:"+sid+":"+cand.url)
+				continue
+			}
 			sub, err := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectURL{
 				Kind:      protocol.DaemonPullRequestSubjectKindURL,
 				SessionID: sid,
@@ -1110,14 +1122,29 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 				ownerResolved = true
 			}
 			seenURL[norm] = true
+			provider := prProviderOf(norm)
+			state := "open"
+			if provider == gitprovider.Unknown {
+				state = string(gitprovider.StateUnknown)
+			}
 			plan.fallback = append(plan.fallback, workstreamPR{
 				URL:        norm,
 				Number:     prNumberFromURL(norm),
-				State:      "open",
+				State:      state,
 				SessionID:  ownerTab,
 				AgentTitle: ownerTitle,
+				Provider:   provider,
 				trusted:    true,
 			})
+			if provider == gitprovider.Codeup {
+				plan.addCodeup(gateway.GitPRQuery{Provider: "codeup", URL: norm})
+				sigParts = append(sigParts, "u:"+ownerSID+":"+norm)
+				continue
+			}
+			if provider == gitprovider.Unknown {
+				sigParts = append(sigParts, "u:"+ownerSID+":"+norm)
+				continue
+			}
 			sub, err := protocol.NewDaemonPullRequestSubject(protocol.DaemonPullRequestSubjectURL{
 				Kind:      protocol.DaemonPullRequestSubjectKindURL,
 				SessionID: ownerSID,
@@ -1218,7 +1245,7 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 		return pc.remoteSlugs(dir, now)
 	})
 	plan.sig = sig
-	if len(plan.subjects) == 0 {
+	if len(plan.subjects) == 0 && len(plan.codeup) == 0 {
 		pc.gen++
 		pc.reading = false
 		pc.have, pc.wsID, pc.sig, pc.at = true, wsID, plan.sig, now
@@ -1282,6 +1309,9 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 			}
 		}
 		local := a.localGHResolvedPRs(plan, resolved, ghFetch)
+		if len(plan.codeup) > 0 {
+			local = append(local, a.loadCodeupPRs(a.ctx, plan)...)
+		}
 		list, byAgent := mergeWorkstreamPRs(resolved, plan.fallback, plan.agents, false, local)
 		a.post(func() {
 			ws.ensure()
@@ -1589,6 +1619,9 @@ func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallba
 		if pr.Number == 0 {
 			pr.Number = prNumberFromURL(key)
 		}
+		if pr.Provider == "" {
+			pr.Provider = prProviderOf(key)
+		}
 		if prev, ok := byURL[key]; ok {
 			if pr.Title == "" {
 				pr.Title = prev.Title
@@ -1604,6 +1637,27 @@ func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallba
 			}
 			if pr.State == "" {
 				pr.State = prev.State
+			}
+			if pr.Provider == "" || pr.Provider == gitprovider.Unknown {
+				pr.Provider = prev.Provider
+			}
+			if pr.Reason == "" {
+				pr.Reason = prev.Reason
+			}
+			if pr.Checks == "" {
+				pr.Checks = prev.Checks
+			}
+			if pr.Review == "" {
+				pr.Review = prev.Review
+			}
+			if pr.Conflict == "" {
+				pr.Conflict = prev.Conflict
+			}
+			if pr.UnresolvedComments == nil {
+				pr.UnresolvedComments = prev.UnresolvedComments
+			}
+			if !pr.Stale {
+				pr.Stale = prev.Stale
 			}
 			byURL[key] = pr
 			return
@@ -1713,6 +1767,15 @@ func prFromResult(r protocol.DaemonPullRequestStatusResult, agents map[string]pr
 	if pr.State == "" {
 		pr.State = "open"
 	}
+	pr.Provider = prProviderOf(pr.URL)
+	if pr.Provider == gitprovider.Unknown {
+		switch r.Provider {
+		case protocol.GitProviderGithub:
+			pr.Provider = gitprovider.GitHub
+		case protocol.GitProviderGitlab:
+			pr.Provider = gitprovider.GitLab
+		}
+	}
 	return pr, true
 }
 
@@ -1733,14 +1796,20 @@ func (a *App) agentPRsReactive(wsID, tab, resolvedID string) []workstreamPR {
 
 func prStatusVisual(t *theme.Tokens, state string) (icon string, color s.Color, label string) {
 	switch state {
+	case "open":
+		return "git-pull-request", t.Success, L("Open")
 	case "draft":
 		return "git-pull-request", t.MutedForeground, L("Draft")
 	case "merged":
 		return "circle-check", t.Info, L("Merged")
 	case "closed":
 		return "circle-x", t.DestructiveForeground, L("Closed")
+	case "unavailable":
+		return "circle-x", t.DestructiveForeground, L("Unavailable")
+	case "none":
+		return "git-pull-request", t.MutedForeground, L("Not found")
 	default:
-		return "git-pull-request", t.Success, L("Open")
+		return "git-pull-request", t.MutedForeground, L("Status unknown")
 	}
 }
 
@@ -1757,13 +1826,13 @@ func (a *App) agentPRBadge(prURL string, shownPRs *ui.Memo[[]workstreamPR], init
 	}, nil)
 
 	numFn := func() string {
-		if n := prMemo.Get().Number; n > 0 {
-			return "#" + strconv.Itoa(n)
+		if n := prNumberText(prMemo.Get()); n != "" {
+			return n
 		}
 		return L("PR")
 	}
 	visual := func() (string, s.Color, string) {
-		return prStatusVisual(t, prMemo.Get().State)
+		return prVisualFor(t, prMemo.Get())
 	}
 	colorFn := func() s.Color {
 		_, color, _ := visual()
@@ -1775,7 +1844,7 @@ func (a *App) agentPRBadge(prURL string, shownPRs *ui.Memo[[]workstreamPR], init
 	}
 	tipFn := func() string {
 		pr := prMemo.Get()
-		_, _, statusLabel := prStatusVisual(t, pr.State)
+		_, _, statusLabel := prVisualFor(t, pr)
 		if pr.Title != "" {
 			return pr.Title + " (" + statusLabel + ")"
 		}
@@ -1872,7 +1941,7 @@ func (a *App) prsPanel(wsID string) {
 					continue
 				}
 				meta := ws.prs.ghMeta(pr.URL)
-				if !prMatchesReview(meta, review) || !prMatchesChecks(meta, checks) {
+				if !prMatchesReviewPR(pr, meta, review) || !prMatchesChecksPR(pr, meta, checks) {
 					continue
 				}
 				out = append(out, pr)
@@ -1999,12 +2068,8 @@ func (a *App) prsPanel(wsID string) {
 }
 
 func isGitHubPRURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return (host == "github.com" || strings.HasSuffix(host, ".github.com")) && strings.Contains(strings.ToLower(u.Path), "/pull/")
+	ref, ok := gitprovider.ParseURL(raw)
+	return ok && ref.Provider == gitprovider.GitHub
 }
 
 func hasGitDir(dir string) bool {
@@ -2265,17 +2330,17 @@ func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initi
 
 	headingFn := func() string {
 		pr := prMemo.Get()
-		num := ""
-		if pr.Number > 0 {
-			num = "#" + strconv.Itoa(pr.Number)
+		num := prNumberText(pr)
+		if pr.Provider == gitprovider.Unknown {
+			num = ""
 		}
 		switch {
 		case num != "" && pr.Title != "":
 			return num + " " + pr.Title
 		case pr.Title != "":
 			return pr.Title
-		case num != "" && prRepoShort(pr.URL) != "":
-			return prRepoShort(pr.URL) + num
+		case num != "" && prRepoShortOf(pr) != "":
+			return prRepoShortOf(pr) + num
 		case prDisplayURL(pr.URL) != "":
 			return prDisplayURL(pr.URL)
 		default:
@@ -2284,9 +2349,18 @@ func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initi
 	}
 	subFn := func() string {
 		pr := prMemo.Get()
-		_, _, statusLabel := prStatusVisual(t, pr.State)
+		_, _, statusLabel := prVisualFor(t, pr)
 		var subParts []string
-		subParts = append(subParts, statusLabel)
+		if prIsLinkOnly(pr) {
+			if host := prHostOf(pr.URL); host != "" {
+				subParts = append(subParts, L("View on %s", host))
+			}
+		} else {
+			subParts = append(subParts, statusLabel)
+		}
+		if pr.Stale {
+			subParts = append(subParts, L("Stale"))
+		}
 		if pr.AgentTitle != "" {
 			subParts = append(subParts, pr.AgentTitle)
 		}
@@ -2296,7 +2370,7 @@ func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initi
 		return strings.Join(subParts, " · ")
 	}
 	visual := func() (string, s.Color, string) {
-		return prStatusVisual(t, prMemo.Get().State)
+		return prVisualFor(t, prMemo.Get())
 	}
 	type ghBadge struct {
 		label string
@@ -2308,7 +2382,7 @@ func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initi
 		if pr.State != "open" && pr.State != "draft" {
 			return ghBadge{}
 		}
-		lbl, col := prGHBadgeText(t, ws.prs.ghMeta(pr.URL))
+		lbl, col := prBadgeText(t, pr, ws.prs.ghMeta(pr.URL))
 		return ghBadge{label: lbl, color: col}
 	})
 
@@ -2354,9 +2428,14 @@ func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initi
 							})
 						})
 					})
-					kit.TextOf(k, subFn, k.Dense(11, 12), k.Dense(16, 17)).Style(
-						s.TextColor(t.MutedForeground), s.SingleLine(true),
-					)
+					ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(4)), s.MinWidth(0)).Children(func() {
+						k.DynamicIcon(func() string { return prProviderIcon(prMemo.Get()) }, 11, s.Color{}).Style(
+							s.TextColor(t.MutedForeground), s.NoShrink(true),
+						)
+						kit.TextOf(k, func() string { return prProviderName(prMemo.Get()) + " · " + subFn() }, k.Dense(11, 12), k.Dense(16, 17)).Style(
+							s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+						)
+					})
 				})
 				k.Icon("arrow-up-right", 12, t.MutedForeground)
 			})

@@ -254,6 +254,7 @@ func Run(o Options) {
 			FileIcon:      mygo.Shell.FileIcon,
 			Gateway:       windowClient(via, gw, localToken),
 			Host:          h,
+			GitProviders:  svc.GitProviders(),
 			Version:       version,
 			Env:           os.Getenv,
 			PlaySound:     func(s string) { playSound(h.SharedFactoryHome(), s) },

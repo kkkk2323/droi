@@ -535,6 +535,23 @@ func (r *Runner) Brief(ctx context.Context, sessionID, text string) error {
 	return err
 }
 
+// Notice writes a muted system line into a Session the user sees and the
+// model does not read. It starts no turn.
+func (r *Runner) Notice(ctx context.Context, sessionID, text string) error {
+	if err := r.ensureFollowed(ctx, sessionID); err != nil {
+		return err
+	}
+	skip := true
+	_, err := r.ctl.AddUserMessage(ctx, protocol.AddUserMessageParams{
+		SessionID:     sessionID,
+		Text:          text,
+		Role:          protocol.MessageRoleSystem,
+		SkipAgentLoop: &skip,
+		Visibility:    protocol.MessageVisibilityUserOnly,
+	})
+	return err
+}
+
 // Unarchive restores an archived Session in the Daemon.
 func (r *Runner) Unarchive(ctx context.Context, sessionID string) error {
 	cl, err := r.ctl.Client()

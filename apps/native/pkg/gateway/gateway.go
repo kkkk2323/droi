@@ -126,6 +126,10 @@ type Options struct {
 	Automations Automations
 	// Workstreams, optional, are the Host's Workstreams; nil answers 404.
 	Workstreams Workstreams
+	// GitProviders, optional, answers read-only pull request lookups on the
+	// Host (Codeup). Tokens stay on the Host; requests and answers carry
+	// none. Nil answers 404.
+	GitProviders GitProviders
 	// ScriptModels, optional, is where the models that may use Script stand;
 	// nil answers 404.
 	ScriptModels func() ScriptModelList
@@ -522,6 +526,9 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		reply(w, status, body)
 	case ScriptModelsPath:
 		status, body := g.answerScriptModels(r, q)
+		reply(w, status, body)
+	case GitPullRequestsPath:
+		status, body := g.answerGitPullRequests(w, r, q)
 		reply(w, status, body)
 	case MetaPath:
 		app := g.opts.App

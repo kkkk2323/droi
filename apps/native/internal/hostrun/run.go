@@ -110,6 +110,7 @@ func Run(ctx context.Context, o Options) error {
 	opts.Port, opts.RemoteAccess = port, true
 	opts.Automations = svc.GatewayAutomations()
 	opts.Workstreams = svc.GatewayWorkstreams()
+	opts.GitProviders = svc.GatewayGitProviders()
 	var (
 		gw     *gateway.Gateway
 		last   gateway.RelayState
