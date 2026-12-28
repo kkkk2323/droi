@@ -63,12 +63,14 @@ func renderReplyImagesShot(t *testing.T, th theme.Name, label string, old bool, 
 	theme.RegisterFonts()
 	k := kit.New(th, theme.FontChoice(""), theme.TextSize(""), 1)
 	m := &Markdown{Load: load}
-	m.Enlarge = func(*ui.Bitmap, string) {}
-	o := m.Options(k, MarkdownStyle{Size: 13, Roomy: 15, Wide: true})
+	var o *markdown.Options
 	if old {
-		raw := *o
-		raw.Block = nil
-		o = &raw
+		// Before the fix the image block was not set: markdown's default
+		// image handling showed the description instead.
+		o = m.Options(k, MarkdownStyle{Size: 13, Roomy: 15})
+	} else {
+		m.Enlarge = func(*ui.Bitmap, string) {}
+		o = m.Options(k, MarkdownStyle{Size: 13, Roomy: 15, Wide: true})
 	}
 	v := &View{}
 	tt := ui.NewTester(func() {
