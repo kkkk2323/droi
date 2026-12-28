@@ -1973,7 +1973,7 @@ func (v *View) thinkingCallDetail(call *transcript.ToolCall) {
 			mono(transcript.TruncateLines(res.Text, resultPreviewLines), color)
 		}
 		for i, img := range res.Images {
-			v.picture(call.Use.ID+":"+strconv.Itoa(i), img, 240, l10n.L("Picture from %s", call.Use.Name))
+			v.picture(call.Use.ID+":"+strconv.Itoa(i), img, 240, l10n.L("Picture from %s", call.Use.Name), callImageName(call))
 		}
 	})
 }

@@ -123,6 +123,9 @@ type Config struct {
 	// NewWebView creates an embedded web view in the host window for
 	// <droid-visualization> blocks; nil in tests.
 	NewWebView func(mygo.WebViewOptions) (*mygo.WebView, error)
+	// StartFileDrag starts a native drag of promised files from the window;
+	// nil leaves pictures click-only.
+	StartFileDrag sessionview.FileDragStart
 	// Suspended reports whether the host window is hidden or minimized, so
 	// embedded web views can call Page.Suspend while idle.
 	Suspended ui.Reader[bool]

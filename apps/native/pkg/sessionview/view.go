@@ -120,6 +120,13 @@ type Env struct {
 	// LoadImage, optional, loads an image URL (such as document://evidence/...)
 	// before falling back to local workspace image files.
 	LoadImage func(url string) (ui.ImageSource, error)
+	// LoadImageFile, optional, loads an image URL's original bytes and file
+	// name for dragging it out. Nil leaves those images clickable but not
+	// draggable.
+	LoadImageFile func(url string) (data []byte, name string, err error)
+	// StartFileDrag, optional, starts a native drag of promised files from
+	// the host window; nil leaves pictures click-only.
+	StartFileDrag FileDragStart
 	// Local tells whether the Daemon runs on this computer, where a
 	// background command's output file and process can be looked at; nil
 	// when it never does.
@@ -203,6 +210,7 @@ type zoomState struct {
 	origW  int
 	origH  int
 	failed bool
+	drag   *imageDragFile
 }
 
 // zoomItem is one picture in a strip's Lightbox gallery: a snapshot of an
@@ -211,6 +219,7 @@ type zoomItem struct {
 	id    string
 	label string
 	img   transcript.Image
+	drag  *imageDragFile
 }
 
 // zoomGallery is the multi-picture Lightbox's snapshot of one Thinking
@@ -363,6 +372,7 @@ type View struct {
 	zoomSrc     *zoomSource
 	zoomSettled bool
 	zoomPending *zoomPendingOpen
+	imageDrag   imageDragController
 	// subagentSigs holds per-subagent reactive revision signals.
 	subagentMu   sync.Mutex
 	subagentSigs map[string]*ui.Signal[int64]
@@ -432,6 +442,7 @@ func New(id string, env Env) *View {
 		subagentSigs:       map[string]*ui.Signal[int64]{},
 		plain:              plainComposer{text: ui.NewSignal("")},
 	}
+	v.imageDrag = imageDragController{start: env.StartFileDrag, ctx: env.Ctx}
 	emptyLinks := &subagents.Links{RunOf: v.subagentRun}
 	v.linksMemo = ui.NewMemoFunc(func() *subagents.Links {
 		listed := v.listedSig.Get()
@@ -459,8 +470,12 @@ func New(id string, env Env) *View {
 	v.md.Agent = env.Agent
 	v.md.Task = env.Task
 	v.md.WorkstreamRev = env.WorkstreamRev
+	v.md.drag = &v.imageDrag
 	v.md.Enlarge = func(bm *ui.Bitmap, label string) {
 		v.showZoom(zoomState{bm: bm, label: label})
+	}
+	v.md.EnlargeImage = func(bm *ui.Bitmap, label string, drag *imageDragFile) {
+		v.showZoom(zoomState{bm: bm, label: label, drag: drag})
 	}
 	v.syncAll()
 	return v

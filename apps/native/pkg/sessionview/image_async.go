@@ -112,6 +112,7 @@ type zoomPendingOpen struct {
 	rev     uint64
 	gallery []zoomItem
 	idx     int
+	drag    *imageDragFile
 }
 
 type thumbView struct {
@@ -506,7 +507,7 @@ func (v *View) applyThumbResult(res *imageResult) {
 		if len(p.gallery) > 1 {
 			v.openZoomGallery(p.gallery, p.idx)
 		} else {
-			v.zoomArtifact(res.id, p.label, entry)
+			v.zoomArtifact(res.id, p.label, entry, p.drag)
 		}
 	}
 	if v.zoomOpenSig != nil && v.zoomOpenSig.Peek() && !v.zoomSettled && v.zoomSrc != nil &&
@@ -565,13 +566,17 @@ func (v *View) applyFullResult(res *imageResult) {
 // waits until the original's upright size is known, so the dialog has its
 // final bounds from the first frame, then shows the thumbnail until the
 // full picture decodes in the background.
-func (v *View) zoomArtifact(id, label string, entry *artifactThumbEntry) {
+func (v *View) zoomArtifact(id, label string, entry *artifactThumbEntry, drags ...*imageDragFile) {
 	if entry == nil {
 		return
 	}
+	var drag *imageDragFile
+	if len(drags) > 0 {
+		drag = drags[0]
+	}
 	v.clearZoomGallery()
 	if entry.bmRev != entry.rev || entry.bm == nil || entry.origW <= 0 || entry.origH <= 0 {
-		v.zoomPending = &zoomPendingOpen{id: id, label: label, rev: entry.rev}
+		v.zoomPending = &zoomPendingOpen{id: id, label: label, rev: entry.rev, drag: drag}
 		return
 	}
 	v.zoomPending = nil
@@ -581,7 +586,7 @@ func (v *View) zoomArtifact(id, label string, entry *artifactThumbEntry) {
 	v.cancelZoomDecode(zoomJobKey(src.id, src.rev))
 	v.zoomSrc = src
 	v.zoomSettled = false
-	v.zoomImgSig.Set(zoomState{bm: entry.bm, label: label, origW: entry.origW, origH: entry.origH})
+	v.zoomImgSig.Set(zoomState{bm: entry.bm, label: label, origW: entry.origW, origH: entry.origH, drag: drag})
 	v.zoomOpenSig.Set(true)
 	v.startZoomFull(*src, gen)
 }
@@ -602,13 +607,13 @@ func (v *View) zoomArtifacts(artifacts []thinkingArtifact, idx int, entry *artif
 	}
 	if len(artifacts) == 1 {
 		a := artifacts[0]
-		v.zoomArtifact(a.id, artifactLabel(a), entry)
+		v.zoomArtifact(a.id, artifactLabel(a), entry, &imageDragFile{name: a.name, img: a.img})
 		return
 	}
 	items := make([]zoomItem, len(artifacts))
 	for i := range artifacts {
 		a := artifacts[i]
-		items[i] = zoomItem{id: a.id, label: artifactLabel(a), img: a.img}
+		items[i] = zoomItem{id: a.id, label: artifactLabel(a), img: a.img, drag: &imageDragFile{name: a.name, img: a.img}}
 	}
 	if entry == nil || entry.bmRev != entry.rev || entry.bm == nil || entry.origW <= 0 || entry.origH <= 0 {
 		// Folded strips open the gallery at once, with a neutral placeholder
@@ -616,7 +621,7 @@ func (v *View) zoomArtifacts(artifacts []thinkingArtifact, idx int, entry *artif
 		// pending. Unfolded strips keep waiting for the upright size.
 		if entry != nil && len(artifacts) <= artifactStripDefault {
 			v.zoomPending = &zoomPendingOpen{
-				id: items[idx].id, label: items[idx].label, rev: entry.rev, gallery: items, idx: idx,
+				id: items[idx].id, label: items[idx].label, rev: entry.rev, gallery: items, idx: idx, drag: items[idx].drag,
 			}
 			return
 		}
@@ -674,7 +679,7 @@ func (v *View) beginZoomGalleryItem(item zoomItem, gen uint64) {
 	v.cancelZoomDecode(zoomJobKey(src.id, src.rev))
 	v.zoomSrc = src
 	v.zoomSettled = false
-	st := zoomState{label: item.label}
+	st := zoomState{label: item.label, drag: item.drag}
 	if entry != nil && entry.bmRev == entry.rev && entry.bm != nil {
 		w, h := entry.origW, entry.origH
 		if w <= 0 || h <= 0 {

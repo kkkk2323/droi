@@ -184,15 +184,24 @@ func (v *View) artifactCappedStrip(k *kit.Kit, arts []thinkingArtifact, expanded
 func (v *View) artifactPicture(k *kit.Kit, t *theme.Tokens, arts []thinkingArtifact, idx int, entry *artifactThumbEntry) ui.Element {
 	a := arts[idx]
 	label := artifactLabel(a)
-	return ui.Image(func() ui.ImageSource { return entry.state.Get().bm }).
+	drag := &imageDragFile{name: a.name, img: a.img}
+	el := ui.Image(func() ui.ImageSource { return entry.state.Get().bm }).
 		Fit(ui.Cover).Label(label).Role(ui.RoleButton).Focusable().Tooltip(l10n.L("Click to enlarge")).
 		Hidden(func() bool { return entry.state.Get().failed }).
 		Style(
 			s.Width(k.Px(96)), s.Height(k.Px(64)), s.Shrink(0), s.MinWidth(0),
 			theme.Border(t.Border), s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
-		).OnClick(func() {
+		)
+	v.imageDrag.attach(el, "artifact:"+a.id, func() *imageDragFile {
+		st := entry.state.Peek()
+		if st.failed || st.bm == nil || entry.bmRev != entry.rev {
+			return nil
+		}
+		return drag
+	}, func() {
 		v.zoomArtifacts(arts, idx, entry)
 	})
+	return el
 }
 
 func (v *View) artifactGallery(k *kit.Kit, arts []thinkingArtifact, expanded *ui.Signal[bool]) {

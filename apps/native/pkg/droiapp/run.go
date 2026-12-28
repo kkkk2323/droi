@@ -18,6 +18,7 @@ import (
 
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/locales/zh-Hans"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/controller"
 
@@ -239,7 +240,7 @@ func Run(o Options) {
 			MaxReconnectAttempts: 1000,
 			DefaultMessageLimit:  app.LoadedMessageLimit,
 		})
-		a := app.New(app.Config{
+		cfg := app.Config{
 			Controller:    ctl,
 			Prefs:         userPrefs,
 			Computer:      followed,
@@ -288,7 +289,16 @@ func Run(o Options) {
 			SignIn:         exts.signIn,
 			HiddenSettings: o.HiddenSettings,
 			Presets:        o.Presets,
-		})
+		}
+		if mac || runtime.GOOS == "windows" {
+			cfg.StartFileDrag = func(ctx context.Context, files []transfer.FilePromise, opts mygo.FileDragOptions) error {
+				if win == nil {
+					return fmt.Errorf("droi: window is not ready")
+				}
+				return mygo.StartFileDrag(ctx, win, files, opts)
+			}
+		}
+		a := app.New(cfg)
 		a.SetLanguageChanged(func() {
 			mygo.App.SetLocale(string(l10n.Code()))
 			if setMenu != nil {

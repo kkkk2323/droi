@@ -52,6 +52,9 @@ type Markdown struct {
 	// Enlarge, with Load, makes the images Load read clickable: a click
 	// hands the image and its description to Enlarge.
 	Enlarge func(bm *ui.Bitmap, label string)
+	// EnlargeImage, when set, is Enlarge with the image's drag file, which
+	// is nil when the image has no original bytes to drag.
+	EnlargeImage func(bm *ui.Bitmap, label string, drag *imageDragFile)
 	// OnLink handles link clicks when set. Returning true keeps the
 	// Markdown view's built-in link handling from also running.
 	OnLink func(url string) bool
@@ -85,6 +88,8 @@ type Markdown struct {
 	appearance kit.Appearance
 	opts       map[MarkdownStyle]*markdown.Options
 	images     sync.Map // url → ui.ImageSource
+	rawImages  sync.Map // url → *imageDragFile
+	drag       *imageDragController
 	roomSig    *ui.Signal[mdRoom]
 
 	statMu    sync.Mutex
@@ -183,7 +188,7 @@ func (m *Markdown) Options(k *kit.Kit, st MarkdownStyle) *markdown.Options {
 		"metrics": func(b *markdown.CodeBlockView) { m.metricsBlock(k, b) },
 		"cards":   func(b *markdown.CodeBlockView) { m.metricsBlock(k, b) },
 	}
-	images := m.Load != nil && m.Enlarge != nil
+	images := m.Load != nil && (m.Enlarge != nil || m.EnlargeImage != nil)
 	if images || st.Wide {
 		o.Block = func(d *parser.Document, i int) bool {
 			switch b := d.Block(i); {
@@ -486,9 +491,22 @@ func (m *Markdown) enlargeableImage(k *kit.Kit, url, alt, title string, pending 
 		if w > 0 && h > 0 {
 			st = s.Of(st, s.Height(s.Auto), s.AspectRatio(float32(w)/float32(h)))
 		}
-		ui.Image(bm).Label(alt).Role(ui.RoleButton).Focusable().Tooltip(tip).Style(st).OnClick(func() {
-			m.Enlarge(bm, alt)
-		})
+		click := func() {
+			drag := m.imageDragFor(url)
+			if m.EnlargeImage != nil {
+				m.EnlargeImage(bm, alt, drag)
+				return
+			}
+			if m.Enlarge != nil {
+				m.Enlarge(bm, alt)
+			}
+		}
+		el := ui.Image(bm).Label(alt).Role(ui.RoleButton).Focusable().Tooltip(tip).Style(st)
+		if m.drag != nil {
+			m.drag.attach(el, "md:"+url, func() *imageDragFile { return m.imageDragFor(url) }, click)
+		} else {
+			el.OnClick(click)
+		}
 	})
 }
 
@@ -572,6 +590,16 @@ var errNotLocalImage = errors.New("not an image on the computer")
 // through the Daemon, so a reply's screenshot shows over any connection
 // to it. Other images stay their descriptions.
 func (v *View) loadImage(url string) (ui.ImageSource, error) {
+	if v.env.LoadImageFile != nil {
+		if data, name, err := v.env.LoadImageFile(url); err == nil && len(data) > 0 {
+			bm, err := decodeImageWithinPixelLimit(data)
+			if err != nil {
+				return nil, err
+			}
+			v.md.rememberImageDrag(url, name, data)
+			return bm, nil
+		}
+	}
 	if v.env.LoadImage != nil {
 		if src, err := v.env.LoadImage(url); err == nil && src != nil {
 			return src, nil
@@ -605,5 +633,6 @@ func (v *View) loadImage(url string) (ui.ImageSource, error) {
 	if err != nil {
 		return nil, err
 	}
+	v.md.rememberImageDrag(url, imageNameFromPath(path), data)
 	return bm, nil
 }

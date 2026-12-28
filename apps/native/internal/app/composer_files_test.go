@@ -139,3 +139,51 @@ func TestDroppingDirectoryAddsItsPathToBothComposers(t *testing.T) {
 		t.Fatalf("a dropped directory attached %d images", len(v.composer.imagesSig.Peek()))
 	}
 }
+
+func TestDroppingAnImageFileAddsItOnceToBothComposers(t *testing.T) {
+	pngPath := writeTestPNG(t)
+	raw, err := os.ReadFile(pngPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := transfer.FileData(pngPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A drop can offer both the file and an image representation; the file
+	// list wins so the picture is attached once.
+	data := transfer.New(append(files.Items(), transfer.NewItem(transfer.Bytes(transfer.PNG, raw)))...)
+	h := newHarnessWith(t, sessionsScenario(), "", nil)
+	h.until("the Session list", func() bool { return h.hasText("Fix the login race") })
+	h.click("New session")
+	h.until("the start button", func() bool { _, ok := h.tt.Find("Start session"); return ok })
+	r, ok := h.tt.Find("Message")
+	if !ok {
+		t.Fatal("no composer on the New session page")
+	}
+	if op := h.tt.DropData(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}, data, transfer.Copy); op == transfer.None {
+		t.Fatal("the New session composer did not take the dropped image")
+	}
+	h.frame()
+	if imgs := h.a.newPage.imagesSig.Peek(); len(imgs) != 1 || imgs[0].Name != "shot.png" {
+		t.Fatalf("New session page images = %+v, want one shot.png", imgs)
+	}
+	if h.a.newPage.errSig.Peek() != "" {
+		t.Fatalf("New session page error = %q", h.a.newPage.errSig.Peek())
+	}
+
+	h.openSession("Fix the login race")
+	h.until("the Session", func() bool { return h.hasText("regression test") })
+	r, _ = h.tt.Find("Message")
+	if op := h.tt.DropData(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}, data, transfer.Copy); op == transfer.None {
+		t.Fatal("the Session composer did not take the dropped image")
+	}
+	h.frame()
+	v := h.a.views[h.a.Route().SessionID]
+	if imgs := v.composer.imagesSig.Peek(); len(imgs) != 1 || imgs[0].Name != "shot.png" {
+		t.Fatalf("Session composer images = %+v, want one shot.png", imgs)
+	}
+	if v.Err() != "" {
+		t.Fatalf("Session composer error = %q", v.Err())
+	}
+}
