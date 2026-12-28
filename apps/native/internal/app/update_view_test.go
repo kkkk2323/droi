@@ -52,6 +52,34 @@ func (s *mutableSource) Set(rel updates.Release) {
 	s.mu.Unlock()
 }
 
+type blockingCheckSource struct {
+	mu      sync.Mutex
+	calls   int
+	first   updates.Release
+	second  updates.Release
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingCheckSource) Check(context.Context) (updates.Release, error) {
+	s.mu.Lock()
+	s.calls++
+	n := s.calls
+	s.mu.Unlock()
+	if n == 1 {
+		return s.first, nil
+	}
+	if n == 2 {
+		select {
+		case s.entered <- struct{}{}:
+		default:
+		}
+		<-s.release
+		return s.second, nil
+	}
+	return s.second, nil
+}
+
 func updateHarness(t *testing.T, focused *bool, relaunched *int) (*harness, *updates.Updater) {
 	t.Helper()
 	u := updates.New(testSource{rel: testRelease{}})
@@ -156,6 +184,74 @@ func TestANewerReleaseUpdatesTheCardAndAbout(t *testing.T) {
 	h.settle()
 	if !h.hasText("9.9.9 is installed") {
 		t.Fatal("About does not say the newer release is installed")
+	}
+	h.assertClean()
+}
+
+// Clicking Update while a quiet background recheck is running must not be
+// dropped: the card moves to Ready once the check and install finish.
+func TestUpdateClickDuringQuietBackgroundCheckInstalls(t *testing.T) {
+	focused, relaunched := true, 0
+	src := &blockingCheckSource{
+		first:   versionedRelease{v: "9.9.8", notes: "- First change"},
+		second:  versionedRelease{v: "9.9.9", notes: "- Second change"},
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	u := updates.New(src)
+	h := newHarnessWith(t, fakedaemon.Scenario{}, "", func(cfg *Config) {
+		cfg.Updater = u
+		cfg.Relaunch = func() { relaunched++ }
+		cfg.Focused = func() bool { return focused }
+	})
+	u.Check(context.Background())
+	h.settle()
+	if !h.hasText("Droi 9.9.8 is available") {
+		t.Fatalf("no card: %q", h.tt.Texts())
+	}
+	bgDone := make(chan updates.State, 1)
+	go func() { bgDone <- u.BackgroundCheck(context.Background()) }()
+	<-src.entered
+	h.settle()
+	if !h.hasText("Droi 9.9.8 is available") {
+		t.Fatalf("quiet check hid the card: %q", h.tt.Texts())
+	}
+	h.click("Update")
+	h.settle()
+	close(src.release)
+	h.until("the update is ready", func() bool { return u.State().Status == updates.Ready })
+	<-bgDone
+	h.settle()
+	if !h.hasText("Droi 9.9.9 is ready") {
+		t.Fatalf("card did not become ready for the newer release: %q", h.tt.Texts())
+	}
+	h.assertClean()
+}
+
+// Skipping one version still lets a newer one show the card again.
+func TestSkipOldVersionStillShowsANewerRelease(t *testing.T) {
+	focused, relaunched := true, 0
+	src := &mutableSource{rel: versionedRelease{v: "9.9.8", notes: "- First change"}}
+	u := updates.New(src)
+	h := newHarnessWith(t, fakedaemon.Scenario{}, "", func(cfg *Config) {
+		cfg.Updater = u
+		cfg.Relaunch = func() { relaunched++ }
+		cfg.Focused = func() bool { return focused }
+	})
+	u.Check(context.Background())
+	h.settle()
+	h.click("Skip this version")
+	h.settle()
+	if h.hasText("Droi 9.9.8 is available") {
+		t.Fatal("Skip this version kept the old card")
+	}
+	src.Set(versionedRelease{v: "9.9.9", notes: "- Second change"})
+	if s := u.BackgroundCheck(context.Background()); s.Status != updates.Available || s.Version != "9.9.9" {
+		t.Fatalf("background recheck after skip: %+v", s)
+	}
+	h.settle()
+	if !h.hasText("Droi 9.9.9 is available") {
+		t.Fatalf("newer release did not show the card after skip: %q", h.tt.Texts())
 	}
 	h.assertClean()
 }
