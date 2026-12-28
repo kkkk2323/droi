@@ -1,3 +1,28 @@
+## 1.108.5 - 2026-12-28
+
+### Added
+
+- Replies and previews: drag pictures out of Droi into Finder or another app, from replies, workspace Markdown images, tool thumbnails and the lightbox (Linux and the phone example stay click-only).
+- Diffs: each diff card has an Ignore whitespace toggle.
+
+### Changed
+
+- Workstream: the Agents panel's Stop all control is now an icon button with a solid square.
+- Workstream: removed the Worker and Direct badges; only the Lead badge stays on the orchestrator's row.
+- Workstream: removed the blue Orchestrator label from the orchestrator's composer.
+- Workstream: aligned prompts and tool descriptions with Factory 1.42, including task status and link rules, reusing an agent for related work, at most three visual evidence items per deliverable, and ledger progress written as 0–100.
+- Updates: an available release is rechecked hourly and Install verifies the release again before downloading, so a long-running app moves to a newer version, a canceled install stops cleanly, and Skip cancels an install that is waiting or checking.
+- Menus: subtler highlights using the theme's accent tokens in every theme.
+- Updated the bundled MyGo framework to v1.0.0-beta.17.
+
+### Fixed
+
+- Replies: images on their own line now display even without a blank line separating them from surrounding text, and a message appears when an image fails to load.
+- Workstream file preview: opening an image file now shows the image directly; files that cannot be previewed show an explanation, and local files offer Open with Default App. Oversized images are checked before full decoding so they do not use excessive memory.
+- Workstream file preview: files larger than the Host's size limit show the unpreviewable state instead of a read error, and PDF content is not shown as text.
+- Workstream PR panel: Codeup `/change/<n>` links are recognized, and links whose status is unknown show a neutral Link only state instead of green Open; GitHub and GitLab status queries work on any host, and clicking opens the original URL with its query and fragment.
+- Quotes: Quote to Input now quotes only the selected Markdown content.
+
 ## 1.108.4 - 2026-12-28
 
 ### Changed
