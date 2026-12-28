@@ -604,7 +604,7 @@ func (v *View) row(slot *rowSlot) {
 				init := slot.data.Peek()
 				if init.block >= 0 && init.e != nil && init.block < len(init.e.Blocks) {
 					b := init.e.Blocks[init.block]
-					v.picture(b.ID, b.Image, 288, l10n.L("Image from Droid"))
+					v.picture(b.ID, b.Image, 288, l10n.L("Image from Droid"), "")
 				}
 			case transcript.Thinking:
 				v.thinking(slot)
@@ -917,7 +917,7 @@ func (v *View) userEntry(slot *rowSlot) {
 					s.Wrap(true), s.Justify(s.End), s.Gap(k.Px(6)), s.MaxWidth(s.Percent(85)),
 				).Children(func() {
 					for _, b := range images {
-						v.picture(b.ID, b.Image, 192, l10n.L("Attached image"))
+						v.picture(b.ID, b.Image, 192, l10n.L("Attached image"), "")
 					}
 				})
 			}

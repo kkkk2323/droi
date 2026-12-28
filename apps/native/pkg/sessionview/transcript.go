@@ -257,7 +257,7 @@ func activityIndicator(state string, size float32, color s.Color) ui.Element {
 	return loading.BouncingDots(o)
 }
 
-func (v *View) picture(id string, img transcript.Image, maxH float32, label string) {
+func (v *View) picture(id string, img transcript.Image, maxH float32, label, name string) {
 	k := v.kit()
 	bm := v.image(id, img)
 	if bm == nil {
@@ -268,13 +268,15 @@ func (v *View) picture(id string, img transcript.Image, maxH float32, label stri
 	if float32(h) > k.Px(maxH) {
 		scale = k.Px(maxH) / float32(h)
 	}
+	drag := &imageDragFile{name: name, img: img}
 	// Width and aspect ratio, not a fixed size, so a wide image narrows
 	// to its column as the web Client's max-w-full object-contain does.
-	ui.Image(bm).Label(label).Role(ui.RoleButton).Focusable().Tooltip(l10n.L("Click to enlarge")).Style(
+	el := ui.Image(bm).Label(label).Role(ui.RoleButton).Focusable().Tooltip(l10n.L("Click to enlarge")).Style(
 		s.Width(float32(w)*scale), s.Height(s.Auto), s.MaxWidth(s.Percent(100)), s.AspectRatio(float32(w)/float32(h)),
 		s.Shrink(1), s.MinWidth(0), theme.Border(k.T.Border), s.Radius(k.Px(12)), s.Cursor(s.CursorPointer),
-	).OnClick(func() {
-		v.showZoom(zoomState{bm: bm, label: label})
+	)
+	v.imageDrag.attach(el, "pic:"+id, func() *imageDragFile { return drag }, func() {
+		v.showZoom(zoomState{bm: bm, label: label, drag: drag})
 	})
 }
 
@@ -323,7 +325,9 @@ func (v *View) zoomView() {
 			if st.bm == nil {
 				return
 			}
-			ui.Image(st.bm).Fit(ui.Contain).Label(st.label).Style(s.Width(s.Fill), s.Height(s.Fill))
+			close := func() { v.zoomOpenSig.Set(false) }
+			img := ui.Image(st.bm).Fit(ui.Contain).Label(st.label).Style(s.Width(s.Fill), s.Height(s.Fill))
+			v.imageDrag.attach(img, "zoom", func() *imageDragFile { return st.drag }, close)
 		})
 	})
 }
@@ -419,7 +423,9 @@ func (v *View) zoomGalleryDialog(k *kit.Kit, panel ui.Element) {
 					})
 					return
 				}
-				ui.Image(st.bm).Fit(ui.Contain).Label(st.label).Style(s.Width(s.Fill), s.Height(s.Fill))
+				close := func() { v.zoomOpenSig.Set(false) }
+				img := ui.Image(st.bm).Fit(ui.Contain).Label(st.label).Style(s.Width(s.Fill), s.Height(s.Fill))
+				v.imageDrag.attach(img, "zoom-gallery", func() *imageDragFile { return st.drag }, close)
 			})
 		})
 	})
@@ -891,7 +897,7 @@ func (v *View) toolDetail(call *transcript.ToolCall, res transcript.ToolResultVi
 		}
 		for i, img := range res.Images {
 			ui.Box().Style(s.Padding(0, k.Px(10), k.Px(10), k.Px(10))).Children(func() {
-				v.picture(call.Use.ID+":"+strconv.Itoa(i), img, 320, l10n.L("Picture from %s", call.Use.Name))
+				v.picture(call.Use.ID+":"+strconv.Itoa(i), img, 320, l10n.L("Picture from %s", call.Use.Name), callImageName(call))
 			})
 		}
 	})
@@ -1102,7 +1108,7 @@ func (v *View) scriptDetail(call *transcript.ToolCall, run transcript.ScriptRun)
 				})
 				for i, img := range run.Images {
 					ui.Box().Style(s.Padding(0, k.Px(10), k.Px(10), k.Px(10))).Children(func() {
-						v.picture(call.Use.ID+":run:"+strconv.Itoa(i), img, 320, l10n.L("Picture from Script"))
+						v.picture(call.Use.ID+":run:"+strconv.Itoa(i), img, 320, l10n.L("Picture from Script"), "")
 					})
 				}
 			})

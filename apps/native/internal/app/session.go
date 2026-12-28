@@ -129,8 +129,8 @@ func (a *App) view(id string) *sessionView {
 				}
 				return workstreamCodeLink(code)
 			},
-			LoadImage: func(u string) (ui.ImageSource, error) {
-				return a.loadWorkstreamImage(id, u)
+			LoadImageWithBytes: func(u string) (ui.ImageSource, []byte, string, error) {
+				return a.loadWorkstreamImageWithBytes(id, u)
 			},
 			Quote:          v.quote,
 			ScrollShortcut: shortcut(CmdScrollToLatest),
@@ -144,9 +144,10 @@ func (a *App) view(id string) *sessionView {
 				a.welcomeBlock(ws)
 				return true
 			},
-			FoldActivity: sel != nil && sessions.IsWorkstreamOrchestrator(sel.Tags),
-			NewWebView:   a.cfg.NewWebView,
-			Suspended:    a.cfg.Suspended,
+			FoldActivity:  sel != nil && sessions.IsWorkstreamOrchestrator(sel.Tags),
+			NewWebView:    a.cfg.NewWebView,
+			Suspended:     a.cfg.Suspended,
+			StartFileDrag: a.cfg.StartFileDrag,
 		})
 		d := a.drafts.Load(id)
 		text, texts := pasted.Split(d.Text)

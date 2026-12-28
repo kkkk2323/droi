@@ -1,6 +1,7 @@
 package theme
 
 import (
+	"math"
 	"testing"
 
 	s "github.com/egoist/mygo/style"
@@ -26,6 +27,16 @@ func TestUIThemeResolvesPaletteForAllThreeThemes(t *testing.T) {
 		if got := ut.Resolve(s.Palette.Danger); got != tok.Destructive {
 			t.Errorf("%s: Palette.Danger=%v want %v", name, got, tok.Destructive)
 		}
+		highlight := tok.Accent.Over(tok.Popover)
+		if highlight.A != 255 {
+			t.Errorf("%s: opaque MenuHighlight alpha = %d, want 255", name, highlight.A)
+		}
+		if got := ut.Resolve(s.Palette.MenuHighlight); got != highlight {
+			t.Errorf("%s: Palette.MenuHighlight=%v want %v", name, got, highlight)
+		}
+		if got := ut.Resolve(s.Palette.MenuHighlightText); got != tok.AccentForeground {
+			t.Errorf("%s: Palette.MenuHighlightText=%v want %v", name, got, tok.AccentForeground)
+		}
 		mt := tok.MenuTheme(ut, 6)
 		if got := mt.Resolve(s.Palette.Background); got != tok.Popover {
 			t.Errorf("%s: MenuTheme Background=%v want %v", name, got, tok.Popover)
@@ -33,7 +44,67 @@ func TestUIThemeResolvesPaletteForAllThreeThemes(t *testing.T) {
 		if got := mt.Resolve(s.Palette.Accent); got != tok.Accent {
 			t.Errorf("%s: MenuTheme Accent=%v want %v", name, got, tok.Accent)
 		}
+		if got := mt.Resolve(s.Palette.MenuHighlight); got != highlight {
+			t.Errorf("%s: MenuTheme MenuHighlight=%v want %v", name, got, highlight)
+		}
+		if got := mt.Resolve(s.Palette.MenuHighlightText); got != tok.AccentForeground {
+			t.Errorf("%s: MenuTheme MenuHighlightText=%v want %v", name, got, tok.AccentForeground)
+		}
 	}
+}
+
+func TestMenuHighlightKeepsTextAndDestructiveItemsLegible(t *testing.T) {
+	for _, name := range Names {
+		tok := Of(name)
+		for label, th := range map[string]*ui.Theme{
+			"window": tok.UITheme(nil),
+			"menu":   tok.MenuTheme(tok.UITheme(nil), 6),
+		} {
+			highlight := th.Resolve(s.Palette.MenuHighlight)
+			text := th.Resolve(s.Palette.MenuHighlightText)
+			base := th.Resolve(s.Palette.Background)
+			if label == "window" {
+				base = tok.Popover
+			}
+			if highlight.A != 255 {
+				t.Errorf("%s %s: MenuHighlight is translucent (alpha %d)", name, label, highlight.A)
+			}
+			// MyGo's legibleOn compares the resolved colors directly, without
+			// compositing alpha (ui/menu.go). Mirror that exact choice.
+			if got := contrastRatio(text, highlight); got < 4.5 {
+				t.Errorf("%s %s: highlighted text contrast %.2f < 4.5", name, label, got)
+			}
+			danger := th.Resolve(s.Palette.Danger)
+			chosen := danger
+			if contrastRatio(danger, highlight) < math.Min(4.5, contrastRatio(text, highlight)) {
+				chosen = text
+			}
+			if got := contrastRatio(chosen, highlight); got < 4.5 {
+				t.Errorf("%s %s: destructive item contrast on highlight %.2f < 4.5", name, label, got)
+			}
+			if got := contrastRatio(danger, base); got < 3 {
+				t.Errorf("%s %s: destructive item contrast on menu %.2f < 3", name, label, got)
+			}
+		}
+	}
+}
+
+func contrastRatio(a, b s.Color) float64 {
+	lum := func(c s.Color) float64 {
+		lin := func(v uint8) float64 {
+			s := float64(v) / 255
+			if s <= 0.04045 {
+				return s / 12.92
+			}
+			return math.Pow((s+0.055)/1.055, 2.4)
+		}
+		return 0.2126*lin(c.R) + 0.7152*lin(c.G) + 0.0722*lin(c.B)
+	}
+	x, y := lum(a)+0.05, lum(b)+0.05
+	if x < y {
+		x, y = y, x
+	}
+	return x / y
 }
 
 func TestAdaptiveFollowsLightAndDarkThemes(t *testing.T) {

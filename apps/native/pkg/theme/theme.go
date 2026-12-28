@@ -376,6 +376,12 @@ func (t *Tokens) UITheme(base *ui.Theme) *ui.Theme {
 	out.AccentHover = t.Primary.Alpha(0.8)
 	out.AccentPressed = t.Primary
 	out.AccentText = t.PrimaryForeground
+	// Drawn menus, selects and comboboxes highlight with the subtle Accent
+	// token, as popover menus already do, not with Primary's solid fill.
+	// MyGo compares contrast against the highlight without compositing its
+	// alpha, so the highlight is flattened over the popover it is drawn on.
+	out.MenuHighlight = t.Accent.Over(t.Popover)
+	out.MenuHighlightText = t.AccentForeground
 	out.Danger = t.Destructive
 	out.Success = t.Success
 	out.Warning = t.Attention
@@ -400,6 +406,8 @@ func (t *Tokens) MenuTheme(base *ui.Theme, radius float32) *ui.Theme {
 	out.AccentHover = t.Accent
 	out.AccentPressed = t.Accent
 	out.AccentText = t.AccentForeground
+	out.MenuHighlight = t.Accent.Over(t.Popover)
+	out.MenuHighlightText = t.AccentForeground
 	if radius > 0 {
 		out.Radius = radius
 	}

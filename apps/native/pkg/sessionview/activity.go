@@ -177,6 +177,7 @@ type thinkingArtifact struct {
 	id     string
 	img    transcript.Image
 	source string
+	name   string
 }
 
 // activityGroup is the data behind one turn's Thinking State: its flat steps,
@@ -1118,8 +1119,9 @@ func callArtifacts(call *transcript.ToolCall) []thinkingArtifact {
 		return nil
 	}
 	out := make([]thinkingArtifact, 0, len(imgs))
+	name := callImageName(call)
 	for i, img := range imgs {
-		out = append(out, thinkingArtifact{id: call.Use.ID + ":" + strconv.Itoa(i), img: img, source: call.Use.Name})
+		out = append(out, thinkingArtifact{id: call.Use.ID + ":" + strconv.Itoa(i), img: img, source: call.Use.Name, name: name})
 	}
 	return out
 }

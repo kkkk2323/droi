@@ -90,6 +90,7 @@ func (m *Markdown) diffCard(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], b 
 	t := k.T
 	c := ui.Current()
 	layout := ui.NewSignal(0)
+	ignoreWhitespace := ui.NewSignal(false)
 	narrow := ui.NewSignal(false)
 	effectiveLayout := ui.NewMemo(func() int {
 		if narrow.Get() {
@@ -108,9 +109,16 @@ func (m *Markdown) diffCard(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], b 
 		}
 	})
 	root.Children(func() {
-		diffHeader(k, dataMemo, layout, narrow, func() {
+		diffHeader(k, dataMemo, layout, narrow, ignoreWhitespace, func() {
 			c.WriteClipboard(b.Code())
 			c.Toast(l10n.L("Copied patch"))
+		})
+		ui.Show(ignoreWhitespace.Get, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Padding(0, k.Px(10), k.Px(6), k.Px(10))).Children(func() {
+				kit.TextOf(k, func() string {
+					return l10n.L("Whitespace-only changes are hidden. Line counts and copied patch still use the original diff.")
+				}, 11, 16).Style(s.TextColor(t.MutedForeground))
+			})
 		})
 		ui.Box().Style(theme.Hairline(t.Border))
 		filesMemo := ui.NewMemoFunc(func() []mdblocks.DiffFile {
@@ -137,7 +145,7 @@ func (m *Markdown) diffCard(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], b 
 			return slots
 		}, slices.Equal)
 		ui.Show(func() bool { return len(filesMemo.Get()) == 0 }, func() {
-			diffEmptyBody(k, nil)
+			diffEmptyBody(k, nil, nil)
 		})
 		ui.For(slotsMemo, func(sl diffFileSlot) string { return strconv.Itoa(sl.Index) }, func(sl diffFileSlot) {
 			idx := sl.Index
@@ -148,7 +156,7 @@ func (m *Markdown) diffCard(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], b 
 				}
 				return mdblocks.DiffFile{Index: idx}
 			}
-			diffFileSection(k, filesMemo, idx, fileAt, effectiveLayout, lang, collapsedFiles)
+			diffFileSection(k, filesMemo, idx, fileAt, effectiveLayout, ignoreWhitespace, lang, collapsedFiles)
 		})
 	})
 }
@@ -157,7 +165,7 @@ func (m *Markdown) diffCard(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], b 
 // never its changing hunks, so streaming updates keep the section mounted.
 type diffFileSlot struct{ Index int }
 
-func diffHeader(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], layout *ui.Signal[int], narrow *ui.Signal[bool], copyPatch func()) {
+func diffHeader(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], layout *ui.Signal[int], narrow *ui.Signal[bool], ignoreWhitespace *ui.Signal[bool], copyPatch func()) {
 	t := k.T
 	row := ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(8)), s.Padding(k.Px(8), k.Px(10)), s.Wrap(true), s.MinWidth(0))
 	row.Children(func() {
@@ -196,6 +204,18 @@ func diffHeader(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], layout *ui.Sig
 				seg.Choice(i).Style(s.Padding(k.Px(2), k.Px(8)), s.Radius(k.Px(4)), s.FontSize(k.Px(11)))
 			}
 		})
+		ignoreBtn := ui.ButtonBase().Role(ui.RoleToggleButton).
+			Label(l10n.L("Ignore whitespace")).
+			Tooltip(l10n.L("Ignore whitespace changes")).
+			Checked(ignoreWhitespace.Get).
+			OnClick(func() { ignoreWhitespace.Set(!ignoreWhitespace.Peek()) })
+		ignoreBtn.Style(
+			s.Width(k.Px(24)), s.Height(k.Px(24)), s.Radius(k.Px(6)),
+			s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+			s.Background(s.Transparent), s.Hover(s.Background(t.Muted)), s.NoShrink(true),
+			s.When(ignoreWhitespace.Get, s.Background(t.Accent), s.TextColor(t.AccentForeground)),
+		)
+		ignoreBtn.Children(func() { k.Icon("space", 14, s.Color{}) })
 		btn := ui.ButtonBase().Role(ui.RoleButton).Label(l10n.L("Copy patch")).Tooltip(l10n.L("Copy patch")).OnClick(copyPatch)
 		btn.Style(
 			s.Width(k.Px(24)), s.Height(k.Px(24)), s.Radius(k.Px(6)),
@@ -206,19 +226,50 @@ func diffHeader(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], layout *ui.Sig
 	})
 }
 
-func diffEmptyBody(k *kit.Kit, file func() mdblocks.DiffFile) {
+func diffEmptyBody(k *kit.Kit, file func() mdblocks.DiffFile, ignoredWhitespace func() bool) {
 	t := k.T
 	ui.Row().Style(s.Padding(k.Px(10), k.Px(12))).Children(func() {
 		kit.TextOf(k, func() string {
 			if file != nil && file().Binary {
 				return l10n.L("Binary file")
 			}
+			if ignoredWhitespace != nil && ignoredWhitespace() && file != nil && len(file().Hunks) > 0 {
+				return l10n.L("No changes after ignoring whitespace")
+			}
 			return l10n.L("No textual changes")
 		}, 12, 18).Style(s.TextColor(t.MutedForeground))
 	})
 }
 
-func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx int, fileAt func() mdblocks.DiffFile, effectiveLayout *ui.Memo[int], lang string, collapsedFiles *ui.Signal[map[int]bool]) {
+type diffFilePatch struct {
+	key     string
+	patch   editor.FilePatch
+	changes bool
+}
+
+func filterDiffFile(f mdblocks.DiffFile, ignoreWhitespace bool) diffFilePatch {
+	base := toEditorPatch(f)
+	key := f.Key + "\x00" + strconv.FormatBool(ignoreWhitespace)
+	if !ignoreWhitespace {
+		changes := false
+		for _, h := range base.Hunks {
+			for _, l := range h.Lines {
+				if len(l) > 0 && (l[0] == '-' || l[0] == '+') {
+					changes = true
+					break
+				}
+			}
+			if changes {
+				break
+			}
+		}
+		return diffFilePatch{key: key, patch: base, changes: changes}
+	}
+	patch, changes := diffIgnoreWhitespacePatch(base)
+	return diffFilePatch{key: key, patch: patch, changes: changes}
+}
+
+func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx int, fileAt func() mdblocks.DiffFile, effectiveLayout *ui.Memo[int], ignoreWhitespace *ui.Signal[bool], lang string, collapsedFiles *ui.Signal[map[int]bool]) {
 	t := k.T
 	isCollapsed := func() bool {
 		return collapsedFiles.Get()[idx]
@@ -246,12 +297,15 @@ func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx in
 		TabSize:         4,
 		Theme:           diffEditorTheme(k),
 	}
-	ui.Watch(func() string { return fileAt().Key }, func(key, _ string) {
-		if key == "" {
+	patchMemo := ui.NewMemoFunc(func() diffFilePatch {
+		return filterDiffFile(fileAt(), ignoreWhitespace.Get())
+	}, func(a, b diffFilePatch) bool { return a.key == b.key })
+	ui.Watch(func() string { return patchMemo.Get().key }, func(_, _ string) {
+		f := fileAt()
+		if f.Key == "" {
 			return
 		}
-		f := fileAt()
-		state.SetPatch(toEditorPatch(f))
+		state.SetPatch(patchMemo.Get().patch)
 		if l := diffLanguage(lang, f); l != nil {
 			state.Old.SetLanguage(l)
 			state.New.SetLanguage(l)
@@ -293,7 +347,7 @@ func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx in
 		})
 	})
 	ui.Show(func() bool { return !isCollapsed() }, func() {
-		ui.Show(func() bool { return len(fileAt().Hunks) > 0 }, func() {
+		ui.Show(func() bool { return patchMemo.Get().changes }, func() {
 			ui.DynamicOn(effectiveLayout.Get, func(layout int) {
 				if layout == 0 {
 					state.Layout = editor.DiffUnified
@@ -303,7 +357,7 @@ func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx in
 				editor.DiffView(state).Style(s.Width(s.Fill), s.Background(t.Card), s.MinWidth(0))
 			})
 		}, func() {
-			diffEmptyBody(k, fileAt)
+			diffEmptyBody(k, fileAt, ignoreWhitespace.Get)
 		})
 	})
 }
