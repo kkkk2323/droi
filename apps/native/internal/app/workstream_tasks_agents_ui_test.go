@@ -328,10 +328,10 @@ func TestAgentsPanelCountsLeadAndStopAllKeepsWaiting(t *testing.T) {
 	h.openOrchestrator()
 	h.notifyState("agent-1", "waiting_for_tool_confirmation")
 	h.notifyState("agent-2", "thinking")
-	h.until("counts, Lead, Direct and Stop all", func() bool {
+	h.until("counts, Lead, no Direct/Worker badges and Stop all", func() bool {
 		_, stop := h.tt.AccessByRole(ui.RoleButton, "Stop all")
 		return h.hasText("1 waiting · 1 working · 1 idle") && stop &&
-			h.textCount("Lead") == 1 && h.textCount("Direct") == 1 &&
+			h.textCount("Lead") == 1 && h.textCount("Direct") == 0 &&
 			h.textCount("Worker") == 0
 	})
 	h.settle()

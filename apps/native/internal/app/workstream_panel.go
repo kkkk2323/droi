@@ -43,9 +43,6 @@ type paneRow struct {
 	starting bool
 	// index numbers the starting rows, which have no Session to name them.
 	index int
-	// direct marks an agent that can use only Direct tools; directHint says why.
-	direct     bool
-	directHint string
 	// reportKind is the agent's last report kind ("done", "blocked", "update", "").
 	reportKind string
 	// lead marks the Workstream's orchestrator when it appears in the list.
@@ -126,7 +123,6 @@ func (a *App) paneRowsWith(w *gateway.Workstream, listed []sessions.Summary, unr
 		}
 		row.activity = a.agentActivity(id, group, how)
 		row.at = a.agentTime(ag, id, listed, times)
-		row.direct, row.directHint = a.directMark(ag)
 		rows = append(rows, row)
 	}
 	for i, st := range w.Starting {
@@ -824,10 +820,6 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 							s.SingleLine(true),
 						)
 					})
-				})
-
-				ui.Show(func() bool { return rowMemo.Get().direct }, func() {
-					a.directBadge(func() string { return rowMemo.Get().directHint })
 				})
 
 				ui.Show(func() bool {
@@ -1897,20 +1889,6 @@ func readGoalDoc(dir, prevPath string, prevMod time.Time, prevSize int64, prevFi
 		return goalDoc{file: name, fullPath: p, modTime: info.ModTime(), size: info.Size(), text: string(b)}
 	}
 	return goalDoc{}
-}
-
-// directBadge is the small mark on an agent that can use only Direct tools.
-func (a *App) directBadge(hint func() string) {
-	k, t := a.kit, a.kit.T
-	ui.Row().Role(ui.RoleStatus).
-		Label(func() string { return L("Direct") + ". " + hint() }).
-		Tooltip(hint).
-		Style(
-			s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.NoShrink(true),
-			s.Radius(k.Px(4)), s.Background(t.Attention.Alpha(0.12)),
-		).Children(func() {
-		k.Text(L("Direct"), 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(t.AttentionForeground))
-	})
 }
 
 type remoteFilesSnapshot struct {
