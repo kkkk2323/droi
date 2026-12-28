@@ -94,13 +94,14 @@ DMG's SHA-256 to the local `build/SHA256SUMS` when it runs on its own. The workf
 libdmg-hfsplus at the pinned commit `fa1f1561cad074f5bd75811d3914a4d6191679e1` and
 downloads `rcodesign` 0.29.0 with its SHA-256 checked.
 
-The platform build jobs run in parallel and each uploads its assets with
-`scripts/upload-release.sh`, without `SHA256SUMS`; the `publish` job runs
-`scripts/release-checksums.sh` once all builds are done. It checks that the draft release
-has every expected asset, downloads them, writes the sorted `SHA256SUMS` of every asset
-except the manifests and Relay's own files (matching earlier releases: DMG, archives,
-deltas, packages, installers and install scripts) and uploads it before publishing. This
-keeps one writer of `SHA256SUMS` and works the same when `build-native` runs on macOS.
+The platform build jobs run in parallel and each uploads only release assets with
+`scripts/upload-release.sh` (raw build outputs and hidden files stay local, and
+`SHA256SUMS` is not uploaded); the `publish` job runs `scripts/release-checksums.sh` once
+all builds are done. It checks that the draft release has every expected asset and nothing
+else, downloads them, writes the sorted `SHA256SUMS` of every asset except the manifests
+and Relay's own files (matching earlier releases: DMG, archives, deltas, packages,
+installers and install scripts) and uploads it before publishing. This keeps one writer of
+`SHA256SUMS` and works the same when `build-native` runs on macOS.
 
 To build the disk image on a Mac again, change `runs-on: ubuntu-24.04-arm` back to
 `runs-on: macos-latest` in `.github/workflows/release.yml`: the Linux-only steps are

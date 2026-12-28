@@ -221,7 +221,7 @@ jobs:
 
       - name: Clean up signing secrets
         if: always()
-        run: rm -f "$RUNNER_TEMP/droi-macos.p12" "$RUNNER_TEMP/droi-macos.p12.password"
+        run: rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/droi-macos.p12" "$RUNNER_TEMP/droi-macos.p12.password"
 
   # MyGo needs no cgo, so Ubuntu builds the Windows app; NSIS makes its installer.
   build-native-windows:

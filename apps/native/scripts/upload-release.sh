@@ -11,7 +11,10 @@ set -euo pipefail
 
 tag=${GITHUB_REF_NAME:?}
 repo=${GITHUB_REPOSITORY:?}
+version=${tag#v}
 cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+slug=$(sed -n 's/.*"slug"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' mygo.json 2>/dev/null | head -n 1)
+[ -n "$slug" ] || slug=droi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/droi-upload.XXXXXX")
 # shellcheck disable=SC2317  # run by the trap below
@@ -24,12 +27,25 @@ files=()
 manifests=()
 while IFS= read -r path; do
 	base=$(basename "$path")
-	case "$base" in
-	SHA256SUMS) continue ;;
-	esac
 	if [ "${DROI_SKIP_INSTALL_SH:-}" = 1 ] && [ "$base" = install.sh ]; then
 		continue
 	fi
+	# Only release assets; raw build outputs (Droi.exe, droi, droi.desktop,
+	# droi.png, PKGBUILD), hidden files and SHA256SUMS never go up here.
+	case "$base" in
+	"$slug-$version.dmg" | \
+		"$slug-$version-"*.tar.gz | \
+		"$slug-"*"-to-$version-"*.delta | \
+		"$slug-setup-$version-"*.exe | \
+		"${slug}_${version}_"*.deb | \
+		"$slug-$version-"*.rpm | \
+		install.sh | install.ps1 | \
+		update-*.json)
+		;;
+	*)
+		continue
+		;;
+	esac
 	if grep -Fxq "$base" "$seen"; then
 		continue
 	fi
@@ -38,7 +54,7 @@ while IFS= read -r path; do
 	update-*.json) manifests+=("$path") ;;
 	*) files+=("$path") ;;
 	esac
-done < <(find build -mindepth 2 -maxdepth 2 -type f ! -path 'build/.*' | LC_ALL=C sort)
+done < <(find build -mindepth 2 -maxdepth 2 -type f ! -path 'build/.*' ! -path 'build/*/.*' | LC_ALL=C sort)
 
 if [ "${#files[@]}" -eq 0 ] && [ "${#manifests[@]}" -eq 0 ]; then
 	echo "upload-release: nothing to upload under build/" >&2
