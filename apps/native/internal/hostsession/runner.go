@@ -535,6 +535,23 @@ func (r *Runner) Brief(ctx context.Context, sessionID, text string) error {
 	return err
 }
 
+// Notice shows a Session a notice for the user alone: it starts no turn,
+// and the model never sees it.
+func (r *Runner) Notice(ctx context.Context, sessionID, text string) error {
+	if err := r.ensureFollowed(ctx, sessionID); err != nil {
+		return err
+	}
+	skip := true
+	_, err := r.ctl.AddUserMessage(ctx, protocol.AddUserMessageParams{
+		SessionID:     sessionID,
+		Text:          text,
+		SkipAgentLoop: &skip,
+		Visibility:    protocol.MessageVisibilityUserOnly,
+		Role:          protocol.MessageRoleUser,
+	})
+	return err
+}
+
 // Unarchive restores an archived Session in the Daemon.
 func (r *Runner) Unarchive(ctx context.Context, sessionID string) error {
 	cl, err := r.ctl.Client()

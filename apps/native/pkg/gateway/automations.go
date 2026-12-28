@@ -82,11 +82,24 @@ type Automation struct {
 	Autonomy string `json:"autonomy,omitempty"`
 	// WorkingDirectory is the Workspace its runs work in; "" is Folder.
 	WorkingDirectory string `json:"workingDirectory,omitempty"`
-	Paused           bool   `json:"paused"`
+	// TargetSessionID, when non-empty, delivers into that existing Workstream
+	// Session instead of starting a run: its current or previous session id.
+	TargetSessionID string `json:"targetSessionId,omitempty"`
+	// DeliveryMode is "wake" (the default) or "notice", only with a
+	// TargetSessionID; notice is shown in the Session's transcript and never
+	// reaches the model.
+	DeliveryMode string `json:"deliveryMode,omitempty"`
+	// PayloadRegex filters webhook deliveries by the first 1 MiB of the body.
+	PayloadRegex string `json:"payloadRegex,omitempty"`
+	// MaxRunsPerHour bounds webhook admissions an hour; 0 is no limit.
+	MaxRunsPerHour int  `json:"maxRunsPerHour,omitempty"`
+	Paused         bool `json:"paused"`
 	// The rest is the Host's to answer; a save ignores it.
 	CreatedAt string `json:"createdAt,omitempty"`
 	// WebhookSecret, WebhookPath and WebhookURL are populated by the Host and
-	// Gateway for webhook automations; save ignores them.
+	// Gateway for webhook automations. WebhookSecret is returned once, when a
+	// webhook automation is created or its secret rotated; lists and updates
+	// leave it empty.
 	WebhookSecret string `json:"webhookSecret,omitempty"`
 	WebhookPath   string `json:"webhookPath,omitempty"`
 	WebhookURL    string `json:"webhookUrl,omitempty"`
@@ -180,6 +193,10 @@ type Automations interface {
 	MoveFactory(ctx context.Context, id string) (AutomationMoved, error)
 	// Zone is the time zone of the Host's computer.
 	Zone(ctx context.Context) (string, error)
+	// Deliveries are an Automation's delivery records, newest first.
+	Deliveries(ctx context.Context, id string, limit int) ([]AutomationDelivery, error)
+	// Deliver delivers a target Automation once now.
+	Deliver(ctx context.Context, id string) (AutomationDelivery, error)
 }
 
 // automationTimeout bounds what an Automation request does on the Host
@@ -199,7 +216,8 @@ func (g *Gateway) answerAutomations(w http.ResponseWriter, r *http.Request, endp
 		return http.StatusNotFound, nil
 	}
 	want := http.MethodPost
-	if endpoint == AutomationsPath || endpoint == AutomationRunsPath || endpoint == FactoryAutomationsPath || endpoint == AutomationZonePath {
+	if endpoint == AutomationsPath || endpoint == AutomationRunsPath || endpoint == FactoryAutomationsPath ||
+		endpoint == AutomationZonePath || endpoint == AutomationDeliveriesPath {
 		want = http.MethodGet
 	}
 	if r.Method != want {
@@ -274,6 +292,23 @@ func (g *Gateway) answerAutomations(w http.ResponseWriter, r *http.Request, endp
 		var zone string
 		if zone, err = au.Zone(ctx); err == nil {
 			return http.StatusOK, AutomationZone{Zone: zone}
+		}
+	case AutomationDeliveriesPath:
+		limit := 0
+		if raw := q.Get(AutomationLimitQuery); raw != "" {
+			var perr error
+			if limit, perr = strconv.Atoi(raw); perr != nil || limit < 0 {
+				return http.StatusBadRequest, errorBody{Error: "limit is not a number"}
+			}
+		}
+		var list []AutomationDelivery
+		if list, err = au.Deliveries(ctx, id, limit); err == nil {
+			return http.StatusOK, emptyIfNil(list)
+		}
+	case AutomationDeliverPath:
+		var d AutomationDelivery
+		if d, err = au.Deliver(ctx, id); err == nil {
+			return http.StatusOK, d
 		}
 	}
 	var refused *RefusedRequest
@@ -360,6 +395,25 @@ func (c *Client) AutomationZone(ctx context.Context) (string, error) {
 	var z AutomationZone
 	err := c.automationCall(ctx, http.MethodGet, AutomationZonePath, nil, nil, &z)
 	return z.Zone, err
+}
+
+// AutomationDeliveries are an Automation's delivery records, newest first.
+// limit 0 asks for the Host's default.
+func (c *Client) AutomationDeliveries(ctx context.Context, id string, limit int) ([]AutomationDelivery, error) {
+	q := url.Values{AutomationIDQuery: {id}}
+	if limit > 0 {
+		q.Set(AutomationLimitQuery, strconv.Itoa(limit))
+	}
+	var list []AutomationDelivery
+	err := c.automationCall(ctx, http.MethodGet, AutomationDeliveriesPath, q, nil, &list)
+	return list, err
+}
+
+// DeliverAutomation delivers a target Automation once now.
+func (c *Client) DeliverAutomation(ctx context.Context, id string) (AutomationDelivery, error) {
+	var d AutomationDelivery
+	err := c.automationCall(ctx, http.MethodPost, AutomationDeliverPath, url.Values{AutomationIDQuery: {id}}, nil, &d)
+	return d, err
 }
 
 // automationCall is an Automation request, which the Host may take up to

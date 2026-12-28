@@ -361,6 +361,50 @@ func TestCloseClosesAndStopsFollowing(t *testing.T) {
 	}
 }
 
+func TestNoticeAddsAUserOnlyMessageWithoutATurn(t *testing.T) {
+	t.Parallel()
+	d := fakedaemon.Start(t, fakedaemon.Scenario{
+		Turn:  &fakedaemon.Turn{Kind: "reply", Deltas: []string{"ok"}, DelayMs: 20},
+		Input: map[string]any{"gitRepos": map[string]any{repo: map[string]any{"currentBranch": "main", "branches": []string{"main"}}}},
+	})
+	r, _ := start(t, d, "")
+	opened, err := r.Open(testContext(t), Spec{Title: "Work", Cwd: repo, Prompt: "Start."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := "[Event \"On-call\"] alert: disk almost full"
+	if err := r.Notice(testContext(t), opened.SessionID, text); err != nil {
+		t.Fatalf("Notice: %v", err)
+	}
+	reqs, err := d.Requests()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, req := range reqs {
+		if req.Method != "daemon.add_user_message" {
+			continue
+		}
+		var p struct {
+			SessionID     string `json:"sessionId"`
+			Text          string `json:"text"`
+			SkipAgentLoop *bool  `json:"skipAgentLoop"`
+			Visibility    string `json:"visibility"`
+			Role          string `json:"role"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.Text != text {
+			continue
+		}
+		found = true
+		if p.SessionID != opened.SessionID || p.SkipAgentLoop == nil || !*p.SkipAgentLoop || p.Visibility != "user_only" || p.Role != "user" {
+			t.Fatalf("notice request %s", req.Params)
+		}
+	}
+	if !found {
+		t.Fatal("no notice add_user_message request")
+	}
+}
+
 func TestSendLoadsASessionTheRunnerDoesNotFollow(t *testing.T) {
 	t.Parallel()
 	d := fakedaemon.Start(t, fakedaemon.Scenario{

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,11 @@ type GatewayHost struct {
 	// LocalZone, optional, names this computer's time zone; the package's
 	// LocalZone when nil.
 	LocalZone func() string
+	// ResolveTarget, optional, says whether a targetSessionId names a live
+	// Workstream Session: its current id and why it cannot take a delivery
+	// ("" when it can, "not_found", "target_archived",
+	// "workstream_archived" or "unavailable").
+	ResolveTarget func(id string) (current, state string)
 	// Log, optional, hears what the Gateway's answers leave out.
 	Log func(string)
 
@@ -83,6 +89,14 @@ func (h *GatewayHost) localZone() string {
 // own is read in.
 func (h *GatewayHost) Zone(context.Context) (string, error) { return h.localZone(), nil }
 
+func gatewayDelivery(d automations.Delivery) gateway.AutomationDelivery {
+	return gateway.AutomationDelivery{
+		ID: d.ID, At: rfc3339(d.At), Trigger: string(d.Trigger), Status: string(d.Status),
+		Reason: d.Reason, EventKey: d.EventKey, Summary: d.Summary,
+		TargetSessionID: d.TargetSessionID, Mode: d.Mode, RunID: d.RunID, SessionID: d.SessionID,
+	}
+}
+
 func (h *GatewayHost) gatewayItem(it Item) gateway.Automation {
 	a := gateway.Automation{
 		ID: it.ID, Name: it.Name, Prompt: it.Prompt,
@@ -90,8 +104,9 @@ func (h *GatewayHost) gatewayItem(it Item) gateway.Automation {
 		Schedule: it.Schedule, Timezone: it.Timezone,
 		Model: it.Model, ReasoningEffort: it.ReasoningEffort, Autonomy: it.Autonomy,
 		WorkingDirectory: it.WorkingDirectory, Paused: it.Paused, CreatedAt: rfc3339(it.CreatedAt),
-		WebhookSecret: it.WebhookSecret,
-		ForkedFrom:    it.ForkedFrom, ForkedFromName: it.ForkedFromName,
+		TargetSessionID: it.TargetSessionID, DeliveryMode: it.DeliveryMode,
+		PayloadRegex: it.PayloadRegex, MaxRunsPerHour: it.MaxRunsPerHour,
+		ForkedFrom: it.ForkedFrom, ForkedFromName: it.ForkedFromName,
 		Folder: h.Scheduler.Folder(it.ID), NextRunAt: rfc3339(it.NextRunAt), Running: it.Running, Invalid: it.Invalid,
 		Zone: it.Timezone,
 	}
@@ -108,6 +123,18 @@ func (h *GatewayHost) gatewayItem(it Item) gateway.Automation {
 	return a
 }
 
+func targetRefusal(state string) string {
+	switch state {
+	case "target_archived":
+		return "That session was archived; choose a live Workstream session."
+	case "workstream_archived":
+		return "That session's Workstream was archived; choose a live Workstream session."
+	case "unavailable":
+		return "Workstream sessions are not available yet."
+	}
+	return "No live Workstream session has that id on this computer."
+}
+
 // hostError is err as the Gateway answers it: what cannot be read or saved
 // as asked is refused with the reason.
 func hostError(err error) error {
@@ -119,6 +146,8 @@ func hostError(err error) error {
 		return fmt.Errorf("%w: %v", gateway.ErrAutomationNotFound, err)
 	case errors.Is(err, ErrRunning):
 		return fmt.Errorf("%w: %v", gateway.ErrAutomationRunning, err)
+	case errors.Is(err, ErrTargetAutomation), errors.Is(err, ErrUnavailable):
+		return &gateway.RefusedRequest{Reason: err.Error()}
 	case errors.As(err, &invalid), errors.Is(err, automations.ErrUnreadable):
 		return &gateway.RefusedRequest{Reason: err.Error()}
 	}
@@ -159,12 +188,43 @@ func (h *GatewayHost) Save(_ context.Context, in gateway.Automation) (gateway.Au
 		Schedule: in.Schedule, Timezone: in.Timezone,
 		Model: in.Model, ReasoningEffort: in.ReasoningEffort, Autonomy: in.Autonomy,
 		WorkingDirectory: in.WorkingDirectory, Paused: in.Paused,
+		TargetSessionID: strings.TrimSpace(in.TargetSessionID), DeliveryMode: in.DeliveryMode,
+		PayloadRegex: in.PayloadRegex, MaxRunsPerHour: in.MaxRunsPerHour,
+	}
+	if a.TargetsSession() {
+		if strings.EqualFold(strings.TrimSpace(a.TargetSessionID), "current") {
+			return gateway.Automation{}, &gateway.RefusedRequest{Reason: "targetSessionId must be a session id, not \"current\""}
+		}
+		if h.ResolveTarget == nil {
+			return gateway.Automation{}, &gateway.RefusedRequest{Reason: "Workstream sessions are not available yet."}
+		}
+		current, state := h.ResolveTarget(a.TargetSessionID)
+		if state != "" || current == "" {
+			return gateway.Automation{}, &gateway.RefusedRequest{Reason: targetRefusal(state)}
+		}
+		// Store the Session it is now, so a handed-off id keeps working.
+		a.TargetSessionID = current
+	}
+	creating := in.ID == ""
+	if creating && a.IsWebhook() && a.MaxRunsPerHour == 0 {
+		a.MaxRunsPerHour = automations.DefaultMaxRunsPerHour
 	}
 	saved, err := h.Scheduler.Save(a)
 	if err != nil {
 		return gateway.Automation{}, hostError(err)
 	}
-	return h.get(saved.ID)
+	out, err := h.get(saved.ID)
+	if err != nil {
+		return gateway.Automation{}, err
+	}
+	// A new webhook Automation's secret is shown once, here; a list or an
+	// update never carries it.
+	if creating && saved.IsWebhook() {
+		if sec, err := h.Scheduler.WebhookSecret(saved.ID); err == nil {
+			out.WebhookSecret = sec
+		}
+	}
+	return out, nil
 }
 
 func (h *GatewayHost) get(id string) (gateway.Automation, error) {
@@ -202,7 +262,35 @@ func (h *GatewayHost) RotateWebhookSecret(_ context.Context, id string) (string,
 	return sec, nil
 }
 
-func (h *GatewayHost) DeliverWebhook(_ context.Context, id string, headers http.Header, body []byte) (gateway.WebhookDelivery, int, error) {
+// Deliver delivers a target Automation once now and answers its record.
+func (h *GatewayHost) Deliver(ctx context.Context, id string) (gateway.AutomationDelivery, error) {
+	d, err := h.Scheduler.DeliverNow(ctx, id)
+	if err != nil {
+		return gateway.AutomationDelivery{}, hostError(err)
+	}
+	return gatewayDelivery(d), nil
+}
+
+// Deliveries are an Automation's delivery records, newest first.
+func (h *GatewayHost) Deliveries(_ context.Context, id string, limit int) ([]gateway.AutomationDelivery, error) {
+	if _, err := h.Scheduler.Get(id); err != nil {
+		return nil, hostError(err)
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	list, err := h.Scheduler.Deliveries(id, limit)
+	if err != nil {
+		return nil, hostError(err)
+	}
+	out := make([]gateway.AutomationDelivery, 0, len(list))
+	for _, d := range list {
+		out = append(out, gatewayDelivery(d))
+	}
+	return out, nil
+}
+
+func (h *GatewayHost) DeliverWebhook(ctx context.Context, id string, headers http.Header, query url.Values, body []byte) (gateway.WebhookDelivery, int, error) {
 	it, err := h.Scheduler.Get(id)
 	if err != nil {
 		if errors.Is(err, automations.ErrNotFound) {
@@ -217,18 +305,23 @@ func (h *GatewayHost) DeliverWebhook(_ context.Context, id string, headers http.
 	if err != nil || secret == "" {
 		return gateway.WebhookDelivery{}, http.StatusUnauthorized, errors.New("webhook secret is not configured")
 	}
-	platform, ok := automations.VerifyWebhook(it.WebhookProvider, secret, headers, body)
+	platform, ok := automations.VerifyWebhook(it.WebhookProvider, secret, headers, query, body)
 	if !ok {
 		return gateway.WebhookDelivery{}, http.StatusUnauthorized, errors.New("invalid webhook signature or token")
+	}
+	if !h.Scheduler.AllowWebhook(id) {
+		// Rate-limited requests leave no delivery record.
+		return gateway.WebhookDelivery{}, http.StatusTooManyRequests, errors.New("too many webhook requests")
 	}
 	ev, relevant, reason, err := automations.ParseWebhookEvent(platform, headers, body)
 	if err != nil {
 		return gateway.WebhookDelivery{}, http.StatusBadRequest, err
 	}
 	if !relevant {
-		return gateway.WebhookDelivery{Status: "ignored", Reason: reason}, http.StatusAccepted, nil
+		h.Scheduler.RecordWebhookSkipped(id, reason, "")
+		return gateway.WebhookDelivery{Status: string(automations.DeliverySkipped), Reason: reason}, http.StatusAccepted, nil
 	}
-	res, err := h.Scheduler.TriggerWebhook(id, ev)
+	res, err := h.Scheduler.TriggerWebhookContext(ctx, id, ev)
 	if err != nil {
 		switch {
 		case errors.Is(err, automations.ErrNotFound):
@@ -242,6 +335,7 @@ func (h *GatewayHost) DeliverWebhook(_ context.Context, id string, headers http.
 	}
 	return gateway.WebhookDelivery{
 		Status:       res.Status,
+		DeliveryID:   res.DeliveryID,
 		RunID:        res.RunID,
 		EventKey:     res.EventKey,
 		EventSummary: res.EventSummary,

@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,6 +39,19 @@ const (
 // parallel when MaxConcurrency is 0.
 const DefaultWebhookConcurrency = 2
 
+// DeliveryMode is how an Automation delivers to an existing Session.
+const (
+	DeliveryModeWake   = "wake"
+	DeliveryModeNotice = "notice"
+)
+
+// DefaultMaxRunsPerHour is the hourly webhook limit of a new Automation.
+// Zero means no limit, which is what an Automation without the field has.
+const DefaultMaxRunsPerHour = 10
+
+// MaxAllowedRunsPerHour bounds MaxRunsPerHour.
+const MaxAllowedRunsPerHour = 60
+
 // MaxAllowedConcurrency bounds an Automation's MaxConcurrency.
 const MaxAllowedConcurrency = 8
 
@@ -55,6 +69,17 @@ type Automation struct {
 	// MaxConcurrency is the maximum parallel webhook runs (0 defaults to
 	// DefaultWebhookConcurrency for webhook automations).
 	MaxConcurrency int `json:"maxConcurrency,omitempty"`
+	// TargetSessionID is the Workstream Session a run is delivered into
+	// instead of starting a new one; "" starts a new Session each time.
+	TargetSessionID string `json:"targetSessionId,omitempty"`
+	// DeliveryMode is "wake" (the default) or "notice" when TargetSessionID
+	// is set; "notice" only comes from the Automations page.
+	DeliveryMode string `json:"deliveryMode,omitempty"`
+	// PayloadRegex is a RE2 expression matched against the first MiB of a
+	// webhook body; "" runs every delivery.
+	PayloadRegex string `json:"payloadRegex,omitempty"`
+	// MaxRunsPerHour limits webhook admissions per UTC hour; 0 is no limit.
+	MaxRunsPerHour int `json:"maxRunsPerHour,omitempty"`
 	// Timezone is an IANA name; "" is this computer's zone.
 	Timezone        string `json:"timezone,omitempty"`
 	Model           string `json:"model,omitempty"`
@@ -93,6 +118,21 @@ func (a Automation) EffectiveConcurrency() int {
 		return MaxAllowedConcurrency
 	}
 	return a.MaxConcurrency
+}
+
+// TargetsSession reports whether a delivers into an existing Session.
+func (a Automation) TargetsSession() bool { return strings.TrimSpace(a.TargetSessionID) != "" }
+
+// EffectiveDeliveryMode is how a delivers to its target Session: "wake" by
+// default, "notice" when set; "" without a target.
+func (a Automation) EffectiveDeliveryMode() string {
+	if !a.TargetsSession() {
+		return ""
+	}
+	if a.DeliveryMode == DeliveryModeNotice {
+		return DeliveryModeNotice
+	}
+	return DeliveryModeWake
 }
 
 // Trigger is what started a run.
@@ -135,6 +175,36 @@ type Run struct {
 	EventSummary string `json:"eventSummary,omitempty"`
 }
 
+// DeliveryStatus is where one delivery stands. A delivery is written for
+// every webhook admission and every delivery into an existing Session.
+type DeliveryStatus string
+
+const (
+	DeliveryQueued     DeliveryStatus = "queued"
+	DeliveryDispatched DeliveryStatus = "dispatched"
+	DeliveryFiltered   DeliveryStatus = "filtered"
+	DeliveryDeduped    DeliveryStatus = "deduped"
+	DeliveryRateCapped DeliveryStatus = "rate-capped"
+	DeliverySkipped    DeliveryStatus = "skipped"
+	DeliveryFailed     DeliveryStatus = "failed"
+)
+
+// Delivery is the record of one delivery, a line of deliveries.jsonl. It
+// never holds the raw body, a comment or a secret.
+type Delivery struct {
+	ID              string         `json:"id"`
+	At              time.Time      `json:"at,omitzero"`
+	Trigger         Trigger        `json:"trigger"`
+	Status          DeliveryStatus `json:"status"`
+	Reason          string         `json:"reason,omitempty"`
+	EventKey        string         `json:"eventKey,omitempty"`
+	Summary         string         `json:"summary,omitempty"`
+	TargetSessionID string         `json:"targetSessionId,omitempty"`
+	Mode            string         `json:"mode,omitempty"`
+	RunID           string         `json:"runId,omitempty"`
+	SessionID       string         `json:"sessionId,omitempty"`
+}
+
 // State is what the scheduler keeps between starts, in state.json.
 type State struct {
 	// LastScheduled is, per Automation, the time up to which its scheduled
@@ -171,11 +241,18 @@ type PRSession struct {
 const (
 	heartbeatFile     = "HEARTBEAT.md"
 	runsFile          = "runs.jsonl"
+	deliveriesFile    = "deliveries.jsonl"
 	stateFile         = "state.json"
 	webhookSecretFile = ".webhook-secret"
 	seenEventsFile    = "seen-events.json"
 	prSessionsFile    = "pr-sessions.json"
 )
+
+// MaxDeliveries is how many delivery records deliveries.jsonl keeps.
+const MaxDeliveries = 1000
+
+// DeliveryRetention is how long a delivery record is kept.
+const DeliveryRetention = 30 * 24 * time.Hour
 
 // ErrNotFound is an Automation that has no folder.
 var ErrNotFound = errors.New("automation not found")
@@ -304,6 +381,35 @@ func Validate(a Automation) error {
 	default:
 		return invalid("trigger mode %q is not schedule or webhook", a.TriggerMode)
 	}
+	if t := strings.TrimSpace(a.TargetSessionID); t == "" {
+		if a.DeliveryMode != "" {
+			return invalid("deliveryMode needs targetSessionId")
+		}
+	} else if strings.EqualFold(t, "current") {
+		return invalid("targetSessionId must be a session id, not %q", "current")
+	}
+	switch a.DeliveryMode {
+	case "", DeliveryModeWake, DeliveryModeNotice:
+	default:
+		return invalid("delivery mode %q is not wake or notice", a.DeliveryMode)
+	}
+	if a.IsWebhook() {
+		if a.PayloadRegex != "" {
+			if _, err := regexp.Compile(a.PayloadRegex); err != nil {
+				return invalid("payloadRegex is not a valid regular expression: %v", err)
+			}
+		}
+		if a.MaxRunsPerHour < 0 || a.MaxRunsPerHour > MaxAllowedRunsPerHour {
+			return invalid("maxRunsPerHour %d must be between 1 and %d, or 0 for no limit", a.MaxRunsPerHour, MaxAllowedRunsPerHour)
+		}
+	} else {
+		if a.PayloadRegex != "" {
+			return invalid("payloadRegex is only for webhook automations")
+		}
+		if a.MaxRunsPerHour != 0 {
+			return invalid("maxRunsPerHour is only for webhook automations")
+		}
+	}
 	if a.Timezone != "" {
 		if _, err := time.LoadLocation(a.Timezone); err != nil {
 			return invalid("unknown time zone %q", a.Timezone)
@@ -328,6 +434,13 @@ func Clean(a Automation) Automation {
 		a.TriggerMode = ""
 	}
 	a.WebhookProvider = strings.ToLower(strings.TrimSpace(a.WebhookProvider))
+	a.TargetSessionID = strings.TrimSpace(a.TargetSessionID)
+	a.DeliveryMode = strings.ToLower(strings.TrimSpace(a.DeliveryMode))
+	if a.TargetSessionID == "" {
+		a.DeliveryMode = ""
+	} else if a.DeliveryMode == DeliveryModeWake {
+		a.DeliveryMode = ""
+	}
 	if a.IsWebhook() {
 		a.Schedule = ""
 		a.Timezone = ""
@@ -340,6 +453,8 @@ func Clean(a Automation) Automation {
 	} else {
 		a.WebhookProvider = ""
 		a.MaxConcurrency = 0
+		a.PayloadRegex = ""
+		a.MaxRunsPerHour = 0
 	}
 	a.Schedule = strings.Join(strings.Fields(a.Schedule), " ")
 	a.Timezone = strings.TrimSpace(a.Timezone)
@@ -351,6 +466,14 @@ func Clean(a Automation) Automation {
 		a.WorkingDirectory = filepath.Clean(w)
 	} else {
 		a.WorkingDirectory = ""
+	}
+	if a.TargetsSession() {
+		// A Session that receives the delivery keeps its own settings.
+		a.WorkingDirectory = ""
+		a.Model = ""
+		a.ReasoningEffort = ""
+		a.Autonomy = ""
+		a.MaxConcurrency = 0
 	}
 	a.ForkedFrom = strings.TrimSpace(a.ForkedFrom)
 	a.ForkedFromName = strings.TrimSpace(a.ForkedFromName)
@@ -460,11 +583,6 @@ func (s Store) Save(a Automation) (Automation, error) {
 		}
 		return Automation{}, err
 	}
-	if a.IsWebhook() {
-		if _, err := s.EnsureWebhookSecret(a.ID); err != nil {
-			return Automation{}, err
-		}
-	}
 	return a, nil
 }
 
@@ -544,6 +662,67 @@ func (s Store) SaveRun(id string, r Run) error {
 		b.WriteByte('\n')
 	}
 	return writeAtomic(filepath.Join(s.Folder(id), runsFile), b.Bytes())
+}
+
+// Deliveries are an Automation's delivery records, oldest first.
+func (s Store) Deliveries(id string) ([]Delivery, error) {
+	if err := checkID(id); err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(filepath.Join(s.Folder(id), deliveriesFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []Delivery
+	for line := range bytes.Lines(b) {
+		var d Delivery
+		if json.Unmarshal(line, &d) == nil && d.ID != "" {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+// SaveDelivery adds d to the Automation's delivery records, or replaces the
+// one with its ID, keeping the last MaxDeliveries and those no older than
+// DeliveryRetention before now. It fails when the folder is gone.
+func (s Store) SaveDelivery(id string, d Delivery, now time.Time) error {
+	d.Reason = cut(d.Reason, maxError)
+	d.Summary = cut(d.Summary, 400)
+	list, err := s.Deliveries(id)
+	if err != nil {
+		return err
+	}
+	if i := slices.IndexFunc(list, func(x Delivery) bool { return x.ID == d.ID }); i >= 0 {
+		list[i] = d
+	} else {
+		list = append(list, d)
+	}
+	if !now.IsZero() {
+		kept := list[:0]
+		for _, x := range list {
+			if x.At.IsZero() || now.Sub(x.At) <= DeliveryRetention {
+				kept = append(kept, x)
+			}
+		}
+		list = kept
+	}
+	if len(list) > MaxDeliveries {
+		list = list[len(list)-MaxDeliveries:]
+	}
+	var b bytes.Buffer
+	for _, x := range list {
+		line, err := json.Marshal(x)
+		if err != nil {
+			return err
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	return writeAtomic(filepath.Join(s.Folder(id), deliveriesFile), b.Bytes())
 }
 
 // State reads state.json; an empty State when there is none.
@@ -788,9 +967,15 @@ func formatHeartbeat(a Automation) string {
 		if a.MaxConcurrency > 0 {
 			b.WriteString("maxConcurrency: " + strconv.Itoa(a.MaxConcurrency) + "\n")
 		}
+		field("payloadRegex", a.PayloadRegex)
+		if a.MaxRunsPerHour > 0 {
+			b.WriteString("maxRunsPerHour: " + strconv.Itoa(a.MaxRunsPerHour) + "\n")
+		}
 	}
 	field("schedule", a.Schedule)
 	field("timezone", a.Timezone)
+	field("targetSessionId", a.TargetSessionID)
+	field("deliveryMode", a.DeliveryMode)
 	field("model", a.Model)
 	field("reasoningEffort", a.ReasoningEffort)
 	field("autonomy", a.Autonomy)
@@ -867,6 +1052,18 @@ func parseHeartbeat(text string) (Automation, error) {
 			if n, err := strconv.Atoi(v); err == nil {
 				a.MaxConcurrency = n
 			}
+		case "targetSessionId":
+			a.TargetSessionID = v
+		case "deliveryMode":
+			a.DeliveryMode = strings.ToLower(v)
+		case "payloadRegex":
+			a.PayloadRegex = v
+		case "maxRunsPerHour":
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return Automation{}, fmt.Errorf("maxRunsPerHour %q is not a number", v)
+			}
+			a.MaxRunsPerHour = n
 		case "schedule":
 			a.Schedule = v
 		case "timezone":

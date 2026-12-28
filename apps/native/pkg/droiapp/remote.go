@@ -25,7 +25,12 @@ func startGateway(h *host.Host, version, localToken string, moveToTrash func(str
 	opts.Port = brand.Current().Port
 	opts.RemoteAccess = h.Settings.Get().RemoteAccess
 	opts.LocalToken = func() string { return localToken }
-	return gateway.Start(opts)
+	gw, err := gateway.Start(opts)
+	if err != nil {
+		return nil, err
+	}
+	svc.SetRelayAddress(gw.RelayAddress)
+	return gw, nil
 }
 
 // route is how the window reaches the computer it follows: its network

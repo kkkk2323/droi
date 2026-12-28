@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -25,10 +26,11 @@ const hostZone = "Asia/Shanghai"
 // fakeAutomations is the Host's side of the Automation endpoints, in memory,
 // with the calls the window made.
 type fakeAutomations struct {
-	mu      sync.Mutex
-	list    []gateway.Automation
-	runs    map[string][]gateway.AutomationRun
-	factory []gateway.FactoryAutomation
+	mu         sync.Mutex
+	list       []gateway.Automation
+	runs       map[string][]gateway.AutomationRun
+	factory    []gateway.FactoryAutomation
+	deliveries map[string][]gateway.AutomationDelivery
 
 	saved   []gateway.Automation
 	paused  []string
@@ -69,8 +71,8 @@ var (
 	_ gateway.WebhookAutomations = (*fakeAutomations)(nil)
 )
 
-func (f *fakeAutomations) DeliverWebhook(context.Context, string, http.Header, []byte) (gateway.WebhookDelivery, int, error) {
-	return gateway.WebhookDelivery{Status: "accepted"}, http.StatusAccepted, nil
+func (f *fakeAutomations) DeliverWebhook(context.Context, string, http.Header, url.Values, []byte) (gateway.WebhookDelivery, int, error) {
+	return gateway.WebhookDelivery{Status: "dispatched"}, http.StatusAccepted, nil
 }
 
 func (f *fakeAutomations) RotateWebhookSecret(_ context.Context, id string) (string, error) {
@@ -80,8 +82,7 @@ func (f *fakeAutomations) RotateWebhookSecret(_ context.Context, id string) (str
 	if i < 0 {
 		return "", gateway.ErrAutomationNotFound
 	}
-	f.list[i].WebhookSecret = "whsec_rotated_secret_0002"
-	return f.list[i].WebhookSecret, nil
+	return "whsec_rotated_secret_0002", nil
 }
 
 func (f *fakeAutomations) find(id string) int {
@@ -136,7 +137,9 @@ func (f *fakeAutomations) Save(_ context.Context, a gateway.Automation) (gateway
 			a.WebhookURL = "https://relay.example/c/test-relay/webhooks/" + a.ID
 			a.WebhookSecret = "whsec_initial_secret_0001"
 		}
-		f.list = append(f.list, a)
+		stored := a
+		stored.WebhookSecret = ""
+		f.list = append(f.list, stored)
 		return zoned(a), nil
 	}
 	i := f.find(a.ID)
@@ -144,8 +147,41 @@ func (f *fakeAutomations) Save(_ context.Context, a gateway.Automation) (gateway
 		return gateway.Automation{}, gateway.ErrAutomationNotFound
 	}
 	a.NextRunAt, a.LastRun, a.ForkedFrom, a.ForkedFromName = f.list[i].NextRunAt, f.list[i].LastRun, f.list[i].ForkedFrom, f.list[i].ForkedFromName
+	a.WebhookSecret = ""
 	f.list[i] = a
 	return zoned(a), nil
+}
+
+func (f *fakeAutomations) Deliveries(_ context.Context, id string, limit int) ([]gateway.AutomationDelivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.find(id) < 0 {
+		return nil, gateway.ErrAutomationNotFound
+	}
+	list := slices.Clone(f.deliveries[id])
+	if limit > 0 && len(list) > limit {
+		list = list[:limit]
+	}
+	return list, nil
+}
+
+func (f *fakeAutomations) Deliver(_ context.Context, id string) (gateway.AutomationDelivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i := f.find(id)
+	if i < 0 {
+		return gateway.AutomationDelivery{}, gateway.ErrAutomationNotFound
+	}
+	d := gateway.AutomationDelivery{
+		ID: "d_manual", Trigger: "manual", Status: "dispatched",
+		TargetSessionID: f.list[i].TargetSessionID, Mode: f.list[i].DeliveryMode,
+		At: time.Now().UTC().Format(time.RFC3339),
+	}
+	if f.deliveries == nil {
+		f.deliveries = map[string][]gateway.AutomationDelivery{}
+	}
+	f.deliveries[id] = append([]gateway.AutomationDelivery{d}, f.deliveries[id]...)
+	return d, nil
 }
 
 func (f *fakeAutomations) SetPaused(_ context.Context, id string, paused bool) error {
@@ -275,6 +311,7 @@ func newFakeAutomations(t *testing.T) *fakeAutomations {
 			ID: "daily-review", Name: "Daily review", Prompt: "Review yesterday's commits.", Schedule: "0 9 * * *",
 			NextRunAt: nextNineInHostZone(t), LastRun: &last, Folder: "/data/automations/daily-review",
 		}},
+		deliveries: map[string][]gateway.AutomationDelivery{},
 		runs: map[string][]gateway.AutomationRun{"daily-review": {
 			last,
 			{RunID: "r1", Trigger: "catch-up", Status: "interrupted", Error: "Droi quit during the run.",
@@ -312,10 +349,21 @@ func automationsHarness(t *testing.T, fake *fakeAutomations, with func(*Config))
 
 func automationsHarnessOn(t *testing.T, sc fakedaemon.Scenario, fake *fakeAutomations, with func(*Config)) *harness {
 	t.Helper()
+	return automationsHarnessWithWorkstreamsOn(t, sc, fake, nil, with)
+}
+
+func automationsHarnessWithWorkstreams(t *testing.T, fake *fakeAutomations, ws gateway.Workstreams, with func(*Config)) *harness {
+	t.Helper()
+	return automationsHarnessWithWorkstreamsOn(t, automationsScenario(), fake, ws, with)
+}
+
+func automationsHarnessWithWorkstreamsOn(t *testing.T, sc fakedaemon.Scenario, fake *fakeAutomations, ws gateway.Workstreams, with func(*Config)) *harness {
+	t.Helper()
 	h := startHarnessGateway(t, sc, "", "", func(o *gateway.Options) {
 		if fake != nil {
 			o.Automations = fake
 		}
+		o.Workstreams = ws
 	}, with)
 	h.until("the Session list", func() bool { return h.hasText("Fix the login race") })
 	return h
@@ -438,6 +486,9 @@ func TestTheAutomationsPageRunsPausesAndOpensAnAutomation(t *testing.T) {
 
 	h.click("Daily review")
 	h.until("the runs", func() bool { return h.hasText("Interrupted") })
+	if h.hasText("Deliver to") {
+		t.Fatal("a new-session Automation shows a delivery target")
+	}
 	for _, want := range []string{"Review yesterday's commits.", "Every day at 09:00", "0 9 * * *  Asia/Shanghai", "Don’t ask", "Its own folder in Droi’s data", "Catch-up", "Droi quit during the run.", "Succeeded"} {
 		if !h.hasText(want) {
 			t.Errorf("no %q in %q", want, h.tt.Texts())
@@ -467,6 +518,11 @@ func TestTheAutomationsPageRunsPausesAndOpensAnAutomation(t *testing.T) {
 
 	h.click("Edit automation")
 	h.until("the editor", func() bool { _, ok := h.tt.Find("Automation prompt"); return ok })
+	for _, gone := range []string{"Deliver to", "Existing session", "Session ID"} {
+		if h.hasText(gone) {
+			t.Errorf("ordinary editor shows %q: %q", gone, h.tt.Texts())
+		}
+	}
 	if !h.hasText("Every day at 09:00, in this computer’s time (Asia/Shanghai).") {
 		t.Errorf("no preview in the Host's time: %q", h.tt.Texts())
 	}
@@ -478,7 +534,7 @@ func TestTheAutomationsPageRunsPausesAndOpensAnAutomation(t *testing.T) {
 		return h.a.Route().Tab == "" && h.hasText("Saved.") && h.hasText("Daily review 2")
 	})
 	u, _ := fake.lastSaved()
-	if u.ID != "daily-review" || u.Name != "Daily review 2" || u.Schedule != "0 9 * * *" || u.Timezone != "" || u.Autonomy != "" {
+	if u.ID != "daily-review" || u.Name != "Daily review 2" || u.Schedule != "0 9 * * *" || u.Timezone != "" || u.Autonomy != "" || u.TargetSessionID != "" || u.DeliveryMode != "" {
 		t.Fatalf("saved %+v", u)
 	}
 
@@ -504,6 +560,14 @@ func TestCreatingAnAutomation(t *testing.T) {
 	h.openAutomations()
 	h.click("New automation")
 	h.until("the form", func() bool { _, ok := h.tt.Find("Automation name"); return ok })
+	for _, gone := range []string{"Deliver to", "Existing session", "Session ID"} {
+		if h.hasText(gone) {
+			t.Errorf("new Automation form shows %q: %q", gone, h.tt.Texts())
+		}
+	}
+	if _, ok := h.tt.Find("Paste a Workstream session ID"); ok {
+		t.Error("new Automation form has a session id input")
+	}
 	if h.hasText("UTC") {
 		t.Fatalf("the form speaks of UTC: %q", h.tt.Texts())
 	}
@@ -549,7 +613,7 @@ func TestCreatingAnAutomation(t *testing.T) {
 	})
 	p, _ := fake.lastSaved()
 	if p.ID != "" || p.Name != "Daily review" || p.Prompt != "List open pull requests." || p.Schedule != "0 9 * * *" || p.Timezone != "" ||
-		p.Model != "gpt-5" || p.ReasoningEffort != "high" || p.Autonomy != "medium" {
+		p.Model != "gpt-5" || p.ReasoningEffort != "high" || p.Autonomy != "medium" || p.TargetSessionID != "" || p.DeliveryMode != "" {
 		t.Fatalf("created %+v", p)
 	}
 	if !h.hasText("Medium autonomy") {
@@ -602,21 +666,29 @@ func TestAutomationsInAZoneOfTheirOwn(t *testing.T) {
 	}
 	h.click("Edit automation")
 	h.until("the editor", func() bool { return h.hasText("Use this computer’s time") })
+	h.tt.Scroll(ui.Point{X: 500, Y: 320}, 0, 600)
+	h.frame()
 	h.replaceText("Cron expression", "x")
 	if !h.hasText("Five cron fields, in the UTC time zone, such as 0 9 * * 1-5.") {
 		t.Errorf("no help in its zone: %q", h.tt.Texts())
 	}
+	h.tt.Scroll(ui.Point{X: 500, Y: 320}, 0, -2000)
+	h.frame()
 	h.click("Cancel")
 
 	h.a.Go(Route{Name: "automations", Automation: "paris-standup"})
 	h.until("its page", func() bool { return h.hasText("30 8 * * 1-5  Europe/Paris") && h.hasText("Weekdays at 08:30") })
 	h.click("Edit automation")
 	h.until("the preview", func() bool { return h.hasText("Weekdays at 08:30, in the Europe/Paris time zone.") })
+	h.tt.Scroll(ui.Point{X: 500, Y: 320}, 0, 600)
+	h.frame()
 	h.click("Use this computer’s time")
 	h.until("the preview", func() bool { return h.hasText("Weekdays at 08:30, in this computer’s time (Asia/Shanghai).") })
 	if h.hasText("Use this computer’s time") {
 		t.Fatal("the action stays")
 	}
+	h.tt.Scroll(ui.Point{X: 500, Y: 320}, 0, -2000)
+	h.frame()
 	h.click("Save changes")
 	h.until("the saved automation", func() bool { return h.hasText("Saved.") })
 	if p, _ := fake.lastSaved(); p.Schedule != "30 8 * * 1-5" || p.Timezone != "" {
@@ -954,8 +1026,8 @@ func TestAFollowedComputersAutomationsAreInItsTime(t *testing.T) {
 }
 
 // A user can create a webhook PR Auto-Review automation from the template,
-// copy its Relay Webhook URL, reveal and rotate its secret, and see PR event
-// summaries on webhook runs.
+// copy its Relay Webhook URL, see its secret once, rotate it, and see PR
+// event summaries on webhook runs and delivery records under Events.
 func TestCreatingAndViewingAWebhookPRReviewAutomation(t *testing.T) {
 	fake := newFakeAutomations(t)
 	h := automationsHarness(t, fake, nil)
@@ -969,6 +1041,9 @@ func TestCreatingAndViewingAWebhookPRReviewAutomation(t *testing.T) {
 	h.until("the created webhook page", func() bool {
 		return h.hasText("PR Auto-Review") && h.hasText("https://relay.example/c/test-relay/webhooks/pr-auto-review")
 	})
+	if h.hasText("Deliver to") {
+		t.Fatal("a new-session webhook Automation shows a delivery target")
+	}
 
 	// Copy webhook URL writes to clipboard.
 	h.click("Copy webhook URL")
@@ -977,25 +1052,182 @@ func TestCreatingAndViewingAWebhookPRReviewAutomation(t *testing.T) {
 		t.Fatalf("clipboard = %q", got)
 	}
 
-	// Secret is masked until revealed, then rotating updates it.
-	if h.hasText("whsec_initial_secret_0001") {
-		t.Fatal("secret shown before clicking Show")
+	// A new webhook Automation starts with the default hourly cap, and its
+	// secret is shown once with a copy button.
+	if got := fake.saved[0].MaxRunsPerHour; got != automations.DefaultMaxRunsPerHour {
+		t.Fatalf("new webhook MaxRunsPerHour = %d, want %d", got, automations.DefaultMaxRunsPerHour)
 	}
-	h.click("Show webhook secret")
-	h.until("revealed secret", func() bool { return h.hasText("whsec_initial_secret_0001") })
+	h.until("the one-time secret", func() bool {
+		return h.hasText("Copy this secret now. It will not be shown again.") && h.hasText("whsec_initial_secret_0001")
+	})
+	h.click("Copy webhook secret")
+	h.until("copied secret", func() bool { return h.hasText("Copied webhook secret.") })
+	if got := h.tt.Clipboard(); got != "whsec_initial_secret_0001" {
+		t.Fatalf("clipboard = %q", got)
+	}
+
+	// Rotating shows the new secret once and drops the old one.
 	h.click("Rotate webhook secret")
-	h.until("rotated secret", func() bool { return h.hasText("whsec_rotated_secret_0002") })
+	h.until("rotated secret", func() bool {
+		return h.hasText("whsec_rotated_secret_0002") && !h.hasText("whsec_initial_secret_0001")
+	})
+
+	// Delivery records show under Events with their status and summary.
+	at := time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+	fake.mu.Lock()
+	fake.deliveries["pr-auto-review"] = []gateway.AutomationDelivery{
+		{ID: "d_2", At: at, Trigger: "webhook", Status: "dispatched", Summary: "github: acme/web #7 (opened)", TargetSessionID: "s-1", Mode: "wake"},
+		{ID: "d_1", At: at, Trigger: "webhook", Status: "failed", Reason: "daemon_unavailable"},
+	}
+	fake.mu.Unlock()
+	h.a.loadDeliveries("pr-auto-review", true)
+	h.until("the delivery records", func() bool {
+		return h.hasText("Dispatched") && h.hasText("Failed") && h.hasText("github: acme/web #7 (opened)") && h.hasText("daemon_unavailable")
+	})
+	// Leaving and returning hides the secret; only Rotate stays.
+	h.tt.Resize(refW, refH)
+	h.frame()
+	h.click("Automations")
+	h.until("the list", func() bool { return h.hasText("PR Auto-Review") })
+	h.click("PR Auto-Review")
+	h.until("the hidden secret line", func() bool { return h.hasText("Secret is hidden. Rotate to get a new one.") })
+	if h.hasText("whsec_rotated_secret_0002") || h.hasText("whsec_initial_secret_0001") {
+		t.Fatalf("secret shown after returning: %q", h.tt.Texts())
+	}
 
 	// Add a webhook run with EventSummary and verify the Runs section shows it.
 	fake.mu.Lock()
 	fake.runs["pr-auto-review"] = []gateway.AutomationRun{{
 		RunID: "wh-1", SessionID: "run-1", Trigger: "webhook", Status: "succeeded",
-		StartedAt:    time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339),
-		EventSummary: "codeup: droi-anlan !42 (open)",
+		StartedAt:    at,
+		EventSummary: "codeup: ops !42 (open)",
 	}}
 	fake.mu.Unlock()
 	h.a.loadRuns("pr-auto-review", true)
-	h.until("webhook run summary", func() bool { return h.hasText("codeup: droi-anlan !42 (open)") })
+	h.until("webhook run summary", func() bool { return h.hasText("codeup: ops !42 (open)") })
+	h.assertClean()
+}
+
+const (
+	boundTargetID    = "agent-sess-1234567890"
+	boundTargetLabel = "Payments · API"
+)
+
+func boundAutomationFake(t *testing.T) *fakeAutomations {
+	t.Helper()
+	fake := newFakeAutomations(t)
+	a := &fake.list[0]
+	a.TriggerMode = automations.TriggerModeWebhook
+	a.WebhookProvider = automations.WebhookProviderGit
+	a.WebhookPath = gateway.WebhookPrefix + "daily-review"
+	a.WebhookURL = "https://relay.example/c/test-relay/webhooks/daily-review"
+	a.TargetSessionID = boundTargetID
+	a.DeliveryMode = automations.DeliveryModeWake
+	a.Model = "gpt-5"
+	a.Autonomy = "medium"
+	a.WorkingDirectory = "/Users/dev/pay"
+	a.MaxConcurrency = 2
+	return fake
+}
+
+func boundAutomationWorkstreams() *fakeWorkstreams {
+	return &fakeWorkstreams{list: []gateway.Workstream{{
+		ID: "ws-pay", Title: "Payments", OrchestratorID: "orch-sess",
+		Agents: []gateway.WorkstreamAgent{{SessionID: boundTargetID, Title: "API"}},
+	}}}
+}
+
+// An Automation already bound to a Workstream session shows its target as a
+// readable read-only row, keeps Delivery editable, hides run-only fields,
+// and saves the original target unchanged. The detail page shows the target,
+// Delivery, a one-time secret and Events.
+func TestBoundAutomationShowsReadableTargetAndKeepsDeliverySwitch(t *testing.T) {
+	fake := boundAutomationFake(t)
+	h := automationsHarnessWithWorkstreams(t, fake, boundAutomationWorkstreams(), nil)
+	h.tt.Resize(refW, 1200)
+	h.click("Automations")
+	h.until("the webhook Automation row", func() bool { return h.hasText("Daily review") && h.hasText("On webhook") })
+	h.click("Daily review")
+	h.until("the bound Automation detail", func() bool {
+		return h.hasText(boundTargetLabel) && h.hasText("Delivery") && h.hasText("Wake the session")
+	})
+	h.click("Edit automation")
+	h.until("the editor", func() bool { _, ok := h.tt.Find("Automation prompt"); return ok })
+	h.until("the readable target in the editor", func() bool {
+		return h.hasText(boundTargetLabel) && h.hasText("Delivery")
+	})
+	for _, gone := range []string{"Existing session", "Session ID"} {
+		if h.hasText(gone) {
+			t.Errorf("bound editor shows %q: %q", gone, h.tt.Texts())
+		}
+	}
+	if _, ok := h.tt.Find("Session ID"); ok {
+		t.Error("bound editor has an editable Session ID field")
+	}
+	if _, ok := h.tt.Find("Paste a Workstream session ID"); ok {
+		t.Error("bound editor has a paste session id input")
+	}
+	for _, gone := range []string{"Model and reasoning effort", "Permissions", "Workspace", "Max parallel runs"} {
+		if h.hasText(gone) {
+			t.Errorf("run-only field %q shown for a bound Automation: %q", gone, h.tt.Texts())
+		}
+	}
+	if !h.hasText("Webhook provider") {
+		t.Errorf("webhook provider missing: %q", h.tt.Texts())
+	}
+	h.settle()
+	h.shoot("events-p0-deliver-to")
+
+	h.click("Notice only")
+	h.until("the notice help", func() bool {
+		return h.hasText("Shows the event in the session’s transcript for you only.")
+	})
+	h.click("Save changes")
+	h.until("the saved bound Automation", func() bool {
+		return h.a.Route().Tab == "" && h.hasText("Saved.")
+	})
+	saved, ok := fake.lastSaved()
+	if !ok || saved.TargetSessionID != boundTargetID || saved.DeliveryMode != automations.DeliveryModeNotice {
+		t.Fatalf("saved = %+v, ok=%v", saved, ok)
+	}
+	if saved.Model != "" || saved.Autonomy != "" || saved.WorkingDirectory != "" {
+		t.Fatalf("bound save kept run-only fields: %+v", saved)
+	}
+	h.until("the bound detail after save", func() bool {
+		return h.hasText(boundTargetLabel) && h.hasText("Delivery") && h.hasText("Notice only")
+	})
+	at := time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+	fake.mu.Lock()
+	fake.deliveries["daily-review"] = []gateway.AutomationDelivery{
+		{ID: "d_2", At: at, Trigger: "webhook", Status: "dispatched", Summary: "github: acme/web #7 (opened)", TargetSessionID: boundTargetID, Mode: "notice"},
+		{ID: "d_1", At: at, Trigger: "webhook", Status: "failed", Reason: "daemon_unavailable"},
+	}
+	fake.mu.Unlock()
+	h.a.loadDeliveries("daily-review", true)
+	h.until("the delivery records", func() bool {
+		return h.hasText("Dispatched") && h.hasText("Failed") && h.hasText("github: acme/web #7 (opened)") && h.hasText("daemon_unavailable")
+	})
+	h.click("Rotate webhook secret")
+	h.until("the one-time secret", func() bool {
+		return h.hasText("Copy this secret now. It will not be shown again.") && h.hasText("whsec_rotated_secret_0002")
+	})
+	h.tt.Resize(refW, 1700)
+	h.settle()
+	h.shoot("events-p0-automations")
+	h.assertClean()
+}
+
+// A target the loaded Workstreams no longer name falls back to a short id.
+func TestBoundTargetFallsBackToShortSessionID(t *testing.T) {
+	const full = "0192ab34-cdef-7890-1234-567890abcdef"
+	fake := newFakeAutomations(t)
+	fake.list[0].TargetSessionID = full
+	h := automationsHarnessWithWorkstreams(t, fake, &fakeWorkstreams{}, nil)
+	h.openDailyReview()
+	h.until("the short target id", func() bool { return h.hasText("0192ab34…") })
+	if h.hasText(full) {
+		t.Fatalf("full target id shown: %q", h.tt.Texts())
+	}
 	h.assertClean()
 }
 
@@ -1146,6 +1378,8 @@ func TestAFollowedComputersZoneActionNamesIt(t *testing.T) {
 	h.openAutomations()
 	h.a.Go(Route{Name: "automations", Automation: "paris-standup", Tab: editAutomationTab})
 	h.until("the action", func() bool { return h.hasText("Use Ubuntu box’s time") })
+	h.tt.Scroll(ui.Point{X: 500, Y: 320}, 0, 600)
+	h.frame()
 	h.click("Use Ubuntu box’s time")
 	h.until("the preview", func() bool { return h.hasText("Weekdays at 08:30, in Ubuntu box’s time (Asia/Shanghai).") })
 	h.assertClean()

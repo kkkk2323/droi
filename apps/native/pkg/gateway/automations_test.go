@@ -12,14 +12,15 @@ import (
 )
 
 type fakeAutomations struct {
-	mu     sync.Mutex
-	list   []Automation
-	saved  []Automation
-	paused map[string]bool
-	ran    []string
-	gone   []string
-	moved  []string
-	limit  int
+	mu        sync.Mutex
+	list      []Automation
+	saved     []Automation
+	paused    map[string]bool
+	ran       []string
+	gone      []string
+	moved     []string
+	delivered []string
+	limit     int
 }
 
 func (f *fakeAutomations) find(id string) (Automation, error) {
@@ -79,6 +80,26 @@ func (f *fakeAutomations) Run(_ context.Context, id string) (AutomationRun, erro
 	}
 	f.ran = append(f.ran, id)
 	return AutomationRun{RunID: "r3", SessionID: "s3", Trigger: "manual", Status: "running"}, nil
+}
+
+func (f *fakeAutomations) Deliveries(_ context.Context, id string, limit int) ([]AutomationDelivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, err := f.find(id); err != nil {
+		return nil, err
+	}
+	f.limit = limit
+	return []AutomationDelivery{{ID: "d_2", Status: "dispatched", TargetSessionID: "s-1"}, {ID: "d_1", Status: "skipped", Reason: "target_archived"}}, nil
+}
+
+func (f *fakeAutomations) Deliver(_ context.Context, id string) (AutomationDelivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, err := f.find(id); err != nil {
+		return AutomationDelivery{}, err
+	}
+	f.delivered = append(f.delivered, id)
+	return AutomationDelivery{ID: "d_3", Status: "dispatched", TargetSessionID: "s-1"}, nil
 }
 
 func (f *fakeAutomations) Delete(_ context.Context, id string) error {
@@ -164,6 +185,17 @@ func TestTheAutomationEndpointsReachTheHost(t *testing.T) {
 	if _, err := c.RunAutomation(ctx, "daily-report"); !errors.Is(err, ErrAutomationRunning) {
 		t.Fatalf("a second run: %v", err)
 	}
+	deliveries, err := c.AutomationDeliveries(ctx, "daily-report", 10)
+	if err != nil || len(deliveries) != 2 || deliveries[0].ID != "d_2" || deliveries[1].Status != "skipped" || f.limit != 10 {
+		t.Fatalf("deliveries %+v %v, limit %d", deliveries, err, f.limit)
+	}
+	if _, err := c.AutomationDeliveries(ctx, "gone", 0); !errors.Is(err, ErrAutomationNotFound) {
+		t.Fatalf("deliveries of an unknown one: %v", err)
+	}
+	delivered, err := c.DeliverAutomation(ctx, "daily-report")
+	if err != nil || delivered.ID != "d_3" || delivered.Status != "dispatched" || !slices.Equal(f.delivered, []string{"daily-report"}) {
+		t.Fatalf("deliver %+v %v, host got %v", delivered, err, f.delivered)
+	}
 	if err := c.DeleteAutomation(ctx, "daily-report"); err != nil || !slices.Equal(f.gone, []string{"daily-report"}) {
 		t.Fatalf("delete: %v %v", err, f.gone)
 	}
@@ -198,6 +230,12 @@ func TestTheAutomationEndpointsAskForTheTokenTheMethodAndTheID(t *testing.T) {
 		{http.MethodGet, FactoryAutomationsPath, "token", http.StatusOK},
 		{http.MethodGet, AutomationZonePath, "token", http.StatusOK},
 		{http.MethodPost, AutomationZonePath, "token", http.StatusMethodNotAllowed},
+		{http.MethodGet, AutomationDeliverPath, "token&id=a", http.StatusMethodNotAllowed},
+		{http.MethodPost, AutomationDeliverPath, "token", http.StatusBadRequest},
+		{http.MethodGet, AutomationDeliveriesPath, "token", http.StatusBadRequest},
+		{http.MethodGet, AutomationDeliveriesPath, "token&id=a&limit=x", http.StatusBadRequest},
+		{http.MethodGet, AutomationDeliveriesPath, "token&id=gone", http.StatusGone},
+		{http.MethodGet, AutomationDeliveriesPath, "", http.StatusUnauthorized},
 	} {
 		q := ""
 		if c.query != "" {
