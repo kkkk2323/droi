@@ -51,6 +51,7 @@ var FactoryMissionTools = []string{
 	"ListSessions", "ViewSession", "MessageSession", "StartSession", "StartWorkstream",
 	"AnswerPrompt", "MessageUser", "RequestAttention",
 	"ListOrganizationSessions", "ViewOrganizationSession",
+	"ReadChangedOrganizationWorkstreams",
 }
 
 // workstreamTools is Droi's Workstream server, for a Workstream's Sessions
