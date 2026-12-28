@@ -88,16 +88,26 @@ The disk image is made on Linux by `apps/native/scripts/build-dmg.sh`: `mkfs.hfs
 `Applications` link, `.DS_Store` (written by `scripts/gen-dsstore`, the same layout as
 MyGo's) and `.VolumeIcon.icns`; `dmg build` from libdmg-hfsplus compresses it to LZMA UDIF
 (`droi-<version>.dmg`), and `sign-macos.sh --dmg` signs it with the same certificate. The
-script adds the DMG's SHA-256 to `build/SHA256SUMS`, and the workflow uploads the DMG and
-the updated `SHA256SUMS`. The workflow builds libdmg-hfsplus at the pinned commit
-`fa1f1561cad074f5bd75811d3914a4d6191679e1` and downloads `rcodesign` 0.29.0 with its
-SHA-256 checked.
+Finder custom-icon flag on the volume itself is set only by MyGo on macOS, so the volume
+icon file is present but Finder may show the default disk icon. The script also adds the
+DMG's SHA-256 to the local `build/SHA256SUMS` when it runs on its own. The workflow builds
+libdmg-hfsplus at the pinned commit `fa1f1561cad074f5bd75811d3914a4d6191679e1` and
+downloads `rcodesign` 0.29.0 with its SHA-256 checked.
+
+The platform build jobs run in parallel and each uploads its assets with
+`scripts/upload-release.sh`, without `SHA256SUMS`; the `publish` job runs
+`scripts/release-checksums.sh` once all builds are done. It checks that the draft release
+has every expected asset, downloads them, writes the sorted `SHA256SUMS` of every asset
+except the manifests and Relay's own files (matching earlier releases: DMG, archives,
+deltas, packages, installers and install scripts) and uploads it before publishing. This
+keeps one writer of `SHA256SUMS` and works the same when `build-native` runs on macOS.
 
 To build the disk image on a Mac again, change `runs-on: ubuntu-24.04-arm` back to
 `runs-on: macos-latest` in `.github/workflows/release.yml`: the Linux-only steps are
 guarded by `if: runner.os == 'Linux'`, and the macOS keychain import step and MyGo's
 `hdiutil` disk image run again (the macOS job signs the app with `codesign` through
-`sign-macos.sh`'s local fallback, using `DROI_SIGN_IDENTITY`).
+`sign-macos.sh`'s local fallback, using `DROI_SIGN_IDENTITY`). The checksum step in
+`publish` stays the same.
 
 macOS turns a grant off as soon as another build with the same bundle identifier runs,
 wherever it is, if that build does not meet the requirement. A local `mygo build` signs ad
