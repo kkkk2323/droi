@@ -8,7 +8,6 @@ import (
 
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
-	"github.com/kkkk2323/droi/apps/native/pkg/defaults"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessionview"
@@ -249,35 +248,4 @@ func (a *App) scriptCapable(model string) int {
 		return scriptNo
 	}
 	return scriptUnknown
-}
-
-// directMark is whether the row of an agent says it can use only Direct tools
-// while this device would give it Script, and why.
-func (a *App) directMark(ag gateway.WorkstreamAgent) (bool, string) {
-	return directMarkFor(ag.ToolMode, ag.ScriptCapable, defaults.DefaultToolMode(a.prefs) == defaults.DirectOnly, a.following())
-}
-
-// directMarkFor is whether a Session in tool mode mode wears the mark and what
-// it says. A device that asks for Direct makes it no news, but only this
-// computer's default is known here: while following another computer, the
-// Session's own mode and the Host's word on its model are all there is.
-func directMarkFor(mode string, scriptCapable *bool, deviceDirect, following bool) (bool, string) {
-	if mode != string(defaults.DirectOnly) || (!following && deviceDirect) {
-		return false, ""
-	}
-	switch {
-	case scriptCapable != nil && !*scriptCapable:
-		return true, L("This model is not in the Script models, so it can use only Direct tools. Add it in Settings, Script models.")
-	case scriptCapable != nil:
-		return true, L("Script is allowed for this model now. It takes effect after its model changes, and for agents started from now on.")
-	}
-	return true, L("It can use only Direct tools.")
-}
-
-// orchestratorDirect is directMark for the orchestrator of the Workstream.
-func (a *App) orchestratorDirect(w *gateway.Workstream) (bool, string) {
-	if w == nil {
-		return false, ""
-	}
-	return directMarkFor(w.OrchestratorToolMode, w.OrchestratorScriptCapable, defaults.DefaultToolMode(a.prefs) == defaults.DirectOnly, a.following())
 }

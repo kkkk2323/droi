@@ -58,21 +58,16 @@ func (a *App) stoppableWorkingRowsNow(wsID string) []paneRow {
 	return stoppableWorkingRows(a.paneRowsNow(w, a.listedNow()))
 }
 
-// agentRoleBadge is the restrained Lead or Worker tag at the end of an
-// agent's row.
-func (a *App) agentRoleBadge(lead func() bool) {
+// agentRoleBadge is the restrained Lead tag at the end of the orchestrator's
+// row.
+func (a *App) agentRoleBadge() {
 	k, t := a.kit, a.kit.T
 	row := ui.Row().Style(
 		s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center),
 		s.Radius(k.Px(4)), s.Background(t.Muted.Alpha(0.55)), s.NoShrink(true),
 	)
 	row.Children(func() {
-		kit.TextOf(k, func() string {
-			if lead() {
-				return L("Lead")
-			}
-			return L("Worker")
-		}, k.Dense(9.5, 10), k.Dense(14, 15)).Style(
+		kit.TextOf(k, func() string { return L("Lead") }, k.Dense(9.5, 10), k.Dense(14, 15)).Style(
 			s.FontWeight(s.Medium), s.TextColor(t.MutedForeground),
 		)
 	})

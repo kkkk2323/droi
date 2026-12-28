@@ -10,5 +10,8 @@
     "github": "kkkk2323/droi",
     "changelog": "../../CHANGELOG.md",
     "deltas": 1
+  },
+  "macos": {
+    "signCommand": "scripts/sign-macos.sh %1"
   }
 }

@@ -676,16 +676,6 @@ func (a *App) orchestratorTab(ctx *wsContext, orchMax *ui.Memo[float32]) ui.Elem
 			kit.TextOf(k, titleFn, k.Dense(12, 13), k.Dense(18, 19.5)).Style(
 				s.FontWeight(s.Medium), s.TextColor(t.Info), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
 			)
-			directMemo := ui.NewMemo(func() string {
-				a.prefsRev()
-				if direct, hint := a.orchestratorDirect(a.workstreamReactive(ctx.id)); direct {
-					return hint
-				}
-				return ""
-			})
-			ui.Show(func() bool { return directMemo.Get() != "" }, func() {
-				a.directBadge(directMemo.Get)
-			})
 		})
 
 		var more ui.Element

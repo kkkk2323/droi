@@ -40,20 +40,24 @@ func TestAnAgentTheHostIsStartingHasARow(t *testing.T) {
 	h.until("the row", func() bool { return h.hasText("Docs sweep") && h.hasText("Starting") })
 }
 
-// An agent that can use only Direct tools wears a mark while the device
-// does not ask for Direct, and the mark says why.
-func TestADirectAgentWearsAMarkUnlessTheDeviceWantsDirect(t *testing.T) {
+// An agent that can use only Direct tools wears no Direct badge in the
+// Workstream panel, whatever this device's default tool mode is.
+func TestADirectAgentWearsNoBadge(t *testing.T) {
 	w := paymentWorkstream()
 	w.Agents[0].ToolMode = string(defaults.DirectOnly)
 	w.Agents[0].ScriptCapable = ptr(false)
 	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{w}}, nil)
 	h.openOrchestrator()
-	h.until("the mark", func() bool { return h.hasText("Direct") })
-	if got := h.textCount("Direct"); got != 1 {
-		t.Fatalf("%d marks, want one: %q", got, h.tt.Texts())
+	h.until("the agent row", func() bool { return h.finds("gRPC endpoints, Idle") })
+	h.settle()
+	if h.hasText("Direct") {
+		t.Fatalf("a Direct badge is shown: %q", h.tt.Texts())
 	}
 	defaults.SetDefaultToolMode(h.a.prefs, defaults.DirectOnly)
-	h.until("no mark", func() bool { return !h.hasText("Direct") })
+	h.frame()
+	if h.hasText("Direct") {
+		t.Fatalf("a Direct badge appeared with Direct default: %q", h.tt.Texts())
+	}
 }
 
 // The new dialog sends its symbol and no goal.
