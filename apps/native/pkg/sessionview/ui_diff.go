@@ -145,7 +145,7 @@ func (m *Markdown) diffCard(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], b 
 			return slots
 		}, slices.Equal)
 		ui.Show(func() bool { return len(filesMemo.Get()) == 0 }, func() {
-			diffEmptyBody(k, nil, false)
+			diffEmptyBody(k, nil, nil)
 		})
 		ui.For(slotsMemo, func(sl diffFileSlot) string { return strconv.Itoa(sl.Index) }, func(sl diffFileSlot) {
 			idx := sl.Index
@@ -226,14 +226,14 @@ func diffHeader(k *kit.Kit, dataMemo *ui.Memo[mdblocks.DiffData], layout *ui.Sig
 	})
 }
 
-func diffEmptyBody(k *kit.Kit, file func() mdblocks.DiffFile, ignoredWhitespace bool) {
+func diffEmptyBody(k *kit.Kit, file func() mdblocks.DiffFile, ignoredWhitespace func() bool) {
 	t := k.T
 	ui.Row().Style(s.Padding(k.Px(10), k.Px(12))).Children(func() {
 		kit.TextOf(k, func() string {
 			if file != nil && file().Binary {
 				return l10n.L("Binary file")
 			}
-			if ignoredWhitespace && file != nil && len(file().Hunks) > 0 {
+			if ignoredWhitespace != nil && ignoredWhitespace() && file != nil && len(file().Hunks) > 0 {
 				return l10n.L("No changes after ignoring whitespace")
 			}
 			return l10n.L("No textual changes")
@@ -357,7 +357,7 @@ func diffFileSection(k *kit.Kit, filesMemo *ui.Memo[[]mdblocks.DiffFile], idx in
 				editor.DiffView(state).Style(s.Width(s.Fill), s.Background(t.Card), s.MinWidth(0))
 			})
 		}, func() {
-			diffEmptyBody(k, fileAt, ignoreWhitespace.Peek())
+			diffEmptyBody(k, fileAt, ignoreWhitespace.Get)
 		})
 	})
 }

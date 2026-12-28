@@ -1,6 +1,7 @@
 package sessionview
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -199,6 +200,120 @@ func TestDiffIgnoreWhitespaceIsPerCardAndSurvivesStreaming(t *testing.T) {
 	}
 	if checked != 1 {
 		t.Fatalf("checked toggles after streaming = %d, want 1", checked)
+	}
+}
+
+func TestDiffIgnoreWhitespaceRefreshesContextOnlyHunk(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	const sample = "```diff file=notes.txt\n" +
+		"diff --git a/notes.txt b/notes.txt\n" +
+		"--- a/notes.txt\n" +
+		"+++ b/notes.txt\n" +
+		"@@ -1,1 +1,1 @@\n" +
+		" same\n" +
+		"```"
+	src := ui.NewSignal(sample)
+	streaming := ui.NewSignal(false)
+	tt := renderUIBlockReactive(t, theme.Light, src, streaming, 900, 420)
+	if !tt.HasText("No textual changes") {
+		t.Fatalf("missing initial empty state: %q", tt.Texts())
+	}
+	if err := tt.Click("Ignore whitespace"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if !tt.HasText("No changes after ignoring whitespace") {
+		t.Fatalf("empty state did not refresh after toggle: %q", tt.Texts())
+	}
+	if err := tt.Click("Ignore whitespace"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if !tt.HasText("No textual changes") || tt.HasText("No changes after ignoring whitespace") {
+		t.Fatalf("empty state did not refresh after toggling off: %q", tt.Texts())
+	}
+}
+
+type diffAccessLine struct {
+	role       ui.AccessRole
+	text, line string
+}
+
+// diffSideLines returns the lines of a split diff side as assistive
+// technology reads them, with their line numbers.
+func diffSideLines(tt *ui.Tester, side string) []diffAccessLine {
+	var lines []diffAccessLine
+	in := false
+	for _, a := range tt.AccessAll() {
+		if a.Role == ui.RoleTextField {
+			in = a.Name == side
+			continue
+		}
+		if !in {
+			continue
+		}
+		switch a.Role {
+		case ui.RoleText, ui.RoleInsertion, ui.RoleDeletion:
+			if strings.HasPrefix(a.Description, "Line ") || strings.HasPrefix(a.Description, "Old line ") {
+				lines = append(lines, diffAccessLine{a.Role, strings.TrimSpace(a.Name), a.Description})
+				continue
+			}
+		}
+		in = false
+	}
+	return lines
+}
+
+func TestDiffIgnoreWhitespaceSplitLayout(t *testing.T) {
+	withLanguage(t, "en", "en-US")
+	src := ui.NewSignal(diffMixedWhitespaceSample)
+	streaming := ui.NewSignal(false)
+	tt := renderUIBlockReactive(t, theme.Light, src, streaming, 980, 560)
+	if err := tt.Click("Split"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	beforeOld := diffSideLines(tt, "Old text")
+	beforeNew := diffSideLines(tt, "New text")
+	if len(beforeOld) != 4 || len(beforeNew) != 4 {
+		t.Fatalf("split lines before toggle: old=%+v new=%+v", beforeOld, beforeNew)
+	}
+	if beforeOld[1].role != ui.RoleDeletion || beforeOld[1].line != "Line 2" ||
+		beforeNew[1].role != ui.RoleInsertion || beforeNew[1].line != "Line 2" {
+		t.Fatalf("whitespace-only split lines before toggle: old=%+v new=%+v", beforeOld, beforeNew)
+	}
+	if err := tt.Click("Ignore whitespace"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	// The whitespace-only pair becomes context while the real change stays,
+	// with the original line numbers.
+	oldLines := diffSideLines(tt, "Old text")
+	newLines := diffSideLines(tt, "New text")
+	wantOld := []diffAccessLine{
+		{ui.RoleText, "func main() {", "Line 1"},
+		{ui.RoleText, "return oldValue", "Line 2"},
+		{ui.RoleDeletion, "return 1", "Line 3"},
+		{ui.RoleText, "}", "Line 4"},
+	}
+	wantNew := []diffAccessLine{
+		{ui.RoleText, "func main() {", "Line 1"},
+		{ui.RoleText, "return oldValue", "Line 2"},
+		{ui.RoleInsertion, "return 2", "Line 3"},
+		{ui.RoleText, "}", "Line 4"},
+	}
+	if !slices.Equal(oldLines, wantOld) {
+		t.Fatalf("split old lines after toggle = %+v, want %+v", oldLines, wantOld)
+	}
+	if !slices.Equal(newLines, wantNew) {
+		t.Fatalf("split new lines after toggle = %+v, want %+v", newLines, wantNew)
+	}
+	if !tt.HasText("Unified") {
+		t.Fatalf("split layout did not survive the toggle: %q", tt.Texts())
 	}
 }
 
