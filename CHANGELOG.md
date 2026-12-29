@@ -1,3 +1,25 @@
+## 1.110.0 - 2026-12-29
+
+### Added
+
+- Repository routers: a single webhook URL per repository routes each event to at most one matching Workstream by exact PR ownership, active agent branch ownership, or ordered fallback rules. Automations gains a New repository router entry and compact editor for Host-discovered repositories or pasted repository URLs, merged/closed and missing-owner delivery policies, up to 20 fallback rules targeting active Workstreams or read-only listeners, optional wake instructions, per-Workstream limits, a one-time secret banner with copy and rotate, a route-preview test event, and routed/filtered Events rows (#428, #429).
+- Workstream Automations: the tab shows a coverage card when a repository router matches the Workstream's repositories, with active and paused states plus an Open router link, and the webhook creation form notes when a router already covers the repository (#429).
+- Webhook ownership filtering: Workstream webhook automations can enable Only this Workstream's PRs and branches to filter events before deduplication and quota, with audit reasons recorded on deliveries. The Host maintains a repository ownership index from tasks, agent reports, replies and worktree branches, shared by ownership filtering and repository routers (#427).
+- Webhook events: GitHub and Codeup events now expose lifecycle metadata, labels, changed paths and repository URLs, while ordinary automations keep their existing event set (#427).
+- Added `PRINCIPLES.md` documenting Droi's core design principles (#426).
+
+### Changed
+
+- Repository routers isolate per-target hourly and daily quotas and failure cooldowns; a failing target never pauses the whole router, daemon or host-wide outages do not count toward target cooldowns, and only admitted or finally failed events are marked seen. Ambiguous repository identities and cross-host matches are rejected, and numeric native keys require a normalized URL slug (#428, #429).
+- Repository router management is available from global Automations and Gateway pairing only; `droi-automations` rejects router creation, updates, pausing and manual runs, while deliveries and Gateway responses include route outcome, reason, target, Workstream and agent session audit fields (#428).
+- Workstream agents report the read-only listener flag so router fallback rules can target active listeners (#429).
+- Automations list rows identify repository routers by repository instead of schedule text and hide manual runs (#429).
+
+### Fixed
+
+- Router validation rejects bare repository paths, host mismatches and inconsistent native key and URL slug pairs. Paused and duplicate checks run before target cooldown, skipped deliveries do not consume deduplication state, and compiled fallback title-regex caches are bounded (#428, #429).
+- Webhook ownership matching rejects cross-host and cross-platform false matches, falls back archived or read-only PR owners to the active Workstream orchestrator, blocks archived PRs from branch fallback, and preserves task-source priority with Windows-safe atomic index writes (#427).
+
 ## 1.109.0 - 2026-12-29
 
 ### Added
