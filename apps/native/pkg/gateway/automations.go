@@ -82,6 +82,12 @@ type Automation struct {
 	Autonomy string `json:"autonomy,omitempty"`
 	// WorkingDirectory is the Workspace its runs work in; "" is Folder.
 	WorkingDirectory string `json:"workingDirectory,omitempty"`
+	// TargetMode is "" or "session" for an ordinary automation, or "route"
+	// for a repository router whose configuration is Route.
+	TargetMode string `json:"targetMode,omitempty"`
+	// Route is a repository router's configuration; only present when
+	// TargetMode is "route".
+	Route *RouteConfig `json:"route,omitempty"`
 	// TargetSessionID, when non-empty, delivers into that existing Workstream
 	// Session instead of starting a run: its current or previous session id.
 	TargetSessionID string `json:"targetSessionId,omitempty"`
@@ -130,6 +136,37 @@ type Automation struct {
 	Running      bool                `json:"running"`
 	// Invalid is why its HEARTBEAT.md, schedule or time zone cannot be read.
 	Invalid string `json:"invalid,omitempty"`
+}
+
+// RepoRefView is a read-only repository identity: a provider-native key
+// and/or normalized host/path URL slug. It never holds a local path or a
+// secret.
+type RepoRefView struct {
+	Platform  string `json:"platform,omitempty"`
+	NativeKey string `json:"nativeKey,omitempty"`
+	URLSlug   string `json:"urlSlug,omitempty"`
+	Host      string `json:"host,omitempty"`
+}
+
+// RouteConfig is a repository router's configuration.
+type RouteConfig struct {
+	Repo             RepoRefView         `json:"repo"`
+	LifecycleMode    string              `json:"lifecycleMode,omitempty"`
+	MissingOwnerMode string              `json:"missingOwnerMode,omitempty"`
+	Fallback         []RouteFallbackRule `json:"fallback,omitempty"`
+}
+
+// RouteFallbackRule routes otherwise unowned events to an active Workstream
+// orchestrator or read-only listener.
+type RouteFallbackRule struct {
+	ID             string   `json:"id"`
+	BranchPrefix   string   `json:"branchPrefix,omitempty"`
+	Labels         []string `json:"labels,omitempty"`
+	TitleRegex     string   `json:"titleRegex,omitempty"`
+	PathPrefixes   []string `json:"pathPrefixes,omitempty"`
+	WorkstreamID   string   `json:"workstreamId"`
+	AgentSessionID string   `json:"agentSessionId,omitempty"`
+	Mode           string   `json:"mode,omitempty"`
 }
 
 // AutomationRun is one run of an Automation.

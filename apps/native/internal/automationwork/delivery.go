@@ -125,15 +125,36 @@ func (s *Scheduler) updateDeliveryLocked(id, deliveryID, status, reason, session
 	changed := false
 	// Target deliveries are the automation's own outcome; new-session runs
 	// count their RunFailed once through noteRunOutcomeLocked instead.
-	if statusChanged && oldStatus != d.Status && d.TargetSessionID != "" && d.Trigger != automations.TriggerTest {
-		switch d.Status {
-		case automations.DeliveryDispatched:
-			s.clearFailuresLocked(id)
-			changed = true
-		case automations.DeliveryFailed:
-			if d.Reason != "host_stopped" {
-				s.noteFailureLocked(id)
+	// Repository router failures isolate per target Workstream and never
+	// auto-pause the whole router.
+	if statusChanged && oldStatus != d.Status && d.Trigger != automations.TriggerTest {
+		routeRouter := false
+		if d.RouteOutcome == "routed" && d.RouteWorkstreamID != "" {
+			if a, err := s.store.Get(id); err == nil {
+				routeRouter = a.IsRoute()
+			}
+		}
+		if routeRouter {
+			switch d.Status {
+			case automations.DeliveryDispatched:
+				s.noteRouteTargetSuccessLocked(id, d.RouteWorkstreamID)
 				changed = true
+			case automations.DeliveryFailed:
+				if d.Reason != "host_stopped" {
+					s.noteRouteTargetFailureLocked(id, d.RouteWorkstreamID, s.cfg.Now())
+					changed = true
+				}
+			}
+		} else if d.TargetSessionID != "" {
+			switch d.Status {
+			case automations.DeliveryDispatched:
+				s.clearFailuresLocked(id)
+				changed = true
+			case automations.DeliveryFailed:
+				if d.Reason != "host_stopped" {
+					s.noteFailureLocked(id)
+					changed = true
+				}
 			}
 		}
 	}
@@ -315,9 +336,17 @@ func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Auto
 	stop := context.AfterFunc(s.baseCtx, cancel)
 	defer stop()
 	wake, notice := s.deliveryTexts(a, ev)
+	target := d.TargetSessionID
+	if target == "" {
+		target = a.TargetSessionID
+	}
+	mode := d.Mode
+	if mode == "" {
+		mode = a.EffectiveDeliveryMode()
+	}
 	var tracker deliveryTracker
 	req := EventDelivery{
-		DeliveryID: d.ID, TargetSessionID: a.TargetSessionID, Mode: a.EffectiveDeliveryMode(),
+		DeliveryID: d.ID, TargetSessionID: target, Mode: mode,
 		WakeText: wake, NoticeText: notice,
 		OnStatus: func(status, reason, sessionID string) {
 			tracker.set(status, reason, sessionID)
@@ -394,6 +423,10 @@ func (s *Scheduler) DeliverNow(ctx context.Context, id string) (automations.Deli
 		s.unlock(false)
 		return automations.Delivery{}, err
 	}
+	if a.IsRoute() {
+		s.unlock(false)
+		return automations.Delivery{}, ErrRouteAutomation
+	}
 	if !a.TargetsSession() {
 		s.unlock(false)
 		return automations.Delivery{}, ErrTargetAutomation
@@ -440,6 +473,10 @@ func (s *Scheduler) TestDelivery(ctx context.Context, id string) (automations.De
 	if !a.IsWebhook() {
 		s.unlock(false)
 		return automations.Delivery{}, ErrNotWebhook
+	}
+	if a.IsRoute() {
+		s.unlock(false)
+		return s.testRouteDelivery(ctx, id)
 	}
 	const summary = "Test event"
 	if a.PayloadRegex != "" {

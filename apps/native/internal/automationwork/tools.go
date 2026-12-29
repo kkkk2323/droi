@@ -52,7 +52,42 @@ const (
 	clientTargetLive    = "This session is not a Workstream session, so target_session_id can only be \"current\" or empty for a new-session automation."
 	targetUnavailable   = "Workstream sessions are not available yet."
 	orchestratorMissing = "No live Workstream session has that id; choose a current or previous session of this Workstream."
+	routerLocked        = "Repository routers can only be managed in Droi's Automations page."
 )
+
+func allowedToolArgs(tool string) map[string]bool {
+	base := map[string]bool{
+		"name": true, "prompt": true, "trigger": true, "schedule": true,
+		"webhook_provider": true, "target_session_id": true, "delivery_mode": true,
+		"payload_filter": true, "owned_only": true, "max_runs_per_hour": true,
+		"max_runs_per_day": true, "workingDirectory": true, "model": true,
+		"reasoningEffort": true, "autonomy": true,
+	}
+	switch tool {
+	case ToolList:
+		return map[string]bool{}
+	case ToolCreate:
+		return base
+	case ToolUpdate:
+		base["id"] = true
+		return base
+	case ToolPause:
+		return map[string]bool{"id": true, "paused": true}
+	case ToolRun:
+		return map[string]bool{"id": true}
+	}
+	return nil
+}
+
+func checkToolArgs(tool string, args map[string]any) error {
+	allowed := allowedToolArgs(tool)
+	for key := range args {
+		if allowed == nil || !allowed[key] {
+			return fmt.Errorf("unknown field %q: repository routers and routing fields are not available through droi-automations. Use Droi's Automations page.", key)
+		}
+	}
+	return nil
+}
 
 const (
 	unavailableCaller = "Workstream session roles are not available; automation tools are unavailable until the Workstreams start."
@@ -214,6 +249,9 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 	if _, ok := args["rotate_webhook_secret"]; ok {
 		return mcpserver.Result{}, errors.New("rotate_webhook_secret is not available; rotate secrets in Droi's Automations page.")
 	}
+	if err := checkToolArgs(tool, args); err != nil {
+		return mcpserver.Result{}, err
+	}
 	switch tool {
 	case ToolList:
 		items, err := s.List()
@@ -222,6 +260,9 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 		}
 		out := make([]listed, 0, len(items))
 		for _, it := range items {
+			if it.IsRoute() {
+				continue
+			}
 			if !s.canManageToolAutomation(c, it.Automation) {
 				continue
 			}
@@ -267,6 +308,9 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 	case ToolUpdate:
 		id := text(args, "id")
 		saved, err := s.Update(id, func(old automations.Automation) (automations.Automation, error) {
+			if old.IsRoute() {
+				return automations.Automation{}, errors.New(routerLocked)
+			}
 			if !s.canManageToolAutomation(c, old) {
 				return automations.Automation{}, s.toolOwnershipError(c)
 			}
@@ -293,6 +337,9 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 		if err != nil {
 			return mcpserver.Result{}, toolError(id, err)
 		}
+		if it.IsRoute() {
+			return mcpserver.Result{}, errors.New(routerLocked)
+		}
 		if !s.canManageToolAutomation(c, it.Automation) {
 			return mcpserver.Result{}, s.toolOwnershipError(c)
 		}
@@ -308,6 +355,9 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 		it, err := s.Get(id)
 		if err != nil {
 			return mcpserver.Result{}, toolError(id, err)
+		}
+		if it.IsRoute() {
+			return mcpserver.Result{}, errors.New(routerLocked)
 		}
 		if !s.canManageToolAutomation(c, it.Automation) {
 			return mcpserver.Result{}, s.toolOwnershipError(c)
@@ -344,6 +394,9 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 }
 
 func (s *Scheduler) canManageToolAutomation(c ToolCaller, a automations.Automation) bool {
+	if a.IsRoute() {
+		return false
+	}
 	switch c.Role {
 	case CallerOrchestrator:
 		return c.WorkstreamID != "" && a.TargetsSession() && s.targetInWorkstream(c.WorkstreamID, a.TargetSessionID)
@@ -404,6 +457,9 @@ func argInt(args map[string]any, key string) (int, bool, error) {
 // prepareToolAutomation applies args over base, validates target, trigger
 // and provider choices for caller c. Security policy is checked separately.
 func (s *Scheduler) prepareToolAutomation(c ToolCaller, args map[string]any, base automations.Automation, isUpdate bool, zone string) (automations.Automation, error) {
+	if base.IsRoute() {
+		return automations.Automation{}, errors.New(routerLocked)
+	}
 	next := base
 	var scheduleSet, providerSet, targetSet, deliverySet, payloadSet, ownedOnlySet, ownedOnlyVal, maxSet, maxDaySet bool
 	var scheduleVal, providerVal, targetVal, deliveryVal, payloadVal string

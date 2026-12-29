@@ -115,6 +115,10 @@ type Workstream struct {
 	CreatedAt            string            `json:"createdAt"`
 	ArchivedAt           string            `json:"archivedAt,omitempty"`
 	Agents               []WorkstreamAgent `json:"agents"`
+	// Repositories are the normalized repositories this Workstream's
+	// workspace and agent worktrees point at, for matching repository
+	// routers; no local paths or secrets.
+	Repositories []RepoRefView `json:"repositories,omitempty"`
 }
 
 // WorkstreamAgent is one of a Workstream's agents. Whether it works or waits

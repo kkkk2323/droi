@@ -296,9 +296,161 @@ type branchCandidate struct {
 	agent ownershipAgentView
 }
 
+type exactOwnership struct {
+	matched   bool
+	ambiguous bool
+	archived  bool
+	ws        ownershipWorkstreamView
+	agent     ownershipAgentView
+	hasAgent  bool
+	entry     ownership.Entry
+}
+
+type branchOwnership struct {
+	matched   bool
+	shared    bool
+	ambiguous bool
+	ws        ownershipWorkstreamView
+	agent     ownershipAgentView
+	hasAgent  bool
+}
+
+func (c *Coordinator) resolveExactPR(views []ownershipWorkstreamView, eventRepo ownership.RepoRef, ev automations.WebhookEvent) exactOwnership {
+	if ev.PRNumber <= 0 {
+		return exactOwnership{}
+	}
+	type exactCandidate struct {
+		entry    ownership.Entry
+		ws       ownershipWorkstreamView
+		agent    ownershipAgentView
+		hasAgent bool
+	}
+	var cands []exactCandidate
+	archivedExact := false
+	for _, entry := range c.ownership.Entries() {
+		if entry.PRNumber != ev.PRNumber || !ownership.Matches(entry.Repo, eventRepo) {
+			continue
+		}
+		ws, ok := findWorkstreamView(views, entry.WorkstreamID)
+		if !ok {
+			continue
+		}
+		if ws.Archived {
+			archivedExact = true
+			continue
+		}
+		var cand exactCandidate
+		cand.entry, cand.ws = entry, ws
+		if entry.AgentSessionID != "" {
+			// An archived or read-only owner falls back to the active
+			// Workstream instead of discarding the PR ownership record.
+			if ag, ok := findActiveAgentView(ws, entry.AgentSessionID); ok {
+				cand.agent, cand.hasAgent = ag, true
+			}
+		}
+		cands = append(cands, cand)
+	}
+	if len(cands) > 0 {
+		wsIDs := map[string]bool{}
+		for _, cand := range cands {
+			wsIDs[cand.ws.ID] = true
+		}
+		if len(wsIDs) > 1 {
+			return exactOwnership{ambiguous: true}
+		}
+		sort.SliceStable(cands, func(i, j int) bool {
+			a, b := cands[i], cands[j]
+			if ap, bp := ownershipSourcePriority(a.entry, a.hasAgent), ownershipSourcePriority(b.entry, b.hasAgent); ap != bp {
+				return ap > bp
+			}
+			if a.entry.UpdatedAt != b.entry.UpdatedAt {
+				return a.entry.UpdatedAt > b.entry.UpdatedAt
+			}
+			return a.entry.AgentSessionID < b.entry.AgentSessionID
+		})
+		if ev.SourceBranch != "" {
+			for _, cand := range cands {
+				if cand.hasAgent && agentCurrentBranch(cand.agent) == ev.SourceBranch {
+					return exactOwnership{matched: true, ws: cand.ws, agent: cand.agent, hasAgent: true, entry: cand.entry}
+				}
+			}
+		}
+		chosen := cands[0]
+		return exactOwnership{matched: true, ws: chosen.ws, agent: chosen.agent, hasAgent: chosen.hasAgent, entry: chosen.entry}
+	}
+	if archivedExact || c.archivedWorkstreamOwnsPR(views, eventRepo, ev.PRNumber) {
+		return exactOwnership{archived: true}
+	}
+	return exactOwnership{}
+}
+
+func (c *Coordinator) resolveBranch(views []ownershipWorkstreamView, eventRepo ownership.RepoRef, ev automations.WebhookEvent) branchOwnership {
+	if strings.TrimSpace(ev.SourceBranch) == "" {
+		return branchOwnership{}
+	}
+	var cands []branchCandidate
+	for _, ws := range views {
+		if ws.Archived {
+			continue
+		}
+		for _, ag := range ws.Agents {
+			if ag.Archived || ag.Unattended {
+				continue
+			}
+			if agentCurrentBranch(ag) != ev.SourceBranch {
+				continue
+			}
+			if !eventMatchesRefs(eventRepo, agentRepoRefs(ws, ag)) {
+				continue
+			}
+			dup := false
+			for _, existing := range cands {
+				if existing.ws.ID == ws.ID && existing.agent.SessionID == ag.SessionID {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				cands = append(cands, branchCandidate{ws: ws, agent: ag})
+			}
+		}
+	}
+	if len(cands) == 1 {
+		cand := cands[0]
+		if ev.PRNumber > 0 {
+			rawURL := strings.TrimSpace(ev.URL)
+			if link, ok := ownership.PRLinkFromURL(rawURL); ok {
+				rawURL = link.URL
+			}
+			rawURL = cutRuneString(rawURL, 500)
+			c.ownership.RecordOwned(ownership.Entry{
+				Repo:           eventRepo,
+				PRNumber:       ev.PRNumber,
+				URL:            rawURL,
+				WorkstreamID:   cand.ws.ID,
+				AgentSessionID: cand.agent.SessionID,
+				Source:         ownership.SourceBranch,
+				SourceBranch:   ev.SourceBranch,
+			})
+		}
+		return branchOwnership{matched: true, ws: cand.ws, agent: cand.agent, hasAgent: true}
+	}
+	if len(cands) > 1 {
+		wsIDs := map[string]bool{}
+		for _, cand := range cands {
+			wsIDs[cand.ws.ID] = true
+		}
+		if len(wsIDs) == 1 {
+			return branchOwnership{shared: true, ws: cands[0].ws}
+		}
+		return branchOwnership{ambiguous: true}
+	}
+	return branchOwnership{}
+}
+
 // ResolveWebhookOwnership resolves which active Workstream (and Agent, when
 // unambiguous) owns ev. It is the Host truth for OwnedOnly filtering and
-// future repo routing; it never depends on the UI. A branch ownership hit
+// repository routing; it never depends on the UI. A branch ownership hit
 // with a PR number writes the PR -> Agent mapping to ownership.json so later
 // events without source_branch (for example GitHub issue comments) resolve
 // to the same Agent.
@@ -311,150 +463,42 @@ func (c *Coordinator) ResolveWebhookOwnership(_ context.Context, ev automations.
 	}
 
 	// 1. Exact PR ownership.
-	if ev.PRNumber > 0 {
-		type exactCandidate struct {
-			entry    ownership.Entry
-			ws       ownershipWorkstreamView
-			agent    ownershipAgentView
-			hasAgent bool
+	exact := c.resolveExactPR(views, eventRepo, ev)
+	if exact.ambiguous {
+		return ownership.Decision{Reason: ownership.ReasonAmbiguousPROwner}
+	}
+	if exact.matched {
+		dec := ownership.Decision{
+			Matched: true, WorkstreamID: exact.ws.ID, WorkstreamName: exact.ws.Title,
+			Reason: ownership.ReasonPROwner,
 		}
-		var cands []exactCandidate
-		archivedExact := false
-		for _, entry := range c.ownership.Entries() {
-			if entry.PRNumber != ev.PRNumber || !ownership.Matches(entry.Repo, eventRepo) {
-				continue
-			}
-			ws, ok := findWorkstreamView(views, entry.WorkstreamID)
-			if !ok {
-				continue
-			}
-			if ws.Archived {
-				archivedExact = true
-				continue
-			}
-			var cand exactCandidate
-			cand.entry, cand.ws = entry, ws
-			if entry.AgentSessionID != "" {
-				// An archived or read-only owner falls back to the active
-				// Workstream instead of discarding the PR ownership record.
-				if ag, ok := findActiveAgentView(ws, entry.AgentSessionID); ok {
-					cand.agent, cand.hasAgent = ag, true
-				}
-			}
-			cands = append(cands, cand)
+		if exact.hasAgent {
+			dec.AgentSessionID = exact.agent.SessionID
+			dec.AgentName = exact.agent.Title
 		}
-		if len(cands) > 0 {
-			wsIDs := map[string]bool{}
-			for _, cand := range cands {
-				wsIDs[cand.ws.ID] = true
-			}
-			if len(wsIDs) > 1 {
-				return ownership.Decision{Reason: ownership.ReasonAmbiguousPROwner}
-			}
-			sort.SliceStable(cands, func(i, j int) bool {
-				a, b := cands[i], cands[j]
-				if ap, bp := ownershipSourcePriority(a.entry, a.hasAgent), ownershipSourcePriority(b.entry, b.hasAgent); ap != bp {
-					return ap > bp
-				}
-				if a.entry.UpdatedAt != b.entry.UpdatedAt {
-					return a.entry.UpdatedAt > b.entry.UpdatedAt
-				}
-				return a.entry.AgentSessionID < b.entry.AgentSessionID
-			})
-			if ev.SourceBranch != "" {
-				for _, cand := range cands {
-					if cand.hasAgent && agentCurrentBranch(cand.agent) == ev.SourceBranch {
-						return ownership.Decision{
-							Matched: true, WorkstreamID: cand.ws.ID, WorkstreamName: cand.ws.Title,
-							AgentSessionID: cand.agent.SessionID, AgentName: cand.agent.Title,
-							Reason: ownership.ReasonPROwner,
-						}
-					}
-				}
-			}
-			chosen := cands[0]
-			dec := ownership.Decision{
-				Matched: true, WorkstreamID: chosen.ws.ID, WorkstreamName: chosen.ws.Title,
-				Reason: ownership.ReasonPROwner,
-			}
-			if chosen.hasAgent {
-				dec.AgentSessionID = chosen.agent.SessionID
-				dec.AgentName = chosen.agent.Title
-			}
-			return dec
-		}
-		if archivedExact || c.archivedWorkstreamOwnsPR(views, eventRepo, ev.PRNumber) {
-			return ownership.Decision{Reason: ownership.ReasonWorkstreamArchived}
-		}
+		return dec
+	}
+	if exact.archived {
+		return ownership.Decision{Reason: ownership.ReasonWorkstreamArchived}
 	}
 
 	// 2. Active Agent branch ownership (source branch only, never target).
-	if strings.TrimSpace(ev.SourceBranch) != "" {
-		var cands []branchCandidate
-		for _, ws := range views {
-			if ws.Archived {
-				continue
-			}
-			for _, ag := range ws.Agents {
-				if ag.Archived || ag.Unattended {
-					continue
-				}
-				if agentCurrentBranch(ag) != ev.SourceBranch {
-					continue
-				}
-				if !eventMatchesRefs(eventRepo, agentRepoRefs(ws, ag)) {
-					continue
-				}
-				dup := false
-				for _, existing := range cands {
-					if existing.ws.ID == ws.ID && existing.agent.SessionID == ag.SessionID {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					cands = append(cands, branchCandidate{ws: ws, agent: ag})
-				}
-			}
+	branch := c.resolveBranch(views, eventRepo, ev)
+	if branch.matched {
+		return ownership.Decision{
+			Matched: true, WorkstreamID: branch.ws.ID, WorkstreamName: branch.ws.Title,
+			AgentSessionID: branch.agent.SessionID, AgentName: branch.agent.Title,
+			Reason: ownership.ReasonBranchOwner,
 		}
-		if len(cands) == 1 {
-			cand := cands[0]
-			if ev.PRNumber > 0 {
-				rawURL := strings.TrimSpace(ev.URL)
-				if link, ok := ownership.PRLinkFromURL(rawURL); ok {
-					rawURL = link.URL
-				}
-				rawURL = cutRuneString(rawURL, 500)
-				c.ownership.RecordOwned(ownership.Entry{
-					Repo:           eventRepo,
-					PRNumber:       ev.PRNumber,
-					URL:            rawURL,
-					WorkstreamID:   cand.ws.ID,
-					AgentSessionID: cand.agent.SessionID,
-					Source:         ownership.SourceBranch,
-					SourceBranch:   ev.SourceBranch,
-				})
-			}
-			return ownership.Decision{
-				Matched: true, WorkstreamID: cand.ws.ID, WorkstreamName: cand.ws.Title,
-				AgentSessionID: cand.agent.SessionID, AgentName: cand.agent.Title,
-				Reason: ownership.ReasonBranchOwner,
-			}
+	}
+	if branch.shared {
+		return ownership.Decision{
+			Matched: true, WorkstreamID: branch.ws.ID, WorkstreamName: branch.ws.Title,
+			Reason: ownership.ReasonOwnedBranchShared,
 		}
-		if len(cands) > 1 {
-			wsIDs := map[string]bool{}
-			for _, cand := range cands {
-				wsIDs[cand.ws.ID] = true
-			}
-			if len(wsIDs) == 1 {
-				ws := cands[0].ws
-				return ownership.Decision{
-					Matched: true, WorkstreamID: ws.ID, WorkstreamName: ws.Title,
-					Reason: ownership.ReasonOwnedBranchShared,
-				}
-			}
-			return ownership.Decision{Reason: ownership.ReasonAmbiguousBranchOwner}
-		}
+	}
+	if branch.ambiguous {
+		return ownership.Decision{Reason: ownership.ReasonAmbiguousBranchOwner}
 	}
 	return ownership.Decision{Reason: ownership.ReasonNotOwned}
 }
