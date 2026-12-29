@@ -43,28 +43,38 @@ const (
 // Status is queued, dispatched, filtered, deduped, rate-capped, skipped or
 // failed.
 type WebhookDelivery struct {
-	Status       string `json:"status"`
-	DeliveryID   string `json:"deliveryId,omitempty"`
-	RunID        string `json:"runId,omitempty"`
-	EventKey     string `json:"eventKey,omitempty"`
-	EventSummary string `json:"eventSummary,omitempty"`
-	Reason       string `json:"reason,omitempty"`
+	Status              string `json:"status"`
+	DeliveryID          string `json:"deliveryId,omitempty"`
+	RunID               string `json:"runId,omitempty"`
+	EventKey            string `json:"eventKey,omitempty"`
+	EventSummary        string `json:"eventSummary,omitempty"`
+	Reason              string `json:"reason,omitempty"`
+	RouteOutcome        string `json:"routeOutcome,omitempty"`
+	RouteReason         string `json:"routeReason,omitempty"`
+	RouteTarget         string `json:"routeTarget,omitempty"`
+	RouteWorkstreamID   string `json:"routeWorkstreamId,omitempty"`
+	RouteAgentSessionID string `json:"routeAgentSessionId,omitempty"`
 }
 
 // AutomationDelivery is one delivery of an Automation: an event sent to an
 // existing Session or a new-session run.
 type AutomationDelivery struct {
-	ID              string `json:"deliveryId"`
-	At              string `json:"at,omitempty"`
-	Trigger         string `json:"trigger,omitempty"`
-	Status          string `json:"status"`
-	Reason          string `json:"reason,omitempty"`
-	EventKey        string `json:"eventKey,omitempty"`
-	Summary         string `json:"summary,omitempty"`
-	TargetSessionID string `json:"targetSessionId,omitempty"`
-	Mode            string `json:"mode,omitempty"`
-	RunID           string `json:"runId,omitempty"`
-	SessionID       string `json:"sessionId,omitempty"`
+	ID                  string `json:"deliveryId"`
+	At                  string `json:"at,omitempty"`
+	Trigger             string `json:"trigger,omitempty"`
+	Status              string `json:"status"`
+	Reason              string `json:"reason,omitempty"`
+	EventKey            string `json:"eventKey,omitempty"`
+	Summary             string `json:"summary,omitempty"`
+	TargetSessionID     string `json:"targetSessionId,omitempty"`
+	Mode                string `json:"mode,omitempty"`
+	RunID               string `json:"runId,omitempty"`
+	SessionID           string `json:"sessionId,omitempty"`
+	RouteOutcome        string `json:"routeOutcome,omitempty"`
+	RouteReason         string `json:"routeReason,omitempty"`
+	RouteTarget         string `json:"routeTarget,omitempty"`
+	RouteWorkstreamID   string `json:"routeWorkstreamId,omitempty"`
+	RouteAgentSessionID string `json:"routeAgentSessionId,omitempty"`
 }
 
 // AutomationWebhookSecret is AutomationRotateSecretPath's answer.

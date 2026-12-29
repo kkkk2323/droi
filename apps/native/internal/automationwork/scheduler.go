@@ -20,6 +20,7 @@ import (
 
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/internal/keepawake"
+	"github.com/kkkk2323/droi/apps/native/internal/ownership"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 )
@@ -197,7 +198,10 @@ type Config struct {
 	// tool callers and their targets. hostrun fills it from the Workstreams'
 	// Coordinator.
 	Access ToolAccess
-	Log    func(string)
+	// Ownership resolves which active Workstream/Agent owns a webhook event
+	// for OwnedOnly automations. hostrun fills it from the Coordinator.
+	Ownership func(ctx context.Context, ev automations.WebhookEvent) ownership.Decision
+	Log       func(string)
 }
 
 // Item is an Automation as a list shows it; Invalid also says why a

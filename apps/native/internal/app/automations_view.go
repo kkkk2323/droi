@@ -377,6 +377,7 @@ type automationForm struct {
 	targetModeSig   *ui.Signal[string]
 	targetSig       *ui.Signal[string]
 	deliveryModeSig *ui.Signal[string]
+	ownedOnlySig    *ui.Signal[bool]
 	picker          pickerState
 	errSig          *ui.Signal[string]
 	errOnSig        *ui.Signal[string]
@@ -408,6 +409,7 @@ func newAutomationForm(e *gateway.Automation) *automationForm {
 		targetModeSig:   ui.NewSignal("new"),
 		targetSig:       ui.NewSignal(""),
 		deliveryModeSig: ui.NewSignal(automations.DeliveryModeWake),
+		ownedOnlySig:    ui.NewSignal(false),
 		errSig:          ui.NewSignal(""),
 		errOnSig:        ui.NewSignal(""),
 	}
@@ -461,6 +463,7 @@ func newAutomationForm(e *gateway.Automation) *automationForm {
 			f.targetSig = ui.NewSignal(e.TargetSessionID)
 			f.deliveryModeSig = ui.NewSignal(cmp.Or(e.DeliveryMode, automations.DeliveryModeWake))
 		}
+		f.ownedOnlySig = ui.NewSignal(e.OwnedOnly)
 	}
 	return f
 }
@@ -2459,6 +2462,11 @@ func (a *App) automationView(id string) {
 		a.fact(L("Delivery"), func() {
 			kit.TextOf(k, func() string { return deliveryModeLabel(cur().DeliveryMode) }, 13, 20).Style(s.SingleLine(true))
 		})
+		ui.Show(func() bool { return cur().OwnedOnly }, func() {
+			a.fact(L("Ownership"), func() {
+				kit.TextOf(k, func() string { return L("Only this Workstream's PRs and branches") }, 13, 20).Style(s.SingleLine(true))
+			})
+		})
 	})
 	a.deliveriesList(id)
 }
@@ -2705,6 +2713,22 @@ func (a *App) deliveriesList(id string) {
 	})
 }
 
+// deliveryDetail shows the event summary, or the ownership route/filter audit
+// when a delivery was filtered or routed by the Ownership Index.
+func deliveryDetail(d gateway.AutomationDelivery) string {
+	if d.RouteOutcome == "filtered" && d.RouteReason != "" {
+		return "filtered (" + d.RouteReason + ")"
+	}
+	if d.RouteOutcome == "routed" && d.RouteReason != "" {
+		audit := "routed -> " + cmp.Or(d.RouteTarget, "workstream") + " (" + d.RouteReason + ")"
+		if d.Summary != "" {
+			return audit + " · " + d.Summary
+		}
+		return audit
+	}
+	return cmp.Or(d.Summary, d.Reason, d.EventKey)
+}
+
 func (a *App) deliveryRow(automationID string, initial gateway.AutomationDelivery) {
 	k, t := a.kit, a.kit.T
 	st := &a.automations
@@ -2717,12 +2741,22 @@ func (a *App) deliveryRow(automationID string, initial gateway.AutomationDeliver
 		return initial
 	}
 	detail := func() string {
+		return deliveryDetail(cur())
+	}
+	statusText := func() string {
 		d := cur()
-		return cmp.Or(d.Summary, d.Reason, d.EventKey)
+		if d.RouteOutcome == "filtered" && d.RouteReason != "" {
+			return ""
+		}
+		return deliveryStatusLabel(d.Status)
 	}
 	ui.Row().Role(ui.RoleListItem).Label(func() string {
 		d := cur()
-		return deliveryStatusLabel(d.Status) + " " + detail()
+		st := deliveryStatusLabel(d.Status)
+		if d.RouteOutcome == "filtered" && d.RouteReason != "" {
+			return detail()
+		}
+		return st + " " + detail()
 	}).Style(s.Gap(k.Px(12)), s.Align(s.Center), s.Padding(k.Px(8), k.Px(8))).Children(func() {
 		kit.TextOf(k, func() string {
 			d := cur()
@@ -2731,7 +2765,7 @@ func (a *App) deliveryRow(automationID string, initial gateway.AutomationDeliver
 			}
 			return automations.When(d.At, a.now())
 		}, 12, 18).Style(s.TextColor(t.MutedForeground), s.NoShrink(true), s.FontFeatures("tnum"))
-		kit.TextOf(k, func() string { return deliveryStatusLabel(cur().Status) }, 12, 18).Style(
+		kit.TextOf(k, statusText, 12, 18).Style(
 			s.NoShrink(true),
 			s.TextColor(func() s.Color {
 				if cur().Status == "failed" {
@@ -3310,6 +3344,24 @@ func (a *App) automationEditor(id string) {
 		}, func() {
 			a.scheduleEditorField(f, initial)
 		})
+		ui.Show(func() bool {
+			return f.triggerModeSig.Get() == automations.TriggerModeWebhook && f.targetModeSig.Get() == "existing"
+		}, func() {
+			a.formField(L("Ownership"), func() string {
+				return L("Only deliver webhook events owned by this Workstream. Other events are filtered without waking the session.")
+			}, nil, func() {
+				ui.DynamicOn(func() string {
+					if f.ownedOnlySig.Get() {
+						return "on"
+					}
+					return "off"
+				}, func(state string) {
+					a.checkRow(L("Only this Workstream's PRs and branches"), state == "on", func() {
+						f.ownedOnlySig.Set(!f.ownedOnlySig.Peek())
+					})
+				})
+			})
+		})
 		ui.Show(func() bool { return f.targetModeSig.Get() != "existing" }, func() {
 			a.formField(L("Model and reasoning effort"), func() string { return L("Runs use your default model and reasoning effort unless you pick others.") }, nil, func() {
 				ui.Row().Children(func() {
@@ -3443,6 +3495,7 @@ func (a *App) saveAutomation(e *gateway.Automation, f *automationForm) {
 		WorkingDirectory: workdir,
 		TargetSessionID:  target,
 		DeliveryMode:     delivery,
+		OwnedOnly:        isWebhook && target != "" && f.ownedOnlySig.Peek(),
 	}
 	if target != "" {
 		// A delivery uses the target session's own settings.

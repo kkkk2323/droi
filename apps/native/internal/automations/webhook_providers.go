@@ -244,6 +244,7 @@ func toWebhookEvent(ev WebhookEvent) webhook.Event {
 		Title: ev.Title, Author: ev.Author, SourceBranch: ev.SourceBranch, TargetBranch: ev.TargetBranch,
 		HeadSHA: ev.HeadSHA, URL: ev.URL, CommentBody: ev.CommentBody, RawPayload: ev.RawPayload,
 		PRKey: ev.PRKey, EventKey: ev.EventKey, Summary: ev.Summary,
+		RepoURL: ev.RepoURL, Labels: ev.Labels, ChangedPaths: ev.ChangedPaths,
 	}
 }
 
@@ -254,6 +255,7 @@ func fromWebhookEvent(ev webhook.Event) WebhookEvent {
 		Title: ev.Title, Author: ev.Author, SourceBranch: ev.SourceBranch, TargetBranch: ev.TargetBranch,
 		HeadSHA: ev.HeadSHA, URL: ev.URL, CommentBody: ev.CommentBody, RawPayload: ev.RawPayload,
 		PRKey: ev.PRKey, EventKey: ev.EventKey, Summary: ev.Summary,
+		RepoURL: ev.RepoURL, Labels: ev.Labels, ChangedPaths: ev.ChangedPaths,
 	}
 }
 

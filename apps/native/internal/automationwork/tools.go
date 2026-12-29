@@ -91,6 +91,10 @@ func toolList(zone string) []map[string]any {
 				"description": "Only wake is allowed through tools; notice can only be set in Droi's Automations page.",
 			},
 			"payload_filter": str("Optional RE2 regular expression matched against the first 1 MiB of the webhook body; empty runs every delivery. Webhook automations only."),
+			"owned_only": map[string]any{
+				"type":        "boolean",
+				"description": "Deliver only webhook events owned by this Workstream (matching repository and PR number or source branch). Other events are filtered without waking the session. Only for webhook automations targeting a Workstream session.",
+			},
 			"max_runs_per_hour": map[string]any{
 				"type": "integer", "minimum": 0, "maximum": automations.MaxAllowedRunsPerHour,
 				"description": "Maximum webhook admissions per UTC hour (1-60; 0 means no limit). New webhook automations default to 10.",
@@ -178,6 +182,7 @@ type listed struct {
 	TriggerMode      string `json:"triggerMode,omitempty"`
 	TargetSessionID  string `json:"targetSessionId,omitempty"`
 	DeliveryMode     string `json:"deliveryMode,omitempty"`
+	OwnedOnly        bool   `json:"ownedOnly,omitempty"`
 	WebhookProvider  string `json:"webhookProvider,omitempty"`
 	PayloadRegex     string `json:"payloadRegex,omitempty"`
 	MaxRunsPerHour   int    `json:"maxRunsPerHour"`
@@ -227,6 +232,7 @@ func callTool(ctx context.Context, s *Scheduler, zone, tool string, args map[str
 			l := listed{
 				ID: it.ID, Name: it.Name, Schedule: it.Schedule, Timezone: it.Timezone, Paused: it.Paused, Running: it.Running,
 				TriggerMode: trigger, TargetSessionID: it.TargetSessionID, DeliveryMode: it.EffectiveDeliveryMode(),
+				OwnedOnly:       it.OwnedOnly,
 				WebhookProvider: it.WebhookProvider, PayloadRegex: it.PayloadRegex, MaxRunsPerHour: it.MaxRunsPerHour,
 				MaxRunsPerDay: it.MaxRunsPerDay, PausedReason: it.PausedReason,
 				Autonomy: it.Autonomy, Model: it.Model, ReasoningEffort: it.ReasoningEffort, WorkingDirectory: it.WorkingDirectory,
@@ -399,7 +405,7 @@ func argInt(args map[string]any, key string) (int, bool, error) {
 // and provider choices for caller c. Security policy is checked separately.
 func (s *Scheduler) prepareToolAutomation(c ToolCaller, args map[string]any, base automations.Automation, isUpdate bool, zone string) (automations.Automation, error) {
 	next := base
-	var scheduleSet, providerSet, targetSet, deliverySet, payloadSet, maxSet, maxDaySet bool
+	var scheduleSet, providerSet, targetSet, deliverySet, payloadSet, ownedOnlySet, ownedOnlyVal, maxSet, maxDaySet bool
 	var scheduleVal, providerVal, targetVal, deliveryVal, payloadVal string
 	var maxVal, maxDayVal int
 	var err error
@@ -455,6 +461,13 @@ func (s *Scheduler) prepareToolAutomation(c ToolCaller, args map[string]any, bas
 		return automations.Automation{}, err
 	} else if ok {
 		payloadSet, payloadVal = true, v
+	}
+	if v, present := args["owned_only"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return automations.Automation{}, errors.New("owned_only must be true or false.")
+		}
+		ownedOnlySet, ownedOnlyVal = true, b
 	}
 	if maxVal, maxSet, err = argInt(args, "max_runs_per_hour"); err != nil {
 		return automations.Automation{}, err
@@ -531,8 +544,18 @@ func (s *Scheduler) prepareToolAutomation(c ToolCaller, args map[string]any, bas
 		if maxDaySet {
 			next.MaxRunsPerDay = maxDayVal
 		}
+		if ownedOnlySet {
+			next.OwnedOnly = ownedOnlyVal
+		}
+		if next.OwnedOnly && !next.TargetsSession() {
+			return automations.Automation{}, errors.New("owned_only needs a Workstream session target_session_id.")
+		}
 	} else {
 		next.WebhookProvider = ""
+		if ownedOnlySet && ownedOnlyVal {
+			return automations.Automation{}, errors.New("owned_only is only for webhook automations.")
+		}
+		next.OwnedOnly = false
 		if payloadSet && payloadVal != "" {
 			return automations.Automation{}, errors.New("payload_filter is only for webhook automations.")
 		}

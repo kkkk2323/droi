@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
+	"github.com/kkkk2323/droi/apps/native/internal/ownership"
 )
 
 const (
@@ -20,12 +22,17 @@ const (
 // WebhookResult describes how the Scheduler handled a verified webhook
 // event: "queued", "dispatched", "deduped", "skipped" or "failed".
 type WebhookResult struct {
-	Status       string
-	DeliveryID   string
-	RunID        string
-	EventKey     string
-	EventSummary string
-	Reason       string
+	Status              string
+	DeliveryID          string
+	RunID               string
+	EventKey            string
+	EventSummary        string
+	Reason              string
+	RouteOutcome        string
+	RouteReason         string
+	RouteTarget         string
+	RouteWorkstreamID   string
+	RouteAgentSessionID string
 }
 
 func (s *Scheduler) webhookCtx() context.Context {
@@ -122,6 +129,8 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 		s.saveDeliveryLocked(id, d)
 		s.unlock(false)
 		base.Status, base.Reason, base.DeliveryID = string(d.Status), d.Reason, d.ID
+		base.RouteOutcome, base.RouteReason, base.RouteTarget = d.RouteOutcome, d.RouteReason, d.RouteTarget
+		base.RouteWorkstreamID, base.RouteAgentSessionID = d.RouteWorkstreamID, d.RouteAgentSessionID
 		return base
 	}
 	if a.PayloadRegex != "" {
@@ -139,28 +148,73 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 			return record(d), nil
 		}
 	}
+	if !automations.LegacyWebhookRelevant(ev) {
+		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliverySkipped, "event is not enabled for this automation", ev.EventKey, ev.Summary)
+		return record(d), nil
+	}
+	routeOutcome, routeReason, routeTarget, routeWorkstreamID, routeAgentSessionID := "", "", "", "", ""
+	applyRoute := func(d *automations.Delivery) {
+		if routeOutcome == "" {
+			return
+		}
+		d.RouteOutcome, d.RouteReason, d.RouteTarget = routeOutcome, routeReason, routeTarget
+		d.RouteWorkstreamID, d.RouteAgentSessionID = routeWorkstreamID, routeAgentSessionID
+	}
+	if a.OwnedOnly {
+		decision := ownership.Decision{Reason: ownership.ReasonOwnershipUnavailable}
+		if s.cfg.Ownership != nil {
+			decision = s.cfg.Ownership(ctx, ev)
+		}
+		targetWS := s.targetWorkstream(a.TargetSessionID)
+		owned := decision.Matched && targetWS != "" && decision.WorkstreamID == targetWS
+		reason := decision.Reason
+		if reason == "" {
+			if decision.Matched {
+				reason = ownership.ReasonPROwner
+			} else {
+				reason = ownership.ReasonNotOwned
+			}
+		}
+		if !owned {
+			if decision.Matched && decision.WorkstreamID != targetWS {
+				reason = ownership.ReasonNotOwned
+			}
+			d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryFiltered, ownershipFilteredReason(reason), ev.EventKey, ev.Summary)
+			d.RouteOutcome, d.RouteReason = "filtered", reason
+			return record(d), nil
+		}
+		routeOutcome, routeReason = "routed", reason
+		routeWorkstreamID, routeAgentSessionID = decision.WorkstreamID, decision.AgentSessionID
+		routeTarget = routeTargetText(decision)
+	}
 	if ev.EventKey != "" && s.isSeenLocked(id, ev.EventKey) {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDeduped, "event already processed", ev.EventKey, ev.Summary)
+		applyRoute(&d)
 		return record(d), nil
 	}
 	if ev.EventKey == "" && bodyHash != "" && s.isRecentBodyLocked(id, bodyHash) {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDeduped, "duplicate payload", ev.EventKey, ev.Summary)
+		applyRoute(&d)
 		return record(d), nil
 	}
 	if a.MaxRunsPerHour > 0 && s.hourCountLocked(id, now) >= a.MaxRunsPerHour {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryRateCapped, "hourly limit reached", ev.EventKey, ev.Summary)
+		applyRoute(&d)
 		return record(d), nil
 	}
 	if a.MaxRunsPerDay > 0 && s.dayCountLocked(id, now) >= a.MaxRunsPerDay {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryRateCapped, "daily limit reached", ev.EventKey, ev.Summary)
+		applyRoute(&d)
 		return record(d), nil
 	}
 	if a.Paused {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliverySkipped, "automation is paused", ev.EventKey, ev.Summary)
+		applyRoute(&d)
 		return record(d), nil
 	}
 	if a.TargetsSession() {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryQueued, "", ev.EventKey, ev.Summary)
+		applyRoute(&d)
 		if !s.beginWorkLocked() {
 			s.unlock(false)
 			return WebhookResult{}, ErrUnavailable
@@ -182,6 +236,7 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 		}
 		s.supersedePendingLocked(id, ev)
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryQueued, "", ev.EventKey, ev.Summary)
+		applyRoute(&d)
 		s.saveDeliveryLocked(id, d)
 		s.enqueuePendingLocked(id, pendingWebhook{ev: ev, deliveryID: d.ID})
 		s.incrementHourLocked(id, now)
@@ -193,6 +248,7 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 	}
 	act := s.beginWebhookLocked(a, ev, 0, now, "")
 	d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDispatched, "", ev.EventKey, ev.Summary)
+	applyRoute(&d)
 	d.RunID = act.run.RunID
 	act.deliveryID = d.ID
 	s.saveDeliveryLocked(id, d)
@@ -209,6 +265,50 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 	}()
 	base.Status, base.RunID, base.DeliveryID = string(d.Status), runID, d.ID
 	return base, nil
+}
+
+func ownershipFilteredReason(reason string) string {
+	switch reason {
+	case ownership.ReasonNotOwned:
+		return "not owned by this Workstream"
+	case ownership.ReasonAmbiguousPROwner:
+		return "ambiguous PR owner"
+	case ownership.ReasonAmbiguousBranchOwner:
+		return "ambiguous branch owner"
+	case ownership.ReasonOwnershipUnavailable:
+		return "ownership index is not available"
+	case "":
+		return "not owned by this Workstream"
+	}
+	return reason
+}
+
+func routeTargetText(d ownership.Decision) string {
+	ws := strings.TrimSpace(d.WorkstreamName)
+	if ws == "" {
+		ws = strings.TrimSpace(d.WorkstreamID)
+	}
+	if ws == "" {
+		return ""
+	}
+	agent := strings.TrimSpace(d.AgentName)
+	if agent == "" {
+		if d.AgentSessionID != "" {
+			agent = d.AgentSessionID
+		} else {
+			agent = "orchestrator"
+		}
+	}
+	return cleanRoutePart(ws) + "/" + cleanRoutePart(agent)
+}
+
+func cleanRoutePart(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) > 60 {
+		r = r[:60]
+	}
+	return string(r)
 }
 
 // webhookRegexBody is the first 1 MiB of body used by payloadRegex,

@@ -119,8 +119,11 @@ func wsAutomationDeliveryText(e gateway.Automation) string {
 		return ""
 	}
 	d := e.LastDelivery
+	if d.RouteOutcome == "filtered" && d.RouteReason != "" {
+		return deliveryDetail(*d)
+	}
 	status := deliveryStatusLabel(d.Status)
-	if detail := cmp.Or(d.Summary, d.Reason); detail != "" {
+	if detail := deliveryDetail(*d); detail != "" {
 		return status + " · " + detail
 	}
 	return status
@@ -194,6 +197,7 @@ func (p *wsAutomationPanelState) resetForm(w gateway.Workstream) {
 	}
 	f.targetSig.Set(target)
 	f.deliveryModeSig.Set(automations.DeliveryModeWake)
+	f.ownedOnlySig.Set(false)
 	f.errSig.Set("")
 	f.errOnSig.Set("")
 	p.formErr.Set("")
@@ -388,6 +392,7 @@ func (a *App) wsAutomationCreate(p *wsAutomationPanelState) {
 		Prompt:          prompt,
 		TargetSessionID: target,
 		DeliveryMode:    cmp.Or(f.deliveryModeSig.Peek(), automations.DeliveryModeWake),
+		OwnedOnly:       isWebhook && f.ownedOnlySig.Peek(),
 	}
 	if isWebhook {
 		in.TriggerMode = automations.TriggerModeWebhook
@@ -863,6 +868,14 @@ func (a *App) wsAutomationDetailView(p *wsAutomationPanelState, id string) {
 			})
 			ui.Show(func() bool {
 				cur := a.findAutomation(id)
+				return cur != nil && cur.OwnedOnly
+			}, func() {
+				a.wsAutomationFact(L("Ownership"), func() string {
+					return L("Only this Workstream's PRs and branches")
+				})
+			})
+			ui.Show(func() bool {
+				cur := a.findAutomation(id)
 				return cur != nil && cur.TriggerMode == automations.TriggerModeWebhook
 			}, func() {
 				a.wsAutomationFactWrap(L("Webhook URL"), func() string {
@@ -1065,6 +1078,20 @@ func (a *App) wsAutomationCreateView(p *wsAutomationPanelState) {
 		})
 		ui.DynamicOn(f.triggerModeSig.Get, func(trigger string) {
 			if trigger == automations.TriggerModeWebhook {
+				a.formField(L("Ownership"), func() string {
+					return L("Only deliver webhook events owned by this Workstream. Other events are filtered without waking the session.")
+				}, nil, func() {
+					ui.DynamicOn(func() string {
+						if f.ownedOnlySig.Get() {
+							return "on"
+						}
+						return "off"
+					}, func(state string) {
+						a.checkRow(L("Only this Workstream's PRs and branches"), state == "on", func() {
+							f.ownedOnlySig.Set(!f.ownedOnlySig.Peek())
+						})
+					})
+				})
 				a.formField(L("Webhook provider"), func() string {
 					return L("The provider verifies each request's signature or token before parsing its event.")
 				}, nil, func() {
@@ -1166,6 +1193,9 @@ func (a *App) wsAutomationCreatedView(p *wsAutomationPanelState) {
 			a.wsAutomationFact(L("Name"), func() string { return cold.Name })
 			a.wsAutomationFactWrap(L("Deliver to"), func() string { return label })
 			a.wsAutomationFact(L("Delivery"), func() string { return deliveryModeLabel(cold.DeliveryMode) })
+			ui.Show(func() bool { return cold.OwnedOnly }, func() {
+				a.wsAutomationFact(L("Ownership"), func() string { return L("Only this Workstream's PRs and branches") })
+			})
 			a.wsAutomationFact(L("Trigger"), func() string { return wsAutomationSourceLabel(cold) })
 		})
 		if cold.TriggerMode == automations.TriggerModeWebhook {

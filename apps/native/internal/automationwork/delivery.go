@@ -290,7 +290,11 @@ func (s *Scheduler) deliverTarget(ctx context.Context, a automations.Automation,
 }
 
 func (s *Scheduler) deliverTargetAttempt(ctx context.Context, a automations.Automation, d automations.Delivery, ev *automations.WebhookEvent, bodyHash string, hasBody bool, attempt int) WebhookResult {
-	base := WebhookResult{DeliveryID: d.ID, EventSummary: d.Summary}
+	base := WebhookResult{
+		DeliveryID: d.ID, EventSummary: d.Summary,
+		RouteOutcome: d.RouteOutcome, RouteReason: d.RouteReason, RouteTarget: d.RouteTarget,
+		RouteWorkstreamID: d.RouteWorkstreamID, RouteAgentSessionID: d.RouteAgentSessionID,
+	}
 	if ev != nil {
 		base.EventKey, base.EventSummary = ev.EventKey, ev.Summary
 	}

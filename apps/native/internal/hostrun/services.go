@@ -19,6 +19,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/internal/hostsession"
 	"github.com/kkkk2323/droi/apps/native/internal/hosttools"
 	"github.com/kkkk2323/droi/apps/native/internal/keepawake"
+	"github.com/kkkk2323/droi/apps/native/internal/ownership"
 	"github.com/kkkk2323/droi/apps/native/internal/workstream"
 	"github.com/kkkk2323/droi/apps/native/pkg/droidhook"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
@@ -283,7 +284,14 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 		Deliver:      sessionDeliverer{s: s},
 		RelayAddress: s.relayURL,
 		Access:       s.automationToolAccess(),
-		Log:          logf,
+		Ownership: func(ctx context.Context, ev automations.WebhookEvent) ownership.Decision {
+			ws := s.workstreamsNow()
+			if ws == nil {
+				return ownership.Decision{Reason: ownership.ReasonOwnershipUnavailable}
+			}
+			return ws.ResolveWebhookOwnership(ctx, ev)
+		},
+		Log: logf,
 	})
 	starter.Attach(sched)
 	s.mu.Lock()

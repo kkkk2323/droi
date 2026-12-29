@@ -94,6 +94,8 @@ func gatewayDelivery(d automations.Delivery) gateway.AutomationDelivery {
 		ID: d.ID, At: rfc3339(d.At), Trigger: string(d.Trigger), Status: string(d.Status),
 		Reason: d.Reason, EventKey: d.EventKey, Summary: d.Summary,
 		TargetSessionID: d.TargetSessionID, Mode: d.Mode, RunID: d.RunID, SessionID: d.SessionID,
+		RouteOutcome: d.RouteOutcome, RouteReason: d.RouteReason, RouteTarget: d.RouteTarget,
+		RouteWorkstreamID: d.RouteWorkstreamID, RouteAgentSessionID: d.RouteAgentSessionID,
 	}
 }
 
@@ -104,7 +106,7 @@ func (h *GatewayHost) gatewayItem(it Item) gateway.Automation {
 		Schedule: it.Schedule, Timezone: it.Timezone,
 		Model: it.Model, ReasoningEffort: it.ReasoningEffort, Autonomy: it.Autonomy,
 		WorkingDirectory: it.WorkingDirectory, Paused: it.Paused, CreatedAt: rfc3339(it.CreatedAt),
-		TargetSessionID: it.TargetSessionID, DeliveryMode: it.DeliveryMode,
+		TargetSessionID: it.TargetSessionID, DeliveryMode: it.DeliveryMode, OwnedOnly: it.OwnedOnly,
 		PayloadRegex: it.PayloadRegex, MaxRunsPerHour: it.MaxRunsPerHour, MaxRunsPerDay: it.MaxRunsPerDay,
 		PausedReason: it.PausedReason,
 		ForkedFrom:   it.ForkedFrom, ForkedFromName: it.ForkedFromName,
@@ -193,7 +195,7 @@ func (h *GatewayHost) Save(_ context.Context, in gateway.Automation) (gateway.Au
 		Schedule: in.Schedule, Timezone: in.Timezone,
 		Model: in.Model, ReasoningEffort: in.ReasoningEffort, Autonomy: in.Autonomy,
 		WorkingDirectory: in.WorkingDirectory, Paused: in.Paused,
-		TargetSessionID: strings.TrimSpace(in.TargetSessionID), DeliveryMode: in.DeliveryMode,
+		TargetSessionID: strings.TrimSpace(in.TargetSessionID), DeliveryMode: in.DeliveryMode, OwnedOnly: in.OwnedOnly,
 		PayloadRegex: in.PayloadRegex, MaxRunsPerHour: in.MaxRunsPerHour, MaxRunsPerDay: in.MaxRunsPerDay,
 	}
 	if a.TargetsSession() {
@@ -361,12 +363,10 @@ func (h *GatewayHost) DeliverWebhook(ctx context.Context, id string, headers htt
 		return gateway.WebhookDelivery{}, http.StatusInternalServerError, err
 	}
 	return gateway.WebhookDelivery{
-		Status:       res.Status,
-		DeliveryID:   res.DeliveryID,
-		RunID:        res.RunID,
-		EventKey:     res.EventKey,
-		EventSummary: res.EventSummary,
-		Reason:       res.Reason,
+		Status: res.Status, DeliveryID: res.DeliveryID, RunID: res.RunID,
+		EventKey: res.EventKey, EventSummary: res.EventSummary, Reason: res.Reason,
+		RouteOutcome: res.RouteOutcome, RouteReason: res.RouteReason, RouteTarget: res.RouteTarget,
+		RouteWorkstreamID: res.RouteWorkstreamID, RouteAgentSessionID: res.RouteAgentSessionID,
 	}, http.StatusAccepted, nil
 }
 
