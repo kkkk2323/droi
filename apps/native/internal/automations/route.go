@@ -359,6 +359,9 @@ func ValidateRouteConfig(route RouteConfig) error {
 		if strings.Contains(repo.NativeKey, "://") || strings.ContainsAny(repo.NativeKey, "@\\") {
 			return invalid("route repository native key is not valid")
 		}
+		if routeNumericNativeKey(repo.NativeKey) {
+			return invalid("route repository with a numeric native key needs a URL")
+		}
 		if repo.Host == "" {
 			return invalid("route repository needs a host")
 		}
@@ -444,6 +447,18 @@ func ValidateRouteConfig(route RouteConfig) error {
 
 func hasControlRune(s string) bool {
 	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
+}
+
+func routeNumericNativeKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for _, r := range key {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // validRouteRepoSlug reports whether slug is a normalized host/path with a

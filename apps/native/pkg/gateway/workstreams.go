@@ -142,6 +142,9 @@ type WorkstreamAgent struct {
 	// Awaiting is set while the orchestrator waits on its report.
 	Awaiting   bool              `json:"awaiting"`
 	LastReport *WorkstreamReport `json:"lastReport,omitempty"`
+	// Unattended is true for a read-only listener Agent: no worktree or
+	// branch, and a valid repository router fallback target.
+	Unattended bool `json:"unattended,omitempty"`
 	// ToolMode is the tool execution mode the Daemon resolved for the agent,
 	// "direct_only" or "script_only"; "" when the Host does not know. droid
 	// decides again only at the first turn after the agent's model changes,

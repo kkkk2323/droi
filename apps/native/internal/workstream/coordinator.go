@@ -618,6 +618,7 @@ func (c *Coordinator) List(ctx context.Context) ([]gateway.Workstream, error) {
 				SessionID: a.SessionID, PreviousSessionIDs: slices.Clone(a.PreviousSessionIDs),
 				Title: title, WorktreePath: a.WorktreePath, Branch: a.Branch, BaseBranch: a.BaseBranch,
 				Model: a.Model, ReasoningEffort: a.ReasoningEffort, CreatedAt: a.CreatedAt, ArchivedAt: a.ArchivedAt, Awaiting: a.Awaiting,
+				Unattended: a.Unattended,
 			}
 			if r := a.LastReport; r != nil {
 				ga.LastReport = &gateway.WorkstreamReport{Kind: r.Kind, Text: r.Text, At: r.At}

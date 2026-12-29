@@ -923,6 +923,8 @@ func (a *App) automationsPage() {
 						return pageKey{kind: "unavailable"}
 					}
 					switch {
+					case r.Tab == newRouterTab:
+						return pageKey{kind: "router-new"}
 					case r.Tab == newAutomationTab:
 						return pageKey{kind: "new"}
 					case r.Factory != "":
@@ -932,14 +934,22 @@ func (a *App) automationsPage() {
 					case a.findAutomation(r.Automation) == nil:
 						return pageKey{kind: "missing", id: r.Automation}
 					case r.Tab == editAutomationTab:
+						if e := a.findAutomation(r.Automation); e != nil && isRouteAutomation(*e) {
+							return pageKey{kind: "router-edit", id: r.Automation}
+						}
 						return pageKey{kind: "edit", id: r.Automation}
 					default:
+						if e := a.findAutomation(r.Automation); e != nil && isRouteAutomation(*e) {
+							return pageKey{kind: "router-detail", id: r.Automation}
+						}
 						return pageKey{kind: "detail", id: r.Automation}
 					}
 				}, func(pk pageKey) {
 					switch pk.kind {
 					case "unavailable":
 						a.unavailableAutomations()
+					case "router-new":
+						a.routerEditor("")
 					case "new":
 						a.automationEditor("")
 					case "factory":
@@ -948,8 +958,12 @@ func (a *App) automationsPage() {
 						a.automationList()
 					case "missing":
 						a.missingAutomation()
+					case "router-edit":
+						a.routerEditor(pk.id)
 					case "edit":
 						a.automationEditor(pk.id)
+					case "router-detail":
+						a.routerDetailView(pk.id)
 					case "detail":
 						a.automationView(pk.id)
 					}
@@ -1142,8 +1156,13 @@ func (a *App) automationList() {
 			})
 		}, func() {
 			ui.Show(hasList, func() {
-				k.SmallButton(kit.Primary, L("New automation"), "plus").OnClick(func() {
-					a.Go(Route{Name: "automations", Tab: newAutomationTab})
+				ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center)).Children(func() {
+					k.SmallButton(kit.Primary, L("New automation"), "plus").OnClick(func() {
+						a.Go(Route{Name: "automations", Tab: newAutomationTab})
+					})
+					k.SmallButton(kit.Outline, L("New repository router"), "git-branch").OnClick(func() {
+						a.Go(Route{Name: "automations", Tab: newRouterTab})
+					})
 				})
 			})
 		})
@@ -1258,9 +1277,14 @@ func (a *App) noAutomations() {
 		k.Text(L("Run a prompt on a schedule, for example a summary of yesterday’s commits every morning."), 13, 20).Style(
 			s.TextColor(t.MutedForeground), s.MaxWidth(k.Px(360)), s.TextAlign(s.Center),
 		)
-		k.SmallButton(kit.Primary, L("New automation"), "plus").OnClick(func() {
-			a.Go(Route{Name: "automations", Tab: newAutomationTab})
-		}).Style(s.MarginTop(k.Px(10)))
+		ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Center), s.MarginTop(k.Px(10))).Children(func() {
+			k.SmallButton(kit.Primary, L("New automation"), "plus").OnClick(func() {
+				a.Go(Route{Name: "automations", Tab: newAutomationTab})
+			})
+			k.SmallButton(kit.Outline, L("New repository router"), "git-branch").OnClick(func() {
+				a.Go(Route{Name: "automations", Tab: newRouterTab})
+			})
+		})
 	})
 }
 
@@ -1305,6 +1329,12 @@ func webhookProviderLabel(provider string) string {
 
 // summary is an Automation's trigger/schedule and its last run, in words.
 func (a *App) summary(e gateway.Automation) string {
+	if isRouteAutomation(e) {
+		if e.Route != nil {
+			return L("Repository router · %s", routeRepoText(e.Route.Repo))
+		}
+		return L("Repository router")
+	}
 	var head string
 	if e.TriggerMode == automations.TriggerModeWebhook {
 		head = L("Webhook (%s)", webhookProviderLabel(e.WebhookProvider))
@@ -1388,6 +1418,9 @@ func (a *App) testAutomation(id string) {
 		d, err := gw.TestDelivery(a.ctx, id)
 		if err != nil {
 			return a.failure(action, name, err), true
+		}
+		if e := a.findAutomationNow(id); e != nil && isRouteAutomation(*e) && d.RouteOutcome != "" {
+			return L("Test event: %s", deliveryDetail(d)), false
 		}
 		return testDeliveryNotice(d.Status), d.Status == "skipped" || d.Status == "failed"
 	}, func() { a.loadDeliveries(id, true) })
@@ -1557,17 +1590,19 @@ func (a *App) automationRow(id string, initial gateway.Automation) {
 		starting := ui.NewMemo(func() bool {
 			return st.actingSig.Get() == "run" && st.actingOnSig.Get() == id
 		})
-		ui.Box().Style(
-			s.Width(k.Px(28)), s.Height(k.Px(28)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-		).Children(func() {
-			ui.Show(starting, func() {
-				k.Spinner(14, t.MutedForeground).Role(ui.RoleImage).Label(L("Starting…"))
-			}, func() {
-				k.IconButton("play", "", 28).
-					Label(func() string { return L("Run %s now", name()) }).
-					Disabled(func() bool { return st.actingSig.Get() != "" }).
-					OnClick(func() { a.runNow(id) }).
-					Style(s.Opacity(0), s.GroupHover(s.Opacity(1)), s.Focused(s.Opacity(1)))
+		ui.Show(func() bool { return !isRouteAutomation(cur()) }, func() {
+			ui.Box().Style(
+				s.Width(k.Px(28)), s.Height(k.Px(28)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			).Children(func() {
+				ui.Show(starting, func() {
+					k.Spinner(14, t.MutedForeground).Role(ui.RoleImage).Label(L("Starting…"))
+				}, func() {
+					k.IconButton("play", "", 28).
+						Label(func() string { return L("Run %s now", name()) }).
+						Disabled(func() bool { return st.actingSig.Get() != "" }).
+						OnClick(func() { a.runNow(id) }).
+						Style(s.Opacity(0), s.GroupHover(s.Opacity(1)), s.Focused(s.Opacity(1)))
+				})
 			})
 		})
 	})
@@ -2565,6 +2600,12 @@ func (a *App) setPaused(id string, pause bool) {
 	action, done := l10n.N("resume"), L("Resumed. It runs on its schedule again.")
 	if pause {
 		action, done = l10n.N("pause"), L("Paused. Run now still starts a run.")
+	}
+	if e := a.findAutomationNow(id); e != nil && isRouteAutomation(*e) {
+		done = L("Resumed. The router receives events again.")
+		if pause {
+			done = L("Paused. The router skips events until resumed.")
+		}
 	}
 	gw := a.cfg.Gateway
 	a.act(id, action, done, func() error { return gw.PauseAutomation(a.ctx, id, pause) }, nil)

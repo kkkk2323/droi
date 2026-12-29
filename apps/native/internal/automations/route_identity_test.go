@@ -98,3 +98,30 @@ func TestRouteUniquenessNormalizesNativeKeyAndURLSlugWithHost(t *testing.T) {
 		t.Fatal("repositories on different hosts matched")
 	}
 }
+
+func TestRouteNumericNativeKeyRequiresURLSlug(t *testing.T) {
+	a := validRouteAutomation()
+	a.Route.Repo = RepoRef{Platform: "codeup", NativeKey: "12345", Host: "codeup.example.com"}
+	if err := Validate(Clean(a)); err == nil || !strings.Contains(err.Error(), "numeric native key needs a URL") {
+		t.Fatalf("numeric native key without URL = %v", err)
+	}
+
+	store := Store{Dir: t.TempDir()}
+	a.Name = "Codeup router"
+	a.Route.Repo = RepoRef{Platform: "codeup", NativeKey: "12345", URLSlug: "codeup.example.com/group/repo", Host: "codeup.example.com"}
+	saved, err := store.Save(a)
+	if err != nil {
+		t.Fatalf("numeric native key with URL: %v", err)
+	}
+	if saved.Route.Repo.NativeKey != "12345" || saved.Route.Repo.URLSlug != "codeup.example.com/group/repo" {
+		t.Fatalf("saved Codeup repo = %+v", saved.Route.Repo)
+	}
+
+	b := validRouteAutomation()
+	b.Name = "Duplicate Codeup router"
+	b.Route.Repo = RepoRef{Platform: "codeup", URLSlug: "codeup.example.com/group/repo", Host: "codeup.example.com"}
+	var invalidErr *InvalidError
+	if _, err := store.Save(b); !errors.As(err, &invalidErr) || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("duplicate Codeup router = %v", err)
+	}
+}
