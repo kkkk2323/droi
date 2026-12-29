@@ -532,7 +532,23 @@ func (a *App) workstreamAutomationsPanel(wsID string) {
 
 func (a *App) wsAutomationListView(p *wsAutomationPanelState, listOf, shownList func() []gateway.Automation) {
 	k, t := a.kit, a.kit.T
+	coverage := ui.NewMemoFunc(func() []routerCoverage {
+		w := a.workstreamReactive(p.wsID)
+		if w == nil {
+			return nil
+		}
+		return workstreamRouterCoverage(*w, a.automations.listSig.Get())
+	}, slices.Equal)
 	ui.Column().Style(s.Gap(k.Px(8))).Children(func() {
+		ui.Show(func() bool { return len(coverage.Get()) > 0 }, func() {
+			ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
+				ui.For(coverage.Get, func(c routerCoverage) string {
+					return c.AutomationID + "\x00" + c.Repo + "\x00" + strconv.FormatBool(c.Paused)
+				}, func(initial routerCoverage) {
+					a.wsRouterCoverageCard(initial)
+				})
+			})
+		})
 		ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Center)).Children(func() {
 			ui.Row().Style(
 				s.Grow(1), s.MinWidth(0), s.Height(k.Px(30)), s.Radius(k.Px(8)),
@@ -997,6 +1013,13 @@ func (a *App) wsAutomationFactStyle(label string, value func() string, singleLin
 func (a *App) wsAutomationCreateView(p *wsAutomationPanelState) {
 	k, t := a.kit, a.kit.T
 	f := p.form
+	coveragePresent := ui.NewMemo(func() bool {
+		w := a.workstreamReactive(p.wsID)
+		if w == nil {
+			return false
+		}
+		return len(workstreamRouterCoverage(*w, a.automations.listSig.Get())) > 0
+	})
 	ui.Column().Style(s.Gap(k.Px(12))).Children(func() {
 		ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
 			k.IconButton("arrow-left", L("Back to automations"), 28).OnClick(func() {
@@ -1078,6 +1101,19 @@ func (a *App) wsAutomationCreateView(p *wsAutomationPanelState) {
 		})
 		ui.DynamicOn(f.triggerModeSig.Get, func(trigger string) {
 			if trigger == automations.TriggerModeWebhook {
+				ui.Show(func() bool { return coveragePresent.Get() }, func() {
+					ui.Row().Role(ui.RoleStatus).Style(
+						s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
+						s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
+					).Children(func() {
+						k.Icon("git-branch", 12, t.MutedForeground).Style(s.MarginTop(k.Px(2)), s.NoShrink(true))
+						kit.TextOf(k, func() string {
+							return L("This repository has a router; create a Workstream-only webhook only if you need a separate URL.")
+						}, k.Dense(11, 12), k.Dense(16, 18)).Style(
+							s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0),
+						)
+					})
+				})
 				a.formField(L("Ownership"), func() string {
 					return L("Only deliver webhook events owned by this Workstream. Other events are filtered without waking the session.")
 				}, nil, func() {

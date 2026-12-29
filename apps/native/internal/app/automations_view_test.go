@@ -196,6 +196,10 @@ func (f *fakeAutomations) TestDelivery(_ context.Context, id string) (gateway.Au
 		TargetSessionID: f.list[i].TargetSessionID, Mode: f.list[i].DeliveryMode,
 		At: time.Now().UTC().Format(time.RFC3339),
 	}
+	if f.list[i].TargetMode == automations.TargetModeRoute && f.list[i].Route != nil {
+		d.Status, d.Mode = "skipped", ""
+		d.RouteOutcome, d.RouteReason, d.RouteTarget = "routed", "pr_owner", "Payment migration/API"
+	}
 	if f.deliveries == nil {
 		f.deliveries = map[string][]gateway.AutomationDelivery{}
 	}
