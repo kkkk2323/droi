@@ -2,9 +2,10 @@
 # Repository Guidelines
 
 Droi is a thin Client of the Droid Daemon. Read `CONTEXT.md` for the vocabulary
-(Daemon, Desktop Shell, Gateway, Client, Pairing Token, Fake Daemon, ...) and
-`docs/adr/` for the decisions behind the layout. Use those names in code,
-comments, commits and issues.
+(Daemon, Desktop Shell, Gateway, Client, Pairing Token, Fake Daemon, ...),
+`PRINCIPLES.md` for the durable rules on tradeoffs, and `docs/adr/` for the
+decisions behind the layout. Use those names in code, comments, commits and
+issues.
 
 ## What is maintained
 
