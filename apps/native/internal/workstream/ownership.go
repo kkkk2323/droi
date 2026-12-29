@@ -27,6 +27,7 @@ type ownershipWorkstreamView struct {
 	Title        string
 	Workspace    string
 	Orchestrator string
+	Archived     bool
 	Agents       []ownershipAgentView
 }
 
@@ -35,12 +36,10 @@ func (c *Coordinator) ownershipSnapshot() []ownershipWorkstreamView {
 	defer c.mu.Unlock()
 	out := make([]ownershipWorkstreamView, 0, len(c.all))
 	for _, w := range c.all {
-		if w.ArchivedAt != "" || c.archiving[w.ID] {
-			continue
-		}
 		v := ownershipWorkstreamView{
 			ID: w.ID, Title: w.Title, Workspace: w.Workspace, Orchestrator: w.OrchestratorID,
-			Agents: make([]ownershipAgentView, 0, len(w.Agents)),
+			Archived: w.ArchivedAt != "" || c.archiving[w.ID],
+			Agents:   make([]ownershipAgentView, 0, len(w.Agents)),
 		}
 		for _, a := range w.Agents {
 			var report *Report
@@ -87,22 +86,14 @@ func (c *Coordinator) syncOwnershipIndex(views []ownershipWorkstreamView) {
 		return
 	}
 	for _, ws := range views {
+		if ws.Archived {
+			continue
+		}
 		tasks, _, err := c.listTasks(ws.ID, nil)
 		if err == nil {
 			for _, tk := range tasks {
 				ownerID := ownershipTaskOwner(ws, tk)
-				var prTexts []string
-				for _, ln := range tk.Links {
-					if ln.Type == "pr_url" || ln.Type == "pr" {
-						prTexts = append(prTexts, ln.Value)
-					}
-				}
-				for _, key := range []string{"pr_url", "pr"} {
-					if v, ok := tk.Fields[key].(string); ok && strings.TrimSpace(v) != "" {
-						prTexts = append(prTexts, v)
-					}
-				}
-				for _, text := range prTexts {
+				for _, text := range ownershipTaskPRTexts(tk) {
 					for _, link := range ownership.ExtractPRLinks(text) {
 						c.ownership.Record(ownership.Entry{
 							Repo:           link.Repo,
@@ -126,6 +117,21 @@ func (c *Coordinator) syncOwnershipIndex(views []ownershipWorkstreamView) {
 	}
 }
 
+func ownershipTaskPRTexts(tk gateway.WorkstreamTask) []string {
+	var out []string
+	for _, ln := range tk.Links {
+		if ln.Type == "pr_url" || ln.Type == "pr" {
+			out = append(out, ln.Value)
+		}
+	}
+	for _, key := range []string{"pr_url", "pr"} {
+		if v, ok := tk.Fields[key].(string); ok && strings.TrimSpace(v) != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func ownershipTaskOwner(ws ownershipWorkstreamView, tk gateway.WorkstreamTask) string {
 	candidates := make([]string, 0, 4)
 	for _, ln := range tk.Links {
@@ -140,6 +146,9 @@ func ownershipTaskOwner(ws ownershipWorkstreamView, tk gateway.WorkstreamTask) s
 	}
 	for _, c := range candidates {
 		for _, a := range ws.Agents {
+			if a.Archived || a.Unattended {
+				continue
+			}
 			if matchAgentRef(a, c) {
 				return a.SessionID
 			}
@@ -161,10 +170,10 @@ func matchAgentRef(a ownershipAgentView, ref string) bool {
 // ownershipSourcePriority ranks exact PR records the way the plan does:
 // Task with an active Agent > Task Workstream-level > Agent report/reply >
 // branch-hit memory > older records.
-func ownershipSourcePriority(e ownership.Entry) int {
+func ownershipSourcePriority(e ownership.Entry, hasAgent bool) int {
 	switch e.Source {
 	case ownership.SourceTask:
-		if e.AgentSessionID != "" {
+		if hasAgent {
 			return 4
 		}
 		return 3
@@ -175,6 +184,43 @@ func ownershipSourcePriority(e ownership.Entry) int {
 	default:
 		return 0
 	}
+}
+
+// archivedWorkstreamOwnsPR detects an exact PR record in an archived
+// Workstream so a same-named branch in an active Workstream cannot claim it.
+func (c *Coordinator) archivedWorkstreamOwnsPR(views []ownershipWorkstreamView, repo ownership.RepoRef, number int) bool {
+	if number <= 0 {
+		return false
+	}
+	for _, ws := range views {
+		if !ws.Archived {
+			continue
+		}
+		for _, ag := range ws.Agents {
+			if ag.Unattended || ag.LastReport == nil {
+				continue
+			}
+			for _, link := range ownership.ExtractPRLinks(ag.LastReport.Text) {
+				if link.Number == number && ownership.Matches(link.Repo, repo) {
+					return true
+				}
+			}
+		}
+		tasks, _, err := c.listTasks(ws.ID, nil)
+		if err != nil {
+			continue
+		}
+		for _, tk := range tasks {
+			for _, text := range ownershipTaskPRTexts(tk) {
+				for _, link := range ownership.ExtractPRLinks(text) {
+					if link.Number == number && ownership.Matches(link.Repo, repo) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func findWorkstreamView(views []ownershipWorkstreamView, id string) (ownershipWorkstreamView, bool) {
@@ -191,7 +237,7 @@ func findActiveAgentView(ws ownershipWorkstreamView, sessionID string) (ownershi
 		return ownershipAgentView{}, false
 	}
 	for _, a := range ws.Agents {
-		if a.Archived {
+		if a.Archived || a.Unattended {
 			continue
 		}
 		if a.SessionID == sessionID || slices.Contains(a.PreviousIDs, sessionID) {
@@ -273,6 +319,7 @@ func (c *Coordinator) ResolveWebhookOwnership(_ context.Context, ev automations.
 			hasAgent bool
 		}
 		var cands []exactCandidate
+		archivedExact := false
 		for _, entry := range c.ownership.Entries() {
 			if entry.PRNumber != ev.PRNumber || !ownership.Matches(entry.Repo, eventRepo) {
 				continue
@@ -281,14 +328,18 @@ func (c *Coordinator) ResolveWebhookOwnership(_ context.Context, ev automations.
 			if !ok {
 				continue
 			}
+			if ws.Archived {
+				archivedExact = true
+				continue
+			}
 			var cand exactCandidate
 			cand.entry, cand.ws = entry, ws
 			if entry.AgentSessionID != "" {
-				ag, ok := findActiveAgentView(ws, entry.AgentSessionID)
-				if !ok {
-					continue
+				// An archived or read-only owner falls back to the active
+				// Workstream instead of discarding the PR ownership record.
+				if ag, ok := findActiveAgentView(ws, entry.AgentSessionID); ok {
+					cand.agent, cand.hasAgent = ag, true
 				}
-				cand.agent, cand.hasAgent = ag, true
 			}
 			cands = append(cands, cand)
 		}
@@ -302,7 +353,7 @@ func (c *Coordinator) ResolveWebhookOwnership(_ context.Context, ev automations.
 			}
 			sort.SliceStable(cands, func(i, j int) bool {
 				a, b := cands[i], cands[j]
-				if ap, bp := ownershipSourcePriority(a.entry), ownershipSourcePriority(b.entry); ap != bp {
+				if ap, bp := ownershipSourcePriority(a.entry, a.hasAgent), ownershipSourcePriority(b.entry, b.hasAgent); ap != bp {
 					return ap > bp
 				}
 				if a.entry.UpdatedAt != b.entry.UpdatedAt {
@@ -332,12 +383,18 @@ func (c *Coordinator) ResolveWebhookOwnership(_ context.Context, ev automations.
 			}
 			return dec
 		}
+		if archivedExact || c.archivedWorkstreamOwnsPR(views, eventRepo, ev.PRNumber) {
+			return ownership.Decision{Reason: ownership.ReasonWorkstreamArchived}
+		}
 	}
 
 	// 2. Active Agent branch ownership (source branch only, never target).
 	if strings.TrimSpace(ev.SourceBranch) != "" {
 		var cands []branchCandidate
 		for _, ws := range views {
+			if ws.Archived {
+				continue
+			}
 			for _, ag := range ws.Agents {
 				if ag.Archived || ag.Unattended {
 					continue

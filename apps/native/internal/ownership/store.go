@@ -130,23 +130,15 @@ func (s *Store) record(e Entry, refresh bool) bool {
 	changed := false
 	if idx >= 0 {
 		old := s.entries[idx]
-		if !refresh && old.Source == e.Source && old.TaskID == e.TaskID && old.SourceBranch == e.SourceBranch && old.URL == e.URL && old.Repo == e.Repo {
+		merged := mergeEntry(old, e)
+		merged.Repo = normalizeRef(merged.Repo)
+		if !refresh && sameEntryContent(old, merged) {
 			return false
 		}
-		if e.UpdatedAt == "" {
-			e.UpdatedAt = now
+		if merged.UpdatedAt == "" || (refresh && e.UpdatedAt == "") {
+			merged.UpdatedAt = now
 		}
-		if e.TaskID == "" {
-			e.TaskID = old.TaskID
-		}
-		if e.URL == "" {
-			e.URL = old.URL
-		}
-		if e.SourceBranch == "" {
-			e.SourceBranch = old.SourceBranch
-		}
-		e.Repo = normalizeRef(e.Repo)
-		s.entries[idx] = e
+		s.entries[idx] = merged
 		changed = true
 	} else {
 		if e.UpdatedAt == "" {
@@ -163,6 +155,62 @@ func (s *Store) record(e Entry, refresh bool) bool {
 		}
 	}
 	return changed
+}
+
+func sourceRank(source string) int {
+	switch source {
+	case SourceTask:
+		return 3
+	case SourceReport, SourceReply, SourceArtifact:
+		return 2
+	case SourceBranch:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// mergeEntry keeps the stronger source when two sources describe the same
+// PR/Agent entry. A lower-priority report or branch hit may fill empty
+// fields, but never downgrades a Task record.
+func mergeEntry(old, next Entry) Entry {
+	merged := next
+	if sourceRank(old.Source) > sourceRank(merged.Source) {
+		merged.Source = old.Source
+	}
+	if merged.TaskID == "" {
+		merged.TaskID = old.TaskID
+	}
+	if merged.URL == "" {
+		merged.URL = old.URL
+	}
+	if merged.SourceBranch == "" {
+		merged.SourceBranch = old.SourceBranch
+	}
+	if merged.Repo.Platform == "" {
+		merged.Repo.Platform = old.Repo.Platform
+	}
+	if merged.Repo.NativeKey == "" {
+		merged.Repo.NativeKey = old.Repo.NativeKey
+	}
+	if merged.Repo.URLSlug == "" {
+		merged.Repo.URLSlug = old.Repo.URLSlug
+	}
+	if merged.Repo.Host == "" {
+		merged.Repo.Host = old.Repo.Host
+	}
+	return merged
+}
+
+func sameEntryContent(old, next Entry) bool {
+	return old.WorkstreamID == next.WorkstreamID &&
+		old.AgentSessionID == next.AgentSessionID &&
+		old.PRNumber == next.PRNumber &&
+		old.Source == next.Source &&
+		old.TaskID == next.TaskID &&
+		old.SourceBranch == next.SourceBranch &&
+		old.URL == next.URL &&
+		old.Repo == next.Repo
 }
 
 func trimEntries(entries []Entry) []Entry {
@@ -263,5 +311,5 @@ func (s *Store) saveLocked() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, s.path)
+	return rename(tmpName, s.path)
 }

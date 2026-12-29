@@ -40,6 +40,9 @@ If no ` + "`## Webhook Event`" + ` header is present (for example when started m
 
 // WebhookEvent is a normalized inbound webhook event ready to inject into a run.
 type WebhookEvent struct {
+	// Provider is the configured provider name that parsed the event. Built-in
+	// names use the legacy trigger gate; extension providers pass through.
+	Provider     string
 	Platform     string
 	EventType    string
 	Action       string
@@ -119,35 +122,64 @@ func (ev WebhookEvent) Class() EventClass {
 // trigger set stays unchanged. Generic and extension providers keep their
 // previous pass-through behavior.
 func LegacyWebhookRelevant(ev WebhookEvent) bool {
-	switch ev.Platform {
+	provider := strings.ToLower(strings.TrimSpace(ev.Provider))
+	switch provider {
+	case WebhookProviderGit:
+		return legacyPlatformRelevant(strings.ToLower(strings.TrimSpace(ev.Platform)), ev)
 	case WebhookProviderGitHub:
-		switch ev.EventType {
-		case "pull_request":
-			switch ev.Action {
-			case "opened", "reopened", "ready_for_review", "synchronize":
-				return true
-			}
-			return false
-		case "issue_comment":
-			return true
-		default:
-			return false
-		}
+		return legacyGitHubRelevant(ev)
 	case WebhookProviderCodeup:
-		switch ev.EventType {
-		case "merge_request":
-			switch ev.Action {
-			case "open", "reopen", "push_update":
-				return true
-			}
-			return false
-		case "note":
-			return true
-		default:
-			return false
-		}
+		return legacyCodeupRelevant(ev)
+	case WebhookProviderGeneric:
+		return true
+	case "":
+		// Events built directly by tests or old callers carry no provider.
+		return legacyPlatformRelevant(strings.ToLower(strings.TrimSpace(ev.Platform)), ev)
+	default:
+		// Extension providers keep their previous pass-through behavior even
+		// when they report Platform "github" or "codeup".
+		return true
+	}
+}
+
+func legacyPlatformRelevant(platform string, ev WebhookEvent) bool {
+	switch platform {
+	case WebhookProviderGitHub:
+		return legacyGitHubRelevant(ev)
+	case WebhookProviderCodeup:
+		return legacyCodeupRelevant(ev)
 	default:
 		return true
+	}
+}
+
+func legacyGitHubRelevant(ev WebhookEvent) bool {
+	switch ev.EventType {
+	case "pull_request":
+		switch ev.Action {
+		case "opened", "reopened", "ready_for_review", "synchronize":
+			return true
+		}
+		return false
+	case "issue_comment":
+		return true
+	default:
+		return false
+	}
+}
+
+func legacyCodeupRelevant(ev WebhookEvent) bool {
+	switch ev.EventType {
+	case "merge_request":
+		switch ev.Action {
+		case "open", "reopen", "push_update":
+			return true
+		}
+		return false
+	case "note":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -291,6 +323,7 @@ func normalizeChangedPaths(paths []string) []string {
 }
 
 func normalizeEvent(ev WebhookEvent) WebhookEvent {
+	ev.Provider = strings.ToLower(cut(oneLine(ev.Provider), 80))
 	ev.Platform = cut(oneLine(ev.Platform), 80)
 	ev.EventType = cut(oneLine(ev.EventType), 100)
 	ev.Action = cut(oneLine(ev.Action), 100)
@@ -484,7 +517,7 @@ func containsReviewMention(text string) bool {
 
 // ParseWebhookEvent normalizes a verified webhook payload into a WebhookEvent.
 // When relevant is false and err is nil, the event is intentionally ignored
-// (e.g. ping, draft PR, merged/closed PR, or unrelated comment). Built-in
+// (e.g. ping, draft/WIP change request, or unrelated comment). Built-in
 // platforms double as their provider names; use ParseWebhookEventFor for an
 // extension provider.
 func ParseWebhookEvent(platform string, headers http.Header, body []byte) (ev WebhookEvent, relevant bool, ignoreReason string, err error) {

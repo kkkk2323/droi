@@ -27,6 +27,7 @@ const (
 	ReasonAmbiguousPROwner     = "ambiguous_pr_owner"
 	ReasonAmbiguousBranchOwner = "ambiguous_branch_owner"
 	ReasonNotOwned             = "not_owned"
+	ReasonWorkstreamArchived   = "workstream_archived"
 	ReasonOwnershipUnavailable = "ownership_unavailable"
 )
 
@@ -385,19 +386,22 @@ func EventRepo(ev automations.WebhookEvent) (RepoRef, bool) {
 func Matches(a, b RepoRef) bool {
 	a = normalizeRef(a)
 	b = normalizeRef(b)
+	if a.Platform != "" && b.Platform != "" && a.Platform != b.Platform {
+		return false
+	}
+	if a.Host != "" && b.Host != "" && a.Host != b.Host {
+		return false
+	}
 	if a.NativeKey != "" && b.NativeKey != "" {
-		if a.Platform != "" && b.Platform != "" && a.Platform != b.Platform {
-			return false
-		}
 		return a.NativeKey == b.NativeKey
 	}
-	if a.URLSlug != "" && b.URLSlug != "" && a.URLSlug == b.URLSlug {
+	if a.URLSlug != "" && b.URLSlug != "" {
+		return a.URLSlug == b.URLSlug
+	}
+	if a.NativeKey != "" && b.URLSlug != "" && nativeKeyMatchesSlug(a, b) {
 		return true
 	}
-	if a.NativeKey != "" && b.URLSlug != "" && slashKeyMatchesSlug(a.NativeKey, b.URLSlug) {
-		return true
-	}
-	if b.NativeKey != "" && a.URLSlug != "" && slashKeyMatchesSlug(b.NativeKey, a.URLSlug) {
+	if b.NativeKey != "" && a.URLSlug != "" && nativeKeyMatchesSlug(b, a) {
 		return true
 	}
 	return false
@@ -407,6 +411,7 @@ func normalizeRef(r RepoRef) RepoRef {
 	r.Platform = strings.ToLower(strings.TrimSpace(r.Platform))
 	r.NativeKey = strings.ToLower(strings.Trim(trimGitSuffix(strings.TrimSpace(r.NativeKey)), "/"))
 	r.URLSlug = strings.ToLower(strings.Trim(strings.TrimSpace(r.URLSlug), "/"))
+	r.Host = strings.ToLower(strings.TrimSpace(r.Host))
 	if r.Host == "" && r.URLSlug != "" {
 		if host, _, ok := strings.Cut(r.URLSlug, "/"); ok && host != "" {
 			r.Host = host
@@ -415,10 +420,23 @@ func normalizeRef(r RepoRef) RepoRef {
 	return r
 }
 
-func slashKeyMatchesSlug(nativeKey, slug string) bool {
-	if !strings.Contains(nativeKey, "/") || strings.HasPrefix(nativeKey, "/") {
+// nativeKeyMatchesSlug bridges a slash-form provider native key (owner/repo)
+// to a URLSlug only when the host and platform are compatible: the native
+// side must carry the same known host, so a GitHub event cannot match a
+// GitLab remote or a different GitHub instance with the same repository path.
+func nativeKeyMatchesSlug(native, slug RepoRef) bool {
+	if native.NativeKey == "" || slug.URLSlug == "" || slug.NativeKey != "" {
 		return false
 	}
-	_, repoPath, ok := strings.Cut(slug, "/")
-	return ok && repoPath != "" && repoPath == nativeKey
+	if !strings.Contains(native.NativeKey, "/") || strings.HasPrefix(native.NativeKey, "/") {
+		return false
+	}
+	if native.Platform != "" && slug.Platform != "" && native.Platform != slug.Platform {
+		return false
+	}
+	if native.Host == "" || slug.Host == "" || native.Host != slug.Host {
+		return false
+	}
+	_, repoPath, ok := strings.Cut(slug.URLSlug, "/")
+	return ok && repoPath != "" && repoPath == native.NativeKey
 }

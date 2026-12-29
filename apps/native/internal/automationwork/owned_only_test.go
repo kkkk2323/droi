@@ -3,10 +3,13 @@ package automationwork
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/internal/ownership"
+	"github.com/kkkk2323/droi/apps/native/pkg/webhook"
 )
 
 func TestOwnedOnlyFilteredBeforeDedupeQuotaAndDelivery(t *testing.T) {
@@ -69,7 +72,12 @@ func TestOwnedOnlyFilteredBeforeDedupeQuotaAndDelivery(t *testing.T) {
 	if err != nil || res.Status != string(automations.DeliveryFiltered) || res.RouteOutcome != "filtered" || res.RouteReason != ownership.ReasonOwnershipUnavailable {
 		t.Fatalf("unavailable filter = (%+v, %v)", res, err)
 	}
-	if calls != 3 || len(del.calls()) != 0 {
+	decision = ownership.Decision{Reason: ownership.ReasonWorkstreamArchived}
+	res, err = s.TriggerWebhook(saved.ID, ev)
+	if err != nil || res.Status != string(automations.DeliveryFiltered) || res.RouteOutcome != "filtered" || res.RouteReason != ownership.ReasonWorkstreamArchived {
+		t.Fatalf("archived workstream filter = (%+v, %v)", res, err)
+	}
+	if calls != 4 || len(del.calls()) != 0 {
 		t.Fatalf("calls=%d delivered=%d after filters", calls, len(del.calls()))
 	}
 
@@ -82,7 +90,7 @@ func TestOwnedOnlyFilteredBeforeDedupeQuotaAndDelivery(t *testing.T) {
 		t.Fatalf("owned delivery = %+v", got)
 	}
 	recs, _ = s.Deliveries(saved.ID, 10)
-	if len(recs) != 4 || recs[0].RouteOutcome != "routed" || recs[0].RouteReason != ownership.ReasonPROwner || recs[0].RouteTarget != "Payments/API" {
+	if len(recs) != 5 || recs[0].RouteOutcome != "routed" || recs[0].RouteReason != ownership.ReasonPROwner || recs[0].RouteTarget != "Payments/API" {
 		t.Fatalf("routed audit = %+v", recs)
 	}
 
@@ -234,5 +242,126 @@ func TestOwnedOnlyToolCreateUpdateListAndValidation(t *testing.T) {
 		"webhook_provider": "github", "target_session_id": "current", "owned_only": true,
 	}); err == nil {
 		t.Fatal("agent created owned_only automation")
+	}
+}
+func TestOwnedOnlyResolutionDoesNotHoldSchedulerLock(t *testing.T) {
+	del := &fakeDeliverer{}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	s := New(Config{
+		Dir: t.TempDir(), Starter: newWebhookTestStarter(), Deliver: del,
+		Hold: func() func() { return func() {} },
+		Access: ToolAccess{WorkstreamOf: func(id string) string {
+			if id == "sess-1" {
+				return "ws-pay"
+			}
+			return ""
+		}},
+		Ownership: func(context.Context, automations.WebhookEvent) ownership.Decision {
+			close(started)
+			<-release
+			return ownership.Decision{
+				Matched: true, WorkstreamID: "ws-pay", WorkstreamName: "Payments",
+				AgentSessionID: "ses-1", AgentName: "API", Reason: ownership.ReasonPROwner,
+			}
+		},
+	})
+	defer func() { releaseFn(); s.Close() }()
+	saved, err := s.Save(automations.Automation{
+		Name: "Owned hook", Prompt: "Review.", TriggerMode: automations.TriggerModeWebhook,
+		WebhookProvider: automations.WebhookProviderGitHub,
+		TargetSessionID: "sess-1", DeliveryMode: automations.DeliveryModeNotice, OwnedOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := automations.WebhookEvent{
+		Platform: "github", EventType: "pull_request", Action: "opened",
+		Repo: "example/monorepo", RepoURL: "https://github.com/example/monorepo",
+		URL: "https://github.com/example/monorepo/pull/7", PRNumber: 7,
+		EventKey: "github:example/monorepo#7@lock", Summary: "opened",
+	}
+	type outcome struct {
+		res WebhookResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := s.TriggerWebhook(saved.ID, ev)
+		done <- outcome{res: res, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ownership resolution did not start")
+	}
+
+	getDone := make(chan error, 1)
+	go func() {
+		_, err := s.Get(saved.ID)
+		getDone <- err
+	}()
+	select {
+	case err := <-getDone:
+		if err != nil {
+			t.Fatalf("Get during ownership resolution: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		releaseFn()
+		t.Fatal("Scheduler.Get blocked while ownership resolution was running")
+	}
+	releaseFn()
+	select {
+	case out := <-done:
+		if out.err != nil || out.res.Status != string(automations.DeliveryDispatched) || out.res.RouteOutcome != "routed" {
+			t.Fatalf("owned dispatch = (%+v, %v)", out.res, out.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("webhook did not finish after ownership resolution")
+	}
+	if calls := del.calls(); len(calls) != 1 || calls[0].TargetSessionID != "sess-1" {
+		t.Fatalf("delivery calls = %+v", calls)
+	}
+}
+
+func TestExtensionProviderEventPassesLegacyGate(t *testing.T) {
+	del := &fakeDeliverer{}
+	s := New(Config{
+		Dir: t.TempDir(), Starter: newWebhookTestStarter(), Deliver: del,
+		Hold: func() func() { return func() {} },
+	})
+	defer s.Close()
+	ext := uniqueExtensionProvider("phase1-legacy-ext", func(name string) webhook.Provider {
+		return extTestProvider{name: name, label: "Legacy Ext"}
+	})
+	saved, err := s.Save(automations.Automation{
+		Name: "Legacy target", Prompt: "Review.", TriggerMode: automations.TriggerModeWebhook,
+		WebhookProvider: ext, TargetSessionID: "sess-1", DeliveryMode: automations.DeliveryModeNotice,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := automations.WebhookEvent{
+		Provider: ext, Platform: "github", EventType: "pull_request", Action: "merged",
+		Repo: "example/monorepo", URL: "https://github.com/example/monorepo/pull/5", PRNumber: 5,
+		EventKey: ext + "#5", Summary: "extension merged",
+	}
+	res, err := s.TriggerWebhook(saved.ID, ev)
+	if err != nil || res.Status != string(automations.DeliveryDispatched) {
+		t.Fatalf("extension merged event = (%+v, %v)", res, err)
+	}
+	if calls := del.calls(); len(calls) != 1 {
+		t.Fatalf("extension provider event did not deliver: %+v", calls)
+	}
+	builtin := ev
+	builtin.Provider, builtin.EventKey = automations.WebhookProviderGitHub, "github#5"
+	res, err = s.TriggerWebhook(saved.ID, builtin)
+	if err != nil || res.Status != string(automations.DeliverySkipped) {
+		t.Fatalf("built-in merged event = (%+v, %v)", res, err)
+	}
+	if calls := del.calls(); len(calls) != 1 {
+		t.Fatalf("built-in merged event delivered: %+v", calls)
 	}
 }

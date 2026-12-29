@@ -322,7 +322,9 @@ func ParseWebhookEventFor(provider, platform string, headers http.Header, query 
 	if !relevant {
 		return WebhookEvent{}, false, ignoreReason, nil
 	}
-	return normalizeEvent(fromWebhookEvent(wev)), true, ignoreReason, nil
+	ev = fromWebhookEvent(wev)
+	ev.Provider = provider
+	return normalizeEvent(ev), true, ignoreReason, nil
 }
 
 // BodyHash is the SHA-256 of an inbound body, as the recent-body dedupe

@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/kkkk2323/droi/apps/native/pkg/webhook"
 )
 
 func TestNormalizeEventLabelsChangedPathsAndPromptHeader(t *testing.T) {
@@ -236,5 +238,46 @@ func TestOwnedOnlyValidationAndStoreRoundtrip(t *testing.T) {
 	got, err := store.Get(saved.ID)
 	if err != nil || !got.OwnedOnly {
 		t.Fatalf("OwnedOnly roundtrip = (%+v, %v)", got, err)
+	}
+}
+func TestLegacyGateUsesProviderNotPlatform(t *testing.T) {
+	t.Cleanup(ResetWebhookProvidersForTest)
+	if err := RegisterWebhookProvider(testWebhookProvider{
+		name: "phase1-ext", label: "Phase 1 Ext",
+		verify: func(secret string, req webhook.Request) (string, bool) { return "github", true },
+		parse: func(platform string, req webhook.Request) (webhook.Event, bool, string, error) {
+			return webhook.Event{
+				Platform: "github", EventType: "pull_request", Action: "merged",
+				Repo: "example/monorepo", RepoName: "monorepo", PRNumber: 7,
+				URL: "https://github.com/example/monorepo/pull/7", EventKey: "phase1-ext#7",
+				Summary: "extension merged",
+			}, true, "", nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ext, rel, _, err := ParseWebhookEventFor("phase1-ext", "github", http.Header{}, nil, []byte(`{}`))
+	if err != nil || !rel {
+		t.Fatalf("extension parse = (%+v, %v, %v)", ext, rel, err)
+	}
+	if ext.Provider != "phase1-ext" || ext.Platform != "github" || !LegacyWebhookRelevant(ext) {
+		t.Fatalf("extension event was gated: %+v legacy=%v", ext, LegacyWebhookRelevant(ext))
+	}
+
+	h := http.Header{}
+	h.Set("X-GitHub-Event", "pull_request")
+	body := []byte(`{
+		"action": "closed",
+		"number": 7,
+		"repository": {"full_name": "example/monorepo", "name": "monorepo"},
+		"pull_request": {"number": 7, "draft": false, "merged": true, "head": {"ref": "feat/x", "sha": "abc"}, "base": {"ref": "main"}}
+	}`)
+	builtin, rel, _, err := ParseWebhookEventFor(WebhookProviderGitHub, WebhookProviderGitHub, h, nil, body)
+	if err != nil || !rel || builtin.Provider != "github" || builtin.Action != "merged" || LegacyWebhookRelevant(builtin) {
+		t.Fatalf("built-in github event = (%+v, %v, %v) legacy=%v", builtin, rel, err, LegacyWebhookRelevant(builtin))
+	}
+	detected, rel, _, err := ParseWebhookEventFor(WebhookProviderGit, WebhookProviderGitHub, h, nil, body)
+	if err != nil || !rel || detected.Provider != WebhookProviderGit || detected.Action != "merged" || LegacyWebhookRelevant(detected) {
+		t.Fatalf("built-in git auto-detected event = (%+v, %v, %v) legacy=%v", detected, rel, err, LegacyWebhookRelevant(detected))
 	}
 }

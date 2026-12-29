@@ -319,6 +319,132 @@ func TestAgentLastReplyAndReportFeedOwnership(t *testing.T) {
 	}
 }
 
+func TestResolveWebhookOwnershipCrossHostAndPlatform(t *testing.T) {
+	c := newOwnershipTestCoordinator(t)
+	ctx := context.Background()
+	enterpriseRepo := ownershipWorkspaceRepo(t, "git@github.example.com:example/monorepo.git")
+	gitlabRepo := ownershipWorkspaceRepo(t, "https://gitlab.example.com/example/monorepo.git")
+	githubRepo := ownershipWorkspaceRepo(t, "https://github.com/example/monorepo.git")
+	agent := func(id string) []*Agent {
+		return []*Agent{{SessionID: id, Title: id, WorktreePath: ownershipBranchWorktree(t, "feat/cross"), Branch: "feat/cross"}}
+	}
+	c.all = map[string]*Workstream{
+		"ws-enterprise": {ID: "ws-enterprise", Title: "Enterprise", Workspace: enterpriseRepo, Agents: agent("ses-ent")},
+		"ws-gitlab":     {ID: "ws-gitlab", Title: "GitLab", Workspace: gitlabRepo, Agents: agent("ses-gl")},
+	}
+	event := automations.WebhookEvent{
+		Platform: "github", EventType: "pull_request", Action: "opened",
+		Repo: "example/monorepo", RepoURL: "https://github.com/example/monorepo",
+		URL: "https://github.com/example/monorepo/pull/1", PRNumber: 1, SourceBranch: "feat/cross",
+	}
+	if dec := c.ResolveWebhookOwnership(ctx, event); dec.Matched || dec.Reason != ownership.ReasonNotOwned {
+		t.Fatalf("cross-host/public GitHub matched: %+v", dec)
+	}
+	c.all["ws-github"] = &Workstream{ID: "ws-github", Title: "GitHub", Workspace: githubRepo, Agents: agent("ses-gh")}
+	if dec := c.ResolveWebhookOwnership(ctx, event); !dec.Matched || dec.WorkstreamID != "ws-github" || dec.AgentSessionID != "ses-gh" || dec.Reason != ownership.ReasonBranchOwner {
+		t.Fatalf("same-host GitHub branch ownership = %+v", dec)
+	}
+	writeOwnershipTask(t, c, "ws-enterprise", "ent-task",
+		[]gateway.WorkstreamTaskLink{
+			{Type: "session_id", Value: "ses-ent"},
+			{Type: "pr_url", Value: "https://github.example.com/example/monorepo/pull/55"},
+		}, nil)
+	exact := event
+	exact.PRNumber, exact.URL, exact.SourceBranch = 55, "https://github.com/example/monorepo/pull/55", ""
+	if dec := c.ResolveWebhookOwnership(ctx, exact); dec.Matched || dec.Reason != ownership.ReasonNotOwned {
+		t.Fatalf("enterprise exact PR matched public GitHub: %+v", dec)
+	}
+}
+
+func TestResolveWebhookOwnershipArchivedAndListenerPreciseOwnership(t *testing.T) {
+	c := newOwnershipTestCoordinator(t)
+	ctx := context.Background()
+	repo := ownershipWorkspaceRepo(t, "https://github.com/example/monorepo.git")
+	c.all = map[string]*Workstream{
+		"ws-a": {
+			ID: "ws-a", Title: "Payments", Workspace: repo,
+			Agents: []*Agent{
+				{SessionID: "ses-arch", Title: "Old", WorktreePath: ownershipBranchWorktree(t, "feat/old"), Branch: "feat/old", ArchivedAt: "2026-12-28T00:00:00Z"},
+				{SessionID: "ses-listen", Title: "Listener", Branch: "feat/listen", Unattended: true},
+				{SessionID: "ses-active", Title: "Active", WorktreePath: ownershipBranchWorktree(t, "feat/live"), Branch: "feat/live"},
+			},
+		},
+	}
+	writeOwnershipTask(t, c, "ws-a", "task-arch", []gateway.WorkstreamTaskLink{
+		{Type: "session_id", Value: "ses-arch"},
+		{Type: "pr_url", Value: "https://github.com/example/monorepo/pull/301"},
+	}, nil)
+	writeOwnershipTask(t, c, "ws-a", "task-listen", []gateway.WorkstreamTaskLink{
+		{Type: "session_id", Value: "ses-listen"},
+		{Type: "pr_url", Value: "https://github.com/example/monorepo/pull/302"},
+	}, nil)
+	c.ownership.Record(ownership.Entry{
+		Repo:           ownership.RepoRef{Platform: "github", NativeKey: "example/monorepo", URLSlug: "github.com/example/monorepo", Host: "github.com"},
+		PRNumber:       303,
+		WorkstreamID:   "ws-a",
+		AgentSessionID: "ses-arch",
+		Source:         ownership.SourceTask,
+		TaskID:         "manual-303",
+	})
+	for _, pr := range []int{301, 302, 303} {
+		ev := automations.WebhookEvent{
+			Platform: "github", EventType: "issue_comment", Action: "comment",
+			Repo: "example/monorepo", RepoURL: "https://github.com/example/monorepo",
+			URL: "https://github.com/example/monorepo/pull/" + itoa(pr), PRNumber: pr,
+		}
+		dec := c.ResolveWebhookOwnership(ctx, ev)
+		if !dec.Matched || dec.WorkstreamID != "ws-a" || dec.AgentSessionID != "" || dec.Reason != ownership.ReasonPROwner {
+			t.Fatalf("PR %d archived/listener ownership = %+v", pr, dec)
+		}
+	}
+}
+
+func TestResolveWebhookOwnershipArchivedWorkstreamBlocksBranchFallback(t *testing.T) {
+	c := newOwnershipTestCoordinator(t)
+	ctx := context.Background()
+	repo := ownershipWorkspaceRepo(t, "https://github.com/example/monorepo.git")
+	c.all = map[string]*Workstream{
+		"ws-old": {
+			ID: "ws-old", Title: "Old", Workspace: repo, ArchivedAt: "2026-12-28T00:00:00Z",
+			Agents: []*Agent{{SessionID: "ses-old", Title: "Old", Branch: "feat/other"}},
+		},
+		"ws-b": {
+			ID: "ws-b", Title: "Active", Workspace: repo,
+			Agents: []*Agent{{SessionID: "ses-b", Title: "Same", WorktreePath: ownershipBranchWorktree(t, "feat/same"), Branch: "feat/same"}},
+		},
+	}
+	writeOwnershipTask(t, c, "ws-old", "arch-task",
+		[]gateway.WorkstreamTaskLink{{Type: "pr_url", Value: "https://github.com/example/monorepo/pull/303"}}, nil)
+	event := automations.WebhookEvent{
+		Platform: "github", EventType: "pull_request", Action: "opened",
+		Repo: "example/monorepo", RepoURL: "https://github.com/example/monorepo",
+		URL: "https://github.com/example/monorepo/pull/303", PRNumber: 303, SourceBranch: "feat/same",
+	}
+	if dec := c.ResolveWebhookOwnership(ctx, event); dec.Matched || dec.Reason != ownership.ReasonWorkstreamArchived {
+		t.Fatalf("archived task PR fell through to active branch: %+v", dec)
+	}
+	c.ownership.Record(ownership.Entry{
+		Repo:     ownership.RepoRef{Platform: "github", NativeKey: "example/monorepo", URLSlug: "github.com/example/monorepo", Host: "github.com"},
+		PRNumber: 305, WorkstreamID: "ws-old", Source: ownership.SourceTask, TaskID: "old-store-305",
+	})
+	event.PRNumber, event.URL = 305, "https://github.com/example/monorepo/pull/305"
+	if dec := c.ResolveWebhookOwnership(ctx, event); dec.Matched || dec.Reason != ownership.ReasonWorkstreamArchived {
+		t.Fatalf("archived store PR fell through to active branch: %+v", dec)
+	}
+
+	writeOwnershipTask(t, c, "ws-old", "arch-task-304",
+		[]gateway.WorkstreamTaskLink{{Type: "pr_url", Value: "https://github.com/example/monorepo/pull/304"}}, nil)
+	writeOwnershipTask(t, c, "ws-b", "active-task-304",
+		[]gateway.WorkstreamTaskLink{
+			{Type: "session_id", Value: "ses-b"},
+			{Type: "pr_url", Value: "https://github.com/example/monorepo/pull/304"},
+		}, nil)
+	event.PRNumber, event.URL = 304, "https://github.com/example/monorepo/pull/304"
+	if dec := c.ResolveWebhookOwnership(ctx, event); !dec.Matched || dec.WorkstreamID != "ws-b" || dec.AgentSessionID != "ses-b" || dec.Reason != ownership.ReasonPROwner {
+		t.Fatalf("active exact PR did not outrank archived copy: %+v", dec)
+	}
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

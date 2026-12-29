@@ -161,31 +161,51 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 		d.RouteWorkstreamID, d.RouteAgentSessionID = routeWorkstreamID, routeAgentSessionID
 	}
 	if a.OwnedOnly {
+		// Ownership resolution scans Tasks and may write ownership.json. Do it
+		// outside Scheduler's global lock; re-read the Automation afterwards
+		// so close/delete/config changes during resolution stay safe.
+		s.unlock(false)
 		decision := ownership.Decision{Reason: ownership.ReasonOwnershipUnavailable}
 		if s.cfg.Ownership != nil {
 			decision = s.cfg.Ownership(ctx, ev)
 		}
-		targetWS := s.targetWorkstream(a.TargetSessionID)
-		owned := decision.Matched && targetWS != "" && decision.WorkstreamID == targetWS
-		reason := decision.Reason
-		if reason == "" {
-			if decision.Matched {
-				reason = ownership.ReasonPROwner
-			} else {
-				reason = ownership.ReasonNotOwned
-			}
+		s.mu.Lock()
+		if s.stopped {
+			s.unlock(false)
+			return WebhookResult{}, ErrUnavailable
 		}
-		if !owned {
-			if decision.Matched && decision.WorkstreamID != targetWS {
-				reason = ownership.ReasonNotOwned
-			}
-			d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryFiltered, ownershipFilteredReason(reason), ev.EventKey, ev.Summary)
-			d.RouteOutcome, d.RouteReason = "filtered", reason
-			return record(d), nil
+		a, err = s.store.Get(id)
+		if err != nil {
+			s.unlock(false)
+			return WebhookResult{}, err
 		}
-		routeOutcome, routeReason = "routed", reason
-		routeWorkstreamID, routeAgentSessionID = decision.WorkstreamID, decision.AgentSessionID
-		routeTarget = routeTargetText(decision)
+		if !a.IsWebhook() {
+			s.unlock(false)
+			return WebhookResult{}, ErrNotWebhook
+		}
+		if a.OwnedOnly {
+			targetWS := s.targetWorkstream(a.TargetSessionID)
+			owned := decision.Matched && targetWS != "" && decision.WorkstreamID == targetWS
+			reason := decision.Reason
+			if reason == "" {
+				if decision.Matched {
+					reason = ownership.ReasonPROwner
+				} else {
+					reason = ownership.ReasonNotOwned
+				}
+			}
+			if !owned {
+				if decision.Matched && decision.WorkstreamID != targetWS {
+					reason = ownership.ReasonNotOwned
+				}
+				d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryFiltered, ownershipFilteredReason(reason), ev.EventKey, ev.Summary)
+				d.RouteOutcome, d.RouteReason = "filtered", reason
+				return record(d), nil
+			}
+			routeOutcome, routeReason = "routed", reason
+			routeWorkstreamID, routeAgentSessionID = decision.WorkstreamID, decision.AgentSessionID
+			routeTarget = routeTargetText(decision)
+		}
 	}
 	if ev.EventKey != "" && s.isSeenLocked(id, ev.EventKey) {
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDeduped, "event already processed", ev.EventKey, ev.Summary)
@@ -275,6 +295,8 @@ func ownershipFilteredReason(reason string) string {
 		return "ambiguous PR owner"
 	case ownership.ReasonAmbiguousBranchOwner:
 		return "ambiguous branch owner"
+	case ownership.ReasonWorkstreamArchived:
+		return "workstream is archived"
 	case ownership.ReasonOwnershipUnavailable:
 		return "ownership index is not available"
 	case "":

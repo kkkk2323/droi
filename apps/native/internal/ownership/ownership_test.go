@@ -140,7 +140,7 @@ func TestStorePersistsAndPreservesFields(t *testing.T) {
 		t.Fatalf("entries = %+v", entries)
 	}
 	got := entries[0]
-	if got.TaskID != "pr-task-1" || got.URL != entry.URL || got.Source != SourceBranch || got.SourceBranch != "feat/pay" {
+	if got.TaskID != "pr-task-1" || got.URL != entry.URL || got.Source != SourceTask || got.SourceBranch != "feat/pay" {
 		t.Fatalf("refresh lost fields: %+v", got)
 	}
 	if got.UpdatedAt != now.Format(time.RFC3339) {
@@ -221,5 +221,110 @@ func TestTrimEntriesCapsGlobalAndPerWorkstream(t *testing.T) {
 		if e.UpdatedAt < at(8) {
 			t.Fatalf("global eviction kept an old entry: %+v", e)
 		}
+	}
+}
+
+func TestMatchesRejectsCrossHostAndCrossPlatform(t *testing.T) {
+	enterprise := RepoRef{Platform: "github", NativeKey: "example/monorepo", URLSlug: "github.example.com/example/monorepo", Host: "github.example.com"}
+	public := RepoRef{Platform: "github", NativeKey: "example/monorepo", URLSlug: "github.com/example/monorepo", Host: "github.com"}
+	gitlab := RepoRef{URLSlug: "gitlab.example.com/example/monorepo", Host: "gitlab.example.com"}
+	if Matches(enterprise, public) {
+		t.Fatal("enterprise and public GitHub matched on NativeKey")
+	}
+	if Matches(public, gitlab) {
+		t.Fatal("public GitHub matched a GitLab host with the same path")
+	}
+	if Matches(RepoRef{Platform: "github", NativeKey: "example/monorepo"}, gitlab) {
+		t.Fatal("GitHub NativeKey without a host bridged to a GitLab URLSlug")
+	}
+	if Matches(RepoRef{Platform: "github", NativeKey: "example/monorepo", Host: "github.com"}, gitlab) {
+		t.Fatal("GitHub NativeKey bridged across hosts")
+	}
+	if Matches(RepoRef{Platform: "github", NativeKey: "example/monorepo"}, RepoRef{Platform: "gitlab", URLSlug: "gitlab.example.com/example/monorepo"}) {
+		t.Fatal("GitHub NativeKey bridged to a GitLab platform ref")
+	}
+	if !Matches(public, RepoRef{URLSlug: "github.com/example/monorepo", Host: "github.com"}) {
+		t.Fatal("same-host GitHub remote should match")
+	}
+}
+
+func TestStoreRecordDoesNotDowngradeSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ownership.json")
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	store := Open(path, func() time.Time { return now }, nil)
+	repo := RepoRef{Platform: "github", NativeKey: "example/monorepo", URLSlug: "github.com/example/monorepo", Host: "github.com"}
+	task := Entry{
+		Repo: repo, PRNumber: 9, URL: "https://github.com/example/monorepo/pull/9",
+		WorkstreamID: "ws-a", AgentSessionID: "ses-a", TaskID: "pr-task-9", Source: SourceTask,
+	}
+	if !store.Record(task) {
+		t.Fatal("task Record = false")
+	}
+	now = now.Add(time.Minute)
+	report := Entry{
+		Repo: repo, PRNumber: 9, URL: task.URL,
+		WorkstreamID: "ws-a", AgentSessionID: "ses-a", Source: SourceReport,
+	}
+	if store.Record(report) {
+		t.Fatal("lower-priority report changed the task entry")
+	}
+	entries := store.Entries()
+	if len(entries) != 1 || entries[0].Source != SourceTask || entries[0].TaskID != "pr-task-9" {
+		t.Fatalf("report downgraded task entry: %+v", entries)
+	}
+	now = now.Add(time.Minute)
+	if !store.RecordOwned(Entry{
+		Repo: repo, PRNumber: 9, WorkstreamID: "ws-a", AgentSessionID: "ses-a",
+		Source: SourceBranch, SourceBranch: "feat/pay",
+	}) {
+		t.Fatal("RecordOwned refresh = false")
+	}
+	entries = store.Entries()
+	if entries[0].Source != SourceTask || entries[0].TaskID != "pr-task-9" || entries[0].UpdatedAt != now.Format(time.RFC3339) {
+		t.Fatalf("RecordOwned downgraded source or failed refresh: %+v", entries[0])
+	}
+	if entries[0].SourceBranch != "feat/pay" {
+		t.Fatalf("RecordOwned did not fill source branch: %+v", entries[0])
+	}
+
+	// A stronger Task source upgrades an existing report record.
+	reportOnly := Entry{
+		Repo: RepoRef{Platform: "github", NativeKey: "example/monorepo"}, PRNumber: 10,
+		WorkstreamID: "ws-a", AgentSessionID: "ses-a", Source: SourceReport,
+	}
+	if !store.Record(reportOnly) {
+		t.Fatal("report-only Record = false")
+	}
+	taskUpgrade := reportOnly
+	taskUpgrade.Source, taskUpgrade.TaskID = SourceTask, "pr-task-10"
+	if !store.Record(taskUpgrade) {
+		t.Fatal("task upgrade Record = false")
+	}
+	var upgraded Entry
+	for _, e := range store.Entries() {
+		if e.PRNumber == 10 {
+			upgraded = e
+		}
+	}
+	if upgraded.Source != SourceTask || upgraded.TaskID != "pr-task-10" {
+		t.Fatalf("task did not upgrade report: %+v", upgraded)
+	}
+}
+
+func TestRenameReplacesExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	from, to := filepath.Join(dir, "from"), filepath.Join(dir, "to")
+	if err := os.WriteFile(from, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(to, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(to)
+	if err != nil || string(b) != "new" {
+		t.Fatalf("renamed file = %q err=%v", b, err)
 	}
 }
