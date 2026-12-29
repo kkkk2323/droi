@@ -138,7 +138,15 @@ func routeRepoFromGateway(v gateway.RepoRefView) automations.RepoRef {
 		}
 		*field = ""
 		if ref.URLSlug == "" {
-			ref.URLSlug, ref.Host = parsed.URLSlug, parsed.Host
+			ref.URLSlug = parsed.URLSlug
+			if ref.Host == "" {
+				ref.Host = parsed.Host
+			}
+			if ref.NativeKey == "" && parsed.NativeKey != "" {
+				ref.NativeKey = parsed.NativeKey
+			}
+		} else if ref.Host == "" {
+			ref.Host = parsed.Host
 		}
 		if ref.Platform == "" {
 			ref.Platform = parsed.Platform

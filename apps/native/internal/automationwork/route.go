@@ -89,6 +89,51 @@ func routeQuotaKey(id, workstreamID string) string {
 	return id + "\x00" + workstreamID
 }
 
+func routeInFlightKey(ev automations.WebhookEvent, bodyHash string) string {
+	if ev.EventKey != "" {
+		return "e:" + ev.EventKey
+	}
+	if bodyHash != "" {
+		return "b:" + bodyHash
+	}
+	return ""
+}
+
+func (s *Scheduler) routeInFlightLocked(id, key string) bool {
+	if key == "" {
+		return false
+	}
+	return s.routeInFlight[id][key] > 0
+}
+
+func (s *Scheduler) addRouteInFlightLocked(id, key string) {
+	if key == "" {
+		return
+	}
+	if s.routeInFlight[id] == nil {
+		s.routeInFlight[id] = map[string]int{}
+	}
+	s.routeInFlight[id][key]++
+}
+
+func (s *Scheduler) clearRouteInFlight(id, key string) {
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	if m := s.routeInFlight[id]; m != nil {
+		if m[key] <= 1 {
+			delete(m, key)
+		} else {
+			m[key]--
+		}
+		if len(m) == 0 {
+			delete(s.routeInFlight, id)
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *Scheduler) routeTargetCoolingDownLocked(id, targetWS string, now time.Time) bool {
 	if targetWS == "" {
 		return false
@@ -314,21 +359,13 @@ func (s *Scheduler) triggerRouteWebhook(ctx context.Context, id string, ev autom
 			d.RouteOutcome, d.RouteReason = "filtered", why
 			return record(d), nil
 		}
-		if s.routeTargetCoolingDownLocked(id, decision.Target.WorkstreamID, now) {
-			why := automations.RouteReasonTargetCoolingDown
-			d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryFiltered, routeFilteredReason(why), ev.EventKey, ev.Summary)
-			d.RouteOutcome, d.RouteReason = "filtered", why
-			d.RouteTarget = routeTargetLabel(decision.Target)
-			d.RouteWorkstreamID = decision.Target.WorkstreamID
-			d.RouteAgentSessionID = decision.Target.AgentSessionID
-			return record(d), nil
-		}
-		if ev.EventKey != "" && s.isSeenLocked(id, ev.EventKey) {
+		inFlightKey := routeInFlightKey(ev, bodyHash)
+		if ev.EventKey != "" && (s.isSeenLocked(id, ev.EventKey) || s.routeInFlightLocked(id, inFlightKey)) {
 			d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDeduped, "event already processed", ev.EventKey, ev.Summary)
 			applyRouted(&d, decision.Reason)
 			return record(d), nil
 		}
-		if ev.EventKey == "" && bodyHash != "" && s.isRecentBodyLocked(id, bodyHash) {
+		if ev.EventKey == "" && bodyHash != "" && (s.isRecentBodyLocked(id, bodyHash) || s.routeInFlightLocked(id, inFlightKey)) {
 			d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryDeduped, "duplicate payload", ev.EventKey, ev.Summary)
 			applyRouted(&d, decision.Reason)
 			return record(d), nil
@@ -349,6 +386,15 @@ func (s *Scheduler) triggerRouteWebhook(ctx context.Context, id string, ev autom
 			applyRouted(&d, decision.Reason)
 			return record(d), nil
 		}
+		if s.routeTargetCoolingDownLocked(id, decision.Target.WorkstreamID, now) {
+			why := automations.RouteReasonTargetCoolingDown
+			d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryFiltered, routeFilteredReason(why), ev.EventKey, ev.Summary)
+			d.RouteOutcome, d.RouteReason = "filtered", why
+			d.RouteTarget = routeTargetLabel(decision.Target)
+			d.RouteWorkstreamID = decision.Target.WorkstreamID
+			d.RouteAgentSessionID = decision.Target.AgentSessionID
+			return record(d), nil
+		}
 		d := s.newDeliveryLocked(a, automations.TriggerWebhook, automations.DeliveryQueued, "", ev.EventKey, ev.Summary)
 		applyRouted(&d, decision.Reason)
 		if !s.beginWorkLocked() {
@@ -358,9 +404,10 @@ func (s *Scheduler) triggerRouteWebhook(ctx context.Context, id string, ev autom
 		s.saveDeliveryLocked(id, d)
 		s.incrementHourLocked(quotaKey, now)
 		s.incrementDayLocked(quotaKey, now)
-		s.markWebhookRecordedLocked(id, ev.EventKey, bodyHash, hasBody)
+		s.addRouteInFlightLocked(id, inFlightKey)
 		s.unlock(true)
 		defer s.wg.Done()
+		defer s.clearRouteInFlight(id, inFlightKey)
 		evCopy := ev
 		return s.deliverTarget(ctx, a, d, &evCopy, bodyHash, hasBody), nil
 	}

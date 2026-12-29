@@ -97,15 +97,23 @@ type RouteFallbackRule struct {
 func NormalizeRepoRef(r RepoRef) RepoRef {
 	r.Platform = strings.ToLower(strings.TrimSpace(r.Platform))
 	r.Host = strings.ToLower(strings.TrimSpace(r.Host))
-	if slug, host, ok := repoLocation(r.URLSlug); ok {
-		r.URLSlug, r.Host = slug, host
+	if slug, locHost, ok := repoLocation(r.URLSlug); ok {
+		r.URLSlug = slug
+		if r.Host == "" {
+			r.Host = locHost
+		}
 	} else {
 		r.URLSlug = strings.ToLower(strings.Trim(strings.TrimSpace(r.URLSlug), "/"))
 	}
 	if raw := strings.TrimSpace(r.NativeKey); raw != "" {
-		if slug, host, ok := repoLocation(raw); ok {
+		if slug, locHost, ok := repoLocation(raw); ok {
 			if r.URLSlug == "" {
-				r.URLSlug, r.Host = slug, host
+				r.URLSlug = slug
+				if r.Host == "" {
+					r.Host = locHost
+				}
+			} else if r.Host == "" {
+				r.Host = locHost
 			}
 			r.NativeKey = ""
 		} else {
@@ -330,11 +338,33 @@ func ValidateRouteConfig(route RouteConfig) error {
 			return invalid("route repository is not valid")
 		}
 	}
-	if repo.NativeKey == "" && repo.URLSlug == "" {
-		return invalid("a repository router needs a repository")
-	}
-	if repo.URLSlug != "" && !strings.Contains(repo.URLSlug, "/") {
-		return invalid("route repository URL must be a host and path")
+	if repo.URLSlug != "" {
+		slugHost, ok := validRouteRepoSlug(repo.URLSlug)
+		if !ok {
+			return invalid("route repository URL must be a valid host/path")
+		}
+		if repo.Host != "" && !strings.EqualFold(repo.Host, slugHost) {
+			return invalid("route repository host does not match its URL")
+		}
+		if repo.NativeKey != "" && strings.Contains(repo.NativeKey, "/") {
+			_, path, _ := strings.Cut(repo.URLSlug, "/")
+			if path != repo.NativeKey {
+				return invalid("route repository native key does not match its URL")
+			}
+		}
+	} else {
+		if repo.NativeKey == "" {
+			return invalid("a repository router needs a repository")
+		}
+		if strings.Contains(repo.NativeKey, "://") || strings.ContainsAny(repo.NativeKey, "@\\") {
+			return invalid("route repository native key is not valid")
+		}
+		if repo.Host == "" {
+			return invalid("route repository needs a host")
+		}
+		if !validRouteHost(repo.Host) {
+			return invalid("route repository host is not valid")
+		}
 	}
 	switch route.LifecycleMode {
 	case "", DeliveryModeNotice, DeliveryModeWake:
@@ -414,6 +444,54 @@ func ValidateRouteConfig(route RouteConfig) error {
 
 func hasControlRune(s string) bool {
 	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
+}
+
+// validRouteRepoSlug reports whether slug is a normalized host/path with a
+// valid host and at least one non-empty repository path segment.
+func validRouteRepoSlug(slug string) (host string, ok bool) {
+	if slug == "" || strings.Contains(slug, "://") || strings.ContainsAny(slug, " @\\") {
+		return "", false
+	}
+	parts := strings.Split(slug, "/")
+	if len(parts) < 2 {
+		return "", false
+	}
+	host = strings.ToLower(parts[0])
+	if !validRouteHost(host) {
+		return "", false
+	}
+	for _, part := range parts[1:] {
+		if part == "" || part == "." || part == ".." {
+			return "", false
+		}
+	}
+	return host, true
+}
+
+// validRouteHost requires a real DNS-style host (or localhost), so a bare
+// owner/repo slug is never mistaken for host/path.
+func validRouteHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	if !strings.Contains(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func validRouteRuleID(id string) bool {

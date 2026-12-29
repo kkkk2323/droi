@@ -280,7 +280,11 @@ type Scheduler struct {
 	// Both are in memory only and are cleared on success or restart.
 	routeTargetFailures map[string]map[string]int
 	routeTargetCooldown map[string]map[string]time.Time
-	autoPaused          []autoPausedNotice
+	// routeInFlight counts route deliveries in progress by router and dedupe
+	// key, so concurrent duplicate events dedupe without writing seen state
+	// until the delivery outcome is admitted or finally failed.
+	routeInFlight map[string]map[string]int
+	autoPaused    []autoPausedNotice
 }
 
 type cachedRegexp struct {
@@ -386,6 +390,7 @@ func New(cfg Config) *Scheduler {
 		failureCounts:       map[string]int{},
 		routeTargetFailures: map[string]map[string]int{},
 		routeTargetCooldown: map[string]map[string]time.Time{},
+		routeInFlight:       map[string]map[string]int{},
 	}
 	s.mu.Lock()
 	st, err := s.store.State()
@@ -1386,6 +1391,7 @@ func (s *Scheduler) Delete(id string) error {
 		delete(s.failureCounts, id)
 		delete(s.routeTargetFailures, id)
 		delete(s.routeTargetCooldown, id)
+		delete(s.routeInFlight, id)
 		prefix := id + "\x00"
 		for k := range s.hourCounts {
 			if strings.HasPrefix(k, prefix) {

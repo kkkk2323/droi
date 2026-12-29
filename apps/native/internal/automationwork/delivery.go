@@ -140,7 +140,9 @@ func (s *Scheduler) updateDeliveryLocked(id, deliveryID, status, reason, session
 				s.noteRouteTargetSuccessLocked(id, d.RouteWorkstreamID)
 				changed = true
 			case automations.DeliveryFailed:
-				if d.Reason != "host_stopped" {
+				// host_stopped and daemon_unavailable are Host/Daemon-wide
+				// conditions, not failures of this target Workstream.
+				if d.Reason != "host_stopped" && d.Reason != "daemon_unavailable" {
 					s.noteRouteTargetFailureLocked(id, d.RouteWorkstreamID, s.cfg.Now())
 					changed = true
 				}

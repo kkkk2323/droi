@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/internal/automationwork"
@@ -142,19 +143,37 @@ func (c *Coordinator) missingOwnerRoute(ws ownershipWorkstreamView, mode, reason
 	return c.routeOrchestrator(ws, mode, reason)
 }
 
-func (c *Coordinator) routeTitleRegexp(expr string) (*regexp.Regexp, bool) {
-	if expr == "" {
-		return nil, true
-	}
-	if v, ok := c.routeRegex.Load(expr); ok {
-		return v.(*regexp.Regexp), true
+const maxRouteTitleRegexCache = 256
+
+// routeRegexCache bounds compiled fallback TitleRegex values so repeated
+// configuration edits cannot grow the cache without limit.
+type routeRegexCache struct {
+	mu    sync.Mutex
+	items map[string]*regexp.Regexp
+}
+
+func (c *routeRegexCache) getOrCompile(expr string) (*regexp.Regexp, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if re, ok := c.items[expr]; ok {
+		return re, true
 	}
 	re, err := regexp.Compile(expr)
 	if err != nil {
 		return nil, false
 	}
-	c.routeRegex.Store(expr, re)
+	if c.items == nil || len(c.items) >= maxRouteTitleRegexCache {
+		c.items = make(map[string]*regexp.Regexp, maxRouteTitleRegexCache)
+	}
+	c.items[expr] = re
 	return re, true
+}
+
+func (c *Coordinator) routeTitleRegexp(expr string) (*regexp.Regexp, bool) {
+	if expr == "" {
+		return nil, true
+	}
+	return c.routeRegex.getOrCompile(expr)
 }
 
 func findAgentByRef(ws ownershipWorkstreamView, ref string) (ownershipAgentView, bool) {

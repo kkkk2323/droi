@@ -76,7 +76,7 @@ type Coordinator struct {
 	cfg        Config
 	links      *lineage
 	ownership  *ownership.Store
-	routeRegex sync.Map
+	routeRegex routeRegexCache
 
 	// branches is held while a new agent's branch is chosen.
 	branches sync.Mutex
