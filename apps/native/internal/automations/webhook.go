@@ -40,6 +40,9 @@ If no ` + "`## Webhook Event`" + ` header is present (for example when started m
 
 // WebhookEvent is a normalized inbound webhook event ready to inject into a run.
 type WebhookEvent struct {
+	// Provider is the configured provider name that parsed the event. Built-in
+	// names use the legacy trigger gate; extension providers pass through.
+	Provider     string
 	Platform     string
 	EventType    string
 	Action       string
@@ -54,6 +57,13 @@ type WebhookEvent struct {
 	URL          string
 	CommentBody  string
 	RawPayload   string
+	// RepoURL is an optional repository root or clone URL from the provider
+	// payload, used to normalize RepoRef.URLSlug.
+	RepoURL string
+	// Labels and ChangedPaths are optional provider metadata, cleaned and
+	// bounded by normalizeEvent before routing or display.
+	Labels       []string
+	ChangedPaths []string
 
 	// PRKey identifies a single pull request for per-PR coalescing/serialization.
 	PRKey string
@@ -61,6 +71,116 @@ type WebhookEvent struct {
 	EventKey string
 	// Summary is a concise one-line description shown in the Runs list.
 	Summary string
+}
+
+// Bounds for optional provider metadata fields.
+const (
+	MaxWebhookLabels            = 50
+	MaxWebhookLabelRunes        = 100
+	MaxWebhookChangedPaths      = 200
+	MaxWebhookChangedPathRunes  = 500
+	MaxWebhookChangedPathsBytes = 16 << 10
+)
+
+// EventClass is a provider-neutral semantic class used for routing decisions.
+type EventClass string
+
+const (
+	EventClassLifecycle    EventClass = "lifecycle"
+	EventClassActionablePR EventClass = "actionable_pr"
+	EventClassDiscussion   EventClass = "discussion"
+	EventClassUnhandled    EventClass = "unhandled"
+)
+
+// Class returns ev's semantic class from its normalized EventType and Action.
+func (ev WebhookEvent) Class() EventClass {
+	action := strings.ToLower(strings.TrimSpace(ev.Action))
+	eventType := strings.ToLower(strings.TrimSpace(ev.EventType))
+	switch eventType {
+	case "pull_request", "merge_request":
+		switch action {
+		case "merged", "closed":
+			return EventClassLifecycle
+		case "opened", "reopened", "ready_for_review", "synchronize", "push_update", "open", "reopen", "conflict", "checks_failed":
+			return EventClassActionablePR
+		}
+	case "issue_comment", "note", "pull_request_review", "review", "merge_request_review":
+		switch action {
+		case "comment", "submitted", "created", "review", "reviewed":
+			return EventClassDiscussion
+		}
+		if eventType == "issue_comment" || eventType == "note" {
+			return EventClassDiscussion
+		}
+	}
+	return EventClassUnhandled
+}
+
+// LegacyWebhookRelevant reports whether a non-route Automation should receive
+// ev. Built-in GitHub and Codeup events added after this phase (lifecycle,
+// review, check, conflict) are not delivered to legacy Automations so their
+// trigger set stays unchanged. Generic and extension providers keep their
+// previous pass-through behavior.
+func LegacyWebhookRelevant(ev WebhookEvent) bool {
+	provider := strings.ToLower(strings.TrimSpace(ev.Provider))
+	switch provider {
+	case WebhookProviderGit:
+		return legacyPlatformRelevant(strings.ToLower(strings.TrimSpace(ev.Platform)), ev)
+	case WebhookProviderGitHub:
+		return legacyGitHubRelevant(ev)
+	case WebhookProviderCodeup:
+		return legacyCodeupRelevant(ev)
+	case WebhookProviderGeneric:
+		return true
+	case "":
+		// Events built directly by tests or old callers carry no provider.
+		return legacyPlatformRelevant(strings.ToLower(strings.TrimSpace(ev.Platform)), ev)
+	default:
+		// Extension providers keep their previous pass-through behavior even
+		// when they report Platform "github" or "codeup".
+		return true
+	}
+}
+
+func legacyPlatformRelevant(platform string, ev WebhookEvent) bool {
+	switch platform {
+	case WebhookProviderGitHub:
+		return legacyGitHubRelevant(ev)
+	case WebhookProviderCodeup:
+		return legacyCodeupRelevant(ev)
+	default:
+		return true
+	}
+}
+
+func legacyGitHubRelevant(ev WebhookEvent) bool {
+	switch ev.EventType {
+	case "pull_request":
+		switch ev.Action {
+		case "opened", "reopened", "ready_for_review", "synchronize":
+			return true
+		}
+		return false
+	case "issue_comment":
+		return true
+	default:
+		return false
+	}
+}
+
+func legacyCodeupRelevant(ev WebhookEvent) bool {
+	switch ev.EventType {
+	case "merge_request":
+		switch ev.Action {
+		case "open", "reopen", "push_update":
+			return true
+		}
+		return false
+	case "note":
+		return true
+	default:
+		return false
+	}
 }
 
 // Coalesceable reports whether newer pushes on the same PR may replace ev
@@ -127,7 +247,83 @@ func escapeEventData(s string) string {
 	return strings.ReplaceAll(s, "```", "``\\`")
 }
 
+func cutRunes(s string, n int) string {
+	if n <= 0 || s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
+// normalizeLabels cleans optional labels: single-line, at most 100 runes,
+// deduplicated case-insensitively, capped at 50 entries.
+func normalizeLabels(labels []string) []string {
+	if len(labels) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(labels))
+	seen := map[string]bool{}
+	for _, raw := range labels {
+		if len(out) >= MaxWebhookLabels {
+			break
+		}
+		s := cutRunes(oneLine(raw), MaxWebhookLabelRunes)
+		if s == "" {
+			continue
+		}
+		key := strings.ToLower(s)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// normalizeChangedPaths cleans optional changed paths: slash-separated, no
+// leading "./", at most 500 runes each, 200 entries, and 16 KiB total.
+func normalizeChangedPaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(paths))
+	seen := map[string]bool{}
+	total := 0
+	for _, raw := range paths {
+		if len(out) >= MaxWebhookChangedPaths {
+			break
+		}
+		s := strings.ReplaceAll(raw, "\\", "/")
+		s = cutRunes(oneLine(s), MaxWebhookChangedPathRunes)
+		s = strings.TrimSpace(s)
+		for strings.HasPrefix(s, "./") {
+			s = strings.TrimPrefix(s, "./")
+		}
+		if s == "" || seen[s] {
+			continue
+		}
+		if total+len(s) > MaxWebhookChangedPathsBytes {
+			break
+		}
+		total += len(s)
+		seen[s] = true
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func normalizeEvent(ev WebhookEvent) WebhookEvent {
+	ev.Provider = strings.ToLower(cut(oneLine(ev.Provider), 80))
 	ev.Platform = cut(oneLine(ev.Platform), 80)
 	ev.EventType = cut(oneLine(ev.EventType), 100)
 	ev.Action = cut(oneLine(ev.Action), 100)
@@ -139,6 +335,9 @@ func normalizeEvent(ev WebhookEvent) WebhookEvent {
 	ev.TargetBranch = cut(oneLine(ev.TargetBranch), 200)
 	ev.HeadSHA = cut(oneLine(ev.HeadSHA), 100)
 	ev.URL = cut(oneLine(ev.URL), 500)
+	ev.RepoURL = cut(oneLine(ev.RepoURL), 500)
+	ev.Labels = normalizeLabels(ev.Labels)
+	ev.ChangedPaths = normalizeChangedPaths(ev.ChangedPaths)
 	ev.Summary = cut(oneLine(ev.Summary), 200)
 	ev.EventKey = cut(oneLine(ev.EventKey), 200)
 	ev.PRKey = cut(oneLine(ev.PRKey), 200)
@@ -212,6 +411,15 @@ func (ev WebhookEvent) PromptHeader() string {
 	write("target_branch", ev.TargetBranch)
 	write("head_sha", ev.HeadSHA)
 	write("url", ev.URL)
+	if ev.RepoURL != "" && ev.RepoURL != ev.URL {
+		write("repo_url", ev.RepoURL)
+	}
+	if len(ev.Labels) > 0 {
+		write("labels", strings.Join(ev.Labels, ", "))
+	}
+	if len(ev.ChangedPaths) > 0 {
+		write("changed_paths", strings.Join(ev.ChangedPaths, ", "))
+	}
 	write("summary", ev.Summary)
 	write("event_key", ev.EventKey)
 	if strings.TrimSpace(ev.CommentBody) != "" {
@@ -309,7 +517,7 @@ func containsReviewMention(text string) bool {
 
 // ParseWebhookEvent normalizes a verified webhook payload into a WebhookEvent.
 // When relevant is false and err is nil, the event is intentionally ignored
-// (e.g. ping, draft PR, merged/closed PR, or unrelated comment). Built-in
+// (e.g. ping, draft/WIP change request, or unrelated comment). Built-in
 // platforms double as their provider names; use ParseWebhookEventFor for an
 // extension provider.
 func ParseWebhookEvent(platform string, headers http.Header, body []byte) (ev WebhookEvent, relevant bool, ignoreReason string, err error) {
@@ -330,8 +538,12 @@ func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 				Title   string `json:"title"`
 				HTMLURL string `json:"html_url"`
 				Draft   bool   `json:"draft"`
+				Merged  bool   `json:"merged"`
 				State   string `json:"state"`
-				User    struct {
+				Labels  []struct {
+					Name string `json:"name"`
+				} `json:"labels"`
+				User struct {
 					Login string `json:"login"`
 				} `json:"user"`
 				Head struct {
@@ -345,6 +557,7 @@ func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 			Repository struct {
 				FullName string `json:"full_name"`
 				Name     string `json:"name"`
+				HTMLURL  string `json:"html_url"`
 			} `json:"repository"`
 		}
 		if err := json.Unmarshal(body, &p); err != nil {
@@ -353,8 +566,15 @@ func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 		if p.PullRequest.Draft {
 			return WebhookEvent{}, false, "draft pull request", nil
 		}
+		action := p.Action
 		switch p.Action {
 		case "opened", "reopened", "ready_for_review", "synchronize":
+		case "closed":
+			if p.PullRequest.Merged {
+				action = "merged"
+			} else {
+				action = "closed"
+			}
 		default:
 			return WebhookEvent{}, false, "ignored pull_request action " + p.Action, nil
 		}
@@ -371,12 +591,17 @@ func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 		if p.PullRequest.Head.SHA != "" {
 			eventKey = prKey + "@" + p.PullRequest.Head.SHA
 		}
+		labels := make([]string, 0, len(p.PullRequest.Labels))
+		for _, l := range p.PullRequest.Labels {
+			labels = append(labels, l.Name)
+		}
 		return WebhookEvent{
 			Platform:     WebhookProviderGitHub,
 			EventType:    "pull_request",
-			Action:       p.Action,
+			Action:       action,
 			Repo:         repo,
 			RepoName:     p.Repository.Name,
+			RepoURL:      p.Repository.HTMLURL,
 			PRNumber:     num,
 			Title:        p.PullRequest.Title,
 			Author:       p.PullRequest.User.Login,
@@ -384,9 +609,10 @@ func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 			TargetBranch: p.PullRequest.Base.Ref,
 			HeadSHA:      p.PullRequest.Head.SHA,
 			URL:          p.PullRequest.HTMLURL,
+			Labels:       labels,
 			PRKey:        prKey,
 			EventKey:     eventKey,
-			Summary:      fmt.Sprintf("github: %s #%d (%s)", repo, num, p.Action),
+			Summary:      fmt.Sprintf("github: %s #%d (%s)", repo, num, action),
 		}, true, "", nil
 
 	case "issue_comment":
@@ -413,6 +639,7 @@ func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 			Repository struct {
 				FullName string `json:"full_name"`
 				Name     string `json:"name"`
+				HTMLURL  string `json:"html_url"`
 			} `json:"repository"`
 		}
 		if err := json.Unmarshal(body, &p); err != nil {
@@ -449,6 +676,7 @@ func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 			Action:      "comment",
 			Repo:        repo,
 			RepoName:    p.Repository.Name,
+			RepoURL:     p.Repository.HTMLURL,
 			PRNumber:    num,
 			Title:       p.Issue.Title,
 			Author:      p.Comment.User.Login,
@@ -464,13 +692,27 @@ func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 	}
 }
 
+func codeupRepoURL(gitHTTPURL, homepage, projectWebURL, projectGitHTTPURL string) string {
+	for _, raw := range []string{gitHTTPURL, homepage, projectWebURL, projectGitHTTPURL} {
+		if s := strings.TrimSpace(raw); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func parseCodeupWebhook(headers http.Header, body []byte) (WebhookEvent, bool, string, error) {
 	var envelope struct {
 		ObjectKind string `json:"object_kind"`
 		Repository struct {
-			Name     string `json:"name"`
-			Homepage string `json:"homepage"`
+			Name       string `json:"name"`
+			Homepage   string `json:"homepage"`
+			GitHTTPURL string `json:"git_http_url"`
 		} `json:"repository"`
+		Project struct {
+			WebURL     string `json:"web_url"`
+			GitHTTPURL string `json:"git_http_url"`
+		} `json:"project"`
 		User struct {
 			Name     string `json:"name"`
 			Username string `json:"username"`
@@ -524,16 +766,35 @@ func parseCodeupWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 			return WebhookEvent{}, false, "work-in-progress merge request", nil
 		}
 		action := strings.ToLower(strings.TrimSpace(mr.Action))
+		state := strings.ToLower(strings.TrimSpace(mr.State))
 		normalizedAction := action
 		switch action {
 		case "open", "reopen":
+		case "merge", "merged":
+			normalizedAction = "merged"
+		case "close", "closed":
+			normalizedAction = "closed"
 		case "update":
-			if !mr.IsUpdateByPush {
-				return WebhookEvent{}, false, "merge request metadata update without push", nil
+			switch state {
+			case "merged":
+				normalizedAction = "merged"
+			case "closed":
+				normalizedAction = "closed"
+			default:
+				if !mr.IsUpdateByPush {
+					return WebhookEvent{}, false, "merge request metadata update without push", nil
+				}
+				normalizedAction = "push_update"
 			}
-			normalizedAction = "push_update"
 		default:
-			return WebhookEvent{}, false, "ignored merge_request action " + action, nil
+			switch state {
+			case "merged":
+				normalizedAction = "merged"
+			case "closed":
+				normalizedAction = "closed"
+			default:
+				return WebhookEvent{}, false, "ignored merge_request action " + action, nil
+			}
 		}
 		localID := mr.LocalID
 		if localID == 0 {
@@ -566,6 +827,7 @@ func parseCodeupWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 			Action:       normalizedAction,
 			Repo:         repoID,
 			RepoName:     envelope.Repository.Name,
+			RepoURL:      codeupRepoURL(envelope.Repository.GitHTTPURL, envelope.Repository.Homepage, envelope.Project.WebURL, envelope.Project.GitHTTPURL),
 			PRNumber:     localID,
 			Title:        mr.Title,
 			Author:       author,
@@ -643,6 +905,7 @@ func parseCodeupWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 			Action:       "comment",
 			Repo:         repoID,
 			RepoName:     envelope.Repository.Name,
+			RepoURL:      codeupRepoURL(envelope.Repository.GitHTTPURL, envelope.Repository.Homepage, envelope.Project.WebURL, envelope.Project.GitHTTPURL),
 			PRNumber:     localID,
 			Title:        envelope.MergeRequest.Title,
 			Author:       author,

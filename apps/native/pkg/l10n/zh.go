@@ -2300,4 +2300,9 @@ var zh = map[string]string{
 	"X-Hub-Signature-256 is the HMAC-SHA256 of the request body using the webhook secret. Use Send test event to test without signing.":                                   "X-Hub-Signature-256 是使用 Webhook 密钥对请求体计算的 HMAC-SHA256 签名。可直接点“发送测试事件”测试，无需签名。",
 	"GitHub uses X-Hub-Signature-256 (HMAC-SHA256 of the request body with the webhook secret); Codeup uses X-Codeup-Token. Use Send test event to test without signing.": "GitHub 使用 X-Hub-Signature-256（使用 Webhook 密钥对请求体计算 HMAC-SHA256）；Codeup 使用 X-Codeup-Token。可直接点“发送测试事件”测试，无需签名。",
 	"This provider requires its own signature headers. Use Send test event to test without signing.":                                                                      "此 Provider 需要按自己的方式设置签名请求头。可直接点“发送测试事件”测试，无需签名。",
+
+	// Ownership-filtered webhook automations
+	"Ownership": "归属范围",
+	"Only this Workstream's PRs and branches": "仅匹配本 Workstream 的 PR 和分支",
+	"Only deliver webhook events owned by this Workstream. Other events are filtered without waking the session.": "仅投递归属于本 Workstream 的 Webhook 事件；其他事件会被过滤，不会唤醒会话。",
 }

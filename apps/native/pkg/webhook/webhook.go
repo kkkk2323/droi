@@ -22,6 +22,15 @@ type Event struct {
 	Title, Author, SourceBranch, TargetBranch   string
 	HeadSHA, URL, CommentBody, RawPayload       string
 	PRKey, EventKey, Summary                    string
+	// RepoURL is an optional repository root or clone URL from the provider
+	// payload. It helps Codeup and extension providers normalize a repository
+	// when the event URL is a UI link with an irregular path.
+	RepoURL string
+	// Labels and ChangedPaths are optional provider-normalized metadata. The
+	// Host cleans, truncates and wraps them as untrusted event data. Built-in
+	// GitHub/Codeup webhooks do not provide changed-file lists.
+	Labels       []string
+	ChangedPaths []string
 }
 
 // Provider authenticates and normalizes one external service's webhooks.

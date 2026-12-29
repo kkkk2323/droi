@@ -25,6 +25,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/internal/automationwork"
 	"github.com/kkkk2323/droi/apps/native/internal/hostsession"
+	"github.com/kkkk2323/droi/apps/native/internal/ownership"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
@@ -72,8 +73,9 @@ const maxListenerFailures = 5
 // their tools, and forwards what the orchestrator must hear. Safe for use
 // from any goroutine.
 type Coordinator struct {
-	cfg   Config
-	links *lineage
+	cfg       Config
+	links     *lineage
+	ownership *ownership.Store
 
 	// branches is held while a new agent's branch is chosen.
 	branches sync.Mutex
@@ -143,7 +145,7 @@ func New(cfg Config) *Coordinator {
 		cfg.Now = time.Now
 	}
 	c := &Coordinator{
-		cfg: cfg, links: newLineage(cfg.SessionsDir), all: loadAll(cfg.Dir, cfg.Log), activity: map[string]time.Time{},
+		cfg: cfg, links: newLineage(cfg.SessionsDir), ownership: ownership.Open(filepath.Join(cfg.Dir, "ownership.json"), cfg.Now, cfg.Log), all: loadAll(cfg.Dir, cfg.Log), activity: map[string]time.Time{},
 		queue: map[*Agent]chan struct{}{}, news: map[string]chan struct{}{}, claimed: map[string]bool{},
 		archiving: map[string]bool{}, failedTurns: map[*Agent]int{}, unattendedFailures: map[*Agent]int{},
 		sharedMu: map[string]*sync.Mutex{}, taskMu: map[string]*sync.Mutex{},
@@ -1233,6 +1235,7 @@ func (c *Coordinator) report(ctx context.Context, w *Workstream, a *Agent, kind,
 		return fmt.Errorf("Agent %q is archived.", a.Title)
 	}
 	title, id := a.Title, a.SessionID
+	unattended, branch := a.Unattended, a.Branch
 	c.mu.Unlock()
 	if err := c.deliverAgentMessage(ctx, w, id, kind, false, reportMessage(title, id, kind, text)); err != nil {
 		return err
@@ -1244,6 +1247,9 @@ func (c *Coordinator) report(ctx context.Context, w *Workstream, a *Agent, kind,
 	delete(c.failedTurns, a)
 	c.save(w)
 	c.mu.Unlock()
+	if !unattended {
+		c.rememberPRText(w.ID, id, ownership.SourceReport, branch, text)
+	}
 	return nil
 }
 
@@ -1833,7 +1839,12 @@ func (c *Coordinator) finalizeTurnEnded(w *Workstream, a *Agent, e hostsession.T
 	}
 	c.save(w)
 	title := a.Title
+	unattended := a.Unattended
+	agentBranch := a.Branch
 	c.mu.Unlock()
+	if !unattended && strings.TrimSpace(e.LastReply) != "" {
+		c.rememberPRText(w.ID, e.SessionID, ownership.SourceReply, agentBranch, e.LastReply)
+	}
 	ctx, cancel := context.WithTimeout(c.life, time.Minute)
 	defer cancel()
 	if len(listenerPaused) > 0 {

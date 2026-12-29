@@ -244,6 +244,7 @@ func toWebhookEvent(ev WebhookEvent) webhook.Event {
 		Title: ev.Title, Author: ev.Author, SourceBranch: ev.SourceBranch, TargetBranch: ev.TargetBranch,
 		HeadSHA: ev.HeadSHA, URL: ev.URL, CommentBody: ev.CommentBody, RawPayload: ev.RawPayload,
 		PRKey: ev.PRKey, EventKey: ev.EventKey, Summary: ev.Summary,
+		RepoURL: ev.RepoURL, Labels: ev.Labels, ChangedPaths: ev.ChangedPaths,
 	}
 }
 
@@ -254,6 +255,7 @@ func fromWebhookEvent(ev webhook.Event) WebhookEvent {
 		Title: ev.Title, Author: ev.Author, SourceBranch: ev.SourceBranch, TargetBranch: ev.TargetBranch,
 		HeadSHA: ev.HeadSHA, URL: ev.URL, CommentBody: ev.CommentBody, RawPayload: ev.RawPayload,
 		PRKey: ev.PRKey, EventKey: ev.EventKey, Summary: ev.Summary,
+		RepoURL: ev.RepoURL, Labels: ev.Labels, ChangedPaths: ev.ChangedPaths,
 	}
 }
 
@@ -320,7 +322,9 @@ func ParseWebhookEventFor(provider, platform string, headers http.Header, query 
 	if !relevant {
 		return WebhookEvent{}, false, ignoreReason, nil
 	}
-	return normalizeEvent(fromWebhookEvent(wev)), true, ignoreReason, nil
+	ev = fromWebhookEvent(wev)
+	ev.Provider = provider
+	return normalizeEvent(ev), true, ignoreReason, nil
 }
 
 // BodyHash is the SHA-256 of an inbound body, as the recent-body dedupe

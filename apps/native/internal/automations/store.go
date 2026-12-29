@@ -58,6 +58,9 @@ const MaxAllowedRunsPerDay = 1000
 // MaxAllowedConcurrency bounds an Automation's MaxConcurrency.
 const MaxAllowedConcurrency = 8
 
+// MaxFallbackRules bounds repository-router fallback rules reserved for Phase 2.
+const MaxFallbackRules = 20
+
 type Automation struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
@@ -78,6 +81,9 @@ type Automation struct {
 	// DeliveryMode is "wake" (the default) or "notice" when TargetSessionID
 	// is set; "notice" only comes from the Automations page.
 	DeliveryMode string `json:"deliveryMode,omitempty"`
+	// OwnedOnly filters webhook events to PRs and source branches owned by
+	// this Workstream; other events are recorded filtered before dedupe.
+	OwnedOnly bool `json:"ownedOnly,omitempty"`
 	// PayloadRegex is a RE2 expression matched against the first MiB of a
 	// webhook body; "" runs every delivery.
 	PayloadRegex string `json:"payloadRegex,omitempty"`
@@ -201,17 +207,22 @@ const (
 // Delivery is the record of one delivery, a line of deliveries.jsonl. It
 // never holds the raw body, a comment or a secret.
 type Delivery struct {
-	ID              string         `json:"id"`
-	At              time.Time      `json:"at,omitzero"`
-	Trigger         Trigger        `json:"trigger"`
-	Status          DeliveryStatus `json:"status"`
-	Reason          string         `json:"reason,omitempty"`
-	EventKey        string         `json:"eventKey,omitempty"`
-	Summary         string         `json:"summary,omitempty"`
-	TargetSessionID string         `json:"targetSessionId,omitempty"`
-	Mode            string         `json:"mode,omitempty"`
-	RunID           string         `json:"runId,omitempty"`
-	SessionID       string         `json:"sessionId,omitempty"`
+	ID                  string         `json:"id"`
+	At                  time.Time      `json:"at,omitzero"`
+	Trigger             Trigger        `json:"trigger"`
+	Status              DeliveryStatus `json:"status"`
+	Reason              string         `json:"reason,omitempty"`
+	EventKey            string         `json:"eventKey,omitempty"`
+	Summary             string         `json:"summary,omitempty"`
+	TargetSessionID     string         `json:"targetSessionId,omitempty"`
+	Mode                string         `json:"mode,omitempty"`
+	RunID               string         `json:"runId,omitempty"`
+	SessionID           string         `json:"sessionId,omitempty"`
+	RouteOutcome        string         `json:"routeOutcome,omitempty"`
+	RouteReason         string         `json:"routeReason,omitempty"`
+	RouteTarget         string         `json:"routeTarget,omitempty"`
+	RouteWorkstreamID   string         `json:"routeWorkstreamId,omitempty"`
+	RouteAgentSessionID string         `json:"routeAgentSessionId,omitempty"`
 }
 
 // State is what the scheduler keeps between starts, in state.json.
@@ -418,6 +429,14 @@ func Validate(a Automation) error {
 	case "", DeliveryModeWake, DeliveryModeNotice:
 	default:
 		return invalid("delivery mode %q is not wake or notice", a.DeliveryMode)
+	}
+	if a.OwnedOnly {
+		if !a.IsWebhook() {
+			return invalid("ownedOnly is only for webhook automations")
+		}
+		if !a.TargetsSession() {
+			return invalid("ownedOnly needs targetSessionId")
+		}
 	}
 	if a.IsWebhook() {
 		if a.PayloadRegex != "" {
@@ -1039,6 +1058,9 @@ func formatHeartbeat(a Automation) string {
 			b.WriteString("maxConcurrency: " + strconv.Itoa(a.MaxConcurrency) + "\n")
 		}
 		field("payloadRegex", a.PayloadRegex)
+		if a.OwnedOnly {
+			b.WriteString("ownedOnly: true\n")
+		}
 		if a.MaxRunsPerHour > 0 {
 			b.WriteString("maxRunsPerHour: " + strconv.Itoa(a.MaxRunsPerHour) + "\n")
 		}
@@ -1130,6 +1152,8 @@ func parseHeartbeat(text string) (Automation, error) {
 			a.TargetSessionID = v
 		case "deliveryMode":
 			a.DeliveryMode = strings.ToLower(v)
+		case "ownedOnly":
+			a.OwnedOnly = strings.EqualFold(v, "true")
 		case "payloadRegex":
 			a.PayloadRegex = v
 		case "maxRunsPerHour":

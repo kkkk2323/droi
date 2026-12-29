@@ -89,6 +89,9 @@ type Automation struct {
 	// TargetSessionID; notice is shown in the Session's transcript and never
 	// reaches the model.
 	DeliveryMode string `json:"deliveryMode,omitempty"`
+	// OwnedOnly filters webhook events to PRs and source branches owned by
+	// the target's Workstream.
+	OwnedOnly bool `json:"ownedOnly,omitempty"`
 	// PayloadRegex filters webhook deliveries by the first 1 MiB of the body.
 	PayloadRegex string `json:"payloadRegex,omitempty"`
 	// MaxRunsPerHour bounds webhook admissions an hour; 0 is no limit.
