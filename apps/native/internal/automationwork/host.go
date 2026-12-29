@@ -14,6 +14,7 @@ import (
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
+	"github.com/kkkk2323/droi/apps/native/internal/ownership"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 )
 
@@ -99,6 +100,90 @@ func gatewayDelivery(d automations.Delivery) gateway.AutomationDelivery {
 	}
 }
 
+func gatewayRoute(rc *automations.RouteConfig) *gateway.RouteConfig {
+	if rc == nil {
+		return nil
+	}
+	out := &gateway.RouteConfig{
+		Repo: gateway.RepoRefView{
+			Platform: rc.Repo.Platform, NativeKey: rc.Repo.NativeKey,
+			URLSlug: rc.Repo.URLSlug, Host: rc.Repo.Host,
+		},
+		LifecycleMode: rc.LifecycleMode, MissingOwnerMode: rc.MissingOwnerMode,
+	}
+	if len(rc.Fallback) > 0 {
+		out.Fallback = make([]gateway.RouteFallbackRule, len(rc.Fallback))
+		for i, rule := range rc.Fallback {
+			out.Fallback[i] = gateway.RouteFallbackRule{
+				ID: rule.ID, BranchPrefix: rule.BranchPrefix,
+				Labels: append([]string(nil), rule.Labels...), TitleRegex: rule.TitleRegex,
+				PathPrefixes: append([]string(nil), rule.PathPrefixes...),
+				WorkstreamID: rule.WorkstreamID, AgentSessionID: rule.AgentSessionID, Mode: rule.Mode,
+			}
+		}
+	}
+	return out
+}
+
+func routeRepoFromGateway(v gateway.RepoRefView) automations.RepoRef {
+	ref := automations.RepoRef{Platform: v.Platform, NativeKey: v.NativeKey, URLSlug: v.URLSlug, Host: v.Host}
+	for _, field := range []*string{&ref.URLSlug, &ref.NativeKey} {
+		raw := strings.TrimSpace(*field)
+		if raw == "" || !(strings.Contains(raw, "://") || strings.HasPrefix(raw, "git@")) {
+			continue
+		}
+		parsed, ok := ownership.RepoFromURL(raw)
+		if !ok {
+			continue
+		}
+		*field = ""
+		if ref.URLSlug == "" {
+			ref.URLSlug = parsed.URLSlug
+			if ref.Host == "" {
+				ref.Host = parsed.Host
+			}
+			if ref.NativeKey == "" && parsed.NativeKey != "" {
+				ref.NativeKey = parsed.NativeKey
+			}
+		} else if ref.Host == "" {
+			ref.Host = parsed.Host
+		}
+		if ref.Platform == "" {
+			ref.Platform = parsed.Platform
+		}
+	}
+	ref = automations.NormalizeRepoRef(ref)
+	if ref.Host == "" && ref.URLSlug != "" {
+		if host, _, ok := strings.Cut(ref.URLSlug, "/"); ok && host != "" {
+			ref.Host = host
+		}
+	}
+	return ref
+}
+
+func automationRoute(rc *gateway.RouteConfig) *automations.RouteConfig {
+	if rc == nil {
+		return nil
+	}
+	out := &automations.RouteConfig{
+		Repo:             routeRepoFromGateway(rc.Repo),
+		LifecycleMode:    strings.ToLower(strings.TrimSpace(rc.LifecycleMode)),
+		MissingOwnerMode: strings.ToLower(strings.TrimSpace(rc.MissingOwnerMode)),
+	}
+	if len(rc.Fallback) > 0 {
+		out.Fallback = make([]automations.RouteFallbackRule, len(rc.Fallback))
+		for i, rule := range rc.Fallback {
+			out.Fallback[i] = automations.RouteFallbackRule{
+				ID: rule.ID, BranchPrefix: rule.BranchPrefix,
+				Labels: append([]string(nil), rule.Labels...), TitleRegex: rule.TitleRegex,
+				PathPrefixes: append([]string(nil), rule.PathPrefixes...),
+				WorkstreamID: rule.WorkstreamID, AgentSessionID: rule.AgentSessionID, Mode: rule.Mode,
+			}
+		}
+	}
+	return automations.CleanRouteConfig(out)
+}
+
 func (h *GatewayHost) gatewayItem(it Item) gateway.Automation {
 	a := gateway.Automation{
 		ID: it.ID, Name: it.Name, Prompt: it.Prompt,
@@ -106,6 +191,7 @@ func (h *GatewayHost) gatewayItem(it Item) gateway.Automation {
 		Schedule: it.Schedule, Timezone: it.Timezone,
 		Model: it.Model, ReasoningEffort: it.ReasoningEffort, Autonomy: it.Autonomy,
 		WorkingDirectory: it.WorkingDirectory, Paused: it.Paused, CreatedAt: rfc3339(it.CreatedAt),
+		TargetMode: it.TargetMode, Route: gatewayRoute(it.Route),
 		TargetSessionID: it.TargetSessionID, DeliveryMode: it.DeliveryMode, OwnedOnly: it.OwnedOnly,
 		PayloadRegex: it.PayloadRegex, MaxRunsPerHour: it.MaxRunsPerHour, MaxRunsPerDay: it.MaxRunsPerDay,
 		PausedReason: it.PausedReason,
@@ -153,7 +239,7 @@ func hostError(err error) error {
 		return fmt.Errorf("%w: %v", gateway.ErrAutomationNotFound, err)
 	case errors.Is(err, ErrRunning):
 		return fmt.Errorf("%w: %v", gateway.ErrAutomationRunning, err)
-	case errors.Is(err, ErrTargetAutomation), errors.Is(err, ErrUnavailable), errors.Is(err, ErrNotWebhook):
+	case errors.Is(err, ErrTargetAutomation), errors.Is(err, ErrRouteAutomation), errors.Is(err, ErrUnavailable), errors.Is(err, ErrNotWebhook):
 		return &gateway.RefusedRequest{Reason: err.Error()}
 	case errors.As(err, &invalid), errors.Is(err, automations.ErrUnreadable):
 		return &gateway.RefusedRequest{Reason: err.Error()}
@@ -195,6 +281,7 @@ func (h *GatewayHost) Save(_ context.Context, in gateway.Automation) (gateway.Au
 		Schedule: in.Schedule, Timezone: in.Timezone,
 		Model: in.Model, ReasoningEffort: in.ReasoningEffort, Autonomy: in.Autonomy,
 		WorkingDirectory: in.WorkingDirectory, Paused: in.Paused,
+		TargetMode: strings.ToLower(strings.TrimSpace(in.TargetMode)), Route: automationRoute(in.Route),
 		TargetSessionID: strings.TrimSpace(in.TargetSessionID), DeliveryMode: in.DeliveryMode, OwnedOnly: in.OwnedOnly,
 		PayloadRegex: in.PayloadRegex, MaxRunsPerHour: in.MaxRunsPerHour, MaxRunsPerDay: in.MaxRunsPerDay,
 	}
@@ -347,6 +434,13 @@ func (h *GatewayHost) DeliverWebhook(ctx context.Context, id string, headers htt
 		return gateway.WebhookDelivery{}, http.StatusBadRequest, err
 	}
 	if !relevant {
+		if it.IsRoute() {
+			h.Scheduler.RecordRouteFiltered(id, automations.RouteReasonUnhandledEvent, "")
+			return gateway.WebhookDelivery{
+				Status: string(automations.DeliveryFiltered), Reason: routeFilteredReason(automations.RouteReasonUnhandledEvent),
+				RouteOutcome: "filtered", RouteReason: automations.RouteReasonUnhandledEvent,
+			}, http.StatusAccepted, nil
+		}
 		h.Scheduler.RecordWebhookSkipped(id, reason, "")
 		return gateway.WebhookDelivery{Status: string(automations.DeliverySkipped), Reason: reason}, http.StatusAccepted, nil
 	}

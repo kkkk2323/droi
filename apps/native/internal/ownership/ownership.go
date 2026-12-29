@@ -40,15 +40,11 @@ const (
 	SourceBranch   = "branch"
 )
 
-// RepoRef is a repository identity. A repository may be identified by its
-// provider-native key (for example GitHub owner/repo or Codeup project id),
-// by a normalized host/path URL slug, or both. RepoName alone never matches.
-type RepoRef struct {
-	Platform  string `json:"platform,omitempty"`
-	NativeKey string `json:"nativeKey,omitempty"`
-	URLSlug   string `json:"urlSlug,omitempty"`
-	Host      string `json:"host,omitempty"`
-}
+// RepoRef is a repository identity shared with the automations package. A
+// repository may be identified by its provider-native key (for example
+// GitHub owner/repo or Codeup project id), by a normalized host/path URL
+// slug, or both. RepoName alone never matches.
+type RepoRef = automations.RepoRef
 
 // Entry is one remembered PR ownership record.
 type Entry struct {
@@ -384,59 +380,9 @@ func EventRepo(ev automations.WebhookEvent) (RepoRef, bool) {
 // slugs, or a slash-form native key matching a URL slug's repository path.
 // RepoName is never consulted.
 func Matches(a, b RepoRef) bool {
-	a = normalizeRef(a)
-	b = normalizeRef(b)
-	if a.Platform != "" && b.Platform != "" && a.Platform != b.Platform {
-		return false
-	}
-	if a.Host != "" && b.Host != "" && a.Host != b.Host {
-		return false
-	}
-	if a.NativeKey != "" && b.NativeKey != "" {
-		return a.NativeKey == b.NativeKey
-	}
-	if a.URLSlug != "" && b.URLSlug != "" {
-		return a.URLSlug == b.URLSlug
-	}
-	if a.NativeKey != "" && b.URLSlug != "" && nativeKeyMatchesSlug(a, b) {
-		return true
-	}
-	if b.NativeKey != "" && a.URLSlug != "" && nativeKeyMatchesSlug(b, a) {
-		return true
-	}
-	return false
+	return automations.RepoRefsMatch(a, b)
 }
 
 func normalizeRef(r RepoRef) RepoRef {
-	r.Platform = strings.ToLower(strings.TrimSpace(r.Platform))
-	r.NativeKey = strings.ToLower(strings.Trim(trimGitSuffix(strings.TrimSpace(r.NativeKey)), "/"))
-	r.URLSlug = strings.ToLower(strings.Trim(strings.TrimSpace(r.URLSlug), "/"))
-	r.Host = strings.ToLower(strings.TrimSpace(r.Host))
-	if r.Host == "" && r.URLSlug != "" {
-		if host, _, ok := strings.Cut(r.URLSlug, "/"); ok && host != "" {
-			r.Host = host
-		}
-	}
-	return r
-}
-
-// nativeKeyMatchesSlug bridges a slash-form provider native key (owner/repo)
-// to a URLSlug only when the host and platform are compatible: the native
-// side must carry the same known host, so a GitHub event cannot match a
-// GitLab remote or a different GitHub instance with the same repository path.
-func nativeKeyMatchesSlug(native, slug RepoRef) bool {
-	if native.NativeKey == "" || slug.URLSlug == "" || slug.NativeKey != "" {
-		return false
-	}
-	if !strings.Contains(native.NativeKey, "/") || strings.HasPrefix(native.NativeKey, "/") {
-		return false
-	}
-	if native.Platform != "" && slug.Platform != "" && native.Platform != slug.Platform {
-		return false
-	}
-	if native.Host == "" || slug.Host == "" || native.Host != slug.Host {
-		return false
-	}
-	_, repoPath, ok := strings.Cut(slug.URLSlug, "/")
-	return ok && repoPath != "" && repoPath == native.NativeKey
+	return automations.NormalizeRepoRef(r)
 }

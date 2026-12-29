@@ -201,7 +201,10 @@ type Config struct {
 	// Ownership resolves which active Workstream/Agent owns a webhook event
 	// for OwnedOnly automations. hostrun fills it from the Coordinator.
 	Ownership func(ctx context.Context, ev automations.WebhookEvent) ownership.Decision
-	Log       func(string)
+	// Route resolves repository-router events and validates router
+	// configurations. hostrun fills it from the Coordinator.
+	Route RouteResolver
+	Log   func(string)
 }
 
 // Item is an Automation as a list shows it; Invalid also says why a
@@ -272,6 +275,15 @@ type Scheduler struct {
 	// per Automation; it is cleared on success or a user resume and not
 	// persisted across restarts.
 	failureCounts map[string]int
+	// routeTargetFailures counts consecutive failures per router and target
+	// Workstream; routeTargetCooldown is when a target stops cooling down.
+	// Both are in memory only and are cleared on success or restart.
+	routeTargetFailures map[string]map[string]int
+	routeTargetCooldown map[string]map[string]time.Time
+	// routeInFlight counts route deliveries in progress by router and dedupe
+	// key, so concurrent duplicate events dedupe without writing seen state
+	// until the delivery outcome is admitted or finally failed.
+	routeInFlight map[string]map[string]int
 	autoPaused    []autoPausedNotice
 }
 
@@ -360,22 +372,25 @@ func New(cfg Config) *Scheduler {
 	}
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Scheduler{
-		cfg:           cfg,
-		store:         automations.Store{Dir: cfg.Dir},
-		baseCtx:       baseCtx,
-		cancel:        cancel,
-		active:        map[string][]*active{},
-		pending:       map[string][]pendingWebhook{},
-		seen:          map[string][]string{},
-		prSessions:    map[string]map[string]automations.PRSession{},
-		orphans:       map[string]*active{},
-		halfStarts:    map[string]halfStarts{},
-		webhookTimes:  map[string][]time.Time{},
-		regexps:       map[string]cachedRegexp{},
-		recentBodies:  map[string][]automations.RecentBody{},
-		hourCounts:    map[string]hourCount{},
-		dayCounts:     map[string]dayCount{},
-		failureCounts: map[string]int{},
+		cfg:                 cfg,
+		store:               automations.Store{Dir: cfg.Dir},
+		baseCtx:             baseCtx,
+		cancel:              cancel,
+		active:              map[string][]*active{},
+		pending:             map[string][]pendingWebhook{},
+		seen:                map[string][]string{},
+		prSessions:          map[string]map[string]automations.PRSession{},
+		orphans:             map[string]*active{},
+		halfStarts:          map[string]halfStarts{},
+		webhookTimes:        map[string][]time.Time{},
+		regexps:             map[string]cachedRegexp{},
+		recentBodies:        map[string][]automations.RecentBody{},
+		hourCounts:          map[string]hourCount{},
+		dayCounts:           map[string]dayCount{},
+		failureCounts:       map[string]int{},
+		routeTargetFailures: map[string]map[string]int{},
+		routeTargetCooldown: map[string]map[string]time.Time{},
+		routeInFlight:       map[string]map[string]int{},
 	}
 	s.mu.Lock()
 	st, err := s.store.State()
@@ -695,6 +710,10 @@ func (s *Scheduler) RunNow(ctx context.Context, id string) (automations.Run, err
 	if err != nil {
 		s.unlock(false)
 		return automations.Run{}, err
+	}
+	if a.IsRoute() {
+		s.unlock(false)
+		return automations.Run{}, ErrRouteAutomation
 	}
 	if a.TargetsSession() {
 		s.unlock(false)
@@ -1193,6 +1212,17 @@ func (s *Scheduler) Save(a automations.Automation) (automations.Automation, erro
 			s.unlock(false)
 			return automations.Automation{}, err
 		}
+		if old.IsRoute() && strings.TrimSpace(a.TargetMode) == "" && a.Route == nil {
+			// An older Client that does not know repository routers would
+			// save the Automation back without its routing fields; refuse
+			// instead of silently turning the router into a normal one.
+			s.unlock(false)
+			return automations.Automation{}, &automations.InvalidError{Reason: "This repository router can only be edited by a client that supports repository routing."}
+		}
+	}
+	if err := validateRouteTargets(s.cfg.Route, automations.Clean(a)); err != nil {
+		s.unlock(false)
+		return automations.Automation{}, err
 	}
 	saved, err := s.store.Save(a)
 	var drained []queuedStart
@@ -1231,6 +1261,10 @@ func (s *Scheduler) Update(id string, edit func(old automations.Automation) (aut
 		return automations.Automation{}, err
 	}
 	next.ID = old.ID
+	if err := validateRouteTargets(s.cfg.Route, automations.Clean(next)); err != nil {
+		s.unlock(false)
+		return automations.Automation{}, err
+	}
 	saved, err := s.store.Save(next)
 	var drained []queuedStart
 	if err == nil {
@@ -1355,6 +1389,20 @@ func (s *Scheduler) Delete(id string) error {
 		delete(s.hourCounts, id)
 		delete(s.dayCounts, id)
 		delete(s.failureCounts, id)
+		delete(s.routeTargetFailures, id)
+		delete(s.routeTargetCooldown, id)
+		delete(s.routeInFlight, id)
+		prefix := id + "\x00"
+		for k := range s.hourCounts {
+			if strings.HasPrefix(k, prefix) {
+				delete(s.hourCounts, k)
+			}
+		}
+		for k := range s.dayCounts {
+			if strings.HasPrefix(k, prefix) {
+				delete(s.dayCounts, k)
+			}
+		}
 		s.saveState()
 	}
 	s.unlock(err == nil)

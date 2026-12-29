@@ -73,9 +73,10 @@ const maxListenerFailures = 5
 // their tools, and forwards what the orchestrator must hear. Safe for use
 // from any goroutine.
 type Coordinator struct {
-	cfg       Config
-	links     *lineage
-	ownership *ownership.Store
+	cfg        Config
+	links      *lineage
+	ownership  *ownership.Store
+	routeRegex routeRegexCache
 
 	// branches is held while a new agent's branch is chosen.
 	branches sync.Mutex
@@ -578,6 +579,10 @@ func (c *Coordinator) List(ctx context.Context) ([]gateway.Workstream, error) {
 		rows = append(rows, r)
 	}
 	c.mu.Unlock()
+	if c.ownership != nil {
+		views := c.ownershipSnapshot()
+		c.syncOwnershipIndex(views)
+	}
 	out := make([]gateway.Workstream, 0, len(rows))
 	for _, r := range rows {
 		w := r.w
@@ -586,7 +591,7 @@ func (c *Coordinator) List(ctx context.Context) ([]gateway.Workstream, error) {
 			OrchestratorID: w.OrchestratorID, PreviousOrchestratorIDs: slices.Clone(w.PreviousOrchestratorIDs),
 			AgentModel: w.AgentModel, AgentReasoningEffort: w.AgentReasoningEffort,
 			CreatedAt: w.CreatedAt, ArchivedAt: w.ArchivedAt, Agents: make([]gateway.WorkstreamAgent, 0, len(r.agents)),
-			Starting: r.starting,
+			Starting: r.starting, Repositories: c.repositoriesFor(w, r.agents),
 		}
 		if s := c.cfg.Sessions.Session(w.OrchestratorID); s != nil && w.ArchivedAt == "" {
 			// The user may have renamed the orchestrator's Session.

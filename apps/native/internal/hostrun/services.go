@@ -84,6 +84,35 @@ func (s *Services) relayURL() string {
 	return f()
 }
 
+// ResolveRoute implements automationwork.RouteResolver for repository
+// routers, reading the Workstreams lazily because the Automations start
+// before the Workstreams do.
+func (s *Services) ResolveRoute(ctx context.Context, a automations.Automation, ev automations.WebhookEvent) automationwork.RouteDecision {
+	ws := s.workstreamsNow()
+	if ws == nil {
+		return automationwork.RouteDecision{FilteredWhy: automations.RouteReasonOwnershipUnavailable}
+	}
+	return ws.ResolveRoute(ctx, a, ev)
+}
+
+// OwnershipFor implements automationwork.RouteResolver.
+func (s *Services) OwnershipFor(ctx context.Context, ev automations.WebhookEvent) automationwork.OwnershipResult {
+	ws := s.workstreamsNow()
+	if ws == nil {
+		return ownership.Decision{Reason: ownership.ReasonOwnershipUnavailable}
+	}
+	return ws.ResolveWebhookOwnership(ctx, ev)
+}
+
+// ValidateRoute implements automationwork.RouteResolver.
+func (s *Services) ValidateRoute(ctx context.Context, route automations.RouteConfig) error {
+	ws := s.workstreamsNow()
+	if ws == nil {
+		return errors.New("Workstream sessions are not available yet.")
+	}
+	return ws.ValidateRoute(ctx, route)
+}
+
 // sessionDeliverer delivers an event or prompt into an existing Workstream
 // Session through the Coordinator. It reads Services.Workstreams lazily:
 // the Automations start before the Workstreams do, and a delivery before
@@ -291,7 +320,8 @@ func (s *Services) takeAutomations(ctx context.Context, h *host.Host, dir string
 			}
 			return ws.ResolveWebhookOwnership(ctx, ev)
 		},
-		Log: logf,
+		Route: s,
+		Log:   logf,
 	})
 	starter.Attach(sched)
 	s.mu.Lock()

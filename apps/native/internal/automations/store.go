@@ -58,7 +58,7 @@ const MaxAllowedRunsPerDay = 1000
 // MaxAllowedConcurrency bounds an Automation's MaxConcurrency.
 const MaxAllowedConcurrency = 8
 
-// MaxFallbackRules bounds repository-router fallback rules reserved for Phase 2.
+// MaxFallbackRules bounds a repository router's fallback rules.
 const MaxFallbackRules = 20
 
 type Automation struct {
@@ -75,6 +75,12 @@ type Automation struct {
 	// MaxConcurrency is the maximum parallel webhook runs (0 defaults to
 	// DefaultWebhookConcurrency for webhook automations).
 	MaxConcurrency int `json:"maxConcurrency,omitempty"`
+	// TargetMode is "" or "session" for an ordinary automation, or "route"
+	// for a repository router (Route holds its configuration).
+	TargetMode string `json:"targetMode,omitempty"`
+	// Route is the repository router configuration when TargetMode is
+	// "route"; it is stored in route.json beside HEARTBEAT.md.
+	Route *RouteConfig `json:"route,omitempty"`
 	// TargetSessionID is the Workstream Session a run is delivered into
 	// instead of starting a new one; "" starts a new Session each time.
 	TargetSessionID string `json:"targetSessionId,omitempty"`
@@ -285,6 +291,7 @@ const (
 	seenEventsFile    = "seen-events.json"
 	recentBodiesFile  = "recent-bodies.json"
 	prSessionsFile    = "pr-sessions.json"
+	routeFile         = "route.json"
 )
 
 // MaxDeliveries is how many delivery records deliveries.jsonl keeps.
@@ -347,7 +354,11 @@ func (s Store) List() ([]Automation, error) {
 			a, err = Automation{}, errors.New("HEARTBEAT.md is missing")
 		}
 		if err != nil {
-			a = Automation{Invalid: err.Error()}
+			if a.TargetMode == TargetModeRoute {
+				a.Invalid = err.Error()
+			} else {
+				a = Automation{Invalid: err.Error()}
+			}
 		}
 		a.ID = e.Name()
 		out = append(out, a)
@@ -389,7 +400,75 @@ func (s Store) read(id string) (Automation, error) {
 	}
 	a, err := parseHeartbeat(string(b))
 	a.ID = id
-	return a, err
+	if err != nil {
+		return a, err
+	}
+	if a.TargetMode != "" && a.TargetMode != TargetModeSession && !a.IsRoute() {
+		return Automation{}, errors.New("HEARTBEAT.md has an unknown targetMode")
+	}
+	if a.TargetMode == TargetModeRoute {
+		if !a.IsWebhook() {
+			return a, errors.New("route automation must be a webhook automation")
+		}
+		rb, rerr := os.ReadFile(filepath.Join(s.Folder(id), routeFile))
+		if rerr != nil {
+			if errors.Is(rerr, fs.ErrNotExist) {
+				return a, fmt.Errorf("%s is missing", routeFile)
+			}
+			return a, fmt.Errorf("%s: %w", routeFile, rerr)
+		}
+		var rc RouteConfig
+		if uerr := json.Unmarshal(rb, &rc); uerr != nil {
+			return a, fmt.Errorf("%s cannot be read: %w", routeFile, uerr)
+		}
+		a.Route = CleanRouteConfig(&rc)
+		if verr := Validate(a); verr != nil {
+			return a, fmt.Errorf("%s: %w", routeFile, verr)
+		}
+	}
+	return a, nil
+}
+
+// writeRouteSidecar writes a's route.json, or removes it for a non-route
+// automation.
+func (s Store) writeRouteSidecar(a Automation) error {
+	path := filepath.Join(s.Folder(a.ID), routeFile)
+	if !a.IsRoute() {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	b, err := json.MarshalIndent(a.Route, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(path, append(b, '\n'))
+}
+
+// checkUniqueRouteRepo refuses a second router for the same normalized
+// repository on this Host.
+func (s Store) checkUniqueRouteRepo(a Automation) error {
+	if !a.IsRoute() || a.Route == nil {
+		return nil
+	}
+	list, err := s.List()
+	if err != nil {
+		return err
+	}
+	for _, other := range list {
+		if other.ID == a.ID || !other.IsRoute() || other.Route == nil {
+			continue
+		}
+		if RepoRefsMatch(other.Route.Repo, a.Route.Repo) {
+			name := other.Name
+			if name == "" {
+				name = other.ID
+			}
+			return invalid("a repository router for this repository already exists: %s", name)
+		}
+	}
+	return nil
 }
 
 // Validate is why a cannot be saved, an *InvalidError, or nil.
@@ -397,7 +476,37 @@ func Validate(a Automation) error {
 	if strings.TrimSpace(a.Name) == "" {
 		return invalid("an automation needs a name")
 	}
-	if strings.TrimSpace(a.Prompt) == "" {
+	switch a.TargetMode {
+	case "", TargetModeSession, TargetModeRoute:
+	default:
+		return invalid("target mode %q is not session or route", a.TargetMode)
+	}
+	if a.IsRoute() {
+		if a.TriggerMode != TriggerModeWebhook {
+			return invalid("a repository router must be a webhook automation")
+		}
+		if strings.TrimSpace(a.TargetSessionID) != "" {
+			return invalid("a repository router cannot target a session")
+		}
+		if a.DeliveryMode != "" {
+			return invalid("a repository router cannot set deliveryMode")
+		}
+		if a.OwnedOnly {
+			return invalid("ownedOnly cannot be used on a repository router")
+		}
+		if strings.TrimSpace(a.Schedule) != "" {
+			return invalid("a repository router cannot also have a cron schedule")
+		}
+		if a.Route == nil {
+			return invalid("a repository router needs its route configuration")
+		}
+		if err := ValidateRouteConfig(*a.Route); err != nil {
+			return err
+		}
+	} else if a.Route != nil {
+		return invalid("route configuration is only for repository routers")
+	}
+	if strings.TrimSpace(a.Prompt) == "" && !a.IsRoute() {
 		return invalid("an automation needs a prompt")
 	}
 	switch a.TriggerMode {
@@ -480,52 +589,74 @@ func Validate(a Automation) error {
 // Clean is a as Save writes it: two that Clean makes equal run the same.
 func Clean(a Automation) Automation {
 	a.Name = strings.TrimSpace(a.Name)
+	a.TargetMode = strings.ToLower(strings.TrimSpace(a.TargetMode))
+	if a.TargetMode == TargetModeSession {
+		a.TargetMode = ""
+	}
 	a.TriggerMode = strings.ToLower(strings.TrimSpace(a.TriggerMode))
 	if a.TriggerMode == TriggerModeSchedule {
 		a.TriggerMode = ""
 	}
 	a.WebhookProvider = strings.ToLower(strings.TrimSpace(a.WebhookProvider))
-	a.TargetSessionID = strings.TrimSpace(a.TargetSessionID)
-	a.DeliveryMode = strings.ToLower(strings.TrimSpace(a.DeliveryMode))
-	if a.TargetSessionID == "" {
-		a.DeliveryMode = ""
-	} else if a.DeliveryMode == DeliveryModeWake {
-		a.DeliveryMode = ""
-	}
-	if a.IsWebhook() {
-		a.Schedule = ""
-		a.Timezone = ""
-		if a.WebhookProvider == "" {
+	if a.IsRoute() {
+		// Keep conflicting fields so Validate rejects them instead of
+		// silently rewriting a router into another automation.
+		a.Route = CleanRouteConfig(a.Route)
+		if a.IsWebhook() && a.WebhookProvider == "" {
 			a.WebhookProvider = WebhookProviderGit
 		}
-		if a.MaxConcurrency == 0 {
-			a.MaxConcurrency = DefaultWebhookConcurrency
-		}
-	} else {
-		a.WebhookProvider = ""
 		a.MaxConcurrency = 0
-		a.PayloadRegex = ""
-		a.MaxRunsPerHour = 0
-		a.MaxRunsPerDay = 0
-	}
-	a.Schedule = strings.Join(strings.Fields(a.Schedule), " ")
-	a.Timezone = strings.TrimSpace(a.Timezone)
-	a.Prompt = strings.TrimSpace(strings.ReplaceAll(a.Prompt, "\r\n", "\n"))
-	a.Model = strings.TrimSpace(a.Model)
-	a.ReasoningEffort = strings.TrimSpace(a.ReasoningEffort)
-	a.Autonomy = strings.TrimSpace(a.Autonomy)
-	if w := strings.TrimSpace(a.WorkingDirectory); w != "" {
-		a.WorkingDirectory = filepath.Clean(w)
-	} else {
-		a.WorkingDirectory = ""
-	}
-	if a.TargetsSession() {
-		// A Session that receives the delivery keeps its own settings.
-		a.WorkingDirectory = ""
 		a.Model = ""
 		a.ReasoningEffort = ""
 		a.Autonomy = ""
-		a.MaxConcurrency = 0
+		a.WorkingDirectory = ""
+		a.Timezone = ""
+	} else {
+		a.TargetSessionID = strings.TrimSpace(a.TargetSessionID)
+		a.DeliveryMode = strings.ToLower(strings.TrimSpace(a.DeliveryMode))
+		if a.TargetSessionID == "" {
+			a.DeliveryMode = ""
+		} else if a.DeliveryMode == DeliveryModeWake {
+			a.DeliveryMode = ""
+		}
+		if a.IsWebhook() {
+			a.Schedule = ""
+			a.Timezone = ""
+			if a.WebhookProvider == "" {
+				a.WebhookProvider = WebhookProviderGit
+			}
+			if a.MaxConcurrency == 0 {
+				a.MaxConcurrency = DefaultWebhookConcurrency
+			}
+		} else {
+			a.WebhookProvider = ""
+			a.MaxConcurrency = 0
+			a.PayloadRegex = ""
+			a.MaxRunsPerHour = 0
+			a.MaxRunsPerDay = 0
+		}
+		a.Schedule = strings.Join(strings.Fields(a.Schedule), " ")
+		a.Timezone = strings.TrimSpace(a.Timezone)
+		a.Prompt = strings.TrimSpace(strings.ReplaceAll(a.Prompt, "\r\n", "\n"))
+		a.Model = strings.TrimSpace(a.Model)
+		a.ReasoningEffort = strings.TrimSpace(a.ReasoningEffort)
+		a.Autonomy = strings.TrimSpace(a.Autonomy)
+		if w := strings.TrimSpace(a.WorkingDirectory); w != "" {
+			a.WorkingDirectory = filepath.Clean(w)
+		} else {
+			a.WorkingDirectory = ""
+		}
+		if a.TargetsSession() {
+			// A Session that receives the delivery keeps its own settings.
+			a.WorkingDirectory = ""
+			a.Model = ""
+			a.ReasoningEffort = ""
+			a.Autonomy = ""
+			a.MaxConcurrency = 0
+		}
+	}
+	if a.IsRoute() {
+		a.Prompt = strings.TrimSpace(strings.ReplaceAll(a.Prompt, "\r\n", "\n"))
 	}
 	a.ForkedFrom = strings.TrimSpace(a.ForkedFrom)
 	a.ForkedFromName = strings.TrimSpace(a.ForkedFromName)
@@ -556,6 +687,9 @@ func (s Store) Adopt(a Automation, folder string) (Automation, error) {
 	if err := Validate(a); err != nil {
 		return Automation{}, err
 	}
+	if err := s.checkUniqueRouteRepo(a); err != nil {
+		return Automation{}, err
+	}
 	id, err := s.newID(a.Name)
 	if err != nil {
 		return Automation{}, err
@@ -567,6 +701,15 @@ func (s Store) Adopt(a Automation, folder string) (Automation, error) {
 	a.CreatedAt = a.CreatedAt.Truncate(time.Second)
 	if err := writeAtomic(filepath.Join(folder, heartbeatFile), []byte(formatHeartbeat(a))); err != nil {
 		return Automation{}, err
+	}
+	if a.IsRoute() {
+		rb, jerr := json.MarshalIndent(a.Route, "", "  ")
+		if jerr != nil {
+			return Automation{}, jerr
+		}
+		if err := writeAtomic(filepath.Join(folder, routeFile), append(rb, '\n')); err != nil {
+			return Automation{}, err
+		}
 	}
 	if err := rename(folder, s.Folder(id)); err != nil {
 		return Automation{}, err
@@ -581,6 +724,9 @@ func (s Store) Save(a Automation) (Automation, error) {
 	a = Clean(a)
 	created := a.ID == ""
 	if err := Validate(a); err != nil {
+		return Automation{}, err
+	}
+	if err := s.checkUniqueRouteRepo(a); err != nil {
 		return Automation{}, err
 	}
 	if a.ID == "" {
@@ -603,6 +749,17 @@ func (s Store) Save(a Automation) (Automation, error) {
 		if err := writeAtomic(filepath.Join(tmp, heartbeatFile), []byte(formatHeartbeat(a))); err != nil {
 			_ = os.RemoveAll(tmp)
 			return Automation{}, err
+		}
+		if a.IsRoute() {
+			rb, jerr := json.MarshalIndent(a.Route, "", "  ")
+			if jerr != nil {
+				_ = os.RemoveAll(tmp)
+				return Automation{}, jerr
+			}
+			if err := writeAtomic(filepath.Join(tmp, routeFile), append(rb, '\n')); err != nil {
+				_ = os.RemoveAll(tmp)
+				return Automation{}, err
+			}
 		}
 		if a.IsWebhook() {
 			if _, err := writeNewWebhookSecret(filepath.Join(tmp, webhookSecretFile)); err != nil {
@@ -629,11 +786,24 @@ func (s Store) Save(a Automation) (Automation, error) {
 		}
 	}
 	a.CreatedAt = a.CreatedAt.Truncate(time.Second)
+	if a.IsRoute() {
+		if err := s.writeRouteSidecar(a); err != nil {
+			if created {
+				_ = os.RemoveAll(s.Folder(a.ID))
+			}
+			return Automation{}, err
+		}
+	}
 	if err := writeAtomic(filepath.Join(s.Folder(a.ID), heartbeatFile), []byte(formatHeartbeat(a))); err != nil {
 		if created {
 			_ = os.RemoveAll(s.Folder(a.ID))
 		}
 		return Automation{}, err
+	}
+	if !a.IsRoute() {
+		if err := s.writeRouteSidecar(a); err != nil {
+			return Automation{}, err
+		}
 	}
 	return a, nil
 }
@@ -1053,6 +1223,9 @@ func formatHeartbeat(a Automation) string {
 	field("name", a.Name)
 	if a.IsWebhook() {
 		field("trigger", TriggerModeWebhook)
+		if a.IsRoute() {
+			b.WriteString("targetMode: " + TargetModeRoute + "\n")
+		}
 		field("webhookProvider", a.WebhookProvider)
 		if a.MaxConcurrency > 0 {
 			b.WriteString("maxConcurrency: " + strconv.Itoa(a.MaxConcurrency) + "\n")
@@ -1142,6 +1315,8 @@ func parseHeartbeat(text string) (Automation, error) {
 			a.Name = v
 		case "trigger":
 			a.TriggerMode = strings.ToLower(v)
+		case "targetMode":
+			a.TargetMode = strings.ToLower(strings.TrimSpace(v))
 		case "webhookProvider":
 			a.WebhookProvider = strings.ToLower(v)
 		case "maxConcurrency":

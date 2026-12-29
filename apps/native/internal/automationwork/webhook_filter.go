@@ -106,7 +106,7 @@ func (s *Scheduler) restoreHourlyCountsLocked() {
 			s.logf("automations: deliveries of %s: %v", a.ID, err)
 			continue
 		}
-		count := 0
+		counts := map[string]int{}
 		for _, d := range ds {
 			if d.Trigger != automations.TriggerWebhook {
 				continue
@@ -117,10 +117,19 @@ func (s *Scheduler) restoreHourlyCountsLocked() {
 			if d.At.IsZero() || hourKey(d.At) != bucket {
 				continue
 			}
-			count++
+			key := a.ID
+			if a.IsRoute() {
+				if d.RouteWorkstreamID == "" {
+					continue
+				}
+				key = routeQuotaKey(a.ID, d.RouteWorkstreamID)
+			}
+			counts[key]++
 		}
-		if count > 0 {
-			s.hourCounts[a.ID] = hourCount{hour: bucket, count: count}
+		for key, count := range counts {
+			if count > 0 {
+				s.hourCounts[key] = hourCount{hour: bucket, count: count}
+			}
 		}
 	}
 }
@@ -171,7 +180,7 @@ func (s *Scheduler) restoreDailyCountsLocked() {
 			s.logf("automations: deliveries of %s: %v", a.ID, err)
 			continue
 		}
-		count := 0
+		counts := map[string]int{}
 		for _, d := range ds {
 			if d.Trigger != automations.TriggerWebhook {
 				continue
@@ -182,10 +191,19 @@ func (s *Scheduler) restoreDailyCountsLocked() {
 			if d.At.IsZero() || dayKey(d.At, s.cfg.Location) != bucket {
 				continue
 			}
-			count++
+			key := a.ID
+			if a.IsRoute() {
+				if d.RouteWorkstreamID == "" {
+					continue
+				}
+				key = routeQuotaKey(a.ID, d.RouteWorkstreamID)
+			}
+			counts[key]++
 		}
-		if count > 0 {
-			s.dayCounts[a.ID] = dayCount{day: bucket, count: count}
+		for key, count := range counts {
+			if count > 0 {
+				s.dayCounts[key] = dayCount{day: bucket, count: count}
+			}
 		}
 	}
 }

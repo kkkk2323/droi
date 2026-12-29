@@ -118,6 +118,10 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 		s.unlock(false)
 		return WebhookResult{}, ErrNotWebhook
 	}
+	if a.IsRoute() {
+		s.unlock(false)
+		return s.triggerRouteWebhook(ctx, id, ev, body)
+	}
 	base := WebhookResult{EventKey: ev.EventKey, EventSummary: ev.Summary}
 	now := s.cfg.Now()
 	hasBody := body != nil
@@ -168,6 +172,8 @@ func (s *Scheduler) TriggerWebhookBody(ctx context.Context, id string, ev automa
 		decision := ownership.Decision{Reason: ownership.ReasonOwnershipUnavailable}
 		if s.cfg.Ownership != nil {
 			decision = s.cfg.Ownership(ctx, ev)
+		} else if s.cfg.Route != nil {
+			decision = s.cfg.Route.OwnershipFor(ctx, ev)
 		}
 		s.mu.Lock()
 		if s.stopped {

@@ -243,12 +243,17 @@ func (l *lineage) listTranscripts(folder string) []dirTranscript {
 // wsID in role, as far as they go; id when there are none, along with any
 // intermediate hops (newest-to-oldest).
 func (c *Coordinator) newestLink(wsID, id, role string) (string, []string) {
+	if c.links == nil {
+		return id, nil
+	}
 	var intermediate []string
 	start := id
 	for range maxLinks {
 		cwd := ""
-		if s := c.cfg.Sessions.Session(id); s != nil {
-			cwd = s.Cwd()
+		if c.cfg.Sessions != nil {
+			if s := c.cfg.Sessions.Session(id); s != nil {
+				cwd = s.Cwd()
+			}
 		}
 		next := c.links.successor(id, cwd)
 		if next == "" {
