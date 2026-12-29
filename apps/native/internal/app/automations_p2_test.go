@@ -131,6 +131,16 @@ func TestAgentsRowRepeatIconAndPopoverForAssociatedAutomations(t *testing.T) {
 	h.until("agents panel rows", func() bool {
 		return h.hasText("gRPC endpoints") && h.hasText("Client switch") && h.hasText("Ordinary worker")
 	})
+	// The automations list is read separately from the Workstream; wait for
+	// its row action before asserting which agents carry the repeat icon.
+	h.until("associated agent automation buttons", func() bool {
+		for _, a := range h.tt.AccessAll() {
+			if a.Role == ui.RoleButton && a.Name == "Session automations" {
+				return true
+			}
+		}
+		return false
+	})
 	icons := []ui.AccessInfo{}
 	for _, a := range h.tt.AccessAll() {
 		if a.Role == ui.RoleButton && a.Name == "Session automations" {
