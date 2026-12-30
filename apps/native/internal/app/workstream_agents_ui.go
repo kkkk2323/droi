@@ -16,7 +16,7 @@ import (
 func agentCountsText(rows []paneRow) string {
 	var waiting, working, idle int
 	for _, r := range rows {
-		switch r.group {
+		switch r.status {
 		case "waiting":
 			waiting++
 		case "working":
@@ -43,7 +43,7 @@ func agentCountsText(rows []paneRow) string {
 func stoppableWorkingRows(rows []paneRow) []paneRow {
 	var out []paneRow
 	for _, r := range rows {
-		if r.group == "working" && !r.starting && r.tab != "" {
+		if r.status == "working" && !r.starting && r.tab != "" {
 			out = append(out, r)
 		}
 	}

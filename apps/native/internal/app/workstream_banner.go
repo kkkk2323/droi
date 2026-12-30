@@ -42,7 +42,7 @@ func (a *App) workstreamBanners(ctx *wsContext) {
 		var waiting []paneRow
 		working := 0
 		for _, r := range a.paneRows(ctx.id, w, listed) {
-			switch r.group {
+			switch r.status {
 			case "waiting":
 				waiting = append(waiting, r)
 			case "working":

@@ -34,8 +34,12 @@ type paneRow struct {
 	tab   string
 	id    string
 	title string
-	// group is "waiting", "working", "idle" or "archived".
+	// group is "waiting", "working", "listeners", "idle" or "archived".
 	group string
+	// status is the agent's own state: "waiting", "working", "idle" or "archived".
+	status string
+	// listener marks a read-only listener Agent.
+	listener bool
 	// activity says what it waits for or does, "" for an idle one.
 	activity string
 	at       time.Time
@@ -66,8 +70,9 @@ type subagentTreeRow struct {
 	hasRun bool
 }
 
-// groupOrder is the groups of the agents list, as Factory orders them.
-var groupOrder = []string{"waiting", "working", "idle"}
+// groupOrder is the groups of the agents list, with read-only listeners
+// between working and idle agents.
+var groupOrder = []string{"waiting", "working", "listeners", "idle"}
 
 // paneRows are the agents of Workstream w in the groups of the list.
 func (a *App) paneRows(wsID string, w *gateway.Workstream, listed []sessions.Summary) []paneRow {
@@ -100,7 +105,11 @@ func (a *App) paneRowsNow(w *gateway.Workstream, listed []sessions.Summary) []pa
 func (a *App) paneRowsWith(w *gateway.Workstream, listed []sessions.Summary, unread map[string]bool, times map[string]sessions.Times, now time.Time) []paneRow {
 	var rows []paneRow
 	for _, ag := range w.Agents {
-		group, how := a.agentStatus(ag)
+		status, how := a.agentStatus(ag)
+		group := status
+		if status != "archived" && ag.Unattended {
+			group = "listeners"
+		}
 		id := a.resolve(ag.SessionID)
 		reportKind := ""
 		if ag.LastReport != nil {
@@ -113,6 +122,8 @@ func (a *App) paneRowsWith(w *gateway.Workstream, listed []sessions.Summary, unr
 			id:         id,
 			title:      trimOr(ag.Title, L("Agent")),
 			group:      group,
+			status:     status,
+			listener:   ag.Unattended,
 			unread:     unread[id],
 			reportKind: reportKind,
 			lead:       lead,
@@ -121,7 +132,7 @@ func (a *App) paneRowsWith(w *gateway.Workstream, listed []sessions.Summary, unr
 		if sum := findSummary(listed, id); sum != nil && sum.Title != "" && ag.Title == "" {
 			row.title = sum.Title
 		}
-		row.activity = a.agentActivity(id, group, how)
+		row.activity = a.agentActivity(id, status, how)
 		row.at = a.agentTime(ag, id, listed, times)
 		rows = append(rows, row)
 	}
@@ -130,7 +141,7 @@ func (a *App) paneRowsWith(w *gateway.Workstream, listed []sessions.Summary, unr
 		if err == nil && now.Sub(at) > startingFor {
 			continue
 		}
-		rows = append(rows, paneRow{title: trimOr(st.Title, L("New agent")), group: "working", activity: L("Starting"), at: at, starting: true, index: i})
+		rows = append(rows, paneRow{title: trimOr(st.Title, L("New agent")), group: "working", status: "working", activity: L("Starting"), at: at, starting: true, index: i})
 	}
 	return rows
 }
@@ -555,6 +566,26 @@ func sortedGroupRows(rows []paneRow, group string) []paneRow {
 	}
 	if group == "working" {
 		slices.SortStableFunc(list, func(x, y paneRow) int { return cmp.Compare(strings.ToLower(x.title), strings.ToLower(y.title)) })
+	} else if group == "listeners" {
+		rank := func(status string) int {
+			switch status {
+			case "waiting":
+				return 0
+			case "working":
+				return 1
+			default:
+				return 2
+			}
+		}
+		slices.SortStableFunc(list, func(x, y paneRow) int {
+			if c := cmp.Compare(rank(x.status), rank(y.status)); c != 0 {
+				return c
+			}
+			if x.status == "working" {
+				return cmp.Compare(strings.ToLower(x.title), strings.ToLower(y.title))
+			}
+			return y.at.Compare(x.at)
+		})
 	} else {
 		slices.SortStableFunc(list, func(x, y paneRow) int { return y.at.Compare(x.at) })
 	}
@@ -568,6 +599,8 @@ func groupTitle(group string) string {
 		return L("Waiting on you")
 	case "working":
 		return L("Working")
+	case "listeners":
+		return L("Listeners")
 	case "idle":
 		return L("Idle")
 	}
@@ -599,6 +632,8 @@ func (a *App) paneGroup(wsID, group string, shownMemo *ui.Memo[[]paneRow]) {
 					k.Icon("circle-alert", 12, t.AttentionForeground)
 				case "working":
 					k.Spinner(12, t.Info)
+				case "listeners":
+					k.Icon("activity", 12, t.MutedForeground)
 				case "idle":
 					k.Icon("circle-check", 12, t.Success)
 				case "archived":
@@ -666,6 +701,12 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 
 	nameFn := func() string {
 		r := rowMemo.Get()
+		if r.listener && r.status != "archived" {
+			if r.activity != "" {
+				return listName(r.title, L("Listener"), r.activity)
+			}
+			return listName(r.title, L("Listener"))
+		}
 		if r.activity != "" {
 			return listName(r.title, r.activity)
 		}
@@ -691,7 +732,16 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 	autosErr := ui.NewSignal("")
 
 	ui.Column().Key(key).Role(ui.RoleListItem).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(k.Px(4))).Children(func() {
+		ui.Row().Group().Style(
+			s.Align(s.Center), s.Gap(k.Px(4)), s.AlignSelf(s.Stretch),
+			s.MinHeight(k.Px(k.Dense(36, 40))), s.Padding(0, k.Px(2), 0, 0),
+			s.Radius(k.Px(8)),
+			s.When(func() bool { return !rowMemo.Get().starting },
+				s.Hover(s.Background(t.Muted.Alpha(0.6))),
+				s.GroupFocusWithin(s.Background(t.Muted.Alpha(0.6))),
+			),
+			s.When(selected, s.Background(t.SidebarAccent)),
+		).Children(func() {
 			var b ui.Element
 			b = ui.ButtonBase().Ref(&b).
 				Label(nameFn).
@@ -700,11 +750,10 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 				Style(
 					s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start),
 					s.Grow(1), s.MinWidth(0), s.MinHeight(k.Px(k.Dense(36, 40))),
-					s.Padding(k.Px(5), k.Px(8), k.Px(5), k.Px(8)), s.Gap(k.Px(8)),
+					s.Padding(k.Px(5), 0, k.Px(5), k.Px(8)), s.Gap(k.Px(8)),
 					s.Radius(k.Px(8)), s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(t.Muted.Alpha(0.6))),
+					s.Background(s.Transparent),
 					s.Disabled(s.Background(s.Transparent)),
-					s.When(selected, s.Background(t.SidebarAccent)),
 				).
 				OnClick(func() {
 					r := rowMemo.Peek()
@@ -761,7 +810,7 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 					m.Item(L("Open tab")).OnClick(func() {
 						a.openAgent(wsID, r.tab)
 					})
-					if r.group == "working" && a.cfg.Gateway != nil {
+					if r.status == "working" && a.cfg.Gateway != nil {
 						m.Item(L("Interrupt")).OnClick(func() {
 							a.interruptAgent(wsID, r.tab)
 						})
@@ -771,7 +820,7 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 							a.openRenameAgent(wsID, r.tab, r.title)
 						})
 					}
-					if r.group != "archived" && a.cfg.Gateway != nil {
+					if r.status != "archived" && a.cfg.Gateway != nil {
 						m.Item(L("Archive")).OnClick(func() {
 							a.archiveAgent(wsID, r.tab, r.title, false)
 						})
@@ -790,21 +839,24 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 
 			b.Children(func() {
 				type iconKind struct {
-					group      string
+					status     string
 					reportKind string
+					listener   bool
 				}
 				ui.Box().Style(s.Width(k.Px(16)), s.Height(k.Px(16)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 					ui.DynamicOn(func() iconKind {
 						r := rowMemo.Get()
-						return iconKind{group: r.group, reportKind: r.reportKind}
+						return iconKind{status: r.status, reportKind: r.reportKind, listener: r.listener}
 					}, func(ik iconKind) {
 						switch {
-						case ik.group == "waiting":
+						case ik.status == "waiting":
 							k.Icon("circle-alert", 14, t.AttentionForeground).Role(ui.RoleImage).Label(L("Waiting for your response"))
-						case ik.group == "working":
+						case ik.status == "working":
 							k.Spinner(12, t.Info).Role(ui.RoleStatus).Label(L("Working"))
-						case ik.group == "archived":
+						case ik.status == "archived":
 							k.Icon("archive", 14, t.MutedForeground).Role(ui.RoleImage).Label(L("Archived"))
+						case ik.listener:
+							k.Icon("activity", 14, t.MutedForeground).Role(ui.RoleImage).Label(L("Listener"))
 						case ik.reportKind == "done":
 							k.Icon("circle-check", 14, t.Success).Role(ui.RoleImage).Label(L("Done"))
 						case ik.reportKind == "blocked":
@@ -833,7 +885,7 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 					ui.Show(func() bool { return rowMemo.Get().activity != "" }, func() {
 						kit.TextOf(k, func() string { return rowMemo.Get().activity }, k.Dense(11, 12), k.Dense(16, 17)).Style(
 							s.TextColor(func() s.Color {
-								if rowMemo.Get().group == "waiting" {
+								if rowMemo.Get().status == "waiting" {
 									return t.AttentionForeground
 								}
 								return t.MutedForeground
@@ -845,10 +897,11 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 
 				ui.Show(func() bool {
 					r := rowMemo.Get()
-					return (r.group == "idle" || r.group == "archived") && !r.at.IsZero()
+					return (r.status == "idle" || r.status == "archived") && !r.at.IsZero()
 				}, func() {
 					kit.TextOf(k, func() string { return relativeTime(rowMemo.Get().at, a.now()) }, k.Dense(10, 11), k.Dense(15, 16.5)).Style(
 						s.TextColor(t.MutedForeground), s.FontFeatures("tnum"), s.NoShrink(true),
+						s.MinWidth(k.Px(32)), s.TextAlign(s.End),
 					)
 				})
 
@@ -856,38 +909,55 @@ func (a *App) paneAgentRow(wsID, key string, listMemo *ui.Memo[[]paneRow], initi
 					a.agentRoleBadge()
 				})
 			})
-			ui.Show(func() bool { return len(autosMemo.Get()) > 0 }, func() {
-				allPaused := func() bool {
-					list := autosMemo.Get()
-					if len(list) == 0 {
-						return false
-					}
-					for _, e := range list {
-						if !e.Paused {
+			ui.Box().Style(
+				s.Width(k.Px(24)), s.Height(k.Px(24)), s.NoShrink(true),
+				s.Align(s.Center), s.Justify(s.Center),
+			).Children(func() {
+				ui.Show(func() bool { return len(autosMemo.Get()) > 0 }, func() {
+					allPaused := func() bool {
+						list := autosMemo.Get()
+						if len(list) == 0 {
 							return false
 						}
+						for _, e := range list {
+							if !e.Paused {
+								return false
+							}
+						}
+						return true
 					}
-					return true
-				}
-				trigger := k.IconButton("repeat", L("Session automations"), 24).
-					Tooltip(func() string { return L("Automations") }).
-					Expanded(autosOpen).
-					OnClick(func() {
-						autosErr.Set("")
-						autosOpen.Set(!autosOpen.Peek())
-					}).
-					Style(s.TextColor(func() s.Color {
-						if allPaused() {
-							return t.MutedForeground
-						}
-						if autosOpen.Get() {
-							return t.Foreground
-						}
-						return t.Tint
-					}))
-				ui.PopoverBase(trigger, autosOpen, func(pop ui.Element) {
-					a.agentAutomationPopover(pop, autosMemo, autosOpen, autosErr)
-				}, ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: k.Px(6)})
+					trigger := k.Button(kit.Ghost, 24, true, L("Session automations")).
+						Label(func() string {
+							name := L("View automations for %s", trimOr(rowMemo.Get().title, rowMemo.Get().tab))
+							if allPaused() {
+								return L("%s (all paused)", name)
+							}
+							return name
+						}).
+						Tooltip(func() string { return L("Automations") }).
+						Expanded(autosOpen).
+						OnClick(func() {
+							autosErr.Set("")
+							autosOpen.Set(!autosOpen.Peek())
+						}).
+						Style(s.TextColor(func() s.Color {
+							if allPaused() {
+								return t.MutedForeground
+							}
+							if autosOpen.Get() {
+								return t.Foreground
+							}
+							return t.Tint
+						}))
+					trigger.Children(func() {
+						ui.DynamicOn(func() string { return wsAutomationRowIcon(autosMemo.Get()) }, func(icon string) {
+							k.Icon(icon, 12, s.Color{})
+						})
+					})
+					ui.PopoverBase(trigger, autosOpen, func(pop ui.Element) {
+						a.agentAutomationPopover(pop, autosMemo, autosOpen, autosErr)
+					}, ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: k.Px(6)})
+				})
 			})
 		})
 

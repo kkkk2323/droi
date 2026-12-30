@@ -505,7 +505,7 @@ func TestAgentsPanelStopAllIconAlignsAndFitsNarrowPanel(t *testing.T) {
 		if count.X+count.W > btn.Bounds.X+0.5 {
 			t.Fatalf("%s: counts %+v overlap the Stop all button %+v", where, count, btn.Bounds)
 		}
-		row, ok := h.tt.AccessByRole(ui.RoleButton, "Client switch, Working")
+		row, ok := h.tt.AccessByRole(ui.RoleListItem, "Client switch, Working")
 		if !ok {
 			t.Fatalf("%s: no working agent row", where)
 		}

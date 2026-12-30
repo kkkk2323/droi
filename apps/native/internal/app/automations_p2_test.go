@@ -101,7 +101,7 @@ func TestWorkstreamAutomationDetailTestDeliveryCurlAndPausedReason(t *testing.T)
 	h.assertClean()
 }
 
-func TestAgentsRowRepeatIconAndPopoverForAssociatedAutomations(t *testing.T) {
+func TestAgentsRowAutomationTriggerAndPopoverForAssociatedAutomations(t *testing.T) {
 	at := time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)
 	next := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
 	auto := &fakeAutomations{
@@ -139,10 +139,11 @@ func TestAgentsRowRepeatIconAndPopoverForAssociatedAutomations(t *testing.T) {
 		return h.hasText("gRPC endpoints") && h.hasText("Client switch") && h.hasText("Ordinary worker")
 	})
 	// The automations list is read separately from the Workstream; wait for
-	// its row action before asserting which agents carry the repeat icon.
+	// its row action before asserting which agents carry the trigger.
+	const triggerLabel = "View automations for gRPC endpoints"
 	h.until("associated agent automation buttons", func() bool {
 		for _, a := range h.tt.AccessAll() {
-			if a.Role == ui.RoleButton && a.Name == "Session automations" {
+			if a.Role == ui.RoleButton && a.Name == triggerLabel {
 				return true
 			}
 		}
@@ -150,12 +151,12 @@ func TestAgentsRowRepeatIconAndPopoverForAssociatedAutomations(t *testing.T) {
 	})
 	icons := []ui.AccessInfo{}
 	for _, a := range h.tt.AccessAll() {
-		if a.Role == ui.RoleButton && a.Name == "Session automations" {
+		if a.Role == ui.RoleButton && a.Name == triggerLabel {
 			icons = append(icons, a)
 		}
 	}
 	if len(icons) != 1 {
-		t.Fatalf("got %d Session automations buttons, want 1 (only associated agents): %+v", len(icons), icons)
+		t.Fatalf("got %d automation trigger buttons, want 1 (only associated agents): %+v", len(icons), icons)
 	}
 	// The active scheduled automation shows its next run; the paused one
 	// never shows a next run even if its snapshot carries one.
@@ -168,7 +169,7 @@ func TestAgentsRowRepeatIconAndPopoverForAssociatedAutomations(t *testing.T) {
 		}
 		return n
 	}
-	h.click("Session automations")
+	h.click(triggerLabel)
 	h.until("automation popover", func() bool {
 		return h.hasText("Alert triage") && h.hasText("Old agent feed") && h.hasText("Dispatched") && h.hasButton("Pause automation")
 	})
@@ -191,7 +192,7 @@ func TestAgentsRowRepeatIconAndPopoverForAssociatedAutomations(t *testing.T) {
 	h.assertClean()
 }
 
-func TestAgentsRepeatPopoverResolvesPreviousSessionIDAndAllPaused(t *testing.T) {
+func TestAgentsAutomationTriggerResolvesPreviousSessionIDAndAllPaused(t *testing.T) {
 	at := time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)
 	next := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	auto := &fakeAutomations{
@@ -213,16 +214,17 @@ func TestAgentsRepeatPopoverResolvesPreviousSessionIDAndAllPaused(t *testing.T) 
 	closeTransport(t, h)
 	h.openOrchestrator()
 	h.until("agent rows", func() bool { return h.hasText("Client switch") && h.hasText("Ordinary worker") })
+	const triggerLabel = "View automations for Client switch (all paused)"
 	count := 0
 	for _, a := range h.tt.AccessAll() {
-		if a.Role == ui.RoleButton && a.Name == "Session automations" {
+		if a.Role == ui.RoleButton && a.Name == triggerLabel {
 			count++
 		}
 	}
 	if count != 1 {
-		t.Fatalf("got %d repeat icons, want 1: %+v", count, h.tt.AccessAll())
+		t.Fatalf("got %d all-paused automation triggers, want 1: %+v", count, h.tt.AccessAll())
 	}
-	h.click("Session automations")
+	h.click(triggerLabel)
 	h.until("paused popover lists previous-id automation", func() bool {
 		return h.hasText("Old agent feed") && h.hasText("Failed") && h.hasButton("Resume automation") && h.hasText("Schedule")
 	})
