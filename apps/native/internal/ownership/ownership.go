@@ -75,14 +75,30 @@ type PRLink struct {
 	Repo   RepoRef
 	Number int
 	URL    string
+	// Parser is the registered PRLinkParser that produced the link, empty for
+	// the built-in GitHub, GitLab and Codeup rules.
+	Parser string
 }
 
 var prURLRe = regexp.MustCompile(`(?i)https?://[^\s"<>)\]\\]+/(?:pull|merge_requests|change)/(\d+)`)
 
 // ParsePRURL extracts a PR URL and its normalized repository from raw. It
-// recognizes GitHub /pull/<n>, GitLab /-/merge_requests/<n> or /merge_requests/<n>,
-// and Codeup /change/<n>.
+// recognizes the built-in GitHub /pull/<n>, GitLab /-/merge_requests/<n> or
+// /merge_requests/<n>, and Codeup /change/<n> links, then asks the registered
+// PRLinkParsers.
 func ParsePRURL(raw string) (RepoRef, int, bool) {
+	if ref, n, ok := ParseBuiltinPRURL(raw); ok {
+		return ref, n, true
+	}
+	if link, ok := parserPRLink(raw); ok {
+		return link.Repo, link.Number, true
+	}
+	return RepoRef{}, 0, false
+}
+
+// ParseBuiltinPRURL extracts a PR URL using only the built-in GitHub, GitLab
+// and Codeup rules.
+func ParseBuiltinPRURL(raw string) (RepoRef, int, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return RepoRef{}, 0, false
@@ -136,19 +152,32 @@ func ParsePRURL(raw string) (RepoRef, int, bool) {
 	return RepoRef{}, 0, false
 }
 
-// PRLinkFromURL parses one PR URL into a PRLink with its canonical URL.
+// PRLinkFromURL parses one PR URL into a PRLink with its canonical URL. It
+// tries the built-in rules first, then the registered PRLinkParsers.
 func PRLinkFromURL(raw string) (PRLink, bool) {
+	if link, ok := BuiltinPRLinkFromURL(raw); ok {
+		return link, true
+	}
+	return parserPRLink(raw)
+}
+
+// BuiltinPRLinkFromURL parses one PR URL using only the built-in GitHub,
+// GitLab and Codeup rules.
+func BuiltinPRLinkFromURL(raw string) (PRLink, bool) {
 	raw = strings.TrimSpace(raw)
 	m := prURLRe.FindString(raw)
 	if m == "" {
 		return PRLink{}, false
 	}
-	ref, n, ok := ParsePRURL(m)
+	return builtinPRLinkFromMatch(m)
+}
+
+func builtinPRLinkFromMatch(m string) (PRLink, bool) {
+	ref, n, ok := ParseBuiltinPRURL(m)
 	if !ok {
 		return PRLink{}, false
 	}
-	// ParsePRURL returns the canonical URL through its bool; reconstruct it
-	// from the match without query or fragment.
+	// Reconstruct the canonical URL from the match without query or fragment.
 	if u, err := url.Parse(m); err == nil {
 		u.RawQuery, u.Fragment = "", ""
 		return PRLink{Repo: ref, Number: n, URL: strings.TrimRight(u.String(), "/")}, true
@@ -222,30 +251,41 @@ func trimGitSuffix(p string) string {
 
 // ExtractPRLinks finds PR links in text and deduplicates them by repository
 // and number. Fenced and inline code are ignored, matching the UI's PR panel.
+// Built-in links come first, then the registered PRLinkParsers' links, capped
+// at MaxExtractedPRLinks.
 func ExtractPRLinks(text string) []PRLink {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
 	cleaned := stripInlineCode(stripFencedCode(text))
-	matches := prURLRe.FindAllString(cleaned, -1)
-	if len(matches) == 0 {
-		return nil
-	}
 	var out []PRLink
-	for _, m := range matches {
-		link, ok := PRLinkFromURL(m)
-		if !ok {
-			continue
+	add := func(link PRLink) {
+		if len(out) >= MaxExtractedPRLinks {
+			return
 		}
-		dup := false
 		for _, existing := range out {
-			if existing.Number == link.Number && Matches(existing.Repo, link.Repo) {
-				dup = true
-				break
+			if existing.URL == link.URL || (existing.Number == link.Number && Matches(existing.Repo, link.Repo)) {
+				return
 			}
 		}
-		if !dup {
-			out = append(out, link)
+		out = append(out, link)
+	}
+	for _, m := range prURLRe.FindAllString(cleaned, -1) {
+		if link, ok := builtinPRLinkFromMatch(m); ok {
+			add(link)
+		}
+	}
+	for _, rp := range parserSnapshot() {
+		if len(out) >= MaxExtractedPRLinks {
+			break
+		}
+		for _, raw := range safeParserExtract(rp.parser, cleaned) {
+			if len(out) >= MaxExtractedPRLinks {
+				break
+			}
+			if link, ok := sanitizeParserPRLink(rp.name, raw); ok {
+				add(link)
+			}
 		}
 	}
 	return out
@@ -360,7 +400,7 @@ func EventRepo(ev automations.WebhookEvent) (RepoRef, bool) {
 			if out.Platform == "" {
 				out.Platform = ref.Platform
 			}
-			if out.NativeKey == "" && ref.NativeKey != "" && (out.Platform == "github" || out.Platform == "gitlab" || out.Platform == "") {
+			if out.NativeKey == "" && ref.NativeKey != "" && (out.Platform == "" || ref.Platform == "" || out.Platform == ref.Platform) {
 				out.NativeKey = ref.NativeKey
 			}
 		} else if ref, ok := RepoFromURL(raw); ok {

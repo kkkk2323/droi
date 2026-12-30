@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
 	"github.com/kkkk2323/droi/apps/native/internal/ownership"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
+	"github.com/kkkk2323/droi/apps/native/pkg/webhook"
 	"github.com/kkkk2323/droid-sdk-go/fakedaemon"
 )
 
@@ -23,6 +26,107 @@ func newOwnershipTestCoordinator(t *testing.T) *Coordinator {
 		cfg:       Config{Dir: dir, Now: now, Log: logf},
 		ownership: ownership.Open(filepath.Join(dir, "ownership.json"), now, logf),
 		all:       map[string]*Workstream{},
+	}
+}
+
+type ownershipPortalParser struct{}
+
+func (ownershipPortalParser) Name() string { return "ownership-portal-test" }
+
+func (ownershipPortalParser) ParsePRLink(raw string) (webhook.PRLink, bool) {
+	const prefix = "https://portal.example.com/prs/12345/"
+	if !strings.HasPrefix(raw, prefix) {
+		return webhook.PRLink{}, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(raw, prefix))
+	if err != nil || n <= 0 {
+		return webhook.PRLink{}, false
+	}
+	return webhook.PRLink{
+		Platform: "codeup", NativeKey: "12345", Host: "codeup.example.com",
+		Number: n, URL: raw,
+	}, true
+}
+
+func (p ownershipPortalParser) ExtractPRLinks(text string) []webhook.PRLink {
+	var out []webhook.PRLink
+	for _, field := range strings.Fields(text) {
+		field = strings.Trim(field, ".,;()[]")
+		if link, ok := p.ParsePRLink(field); ok {
+			out = append(out, link)
+		}
+	}
+	return out
+}
+
+func TestResolveWebhookOwnershipCustomPortalParserNoBranch(t *testing.T) {
+	ownership.ResetPRLinkParsersForTest()
+	t.Cleanup(ownership.ResetPRLinkParsersForTest)
+	if err := ownership.RegisterPRLinkParser(ownershipPortalParser{}); err != nil {
+		t.Fatal(err)
+	}
+	c := newOwnershipTestCoordinator(t)
+	ctx := context.Background()
+	repo := ownershipWorkspaceRepo(t, "https://codeup.example.com/org/monorepo.git")
+	wsP := &Workstream{
+		ID: "ws-portal", Title: "Portal linkage", Workspace: repo,
+		Agents: []*Agent{{
+			SessionID: "ses-p1", Title: "Portal API",
+			WorktreePath: ownershipBranchWorktree(t, "feat/other"), Branch: "feat/other",
+		}},
+	}
+	wsR := &Workstream{
+		ID: "ws-report", Title: "Report linkage",
+		Workspace: ownershipWorkspaceRepo(t, "https://codeup.example.com/org/other.git"),
+		Agents: []*Agent{{
+			SessionID: "ses-r1", Title: "Report agent", Branch: "feat/report",
+			LastReport: &Report{Kind: "done", Text: "Opened https://portal.example.com/prs/12345/30", At: "2026-12-29T10:00:00Z"},
+		}},
+	}
+	c.all = map[string]*Workstream{"ws-portal": wsP, "ws-report": wsR}
+	writeOwnershipTask(t, c, "ws-portal", "portal-task", []gateway.WorkstreamTaskLink{
+		{Type: "session_id", Value: "ses-p1"},
+		{Type: "pr_url", Value: "https://portal.example.com/prs/12345/29"},
+	}, nil)
+
+	ev := automations.WebhookEvent{
+		Platform: "codeup", EventType: "merge_request", Action: "push_update",
+		Repo: "12345", RepoURL: "https://codeup.example.com/org/monorepo.git", PRNumber: 29,
+	}
+	if dec := c.ResolveWebhookOwnership(ctx, ev); !dec.Matched || dec.WorkstreamID != "ws-portal" ||
+		dec.AgentSessionID != "ses-p1" || dec.Reason != ownership.ReasonPROwner {
+		t.Fatalf("task portal PR ownership = %+v", dec)
+	}
+	reopened := ownership.Open(filepath.Join(c.cfg.Dir, "ownership.json"), nil, nil)
+	found := false
+	for _, e := range reopened.Entries() {
+		if e.PRNumber != 29 {
+			continue
+		}
+		found = true
+		if e.URL != "https://portal.example.com/prs/12345/29" || e.Repo.Platform != "codeup" ||
+			e.Repo.NativeKey != "12345" || e.Repo.Host != "codeup.example.com" ||
+			e.TaskID != "portal-task" || e.Source != ownership.SourceTask {
+			t.Fatalf("portal ownership entry = %+v", e)
+		}
+	}
+	if !found {
+		t.Fatalf("portal PR entry missing: %+v", reopened.Entries())
+	}
+
+	reportEv := automations.WebhookEvent{
+		Platform: "codeup", EventType: "merge_request", Action: "opened",
+		Repo: "12345", RepoURL: "https://codeup.example.com/org/monorepo.git", PRNumber: 30,
+	}
+	if dec := c.ResolveWebhookOwnership(ctx, reportEv); !dec.Matched || dec.WorkstreamID != "ws-report" ||
+		dec.AgentSessionID != "ses-r1" || dec.Reason != ownership.ReasonPROwner {
+		t.Fatalf("report portal PR ownership = %+v", dec)
+	}
+
+	otherEv := ev
+	otherEv.RepoURL = "https://codeup.other.example.com/org/monorepo.git"
+	if dec := c.ResolveWebhookOwnership(ctx, otherEv); dec.Matched {
+		t.Fatalf("cross-host portal event matched %+v", dec)
 	}
 }
 

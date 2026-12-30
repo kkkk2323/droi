@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/kkkk2323/droi/apps/native/internal/ownership"
 	"github.com/kkkk2323/droi/apps/native/pkg/extension"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 	"github.com/kkkk2323/droi/apps/native/pkg/icons"
@@ -94,5 +95,50 @@ func TestExtensionsRegister(t *testing.T) {
 	l10n.Set("zh-Hans", "")
 	if got := l10n.T("Orders board (droiapp test)"); got != "订单看板" {
 		t.Errorf("words %q", got)
+	}
+}
+
+type testExtPRLinkParser struct {
+	name      string
+	panicName bool
+}
+
+func (p testExtPRLinkParser) Name() string {
+	if p.panicName {
+		panic("name")
+	}
+	return p.name
+}
+
+func (p testExtPRLinkParser) ParsePRLink(raw string) (extension.PRLink, bool) {
+	if raw != "https://portal.example.com/prs/12345/29" {
+		return extension.PRLink{}, false
+	}
+	return extension.PRLink{
+		Platform: "codeup", NativeKey: "12345", Host: "codeup.example.com",
+		Number: 29, URL: raw,
+	}, true
+}
+
+func (p testExtPRLinkParser) ExtractPRLinks(string) []extension.PRLink { return nil }
+
+func TestExtensionsRegisterPRLinkParsers(t *testing.T) {
+	ownership.ResetPRLinkParsersForTest()
+	t.Cleanup(ownership.ResetPRLinkParsersForTest)
+	good := testExtPRLinkParser{name: "ext-portal"}
+	newExtensions([]extension.Extension{{
+		PRLinkParsers: []extension.PRLinkParser{
+			good,
+			testExtPRLinkParser{name: "Ext Portal"},
+			testExtPRLinkParser{panicName: true},
+			good,
+		},
+	}}).register()
+	if got := ownership.RegisteredPRLinkParsers(); len(got) != 1 {
+		t.Fatalf("registered parsers = %d, want 1", len(got))
+	}
+	link, ok := ownership.PRLinkFromURL("https://portal.example.com/prs/12345/29")
+	if !ok || link.Parser != "ext-portal" || link.Number != 29 || link.Repo.NativeKey != "12345" {
+		t.Fatalf("extension parser link = (%+v, %v)", link, ok)
 	}
 }

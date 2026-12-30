@@ -15,11 +15,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/internal/ownership"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
@@ -35,6 +37,19 @@ const (
 	maxPRLookups      = 20
 )
 
+// prLinkKind tells how a PR row's link was recognized.
+type prLinkKind uint8
+
+const (
+	// prKindBuiltin is a built-in GitHub, GitLab or Codeup link.
+	prKindBuiltin prLinkKind = iota
+	// prKindCustom is an explicit task pr_url link that no built-in rule or
+	// registered parser recognizes.
+	prKindCustom
+	// prKindParsed is a link normalized by a registered PRLinkParser.
+	prKindParsed
+)
+
 // workstreamPR is one pull request associated with a Workstream agent.
 type workstreamPR struct {
 	URL        string
@@ -45,12 +60,18 @@ type workstreamPR struct {
 	SessionID  string
 	AgentTitle string
 	Branch     string
-	// LinkOnly marks a non-GitHub/GitLab link (such as Codeup /change/):
-	// the Daemon cannot resolve its state, so the row only opens the URL.
+	// LinkOnly marks a link whose status the Daemon cannot resolve, such as a
+	// Codeup /change/ link or an explicit custom task link: the row only opens
+	// the URL and never asks the Daemon or gh for state.
 	LinkOnly bool
 	// trusted marks a PR from an explicit source (Agent artifact or task
 	// pr_url link) rather than a URL quoted in an agent's prose.
 	trusted bool
+	// kind separates built-in links from custom task links and links a
+	// registered PRLinkParser normalized.
+	kind prLinkKind
+	// Provider is the parser's platform label for prKindParsed rows.
+	Provider string
 }
 
 // openURL is the link to open or copy: the original when known, else the
@@ -381,13 +402,97 @@ func prRepoShort(raw string) string {
 	return slug
 }
 
-func prDisplayURL(raw string) string {
-	norm := normalizePRURL(raw)
-	if norm == "" {
+// prLinkKey is the canonical key used to merge and dedupe a PR link: the
+// built-in canonical URL when a built-in rule matches, else the clean http(s)
+// link without its fragment or trailing slash.
+func prLinkKey(raw string) string {
+	if norm := normalizePRURL(raw); norm != "" {
+		return norm
+	}
+	clean, ok := ownership.CleanHTTPURL(raw)
+	if !ok {
 		return ""
 	}
-	norm = strings.TrimPrefix(norm, "https://")
-	return strings.TrimPrefix(norm, "http://")
+	u, err := url.Parse(clean)
+	if err != nil {
+		return ""
+	}
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/")
+}
+
+func prLinkHost(raw string) string {
+	clean, ok := ownership.CleanHTTPURL(raw)
+	if !ok {
+		return ""
+	}
+	u, err := url.Parse(clean)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+// cleanLinkLabel makes a task link's Label single-line and bounded.
+func cleanLinkLabel(raw string) string {
+	var b strings.Builder
+	space := false
+	for _, r := range raw {
+		if unicode.IsSpace(r) {
+			space = b.Len() > 0
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		if space {
+			b.WriteByte(' ')
+			space = false
+		}
+		b.WriteRune(r)
+	}
+	out := strings.TrimSpace(b.String())
+	if runes := []rune(out); len(runes) > 200 {
+		out = strings.TrimSpace(string(runes[:200]))
+	}
+	return out
+}
+
+// prProviderLabel is the display name of a parsed link's platform.
+func prProviderLabel(platform string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "":
+		return ""
+	case "github":
+		return L("GitHub")
+	case "gitlab":
+		return L("GitLab")
+	case "codeup":
+		return L("Codeup")
+	default:
+		return cleanLinkLabel(platform)
+	}
+}
+
+func prHostInRemotes(host string, remotes map[string]bool) bool {
+	if host == "" {
+		return false
+	}
+	for slug := range remotes {
+		if h, _, ok := strings.Cut(slug, "/"); ok && h == host {
+			return true
+		}
+	}
+	return false
+}
+
+func prDisplayURL(raw string) string {
+	key := prLinkKey(raw)
+	if key == "" {
+		return ""
+	}
+	key = strings.TrimPrefix(key, "https://")
+	return strings.TrimPrefix(key, "http://")
 }
 
 func stripFencedCode(text string) string {
@@ -832,17 +937,17 @@ func (a *App) prPlanSignature(wsID string, w *gateway.Workstream, listed []sessi
 			if sum := findSummary(listed, id); sum != nil {
 				for _, art := range sum.Artifacts {
 					if art.Kind == string(protocol.SessionArtifactKindPullRequest) {
-						if norm := normalizePRURL(art.URL); norm != "" {
-							sigParts = append(sigParts, "u:"+sid+":"+norm)
+						if key := prLinkKey(art.URL); key != "" {
+							sigParts = append(sigParts, "u:"+sid+":"+key)
 						}
 					}
 				}
 			}
 		}
 		if ag.LastReport != nil {
-			for _, u := range extractPRURLs(ag.LastReport.Text) {
-				if norm := normalizePRURL(u); norm != "" {
-					sigParts = append(sigParts, "u:"+sid+":"+norm)
+			for _, link := range ownership.ExtractPRLinks(ag.LastReport.Text) {
+				if key := prLinkKey(link.URL); key != "" {
+					sigParts = append(sigParts, "u:"+sid+":"+key)
 				}
 			}
 		}
@@ -852,8 +957,8 @@ func (a *App) prPlanSignature(wsID string, w *gateway.Workstream, listed []sessi
 			if ln.Type != "pr_url" && ln.Type != "pr" {
 				continue
 			}
-			if norm := normalizePRURL(ln.Value); norm != "" {
-				sigParts = append(sigParts, "t:"+norm)
+			if key := prLinkKey(ln.Value); key != "" {
+				sigParts = append(sigParts, "t:"+key+":"+cleanLinkLabel(ln.Label))
 			}
 		}
 	}
@@ -900,9 +1005,9 @@ func (a *App) prRecordSignature(wsID string, w *gateway.Workstream, listed []ses
 		b.WriteString("|c:" + ag.WorktreePath + ":" + ag.Branch)
 		if ag.LastReport != nil {
 			b.WriteString("|r:" + ag.LastReport.At)
-			for _, u := range extractPRURLs(ag.LastReport.Text) {
-				if norm := normalizePRURL(u); norm != "" {
-					b.WriteString("|ru:" + norm)
+			for _, link := range ownership.ExtractPRLinks(ag.LastReport.Text) {
+				if key := prLinkKey(link.URL); key != "" {
+					b.WriteString("|ru:" + key)
 				}
 			}
 		}
@@ -915,8 +1020,8 @@ func (a *App) prRecordSignature(wsID string, w *gateway.Workstream, listed []ses
 				continue
 			}
 			for _, art := range artifacts[id] {
-				if norm := normalizePRURL(art.URL); norm != "" {
-					b.WriteString("|u:" + sid + ":" + norm + ":" + art.Title)
+				if key := prLinkKey(art.URL); key != "" {
+					b.WriteString("|u:" + sid + ":" + key + ":" + art.Title)
 				}
 			}
 		}
@@ -924,7 +1029,7 @@ func (a *App) prRecordSignature(wsID string, w *gateway.Workstream, listed []ses
 	for _, tk := range a.prTasks(wsID) {
 		b.WriteString("|t:" + tk.ID)
 		for _, ln := range tk.Links {
-			b.WriteString("|l:" + ln.Type + ":" + ln.Value)
+			b.WriteString("|l:" + ln.Type + ":" + ln.Value + ":" + ln.Label)
 		}
 		for _, fk := range []string{"owner_agent", "assignee"} {
 			if v, ok := tk.Fields[fk].(string); ok {
@@ -959,6 +1064,15 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 	var sigParts []string
 	sigParts = append(sigParts, wsID)
 	seenURL := map[string]bool{}
+	type candidatePR struct {
+		url      string
+		rawURL   string
+		title    string
+		number   int
+		trusted  bool
+		kind     prLinkKind
+		provider string
+	}
 	for _, ag := range w.Agents {
 		sid := a.resolve(ag.SessionID)
 		title := trimOr(ag.Title, L("Agent"))
@@ -985,39 +1099,53 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 				sigParts = append(sigParts, "b:"+sid+":"+ag.Branch+":"+branch)
 			}
 		}
-		type candidatePR struct {
-			url     string
-			rawURL  string
-			title   string
-			trusted bool
-		}
 		var candidates []candidatePR
-		addCandidate := func(u, prTitle string, trusted bool) {
-			norm := normalizePRURL(u)
-			if norm == "" {
+		addCandidate := func(c candidatePR) {
+			key := prLinkKey(c.url)
+			if key == "" {
 				return
 			}
-			raw := strings.TrimSpace(u)
-			if len(remotes) > 0 {
-				if slug := prRepoSlug(norm); slug == "" || !remotes[slug] {
-					return
+			c.url = key
+			raw := strings.TrimSpace(c.rawURL)
+			if raw == "" {
+				raw = key
+			}
+			c.rawURL = raw
+			if c.kind == prKindBuiltin {
+				if len(remotes) > 0 {
+					if slug := prRepoSlug(key); slug == "" || !remotes[slug] {
+						return
+					}
+				}
+				if c.number == 0 {
+					c.number = prNumberFromURL(key)
 				}
 			}
 			for i := range candidates {
-				if candidates[i].url == norm {
-					if candidates[i].title == "" && prTitle != "" {
-						candidates[i].title = prTitle
-					}
-					if candidates[i].rawURL == norm && raw != norm {
-						candidates[i].rawURL = raw
-					}
-					if trusted {
-						candidates[i].trusted = true
-					}
-					return
+				if candidates[i].url != key {
+					continue
 				}
+				if candidates[i].title == "" && c.title != "" {
+					candidates[i].title = c.title
+				}
+				if candidates[i].rawURL == key && raw != key {
+					candidates[i].rawURL = raw
+				}
+				if c.trusted {
+					candidates[i].trusted = true
+				}
+				if c.number != 0 && candidates[i].number == 0 {
+					candidates[i].number = c.number
+				}
+				if c.kind != prKindBuiltin {
+					candidates[i].kind = c.kind
+					if candidates[i].provider == "" {
+						candidates[i].provider = c.provider
+					}
+				}
+				return
 			}
-			candidates = append(candidates, candidatePR{url: norm, rawURL: raw, title: prTitle, trusted: trusted})
+			candidates = append(candidates, c)
 		}
 		ids := []string{sid}
 		if ag.SessionID != "" && ag.SessionID != sid {
@@ -1029,37 +1157,56 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			}
 			if sum := findSummary(listed, id); sum != nil {
 				for _, art := range sum.Artifacts {
-					if art.Kind == string(protocol.SessionArtifactKindPullRequest) {
-						addCandidate(art.URL, art.Title, true)
+					if art.Kind != string(protocol.SessionArtifactKindPullRequest) {
+						continue
+					}
+					if link, ok := ownership.BuiltinPRLinkFromURL(art.URL); ok {
+						addCandidate(candidatePR{url: link.URL, rawURL: art.URL, title: art.Title, trusted: true})
+						continue
+					}
+					if link, ok := ownership.PRLinkFromURL(art.URL); ok && link.Parser != "" {
+						addCandidate(candidatePR{
+							url: link.URL, rawURL: art.URL, title: art.Title, number: link.Number,
+							trusted: true, kind: prKindParsed, provider: prProviderLabel(link.Repo.Platform),
+						})
 					}
 				}
 			}
 		}
 		if ag.LastReport != nil {
-			for _, u := range extractPRURLs(ag.LastReport.Text) {
-				addCandidate(u, "", false)
+			for _, link := range ownership.ExtractPRLinks(ag.LastReport.Text) {
+				if link.Parser != "" {
+					addCandidate(candidatePR{
+						url: link.URL, rawURL: link.URL, number: link.Number,
+						kind: prKindParsed, provider: prProviderLabel(link.Repo.Platform),
+					})
+					continue
+				}
+				addCandidate(candidatePR{url: link.URL, rawURL: link.URL})
 			}
 		}
 		for _, cand := range candidates {
 			if seenURL[cand.url] {
 				continue
 			}
-			linkOnly := !isPRStatusURL(cand.url)
-			if linkOnly && !cand.trusted && !isCodeupURL(cand.url) && len(remotes) == 0 {
+			linkOnly := cand.kind != prKindBuiltin || !isPRStatusURL(cand.url)
+			if cand.kind == prKindBuiltin && linkOnly && !cand.trusted && !isCodeupURL(cand.url) && len(remotes) == 0 {
 				continue
 			}
 			seenURL[cand.url] = true
 			plan.fallback = append(plan.fallback, workstreamPR{
 				URL:        cand.url,
 				RawURL:     cand.rawURL,
-				Number:     prNumberFromURL(cand.url),
+				Number:     cand.number,
 				Title:      cand.title,
 				LinkOnly:   linkOnly,
 				SessionID:  ag.SessionID,
 				AgentTitle: title,
 				trusted:    cand.trusted,
+				kind:       cand.kind,
+				Provider:   cand.provider,
 			})
-			if linkOnly {
+			if cand.kind != prKindBuiltin || linkOnly {
 				sigParts = append(sigParts, "u:"+sid+":"+cand.url)
 				continue
 			}
@@ -1075,8 +1222,11 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			}
 		}
 	}
-	// Task pr_url links are explicit, trusted Workstream-level sources. They
-	// still pass the same remote check as agent candidates.
+	// Task pr_url links are explicit, trusted Workstream-level sources.
+	// Built-in links still pass the same remote check as agent candidates: a
+	// link to another repository on a known Git host stays excluded, while a
+	// link to another host, a registered parser's link or any other clean
+	// http(s) link stays as a neutral Link only row.
 	taskRemotes := remotesFor(w.Workspace)
 	taskOwner := func(tk gateway.WorkstreamTask) (tabID, sid, title string) {
 		match := func(v string) (string, string, string) {
@@ -1115,26 +1265,72 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 			if ln.Type != "pr_url" && ln.Type != "pr" {
 				continue
 			}
-			norm := normalizePRURL(ln.Value)
-			if norm == "" {
+			raw := strings.TrimSpace(ln.Value)
+			cleanURL, ok := ownership.CleanHTTPURL(raw)
+			if !ok {
 				continue
 			}
-			raw := strings.TrimSpace(ln.Value)
-			sigParts = append(sigParts, "t:"+norm)
-			if len(taskRemotes) > 0 {
-				if slug := prRepoSlug(norm); slug == "" || !taskRemotes[slug] {
+			label := cleanLinkLabel(ln.Label)
+			cand := candidatePR{rawURL: raw, trusted: true, title: label}
+			if link, ok := ownership.BuiltinPRLinkFromURL(cleanURL); ok {
+				key := prLinkKey(link.URL)
+				if key == "" {
 					continue
 				}
-			}
-			if seenURL[norm] {
-				for i := range plan.fallback {
-					if plan.fallback[i].URL == norm {
-						plan.fallback[i].trusted = true
-						if plan.fallback[i].RawURL == norm && raw != norm {
-							plan.fallback[i].RawURL = raw
-						}
-						break
+				matchedRemote := len(taskRemotes) == 0
+				if !matchedRemote {
+					if slug := prRepoSlug(key); slug != "" && taskRemotes[slug] {
+						matchedRemote = true
+					} else if prHostInRemotes(prLinkHost(key), taskRemotes) {
+						continue
 					}
+				}
+				cand.url = key
+				cand.number = link.Number
+				if matchedRemote {
+					cand.kind = prKindBuiltin
+					cand.title = ""
+				} else {
+					cand.kind = prKindCustom
+				}
+			} else if link, ok := ownership.PRLinkFromURL(cleanURL); ok && link.Parser != "" {
+				cand.url = link.URL
+				cand.number = link.Number
+				cand.kind = prKindParsed
+				cand.provider = prProviderLabel(link.Repo.Platform)
+			} else {
+				cand.url = cleanURL
+				cand.kind = prKindCustom
+			}
+			key := prLinkKey(cand.url)
+			if key == "" {
+				continue
+			}
+			cand.url = key
+			sigParts = append(sigParts, "t:"+key+":"+label)
+			if seenURL[key] {
+				for i := range plan.fallback {
+					if plan.fallback[i].URL != key {
+						continue
+					}
+					plan.fallback[i].trusted = true
+					if plan.fallback[i].RawURL == key && raw != key {
+						plan.fallback[i].RawURL = raw
+					}
+					if plan.fallback[i].Title == "" && cand.title != "" {
+						plan.fallback[i].Title = cand.title
+					}
+					if cand.number != 0 && plan.fallback[i].Number == 0 {
+						plan.fallback[i].Number = cand.number
+					}
+					if cand.kind != prKindBuiltin && cand.kind != plan.fallback[i].kind {
+						plan.fallback[i].kind = cand.kind
+						plan.fallback[i].LinkOnly = true
+						if plan.fallback[i].Provider == "" {
+							plan.fallback[i].Provider = cand.provider
+						}
+					}
+					break
 				}
 				continue
 			}
@@ -1142,16 +1338,19 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 				ownerTab, ownerSID, ownerTitle = taskOwner(tk)
 				ownerResolved = true
 			}
-			seenURL[norm] = true
-			linkOnly := !isPRStatusURL(norm)
+			seenURL[key] = true
+			linkOnly := cand.kind != prKindBuiltin || !isPRStatusURL(key)
 			plan.fallback = append(plan.fallback, workstreamPR{
-				URL:        norm,
+				URL:        key,
 				RawURL:     raw,
-				Number:     prNumberFromURL(norm),
+				Number:     cand.number,
+				Title:      cand.title,
 				LinkOnly:   linkOnly,
 				SessionID:  ownerTab,
 				AgentTitle: ownerTitle,
 				trusted:    true,
+				kind:       cand.kind,
+				Provider:   cand.provider,
 			})
 			if linkOnly {
 				continue
@@ -1160,11 +1359,11 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 				Kind:      protocol.DaemonPullRequestSubjectKindURL,
 				SessionID: ownerSID,
 				Cwd:       w.Workspace,
-				URL:       norm,
+				URL:       key,
 			})
 			if err == nil {
 				plan.subjects = append(plan.subjects, sub)
-				sigParts = append(sigParts, "u:"+ownerSID+":"+norm)
+				sigParts = append(sigParts, "u:"+ownerSID+":"+key)
 			}
 		}
 	}
@@ -1257,11 +1456,12 @@ func (a *App) loadWorkstreamPRs(wsID string, force bool) {
 	})
 	plan.sig = sig
 	if len(plan.subjects) == 0 {
+		list, byAgent := mergeWorkstreamPRs(nil, plan.fallback, plan.agents, true, nil)
 		pc.gen++
 		pc.reading = false
 		pc.have, pc.wsID, pc.sig, pc.at = true, wsID, plan.sig, now
-		pc.list, pc.byAgent = nil, nil
-		ws.prsSig.Set(prSnapshot{wsID: wsID, have: true})
+		pc.list, pc.byAgent = list, byAgent
+		ws.prsSig.Set(prSnapshot{wsID: wsID, list: list, byAgent: byAgent, have: true})
 		return
 	}
 	resolve := ws.resolvePRs
@@ -1478,8 +1678,8 @@ func (a *App) localGHResolvedPRs(plan prQueryPlan, results []protocol.DaemonPull
 		jobs = append(jobs, ghJob{key: key, q: q, pr: pr})
 	}
 	for _, fb := range plan.fallback {
-		key := normalizePRURL(fb.URL)
-		if key == "" || !isGitHubPRURL(key) || outcomes.resolved[key] || outcomes.disproved[key] {
+		key := prLinkKey(fb.URL)
+		if key == "" || fb.LinkOnly || !isGitHubPRURL(key) || outcomes.resolved[key] || outcomes.disproved[key] {
 			continue
 		}
 		add(prGHQuery{URL: key}, fb)
@@ -1616,7 +1816,7 @@ func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallba
 	byURL := map[string]workstreamPR{}
 	var order []string
 	upsert := func(pr workstreamPR) {
-		key := normalizePRURL(pr.URL)
+		key := prLinkKey(pr.URL)
 		if key == "" {
 			return
 		}
@@ -1643,6 +1843,14 @@ func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallba
 			if pr.RawURL == "" {
 				pr.RawURL = prev.RawURL
 			}
+			if pr.Number == 0 {
+				pr.Number = prev.Number
+			}
+			if pr.kind == prKindBuiltin && prev.kind != prKindBuiltin {
+				pr.kind = prev.kind
+				pr.Provider = cmp.Or(pr.Provider, prev.Provider)
+				pr.LinkOnly = prev.LinkOnly
+			}
 			byURL[key] = pr
 			return
 		}
@@ -1659,7 +1867,7 @@ func mergeWorkstreamPRs(results []protocol.DaemonPullRequestStatusResult, fallba
 	}
 	outcomes := classifyPRResults(results, agents)
 	for _, fb := range fallback {
-		key := normalizePRURL(fb.URL)
+		key := prLinkKey(fb.URL)
 		if key == "" {
 			continue
 		}
@@ -1784,6 +1992,15 @@ func prStatusVisual(t *theme.Tokens, state string) (icon string, color s.Color, 
 	}
 }
 
+// prVisual is the icon, colour and status label of one row: custom and parsed
+// links use a neutral globe instead of a Git host's external-link.
+func prVisual(t *theme.Tokens, pr workstreamPR) (icon string, color s.Color, label string) {
+	if pr.State == "" && (pr.kind == prKindCustom || pr.kind == prKindParsed) {
+		return "globe", t.MutedForeground, L("Link only")
+	}
+	return prStatusVisual(t, pr.State)
+}
+
 func (a *App) agentPRBadge(prURL string, shownPRs *ui.Memo[[]workstreamPR], initial workstreamPR) {
 	k, t := a.kit, a.kit.T
 	c := ui.Current()
@@ -1803,7 +2020,7 @@ func (a *App) agentPRBadge(prURL string, shownPRs *ui.Memo[[]workstreamPR], init
 		return L("PR")
 	}
 	visual := func() (string, s.Color, string) {
-		return prStatusVisual(t, prMemo.Get().State)
+		return prVisual(t, prMemo.Get())
 	}
 	colorFn := func() s.Color {
 		_, color, _ := visual()
@@ -1815,7 +2032,7 @@ func (a *App) agentPRBadge(prURL string, shownPRs *ui.Memo[[]workstreamPR], init
 	}
 	tipFn := func() string {
 		pr := prMemo.Get()
-		_, _, statusLabel := prStatusVisual(t, pr.State)
+		_, _, statusLabel := prVisual(t, pr)
 		if pr.Title != "" {
 			return pr.Title + " (" + statusLabel + ")"
 		}
@@ -2130,7 +2347,7 @@ func (a *App) ensureGHPRMeta(wsID string, list []workstreamPR) {
 	var due []string
 	pc.ghMu.Lock()
 	for _, pr := range list {
-		if (pr.State != "open" && pr.State != "draft") || !isGitHubPRURL(pr.URL) {
+		if pr.LinkOnly || (pr.State != "open" && pr.State != "draft") || !isGitHubPRURL(pr.URL) {
 			continue
 		}
 		if pc.ghFetching[pr.URL] {
@@ -2331,13 +2548,19 @@ func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initi
 		if pr.Number > 0 {
 			num = "#" + strconv.Itoa(pr.Number)
 		}
+		title := pr.Title
+		if title != "" && (title == num || title == strings.TrimPrefix(num, "#")) {
+			title = ""
+		}
 		switch {
-		case num != "" && pr.Title != "":
-			return num + " " + pr.Title
-		case pr.Title != "":
-			return pr.Title
+		case num != "" && title != "":
+			return num + " " + title
+		case title != "":
+			return title
 		case num != "" && prRepoShort(pr.URL) != "":
 			return prRepoShort(pr.URL) + num
+		case num != "" && prDisplayURL(pr.URL) != "":
+			return num + " " + prDisplayURL(pr.URL)
 		case prDisplayURL(pr.URL) != "":
 			return prDisplayURL(pr.URL)
 		default:
@@ -2346,9 +2569,17 @@ func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initi
 	}
 	subFn := func() string {
 		pr := prMemo.Get()
-		_, _, statusLabel := prStatusVisual(t, pr.State)
+		_, _, statusLabel := prVisual(t, pr)
 		var subParts []string
 		subParts = append(subParts, statusLabel)
+		if pr.kind != prKindBuiltin {
+			if pr.Provider != "" {
+				subParts = append(subParts, pr.Provider)
+			}
+			if host := prLinkHost(pr.URL); host != "" {
+				subParts = append(subParts, host)
+			}
+		}
 		if pr.AgentTitle != "" {
 			subParts = append(subParts, pr.AgentTitle)
 		}
@@ -2358,7 +2589,7 @@ func (a *App) prRow(wsID, prURL string, listMemo *ui.Memo[[]workstreamPR], initi
 		return strings.Join(subParts, " · ")
 	}
 	visual := func() (string, s.Color, string) {
-		return prStatusVisual(t, prMemo.Get().State)
+		return prVisual(t, prMemo.Get())
 	}
 	type ghBadge struct {
 		label string

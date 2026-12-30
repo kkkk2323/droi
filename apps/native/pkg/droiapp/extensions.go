@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kkkk2323/droi/apps/native/internal/automations"
+	"github.com/kkkk2323/droi/apps/native/internal/ownership"
 	"github.com/kkkk2323/droi/apps/native/pkg/extension"
 	"github.com/kkkk2323/droi/apps/native/pkg/host"
 	"github.com/kkkk2323/droi/apps/native/pkg/icons"
@@ -36,8 +37,9 @@ func newExtensions(list []extension.Extension) *extensions {
 	return x
 }
 
-// register adds the extensions' icons, words, tool views and json-render
-// components, before anything is drawn.
+// register adds the extensions' icons, words, tool views, json-render
+// components, webhook providers and PR link parsers, before anything is
+// drawn or the Host starts.
 func (x *extensions) register() {
 	for _, e := range x.list {
 		for name, svg := range e.Icons {
@@ -55,6 +57,11 @@ func (x *extensions) register() {
 		for _, p := range e.WebhookProviders {
 			if err := automations.RegisterWebhookProvider(p); err != nil {
 				log.Printf("droi: webhook provider: %v", err)
+			}
+		}
+		for _, p := range e.PRLinkParsers {
+			if err := ownership.RegisterPRLinkParser(p); err != nil {
+				log.Printf("droi: PR link parser: %v", err)
 			}
 		}
 	}
