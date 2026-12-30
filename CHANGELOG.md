@@ -1,3 +1,12 @@
+## 1.111.1 - 2026-12-30
+
+### Changed
+
+- Agents panel: read-only listener agents move into their own `Listeners` group between Working and Idle, keep their status icons, activity, counts, keyboard navigation and Stop all behavior, and stay in Archived when archived (#435).
+- Agents panel: each agent row now has one hover and focus-within surface with a fixed 24px trailing automation slot, so automation triggers sit inside the row surface and every timestamp shares the same right edge with or without automations (#435).
+- Agents panel: automation triggers show a `webhook` icon for event-driven automations and a `clock` icon for schedule-only automations, while the automation popover still lists every automation and trigger labels name the agent and say when all automations are paused (#435).
+- Chinese localization: listener labels in the Agents panel, automation targets, router pickers and listener creation forms now use `Listener` and `Listeners` (#435).
+
 ## 1.111.0 - 2026-12-30
 
 ### Added
