@@ -288,6 +288,7 @@ type View struct {
 	zoomOpenSig        *ui.Signal[bool]
 	zoomImgSig         *ui.Signal[zoomState]
 	zoomGallerySig     *ui.Signal[zoomGallery]
+	zoomCtl            *ZoomController
 	listedSig          *ui.Signal[[]sessions.Summary]
 	linksMemo          *ui.Memo[*subagents.Links]
 	jobsSig            *ui.Signal[[]transcript.Job]

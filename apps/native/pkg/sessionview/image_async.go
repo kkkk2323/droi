@@ -552,6 +552,9 @@ func (v *View) applyThumbResult(res *imageResult) {
 			if st.label == "" {
 				st.label = v.zoomSrc.label
 			}
+			if v.zoomCtl != nil {
+				v.zoomCtl.SetContent(float32(w), float32(h))
+			}
 			v.zoomImgSig.Set(st)
 		}
 	}
@@ -589,6 +592,13 @@ func (v *View) applyFullResult(res *imageResult) {
 	if st.origW <= 0 || st.origH <= 0 {
 		st.origW, st.origH = res.bm.Size()
 	}
+	if v.zoomCtl != nil {
+		w, h := st.origW, st.origH
+		if w <= 0 || h <= 0 {
+			w, h = res.bm.Size()
+		}
+		v.zoomCtl.SetContent(float32(w), float32(h))
+	}
 	v.zoomImgSig.Set(st)
 }
 
@@ -616,6 +626,7 @@ func (v *View) zoomArtifact(id, label string, entry *artifactThumbEntry, drags .
 	v.cancelZoomDecode(zoomJobKey(src.id, src.rev))
 	v.zoomSrc = src
 	v.zoomSettled = false
+	v.resetZoomController(entry.origW, entry.origH)
 	v.zoomImgSig.Set(zoomState{bm: entry.bm, label: label, origW: entry.origW, origH: entry.origH, drag: drag})
 	v.zoomOpenSig.Set(true)
 	v.startZoomFull(*src, gen)
@@ -710,13 +721,15 @@ func (v *View) beginZoomGalleryItem(item zoomItem, gen uint64) {
 	v.zoomSrc = src
 	v.zoomSettled = false
 	st := zoomState{label: item.label, drag: item.drag}
+	var w, h int
 	if entry != nil && entry.bmRev == entry.rev && entry.bm != nil {
-		w, h := entry.origW, entry.origH
+		w, h = entry.origW, entry.origH
 		if w <= 0 || h <= 0 {
 			w, h = entry.bm.Size()
 		}
 		st.bm, st.origW, st.origH = entry.bm, w, h
 	}
+	v.resetZoomController(w, h)
 	v.zoomImgSig.Set(st)
 	v.startZoomFull(*src, gen)
 }
@@ -800,8 +813,19 @@ func (v *View) showZoom(st zoomState) {
 	v.zoomSrc = nil
 	v.zoomSettled = true
 	v.zoomPending = nil
+	v.resetZoomController(st.origW, st.origH)
 	v.zoomImgSig.Set(st)
 	v.zoomOpenSig.Set(true)
+}
+
+// resetZoomController gives the Lightbox a fresh viewer state for a new
+// picture, at fit zoom with the picture's original size when known.
+func (v *View) resetZoomController(w, h int) {
+	ctl := NewZoomController()
+	if w > 0 && h > 0 {
+		ctl.SetContent(float32(w), float32(h))
+	}
+	v.zoomCtl = ctl
 }
 
 func (v *View) closeZoom() {
@@ -811,6 +835,7 @@ func (v *View) closeZoom() {
 	v.zoomSrc = nil
 	v.zoomSettled = false
 	v.zoomPending = nil
+	v.zoomCtl = nil
 	st := v.zoomImgSig.Peek()
 	if st.bm != nil || st.label != "" || st.origW != 0 || st.origH != 0 {
 		v.zoomImgSig.Set(zoomState{})
@@ -859,6 +884,7 @@ func (v *View) stopImageWork(release bool) {
 	if release {
 		v.zoomSrc = nil
 		v.zoomSettled = false
+		v.zoomCtl = nil
 		if v.zoomOpenSig != nil && v.zoomOpenSig.Peek() {
 			v.zoomOpenSig.Set(false)
 		}

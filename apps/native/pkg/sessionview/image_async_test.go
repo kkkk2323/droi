@@ -1209,6 +1209,15 @@ func asyncDialogBounds(t *testing.T, tt *ui.Tester) ui.Rect {
 	return a.Bounds
 }
 
+func asyncDialogImageBounds(t *testing.T, tt *ui.Tester, label string) ui.Rect {
+	t.Helper()
+	a, ok := tt.AccessByRole(ui.RoleImage, label)
+	if !ok {
+		t.Fatalf("enlarged image %q not found", label)
+	}
+	return a.Bounds
+}
+
 func asyncSameBounds(a, b ui.Rect) bool {
 	diff := func(x, y float32) bool {
 		if x > y {
@@ -1253,8 +1262,9 @@ func TestArtifactEnlargeDialogKeepsFinalBounds(t *testing.T) {
 	})
 	tt.Frame()
 	first := asyncDialogBounds(t, tt)
-	if first.W != 400 || first.H != 300 {
-		t.Fatalf("dialog opened at %vx%v, want final 400x300", first.W, first.H)
+	firstImage := asyncDialogImageBounds(t, tt, "Picture from Script")
+	if firstImage.W != 400 || firstImage.H != 300 {
+		t.Fatalf("dialog opened at %vx%v, want final 400x300", firstImage.W, firstImage.H)
 	}
 	st := v.zoomImgSig.Peek()
 	if st.origW != 400 || st.origH != 300 || st.bm != entry.bm {
@@ -1274,8 +1284,9 @@ func TestArtifactEnlargeDialogKeepsFinalBounds(t *testing.T) {
 	})
 	tt.Frame()
 	after := asyncDialogBounds(t, tt)
-	if !asyncSameBounds(first, after) {
-		t.Fatalf("dialog jumped from %v to %v when the original arrived", first, after)
+	afterImage := asyncDialogImageBounds(t, tt, "Picture from Script")
+	if !asyncSameBounds(first, after) || !asyncSameBounds(firstImage, afterImage) {
+		t.Fatalf("dialog jumped from %v (%v) to %v (%v) when the original arrived", first, firstImage, after, afterImage)
 	}
 }
 
@@ -1317,7 +1328,7 @@ func TestArtifactClickBeforeSizeKnownWaitsForFinalSize(t *testing.T) {
 		return v.Zoomed()
 	})
 	tt.Frame()
-	bounds := asyncDialogBounds(t, tt)
+	bounds := asyncDialogImageBounds(t, tt, "Picture from Script")
 	if bounds.W != 400 || bounds.H != 300 {
 		t.Fatalf("dialog opened at %vx%v, want final 400x300", bounds.W, bounds.H)
 	}

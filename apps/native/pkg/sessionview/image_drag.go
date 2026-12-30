@@ -212,6 +212,7 @@ type imageDragGesture struct {
 	failed        bool
 	suppressClick bool
 	start         ui.Point
+	gate          func() bool
 }
 
 type imageDragController struct {
@@ -221,6 +222,12 @@ type imageDragController struct {
 }
 
 func (c *imageDragController) attach(el ui.Element, key string, source func() *imageDragFile, click func()) ui.Element {
+	return c.attachGated(el, key, source, click, nil)
+}
+
+// attachGated is attach with a gate that decides, as a press and its moves
+// arrive, whether the picture may start a file drag; nil allows always.
+func (c *imageDragController) attachGated(el ui.Element, key string, source func() *imageDragFile, click func(), gate func() bool) ui.Element {
 	if c == nil || c.start == nil || source == nil {
 		if click != nil {
 			el.OnClick(click)
@@ -245,12 +252,16 @@ func (c *imageDragController) attach(el ui.Element, key string, source func() *i
 		return false
 	})
 	el.OnPointer(func(ev ui.PointerEvent) {
-		c.pointer(key, source, ev)
+		c.pointerGated(key, source, ev, gate)
 	})
 	return el
 }
 
 func (c *imageDragController) pointer(key string, source func() *imageDragFile, ev ui.PointerEvent) {
+	c.pointerGated(key, source, ev, nil)
+}
+
+func (c *imageDragController) pointerGated(key string, source func() *imageDragFile, ev ui.PointerEvent, gate func() bool) {
 	if c == nil || c.start == nil || source == nil {
 		return
 	}
@@ -259,10 +270,16 @@ func (c *imageDragController) pointer(key string, source func() *imageDragFile, 
 		if ev.Button != 0 || ev.Pointer == ui.PointerTouch {
 			return
 		}
-		c.gesture = imageDragGesture{key: key, pressed: true, start: ev.Window}
+		if gate != nil && !gate() {
+			return
+		}
+		c.gesture = imageDragGesture{key: key, pressed: true, start: ev.Window, gate: gate}
 	case ui.PointerMove:
 		g := &c.gesture
 		if g.key != key || !g.pressed || g.started || g.failed || ev.Button != 0 {
+			return
+		}
+		if g.gate != nil && !g.gate() {
 			return
 		}
 		dx, dy := ev.Window.X-g.start.X, ev.Window.Y-g.start.Y

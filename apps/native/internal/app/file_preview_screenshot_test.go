@@ -104,10 +104,15 @@ func previewShotPNG() []byte {
 
 func previewDialogCrop(t *testing.T, h *harness) image.Image {
 	t.Helper()
+	return previewDialogCropOf(t, h, "evidence/checkout.png")
+}
+
+func previewDialogCropOf(t *testing.T, h *harness, label string) image.Image {
+	t.Helper()
 	img := h.tt.Image()
-	dialog, ok := h.tt.AccessByRole(ui.RoleDialog, "evidence/checkout.png")
+	dialog, ok := h.tt.AccessByRole(ui.RoleDialog, label)
 	if !ok {
-		t.Fatalf("no preview dialog in %+v", h.tt.AccessAll())
+		t.Fatalf("no preview dialog %q in %+v", label, h.tt.AccessAll())
 	}
 	scale := float32(img.Bounds().Dx()) / refW
 	b := dialog.Bounds

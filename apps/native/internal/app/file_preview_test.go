@@ -278,3 +278,106 @@ func TestFilePreviewStaleReadDoesNotOverwriteNewer(t *testing.T) {
 	close(gateB)
 	h.until("B content", func() bool { return h.hasText("# B\nDone.") })
 }
+
+func TestFilePreviewImageZoomAndSwitchResets(t *testing.T) {
+	prev := l10n.Code()
+	l10n.Set(string(l10n.English), "")
+	defer l10n.Set(string(prev), "")
+	b64A := previewPNGBase64(t, 800, 600, color.RGBA{R: 72, G: 142, B: 198, A: 255})
+	b64B := previewPNGBase64(t, 640, 360, color.RGBA{R: 180, G: 90, B: 60, A: 255})
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{paymentWorkstream()},
+		sharedData: map[string]gateway.SharedFileContent{
+			"evidence/a.png": {Path: "evidence/a.png", Content: b64A, Encoding: "base64"},
+			"evidence/b.png": {Path: "evidence/b.png", Content: b64B, Encoding: "base64"},
+		},
+	}
+	h := workstreamsHarnessOf(t, filePreviewScenario("See [Preview](document://evidence/a.png)."), fake, nil)
+	openFilePreviewLink(t, h, "Preview")
+	h.until("the image preview", func() bool {
+		_, ok := h.tt.AccessByRole(ui.RoleImage, "a.png")
+		return ok
+	})
+	for range 3 {
+		h.frame()
+	}
+	ws := &h.a.workstreams
+	st := ws.filePreview
+	if st == nil || st.zoomCtl == nil {
+		t.Fatal("preview zoom controller missing")
+	}
+	ctl := st.zoomCtl
+	if got := ctl.Peek(); got.Zoom != 1 || got.PanX != 0 || got.PanY != 0 {
+		t.Fatalf("initial preview zoom = %+v", got)
+	}
+	img, ok := h.tt.AccessByRole(ui.RoleImage, "a.png")
+	if !ok || img.Bounds.W <= 0 || img.Bounds.H <= 0 {
+		t.Fatalf("preview image missing: %+v", img)
+	}
+	for _, name := range []string{"Zoom out", "Reset zoom to fit", "Zoom in", "Fit width"} {
+		if _, ok := h.tt.AccessByRole(ui.RoleButton, name); !ok {
+			t.Fatalf("preview toolbar button %q missing: %q", name, h.tt.Texts())
+		}
+	}
+	h.tt.Key(0, ui.KeyEqual)
+	h.frame()
+	if ctl.Peek().Zoom <= 1 {
+		t.Fatalf("+ did not zoom the preview: %+v", ctl.Peek())
+	}
+	h.click("Reset zoom to fit")
+	h.frame()
+	if ctl.Peek().Zoom != 1 {
+		t.Fatalf("reset button = %+v", ctl.Peek())
+	}
+	h.click("Zoom in")
+	h.frame()
+	if ctl.Peek().Zoom <= 1 {
+		t.Fatal("Zoom in button did not zoom")
+	}
+	zBefore := ctl.Peek().Zoom
+	center := ui.Point{X: img.Bounds.X + img.Bounds.W/2, Y: img.Bounds.Y + img.Bounds.H/2}
+	h.tt.Pinch(center, 1.5)
+	h.frame()
+	if ctl.Peek().Zoom <= zBefore {
+		t.Fatalf("pinch did not zoom the preview: %v -> %+v", zBefore, ctl.Peek())
+	}
+	panBefore := ctl.Peek()
+	h.tt.PressButton(center, 0, 1)
+	h.tt.MoveTo(ui.Point{X: center.X + 24, Y: center.Y + 18})
+	h.tt.ReleaseButton(ui.Point{X: center.X + 24, Y: center.Y + 18}, 0)
+	h.frame()
+	panAfter := ctl.Peek()
+	if panAfter.PanX == panBefore.PanX && panAfter.PanY == panBefore.PanY {
+		t.Fatalf("drag did not pan the preview: %+v -> %+v", panBefore, panAfter)
+	}
+	// Switching files resets zoom on a fresh controller.
+	h.a.openRemoteFilePreview("ws-1", "evidence/b.png")
+	h.until("the second image preview", func() bool {
+		_, ok := h.tt.AccessByRole(ui.RoleImage, "b.png")
+		return ok
+	})
+	for range 3 {
+		h.frame()
+	}
+	st2 := ws.filePreview
+	if st2 == nil || st2.zoomCtl == nil {
+		t.Fatal("second preview zoom controller missing")
+	}
+	if st2.zoomCtl == ctl {
+		t.Fatal("switching files reused the zoom controller")
+	}
+	if got := st2.zoomCtl.Peek(); got.Zoom != 1 || got.PanX != 0 || got.PanY != 0 {
+		t.Fatalf("switching files kept zoom: %+v", got)
+	}
+	imgB, ok := h.tt.AccessByRole(ui.RoleImage, "b.png")
+	if !ok {
+		t.Fatal("b.png image missing")
+	}
+	h.tt.ClickAt(imgB.Bounds.Center())
+	h.frame()
+	if !h.hasText("evidence/b.png") {
+		t.Fatal("clicking the preview image closed the dialog")
+	}
+	h.click("Close")
+	h.until("preview closed", func() bool { return !h.hasText("evidence/b.png") })
+}

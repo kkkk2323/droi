@@ -17,6 +17,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/models"
 	"github.com/kkkk2323/droi/apps/native/pkg/prefs"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
+	"github.com/kkkk2323/droi/apps/native/pkg/sessionview"
 	"github.com/kkkk2323/droi/apps/native/pkg/settingsview"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
@@ -1001,6 +1002,7 @@ type filePreviewState struct {
 	kind      filePreviewKind
 	content   string
 	image     *ui.Bitmap
+	zoomCtl   *sessionview.ZoomController
 	err       string
 	loading   bool
 	gen       uint64
@@ -1171,30 +1173,28 @@ func (a *App) remoteFilePreviewImage(k *kit.Kit, st *filePreviewState) {
 	if bm == nil {
 		return
 	}
-	w, h := bm.Size()
-	sz := ui.Current().Size()
-	dim := ui.NewMemo(func() [2]float32 {
-		win := sz.Get()
-		panelW := min(k.Px(640), win.Width-k.Px(32))
-		panelH := min(k.Px(520), win.Height-k.Px(48))
-		availW := max(panelW-2*k.Px(16)-2*k.Px(10), k.Px(1))
-		availH := max(panelH-2*k.Px(16)-k.Px(26)-k.Px(10)-2*k.Px(10), k.Px(1))
-		scale := float32(1)
-		if w > 0 && h > 0 {
-			scale = min(scale, availW/float32(w), availH/float32(h))
-		}
-		return [2]float32{float32(max(w, 1)) * scale, float32(max(h, 1)) * scale}
-	})
-	ui.Column().Style(
-		s.Grow(1), s.MinHeight(0), s.Padding(k.Px(10)),
-		theme.Surface(t.Background, t.Border, k.Px(8)),
-		s.Align(s.Center), s.Justify(s.Center),
+	if st.zoomCtl == nil {
+		st.zoomCtl = sessionview.NewZoomController()
+	}
+	win := ui.Untrack(func() ui.Size { return ui.Current().Size().Get() })
+	panelW := min(k.Px(640), win.Width-k.Px(32))
+	panelH := min(k.Px(520), win.Height-k.Px(48))
+	contentW := max(panelW-2*k.Px(16), k.Px(1))
+	contentH := max(panelH-2*k.Px(16)-k.Px(26)-k.Px(10), k.Px(1))
+	initW := max(contentW-k.Px(16), k.Px(1))
+	initH := max(contentH-k.Px(54), k.Px(1))
+	ui.Box().Style(
+		s.Grow(1), s.MinHeight(0), theme.Surface(t.Background, t.Border, k.Px(8)), s.Overflow(s.Clip),
 	).Children(func() {
-		ui.Image(bm).Fit(ui.Contain).Label(filepath.Base(st.path)).Style(
-			s.Width(func() s.Length { return s.Px(dim.Get()[0]) }),
-			s.Height(func() s.Length { return s.Px(dim.Get()[1]) }),
-			s.Radius(k.Px(6)),
-		)
+		sessionview.ZoomableImage(sessionview.ZoomImageOptions{
+			Kit:        k,
+			Controller: st.zoomCtl,
+			Bitmap:     bm,
+			Label:      filepath.Base(st.path),
+			InsetTop:   k.Px(8), InsetRight: k.Px(8), InsetBottom: k.Px(46), InsetLeft: k.Px(8),
+			InitViewW: initW, InitViewH: initH,
+			ToolbarBottom: k.Px(10),
+		})
 	})
 }
 
