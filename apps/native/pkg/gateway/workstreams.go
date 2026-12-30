@@ -6,10 +6,14 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/kkkk2323/droid-sdk-go/protocol"
 )
 
 // The Host's Workstreams (ADR 0036), which every Client lists and starts
@@ -36,6 +40,10 @@ const (
 	WorkstreamAgentRenamePath = "/workstreams/agent/rename"
 	// WorkstreamAgentArchivePath archives a single agent (POST).
 	WorkstreamAgentArchivePath = "/workstreams/agent/archive"
+	// WorkstreamListenerCreatePath creates a read-only listener Agent in a
+	// Workstream, to a POST of a NewWorkstreamListener; it answers 201 with a
+	// WorkstreamAgent.
+	WorkstreamListenerCreatePath = "/workstreams/listener/create"
 	// WorkstreamTasksPath lists a Workstream's structured tasks (GET).
 	WorkstreamTasksPath = "/workstreams/tasks"
 	// WorkstreamTaskPath updates one task's title, notes, status or stage (POST).
@@ -71,6 +79,47 @@ const MaxWorkstreamTitle = 120
 
 // maxWorkstreamSymbol is the longest symbol name a Workstream may have.
 const maxWorkstreamSymbol = 32
+
+// maxModelIDCharacters caps a Workstream model name, in characters.
+const maxModelIDCharacters = 120
+
+var workstreamReasoningEfforts = []string{
+	string(protocol.ReasoningEffortNone), string(protocol.ReasoningEffortOff),
+	string(protocol.ReasoningEffortMinimal), string(protocol.ReasoningEffortLow),
+	string(protocol.ReasoningEffortMedium), string(protocol.ReasoningEffortHigh),
+	string(protocol.ReasoningEffortXhigh), string(protocol.ReasoningEffortMax),
+	string(protocol.ReasoningEffortDynamic),
+}
+
+// ValidModelID reports that s can name a Workstream's model: "" or a name of
+// at most maxModelIDCharacters characters with no control characters.
+func ValidModelID(s string) bool {
+	if strings.ContainsFunc(s, unicode.IsControl) {
+		return false
+	}
+	return utf8.RuneCountInString(strings.TrimSpace(s)) <= maxModelIDCharacters
+}
+
+// ValidReasoningEffort reports that s can be a Workstream's reasoning effort:
+// "" or one of the reasoning efforts the Daemon defines, with no control
+// characters.
+func ValidReasoningEffort(s string) bool {
+	if strings.ContainsFunc(s, unicode.IsControl) {
+		return false
+	}
+	s = strings.TrimSpace(s)
+	return s == "" || slices.Contains(workstreamReasoningEfforts, s)
+}
+
+func invalidModelSettings(model, effort string) string {
+	switch {
+	case !ValidModelID(model):
+		return "The model name is invalid or too long."
+	case !ValidReasoningEffort(effort):
+		return "Unknown reasoning effort."
+	}
+	return ""
+}
 
 // ValidWorkstreamSymbol reports that s can be a Workstream's symbol: the name
 // of an icon, lowercase letters, digits and dashes; "" is the Client's own.
@@ -192,6 +241,18 @@ type NewWorkstream struct {
 	ReasoningEffort      string `json:"reasoningEffort"`
 	AgentModel           string `json:"agentModel"`
 	AgentReasoningEffort string `json:"agentReasoningEffort"`
+}
+
+// NewWorkstreamListener is a read-only listener Agent to create from a Client
+// rather than the orchestrator. Prompt holds optional filtering instructions;
+// Model and ReasoningEffort are optional and, when given, stay fixed to this
+// listener while the Workstream's agent settings change.
+type NewWorkstreamListener struct {
+	WorkstreamID    string `json:"workstreamId"`
+	Title           string `json:"title"`
+	Prompt          string `json:"prompt,omitempty"`
+	Model           string `json:"model,omitempty"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
 }
 
 // WorkstreamCreated is a started Workstream.
@@ -390,6 +451,12 @@ type WorkstreamAgentController interface {
 	ArchiveAgent(ctx context.Context, workstreamID, agentID string, force bool) (WorkstreamAgentArchived, error)
 }
 
+// WorkstreamListenerCreator creates a read-only listener Agent directly from
+// a Client. A Host without it answers 404.
+type WorkstreamListenerCreator interface {
+	CreateListener(ctx context.Context, in NewWorkstreamListener) (WorkstreamAgent, error)
+}
+
 // WorkstreamTaskStore lists structured tasks for a Workstream.
 type WorkstreamTaskStore interface {
 	ListTasks(ctx context.Context, workstreamID string, statuses []string) ([]WorkstreamTask, error)
@@ -571,6 +638,12 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 		if status, err := readJSON(w, r, &in, maxWorkstreamBody); err != nil {
 			return status, errorBody{Error: err.Error()}
 		}
+		if msg := invalidModelSettings(in.Model, in.ReasoningEffort); msg != "" {
+			return http.StatusBadRequest, errorBody{Error: msg}
+		}
+		if msg := invalidModelSettings(in.AgentModel, in.AgentReasoningEffort); msg != "" {
+			return http.StatusBadRequest, errorBody{Error: msg}
+		}
 		var made WorkstreamCreated
 		if made, err = ws.Create(ctx, in); err == nil {
 			return http.StatusCreated, made
@@ -582,6 +655,9 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 		}
 		if in.ID == "" {
 			return http.StatusBadRequest, errorBody{Error: "No workstream given"}
+		}
+		if msg := invalidModelSettings(in.AgentModel, in.AgentReasoningEffort); msg != "" {
+			return http.StatusBadRequest, errorBody{Error: msg}
 		}
 		if err = ws.SetAgentSettings(ctx, in); err == nil {
 			return http.StatusNoContent, nil
@@ -642,6 +718,25 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 			if res, err = ctrl.ArchiveAgent(ctx, in.WorkstreamID, in.AgentID, in.Force); err == nil {
 				return http.StatusOK, res
 			}
+		}
+	case WorkstreamListenerCreatePath:
+		creator, ok := ws.(WorkstreamListenerCreator)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		var in NewWorkstreamListener
+		if status, err := readJSON(w, r, &in, maxWorkstreamBody); err != nil {
+			return status, errorBody{Error: err.Error()}
+		}
+		if in.WorkstreamID == "" {
+			return http.StatusBadRequest, errorBody{Error: "No workstream given"}
+		}
+		if msg := invalidModelSettings(in.Model, in.ReasoningEffort); msg != "" {
+			return http.StatusBadRequest, errorBody{Error: msg}
+		}
+		var agent WorkstreamAgent
+		if agent, err = creator.CreateListener(ctx, in); err == nil {
+			return http.StatusCreated, agent
 		}
 	case WorkstreamTasksPath:
 		store, ok := ws.(WorkstreamTaskStore)
@@ -870,6 +965,14 @@ func (c *Client) CreateWorkstream(ctx context.Context, w NewWorkstream) (Workstr
 	var made WorkstreamCreated
 	err := c.long(ctx, http.MethodPost, WorkstreamCreatePath, nil, w, &made)
 	return made, err
+}
+
+// CreateWorkstreamListener creates a read-only listener Agent in a Workstream,
+// optionally with its own model and reasoning effort.
+func (c *Client) CreateWorkstreamListener(ctx context.Context, in NewWorkstreamListener) (WorkstreamAgent, error) {
+	var out WorkstreamAgent
+	err := c.long(ctx, http.MethodPost, WorkstreamListenerCreatePath, nil, in, &out)
+	return out, err
 }
 
 // SetWorkstreamAgentSettings changes a Workstream's agent model and

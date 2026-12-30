@@ -30,9 +30,19 @@ func wsAutomationTargets(w gateway.Workstream) []wsAutomationTarget {
 		if ag.SessionID == "" || ag.ArchivedAt != "" || ag.SessionID == w.OrchestratorID {
 			continue
 		}
-		out = append(out, wsAutomationTarget{ag.SessionID, title + " · " + trimOr(ag.Title, L("Agent"))})
+		label := title + " · " + trimOr(ag.Title, L("Agent"))
+		if ag.Unattended {
+			label = wsAutomationListenerLabel(ag)
+		}
+		out = append(out, wsAutomationTarget{ag.SessionID, label})
 	}
 	return out
+}
+
+// wsAutomationListenerLabel is how a read-only listener is named in delivery
+// targets, matching the repository router's fallback target picker.
+func wsAutomationListenerLabel(ag gateway.WorkstreamAgent) string {
+	return L("Listener · %s", trimOr(ag.Title, ag.SessionID))
 }
 
 func wsAutomationTargetInfo(w gateway.Workstream, target string) (current, label string, ok bool) {
@@ -45,7 +55,11 @@ func wsAutomationTargetInfo(w gateway.Workstream, target string) (current, label
 	}
 	for _, ag := range w.Agents {
 		if ag.SessionID == target || slices.Contains(ag.PreviousSessionIDs, target) {
-			return ag.SessionID, title + " · " + trimOr(ag.Title, L("Agent")), ag.SessionID != ""
+			label := title + " · " + trimOr(ag.Title, L("Agent"))
+			if ag.Unattended {
+				label = wsAutomationListenerLabel(ag)
+			}
+			return ag.SessionID, label, ag.SessionID != ""
 		}
 	}
 	short := target
@@ -134,39 +148,62 @@ type wsAutomationPanelState struct {
 	query         *ui.Signal[string]
 	status        *ui.Signal[string]
 	selected      *ui.Signal[string]
-	creating      *ui.Signal[bool]
-	createdID     *ui.Signal[string]
-	createdName   *ui.Signal[string]
-	createdURL    *ui.Signal[string]
-	createdPath   *ui.Signal[string]
-	createdSecret *ui.Signal[string]
+	detailOpen    *ui.Signal[bool]
+	formOpen      *ui.Signal[bool]
+	editingID     *ui.Signal[string]
 	acting        *ui.Signal[string]
 	notice        *ui.Signal[wsNotice]
 	confirmDelete *ui.Signal[bool]
 	form          *automationForm
 	formErr       *ui.Signal[string]
+
+	listenerOpen      *ui.Signal[bool]
+	listenerName      *ui.Signal[string]
+	listenerPrompt    *ui.Signal[string]
+	listenerModel     *ui.Signal[string]
+	listenerEffort    *ui.Signal[string]
+	listenerModelOpen *ui.Signal[bool]
+	listenerPicker    pickerState
+	listenerErr       *ui.Signal[string]
+	listenerBusy      *ui.Signal[bool]
 }
 
 func newWSAutomationPanelState(wsID string) *wsAutomationPanelState {
 	f := newAutomationForm(nil)
 	f.targetModeSig = ui.NewSignal("existing")
 	return &wsAutomationPanelState{
-		wsID:          wsID,
-		query:         ui.NewSignal(""),
-		status:        ui.NewSignal("all"),
-		selected:      ui.NewSignal(""),
-		creating:      ui.NewSignal(false),
-		createdID:     ui.NewSignal(""),
-		createdName:   ui.NewSignal(""),
-		createdURL:    ui.NewSignal(""),
-		createdPath:   ui.NewSignal(""),
-		createdSecret: ui.NewSignal(""),
-		acting:        ui.NewSignal(""),
-		notice:        ui.NewSignal(wsNotice{}),
-		confirmDelete: ui.NewSignal(false),
-		form:          f,
-		formErr:       ui.NewSignal(""),
+		wsID:              wsID,
+		query:             ui.NewSignal(""),
+		status:            ui.NewSignal("all"),
+		selected:          ui.NewSignal(""),
+		detailOpen:        ui.NewSignal(false),
+		formOpen:          ui.NewSignal(false),
+		editingID:         ui.NewSignal(""),
+		acting:            ui.NewSignal(""),
+		notice:            ui.NewSignal(wsNotice{}),
+		confirmDelete:     ui.NewSignal(false),
+		form:              f,
+		formErr:           ui.NewSignal(""),
+		listenerOpen:      ui.NewSignal(false),
+		listenerName:      ui.NewSignal(""),
+		listenerPrompt:    ui.NewSignal(""),
+		listenerModel:     ui.NewSignal(""),
+		listenerEffort:    ui.NewSignal(""),
+		listenerModelOpen: ui.NewSignal(false),
+		listenerErr:       ui.NewSignal(""),
+		listenerBusy:      ui.NewSignal(false),
 	}
+}
+
+func (p *wsAutomationPanelState) resetListenerForm() {
+	p.listenerOpen.Set(false)
+	p.listenerName.Set("")
+	p.listenerPrompt.Set("")
+	p.listenerModel.Set("")
+	p.listenerEffort.Set("")
+	p.listenerModelOpen.Set(false)
+	p.listenerErr.Set("")
+	p.listenerBusy.Set(false)
 }
 
 func (p *wsAutomationPanelState) resetForm(w gateway.Workstream) {
@@ -203,11 +240,7 @@ func (p *wsAutomationPanelState) resetForm(w gateway.Workstream) {
 	p.formErr.Set("")
 	p.notice.Set(wsNotice{})
 	p.acting.Set("")
-	p.createdID.Set("")
-	p.createdName.Set("")
-	p.createdURL.Set("")
-	p.createdPath.Set("")
-	p.createdSecret.Set("")
+	p.resetListenerForm()
 }
 
 func webhookProviderSelectOptions(current string) []kit.Option {
@@ -227,15 +260,52 @@ func webhookProviderSelectOptions(current string) []kit.Option {
 }
 
 func (a *App) wsAutomationOpenDetail(p *wsAutomationPanelState, id string) {
-	p.creating.Set(false)
-	p.createdID.Set("")
-	p.createdName.Set("")
-	p.createdURL.Set("")
-	p.createdPath.Set("")
-	p.createdSecret.Set("")
 	p.notice.Set(wsNotice{})
 	p.selected.Set(id)
+	p.detailOpen.Set(true)
 	a.loadDeliveries(id, true)
+}
+
+func (a *App) wsAutomationOpenCreate(p *wsAutomationPanelState) {
+	w := a.findWorkstream(p.wsID)
+	if w == nil {
+		return
+	}
+	p.detailOpen.Set(false)
+	p.resetForm(*w)
+	p.editingID.Set("")
+	p.formOpen.Set(true)
+}
+
+func (a *App) wsAutomationOpenEdit(p *wsAutomationPanelState, id string) {
+	e := a.findAutomationNow(id)
+	if e == nil {
+		return
+	}
+	w := a.findWorkstream(p.wsID)
+	if w == nil {
+		w = &gateway.Workstream{ID: p.wsID}
+	}
+	p.detailOpen.Set(false)
+	cp := *e
+	f := newAutomationForm(&cp)
+	f.targetModeSig.Set("existing")
+	target := strings.TrimSpace(cp.TargetSessionID)
+	if target != "" {
+		if current, _, ok := wsAutomationTargetInfo(*w, target); ok && current != "" {
+			target = current
+		}
+	} else if targets := wsAutomationTargets(*w); len(targets) > 0 {
+		target = targets[0].id
+	}
+	f.targetSig.Set(target)
+	p.form = f
+	p.formErr.Set("")
+	p.acting.Set("")
+	p.notice.Set(wsNotice{})
+	p.resetListenerForm()
+	p.editingID.Set(id)
+	p.formOpen.Set(true)
 }
 
 func (a *App) wsAutomationSetPaused(p *wsAutomationPanelState, id string, pause bool) {
@@ -310,19 +380,27 @@ func (a *App) wsAutomationDelete(p *wsAutomationPanelState, id, name string) {
 				return
 			}
 			if p.selected.Peek() == id {
+				p.detailOpen.Set(false)
 				p.selected.Set("")
 			}
+			a.clearFreshAutomationSecret(id)
 			p.notice.Set(wsNotice{text: L("Deleted “%s”.", name), at: a.now()})
 			a.loadAutomations(true)
 		})
 	}()
 }
 
-func (a *App) wsAutomationCreate(p *wsAutomationPanelState) {
+func (a *App) wsAutomationSave(p *wsAutomationPanelState) {
 	if p.acting.Peek() != "" {
 		return
 	}
 	f := p.form
+	editID := p.editingID.Peek()
+	existing := a.findAutomationNow(editID)
+	if editID != "" && existing == nil {
+		p.formErr.Set(L("This automation is no longer available."))
+		return
+	}
 	name := strings.TrimSpace(f.nameSig.Peek())
 	prompt := strings.TrimSpace(f.promptSig.Peek())
 	target := strings.TrimSpace(f.targetSig.Peek())
@@ -387,13 +465,25 @@ func (a *App) wsAutomationCreate(p *wsAutomationPanelState) {
 			maxRunsDay = n
 		}
 	}
-	in := gateway.Automation{
-		Name:            name,
-		Prompt:          prompt,
-		TargetSessionID: target,
-		DeliveryMode:    cmp.Or(f.deliveryModeSig.Peek(), automations.DeliveryModeWake),
-		OwnedOnly:       isWebhook && f.ownedOnlySig.Peek(),
+	var in gateway.Automation
+	if existing != nil {
+		in = *existing
 	}
+	in.Name = name
+	in.Prompt = prompt
+	in.TargetSessionID = target
+	in.DeliveryMode = cmp.Or(f.deliveryModeSig.Peek(), automations.DeliveryModeWake)
+	in.OwnedOnly = isWebhook && target != "" && f.ownedOnlySig.Peek()
+	in.TriggerMode = ""
+	in.Schedule = ""
+	in.Timezone = ""
+	in.WebhookProvider = ""
+	in.WebhookURL = ""
+	in.WebhookPath = ""
+	in.WebhookSecret = ""
+	in.PayloadRegex = ""
+	in.MaxRunsPerHour = 0
+	in.MaxRunsPerDay = 0
 	if isWebhook {
 		in.TriggerMode = automations.TriggerModeWebhook
 		in.WebhookProvider = f.providerSig.Peek()
@@ -402,64 +492,67 @@ func (a *App) wsAutomationCreate(p *wsAutomationPanelState) {
 		in.MaxRunsPerDay = maxRunsDay
 	} else {
 		in.Schedule = expr
+		if existing != nil {
+			in.Timezone = existing.Timezone
+		}
 	}
 	gw := a.cfg.Gateway
 	if gw == nil {
 		fail(L("Could not create: %s", L("not connected")))
 		return
 	}
-	p.acting.Set("create")
+	creating := existing == nil
+	action := "create"
+	verb := l10n.N("create")
+	if !creating {
+		action = "save"
+		verb = l10n.N("save")
+	}
+	p.acting.Set(action)
 	go func() {
 		saved, err := gw.SaveAutomation(a.ctx, in)
 		a.post(func() {
 			p.acting.Set("")
 			if err != nil {
-				p.formErr.Set(a.failure(l10n.N("create"), name, err))
+				p.formErr.Set(a.failure(verb, name, err))
 				return
 			}
 			a.putAutomation(saved)
 			p.formErr.Set("")
-			p.creating.Set(false)
-			p.selected.Set("")
-			p.createdID.Set(saved.ID)
-			p.createdName.Set(saved.Name)
-			p.createdURL.Set(saved.WebhookURL)
-			path := saved.WebhookPath
-			if path == "" && saved.TriggerMode == automations.TriggerModeWebhook {
-				path = gateway.WebhookPrefix + saved.ID
+			p.formOpen.Set(false)
+			p.editingID.Set("")
+			p.selected.Set(saved.ID)
+			notice := L("Saved.")
+			if creating {
+				if saved.WebhookSecret != "" {
+					notice = L("Created. Copy the webhook URL and secret now; the secret will not be shown again.")
+				} else {
+					notice = L("Created. It runs on its schedule, and Run now starts one at once.")
+				}
 			}
-			p.createdPath.Set(path)
-			p.createdSecret.Set(saved.WebhookSecret)
-			if saved.WebhookSecret != "" {
-				p.notice.Set(wsNotice{text: L("Created. Copy the webhook URL and secret now; the secret will not be shown again."), at: a.now()})
-			} else {
-				p.notice.Set(wsNotice{text: L("Created. It runs on its schedule, and Run now starts one at once."), at: a.now()})
-			}
+			p.notice.Set(wsNotice{text: notice, at: a.now()})
+			p.detailOpen.Set(true)
 			a.loadAutomations(true)
 		})
 	}()
 }
 
 // workstreamAutomationsPanel is the Automations tab of a Workstream's side
-// panel: list, compact detail, and the in-panel new automation form.
+// panel: the list, with detail and create/edit forms in centered dialogs.
 func (a *App) workstreamAutomationsPanel(wsID string) {
 	k := a.kit
 	st := &a.automations
 	st.init()
 	p := newWSAutomationPanelState(wsID)
+	ui.OnCleanup(func() {
+		p.detailOpen.Set(false)
+		p.formOpen.Set(false)
+		p.confirmDelete.Set(false)
+		a.clearFreshAutomationSecrets()
+	})
 	ui.Current().Post(func() { a.loadAutomations(false) })
 
 	queryMemo := ui.NewMemo(func() string { return strings.ToLower(strings.TrimSpace(p.query.Get())) })
-	view := func() string {
-		switch {
-		case p.creating.Get():
-			return "create"
-		case p.createdID.Get() != "":
-			return "created"
-		default:
-			return "list"
-		}
-	}
 	wReactive := func() *gateway.Workstream { return a.workstreamReactive(wsID) }
 	listOf := func() []gateway.Automation {
 		w := wReactive()
@@ -498,7 +591,16 @@ func (a *App) workstreamAutomationsPanel(wsID string) {
 		return out
 	}
 
-	// Delete confirmation lives in the panel so its detail action can ask.
+	ui.Watch(p.detailOpen.Get, func(open, prev bool) {
+		if prev && !open {
+			if id := p.selected.Peek(); id != "" {
+				a.clearFreshAutomationSecret(id)
+			}
+			p.selected.Set("")
+		}
+	})
+
+	// Delete confirmation lives here so the detail dialog can ask.
 	ui.DialogBase(p.confirmDelete, func(backdrop, panel ui.Element) {
 		id := p.selected.Peek()
 		e := a.findAutomationNow(id)
@@ -514,18 +616,12 @@ func (a *App) workstreamAutomationsPanel(wsID string) {
 			func() { a.wsAutomationDelete(p, id, name) })
 	})
 
+	a.wsAutomationDetailDialog(p)
+	a.wsAutomationFormDialog(p)
+
 	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.MinWidth(0)).Children(func() {
 		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Padding(k.Px(10), k.Px(12), k.Px(14), k.Px(12))).Children(func() {
-			ui.DynamicOn(view, func(v string) {
-				switch v {
-				case "create":
-					a.wsAutomationCreateView(p)
-				case "created":
-					a.wsAutomationCreatedView(p)
-				default:
-					a.wsAutomationListView(p, listOf, shownList)
-				}
-			})
+			a.wsAutomationListView(p, listOf, shownList)
 		})
 	})
 }
@@ -564,13 +660,7 @@ func (a *App) wsAutomationListView(p *wsAutomationPanelState, listOf, shownList 
 			k.SmallButton(kit.Outline, L("New"), "plus").Label(L("New automation")).Disabled(func() bool {
 				return p.acting.Get() != ""
 			}).OnClick(func() {
-				w := a.findWorkstream(p.wsID)
-				if w == nil {
-					return
-				}
-				p.resetForm(*w)
-				p.selected.Set("")
-				p.creating.Set(true)
+				a.wsAutomationOpenCreate(p)
 			}).Style(s.Height(k.Px(30)), s.NoShrink(true))
 		})
 		ui.Row().Style(s.Align(s.Center)).Children(func() {
@@ -582,24 +672,28 @@ func (a *App) wsAutomationListView(p *wsAutomationPanelState, listOf, shownList 
 				}
 			}, func(next string) { p.status.Set(next) })
 		})
-		ui.DynamicOn(func() string { return p.notice.Get().text }, func(text string) {
-			if text == "" {
-				return
-			}
-			n := p.notice.Peek()
-			color := t.Success
-			icon := "circle-check"
-			if n.isErr {
-				color, icon = t.DestructiveForeground, "circle-alert"
-			}
-			ui.Row().Role(ui.RoleStatus).Label(text).Style(
-				s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
-				s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
-			).Children(func() {
-				k.Icon(icon, 14, color)
-				kit.TextOf(k, func() string { return p.notice.Get().text }, 12, 18).Style(
-					s.TextColor(t.Foreground), s.Grow(1), s.MinWidth(0),
-				)
+		ui.Show(func() bool {
+			return p.notice.Get().text != "" && !p.detailOpen.Get() && !p.formOpen.Get()
+		}, func() {
+			ui.DynamicOn(func() string { return p.notice.Get().text }, func(text string) {
+				if text == "" {
+					return
+				}
+				n := p.notice.Peek()
+				color := t.Success
+				icon := "circle-check"
+				if n.isErr {
+					color, icon = t.DestructiveForeground, "circle-alert"
+				}
+				ui.Row().Role(ui.RoleStatus).Label(text).Style(
+					s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
+					s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
+				).Children(func() {
+					k.Icon(icon, 14, color)
+					kit.TextOf(k, func() string { return p.notice.Get().text }, 12, 18).Style(
+						s.TextColor(t.Foreground), s.Grow(1), s.MinWidth(0),
+					)
+				})
 			})
 		})
 		stateMemo := ui.NewMemo(func() string {
@@ -636,11 +730,7 @@ func (a *App) wsAutomationListView(p *wsAutomationPanelState, listOf, shownList 
 						s.TextColor(t.MutedForeground), s.TextAlign(s.Center),
 					)
 					k.SmallButton(kit.Outline, L("New automation"), "plus").Label(L("New automation")).OnClick(func() {
-						if w := a.findWorkstream(p.wsID); w != nil {
-							p.resetForm(*w)
-							p.selected.Set("")
-							p.creating.Set(true)
-						}
+						a.wsAutomationOpenCreate(p)
 					}).Style(s.MarginTop(k.Px(4)))
 				})
 			case "nomatch":
@@ -657,15 +747,6 @@ func (a *App) wsAutomationListView(p *wsAutomationPanelState, listOf, shownList 
 					})
 				})
 			}
-		})
-		ui.DynamicOn(func() string { return p.selected.Get() }, func(selected string) {
-			if selected == "" {
-				return
-			}
-			ui.Column().Style(s.Gap(k.Px(2)), s.MarginTop(k.Px(4))).Children(func() {
-				ui.Box().Style(s.Height(1), s.Background(t.Border))
-				a.wsAutomationDetailView(p, selected)
-			})
 		})
 	})
 }
@@ -736,557 +817,6 @@ func (a *App) wsAutomationRow(p *wsAutomationPanelState, initial gateway.Automat
 					Tooltip(L("Pause")).Disabled(func() bool { return p.acting.Get() != "" }).
 					OnClick(func() { a.wsAutomationSetPaused(p, initial.ID, true) })
 			}
-		})
-	})
-}
-
-func (a *App) wsAutomationDetailView(p *wsAutomationPanelState, id string) {
-	k, t := a.kit, a.kit.T
-	eptr := a.findAutomationNow(id)
-	if eptr == nil {
-		ui.Column().Style(s.Gap(k.Px(8))).Children(func() {
-			k.SmallButton(kit.Ghost, L("Back"), "arrow-left").OnClick(func() { p.selected.Set("") })
-			k.Text(L("This automation is no longer available."), 13, 20).Style(s.TextColor(t.MutedForeground))
-		})
-		return
-	}
-	_ = eptr
-	w := a.findWorkstream(p.wsID)
-	if w == nil {
-		w = &gateway.Workstream{ID: p.wsID}
-	}
-	ui.Column().Style(s.Gap(k.Px(12))).Children(func() {
-		ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
-			k.IconButton("arrow-left", L("Back to automations"), 28).OnClick(func() {
-				p.selected.Set("")
-				p.notice.Set(wsNotice{})
-			})
-			kit.TextOf(k, func() string {
-				if cur := a.findAutomation(id); cur != nil {
-					return trimOr(cur.Name, id)
-				}
-				return id
-			}, k.Dense(13, 14), 20).Style(
-				s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.FontWeight(s.Medium),
-			)
-			ui.DynamicOn(func() string {
-				if cur := a.findAutomation(id); cur != nil && cur.Paused {
-					return "paused"
-				}
-				return "active"
-			}, func(state string) {
-				if state == "paused" {
-					kit.Dot(k.Px(7), t.MutedForeground)
-				} else {
-					kit.Dot(k.Px(7), t.Success)
-				}
-			})
-		})
-		ui.DynamicOn(func() string { return p.notice.Get().text }, func(text string) {
-			if text == "" {
-				return
-			}
-			n := p.notice.Peek()
-			color, icon := t.Success, "circle-check"
-			if n.isErr {
-				color, icon = t.DestructiveForeground, "circle-alert"
-			}
-			ui.Row().Role(ui.RoleStatus).Label(text).Style(
-				s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
-				s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
-			).Children(func() {
-				k.Icon(icon, 14, color)
-				kit.TextOf(k, func() string { return p.notice.Get().text }, 12, 18).Style(s.Grow(1), s.MinWidth(0))
-			})
-		})
-		ui.Show(func() bool {
-			cur := a.findAutomation(id)
-			return cur != nil && cur.Paused && cur.PausedReason != ""
-		}, func() {
-			ui.Row().Role(ui.RoleStatus).Label(func() string {
-				if cur := a.findAutomation(id); cur != nil {
-					return pausedReasonLabel(cur.PausedReason)
-				}
-				return ""
-			}).Style(
-				s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
-				s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
-			).Children(func() {
-				k.Icon("circle-pause", 14, t.MutedForeground)
-				kit.TextOf(k, func() string {
-					if cur := a.findAutomation(id); cur != nil {
-						return pausedReasonLabel(cur.PausedReason)
-					}
-					return ""
-				}, 12, 18).Style(s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0))
-			})
-		})
-		ui.Row().Style(s.Gap(k.Px(6)), s.Wrap(true)).Children(func() {
-			ui.DynamicOn(func() string {
-				if cur := a.findAutomation(id); cur != nil && cur.Paused {
-					return "resume"
-				}
-				return "pause"
-			}, func(action string) {
-				if action == "resume" {
-					k.SmallButton(kit.Outline, L("Resume"), "play").Label(L("Resume")).Disabled(func() bool { return p.acting.Get() != "" }).
-						OnClick(func() { a.wsAutomationSetPaused(p, id, false) })
-				} else {
-					k.SmallButton(kit.Outline, L("Pause"), "pause").Label(L("Pause")).Disabled(func() bool { return p.acting.Get() != "" }).
-						OnClick(func() { a.wsAutomationSetPaused(p, id, true) })
-				}
-			})
-			ui.Show(func() bool {
-				cur := a.findAutomation(id)
-				return cur != nil && cur.TriggerMode == automations.TriggerModeWebhook
-			}, func() {
-				k.SmallButton(kit.Outline, L("Send test event"), "send").Label(L("Send test event")).Disabled(func() bool { return p.acting.Get() != "" }).
-					OnClick(func() { a.wsAutomationTestDelivery(p, id) })
-			})
-			k.SmallButton(kit.Outline, L("Edit"), "pencil").Label(L("Edit automation")).OnClick(func() {
-				a.Go(Route{Name: "automations", Automation: id, Tab: editAutomationTab})
-			})
-			k.SmallButton(kit.Outline, L("Delete"), "trash").Label(L("Delete automation")).Disabled(func() bool { return p.acting.Get() != "" }).
-				OnClick(func() { p.confirmDelete.Set(true) })
-		})
-		ui.Column().Style(s.Gap(k.Px(7))).Children(func() {
-			a.wsAutomationFact(L("Trigger"), func() string {
-				cur := a.findAutomation(id)
-				if cur == nil {
-					return ""
-				}
-				return wsAutomationSourceLabel(*cur)
-			})
-			cur := a.findAutomationNow(id)
-			target := ""
-			if cur != nil {
-				target = cur.TargetSessionID
-			}
-			a.formField(L("Deliver to"), nil, nil, func() {
-				current, label, ok := wsAutomationTargetInfo(*w, target)
-				if ok && current != "" {
-					b := ui.ButtonBase().Role(ui.RoleLink).Label(label).
-						OnClick(func() { a.Go(Route{Name: "session", SessionID: current}) }).
-						Style(s.Padding(0), s.Height(k.Px(20)), s.AlignSelf(s.Start), s.Cursor(s.CursorPointer))
-					b.Children(func() {
-						k.Text(label, 13, 20).Style(s.TextColor(t.Tint), s.SingleLine(true))
-					})
-				} else {
-					kit.TextOf(k, func() string { return label }, 13, 20).Style(s.SingleLine(true))
-				}
-			})
-			a.wsAutomationFact(L("Delivery"), func() string {
-				cur := a.findAutomation(id)
-				if cur == nil {
-					return ""
-				}
-				return deliveryModeLabel(cur.DeliveryMode)
-			})
-			ui.Show(func() bool {
-				cur := a.findAutomation(id)
-				return cur != nil && cur.OwnedOnly
-			}, func() {
-				a.wsAutomationFact(L("Ownership"), func() string {
-					return L("Only this Workstream's PRs and branches")
-				})
-			})
-			ui.Show(func() bool {
-				cur := a.findAutomation(id)
-				return cur != nil && cur.TriggerMode == automations.TriggerModeWebhook
-			}, func() {
-				a.wsAutomationFactWrap(L("Webhook URL"), func() string {
-					cur := a.findAutomation(id)
-					if cur == nil {
-						return ""
-					}
-					return cmp.Or(cur.WebhookURL, cur.WebhookPath)
-				})
-				a.formField(L("curl example"), nil, nil, func() {
-					snippet := func() string {
-						cur := a.findAutomation(id)
-						if cur == nil {
-							return ""
-						}
-						s, _ := webhookCurlExample(*cur)
-						return s
-					}
-					help := func() string {
-						cur := a.findAutomation(id)
-						if cur == nil {
-							return ""
-						}
-						_, h := webhookCurlExample(*cur)
-						return h
-					}
-					ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
-						ui.Column().Style(s.Gap(k.Px(4)), s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Show(func() bool { return snippet() != "" }, func() {
-								kit.TextOf(k, snippet, 11, 17).Style(s.Font(k.Mono), s.TextColor(t.Foreground))
-							})
-							kit.TextOf(k, help, 11, 16).Style(s.TextColor(t.MutedForeground))
-						})
-						ui.Show(func() bool { return snippet() != "" }, func() {
-							k.IconButton("copy", L("Copy curl example"), 24).OnClick(func() {
-								if s := snippet(); s != "" {
-									a.copyToClipboard(s)
-									p.notice.Set(wsNotice{text: L("Copied curl example."), at: a.now()})
-								}
-							}).Style(s.AlignSelf(s.Start))
-						})
-					})
-				})
-			})
-			ui.Show(func() bool {
-				cur := a.findAutomation(id)
-				return cur != nil && cur.PayloadRegex != ""
-			}, func() {
-				a.wsAutomationFactWrap(L("Payload filter"), func() string {
-					cur := a.findAutomation(id)
-					if cur == nil {
-						return ""
-					}
-					return cur.PayloadRegex
-				})
-			})
-			ui.Show(func() bool {
-				cur := a.findAutomation(id)
-				return cur != nil && cur.MaxRunsPerHour > 0
-			}, func() {
-				a.wsAutomationFact(L("Hourly limit"), func() string {
-					cur := a.findAutomation(id)
-					if cur == nil {
-						return ""
-					}
-					return strconv.Itoa(cur.MaxRunsPerHour)
-				})
-			})
-			ui.Show(func() bool {
-				cur := a.findAutomation(id)
-				return cur != nil && cur.MaxRunsPerDay > 0
-			}, func() {
-				a.wsAutomationFact(L("Daily limit"), func() string {
-					cur := a.findAutomation(id)
-					if cur == nil {
-						return ""
-					}
-					return strconv.Itoa(cur.MaxRunsPerDay)
-				})
-			})
-		})
-		ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
-			a.sectionTitle(L("Prompt"), nil)
-			ui.Column().Style(
-				s.Padding(k.Px(8), k.Px(10)), s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
-			).Children(func() {
-				kit.TextOf(k, func() string {
-					cur := a.findAutomation(id)
-					if cur == nil || strings.TrimSpace(cur.Prompt) == "" {
-						return ""
-					}
-					return cur.Prompt
-				}, 12, 18).Style(s.TextColor(t.Foreground))
-			})
-		})
-		k.SmallButton(kit.Ghost, L("Open in Automations page"), "external-link").OnClick(func() {
-			a.Go(Route{Name: "automations", Automation: id})
-		}).Style(s.AlignSelf(s.Start))
-		a.deliveriesList(id)
-	})
-}
-
-func (a *App) wsAutomationFact(label string, value func() string) {
-	a.wsAutomationFactStyle(label, value, true)
-}
-
-func (a *App) wsAutomationFactWrap(label string, value func() string) {
-	a.wsAutomationFactStyle(label, value, false)
-}
-
-func (a *App) wsAutomationFactStyle(label string, value func() string, singleLine bool) {
-	k, t := a.kit, a.kit.T
-	ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Start)).Children(func() {
-		k.Text(label, 12, 20).Style(s.Width(k.Px(112)), s.NoShrink(true), s.TextColor(t.MutedForeground))
-		kit.TextOf(k, value, 12, 20).Style(s.Grow(1), s.MinWidth(0), s.When(func() bool { return singleLine }, s.SingleLine(true)))
-	})
-}
-
-func (a *App) wsAutomationCreateView(p *wsAutomationPanelState) {
-	k, t := a.kit, a.kit.T
-	f := p.form
-	coveragePresent := ui.NewMemo(func() bool {
-		w := a.workstreamReactive(p.wsID)
-		if w == nil {
-			return false
-		}
-		return len(workstreamRouterCoverage(*w, a.automations.listSig.Get())) > 0
-	})
-	ui.Column().Style(s.Gap(k.Px(12))).Children(func() {
-		ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
-			k.IconButton("arrow-left", L("Back to automations"), 28).OnClick(func() {
-				p.creating.Set(false)
-				p.formErr.Set("")
-			})
-			k.Text(L("New automation"), k.Dense(13, 14), 20).Style(s.FontWeight(s.Medium))
-		})
-		ui.DynamicOn(func() string { return p.formErr.Get() }, func(msg string) {
-			if msg == "" {
-				return
-			}
-			ui.Row().Role(ui.RoleStatus).Label(msg).Style(
-				s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
-				s.Radius(k.Px(8)), s.Background(t.Destructive.Alpha(0.08)),
-			).Children(func() {
-				k.Icon("circle-alert", 14, t.DestructiveForeground)
-				kit.TextOf(k, func() string { return p.formErr.Get() }, 12, 18).Style(
-					s.TextColor(t.DestructiveForeground), s.Grow(1), s.MinWidth(0),
-				)
-			})
-		})
-		a.formField(L("Name"), nil, nil, func() {
-			k.Field(f.nameSig, L("Automation name"), L("Alert triage"), false, false)
-		})
-		a.formField(L("Prompt"), nil, nil, func() {
-			ui.Row().Style(
-				s.Radius(k.Px(10)), s.BorderWidth(1), s.BorderColor(t.Border), s.Background(t.Background),
-			).Children(func() {
-				k.TextArea(f.promptSig, L("Automation prompt"), L("Summarize the event and say what needs action."),
-					kit.AreaStyle{Pad: [4]float32{8, 10, 8, 10}, Size: 13, Line: 19, MinLines: 3, Color: t.Foreground})
-			})
-		})
-		a.formField(L("Deliver to"), func() string {
-			return L("Choose the orchestrator or an active agent of this workstream.")
-		}, nil, func() {
-			ui.Row().Children(func() {
-				k.FieldSelectWith(L("Deliver to"), f.targetSig.Get, func() []kit.Option {
-					w := a.findWorkstream(p.wsID)
-					if w == nil {
-						return nil
-					}
-					var opts []kit.Option
-					for _, target := range wsAutomationTargets(*w) {
-						opts = append(opts, kit.Option{Value: target.id, Label: target.label})
-					}
-					return opts
-				}, nil, func(next string) { f.targetSig.Set(next) })
-			})
-		})
-		a.formField(L("Delivery"), func() string {
-			if f.deliveryModeSig.Get() == automations.DeliveryModeNotice {
-				return L("Shows the event in the session’s transcript for you only. The model never sees it and no turn starts.")
-			}
-			return L("Sends the event as a new turn in the session. If the session is busy, the event waits and is delivered when it is idle.")
-		}, nil, func() {
-			ui.Row().Children(func() {
-				k.SegmentedWith(L("Delivery"), f.deliveryModeSig.Get, func() []kit.Option {
-					return []kit.Option{
-						{Value: automations.DeliveryModeWake, Label: L("Wake the session")},
-						{Value: automations.DeliveryModeNotice, Label: L("Notice only")},
-					}
-				}, func(next string) { f.deliveryModeSig.Set(next) })
-			})
-		})
-		a.formField(L("Trigger"), nil, nil, func() {
-			ui.Row().Children(func() {
-				k.SegmentedWith(L("Trigger"), f.triggerModeSig.Get, func() []kit.Option {
-					return []kit.Option{
-						{Value: automations.TriggerModeSchedule, Label: L("Schedule")},
-						{Value: automations.TriggerModeWebhook, Label: L("Webhook")},
-					}
-				}, func(next string) {
-					f.triggerModeSig.Set(next)
-					f.errSig.Set("")
-					f.errOnSig.Set("")
-				})
-			})
-		})
-		ui.DynamicOn(f.triggerModeSig.Get, func(trigger string) {
-			if trigger == automations.TriggerModeWebhook {
-				ui.Show(func() bool { return coveragePresent.Get() }, func() {
-					ui.Row().Role(ui.RoleStatus).Style(
-						s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
-						s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
-					).Children(func() {
-						k.Icon("git-branch", 12, t.MutedForeground).Style(s.MarginTop(k.Px(2)), s.NoShrink(true))
-						kit.TextOf(k, func() string {
-							return L("This repository has a router; create a Workstream-only webhook only if you need a separate URL.")
-						}, k.Dense(11, 12), k.Dense(16, 18)).Style(
-							s.TextColor(t.MutedForeground), s.Grow(1), s.MinWidth(0),
-						)
-					})
-				})
-				a.formField(L("Ownership"), func() string {
-					return L("Only deliver webhook events owned by this Workstream. Other events are filtered without waking the session.")
-				}, nil, func() {
-					ui.DynamicOn(func() string {
-						if f.ownedOnlySig.Get() {
-							return "on"
-						}
-						return "off"
-					}, func(state string) {
-						a.checkRow(L("Only this Workstream's PRs and branches"), state == "on", func() {
-							f.ownedOnlySig.Set(!f.ownedOnlySig.Peek())
-						})
-					})
-				})
-				a.formField(L("Webhook provider"), func() string {
-					return L("The provider verifies each request's signature or token before parsing its event.")
-				}, nil, func() {
-					ui.Row().Children(func() {
-						k.FieldSelectWith(L("Webhook provider"), f.providerSig.Get, func() []kit.Option {
-							return webhookProviderSelectOptions(f.providerSig.Get())
-						}, nil, func(next string) { f.providerSig.Set(next) })
-					})
-				})
-				a.formField(L("Payload filter (regex)"), func() string {
-					return L("Optional RE2 regular expression matched against the first 1 MiB of the webhook body; empty runs every delivery.")
-				}, nil, func() {
-					k.Field(f.payloadRegexSig, L("Payload filter (regex)"), `{"status":"firing"}`, false, false)
-				})
-				a.formField(L("Max runs per hour"), func() string {
-					return L("Enter 1 to 60, or leave empty for no limit. New webhook automations default to 10.")
-				}, nil, func() {
-					k.Field(f.maxRunsSig, L("Max runs per hour"), L("No limit"), true, false)
-				})
-				a.formField(L("Max runs per day"), func() string {
-					return L("Optional limit counted per local natural day: enter 1 to 1000, or leave empty for no limit.")
-				}, nil, func() {
-					k.Field(f.maxRunsDaySig, L("Max runs per day"), L("No limit"), true, false)
-				})
-				k.Text(L("After saving, the webhook URL and a one-time secret appear here. Copy the secret then; it will not be shown again."), k.Dense(11, 12), k.Dense(17, 19)).Style(
-					s.TextColor(t.MutedForeground),
-				)
-			} else {
-				a.scheduleEditorField(f, nil)
-			}
-		})
-		ui.Row().Style(s.Gap(k.Px(8)), s.Justify(s.End), s.MarginTop(k.Px(4))).Children(func() {
-			k.SmallButton(kit.Ghost, L("Cancel"), "").OnClick(func() {
-				p.creating.Set(false)
-				p.formErr.Set("")
-			})
-			ui.DynamicOn(func() string {
-				if p.acting.Get() == "create" {
-					return "creating"
-				}
-				return "idle"
-			}, func(state string) {
-				if state == "creating" {
-					k.SmallButton(kit.Primary, L("Creating…"), "").Label(L("Create automation")).Disabled(func() bool { return true })
-				} else {
-					k.SmallButton(kit.Primary, L("Create automation"), "").Label(L("Create automation")).
-						Disabled(func() bool { return p.acting.Get() != "" }).
-						OnClick(func() { a.wsAutomationCreate(p) })
-				}
-			})
-		})
-	})
-}
-
-func (a *App) wsAutomationCreatedView(p *wsAutomationPanelState) {
-	k, t := a.kit, a.kit.T
-	id := p.createdID.Peek()
-	e := a.findAutomationNow(id)
-	var cold gateway.Automation
-	if e != nil {
-		cold = *e
-	} else {
-		cold = gateway.Automation{ID: id, Name: p.createdName.Peek(), WebhookURL: p.createdURL.Peek(), WebhookPath: p.createdPath.Peek()}
-	}
-	w := a.findWorkstream(p.wsID)
-	target := cold.TargetSessionID
-	label := target
-	if w != nil {
-		_, l, _ := wsAutomationTargetInfo(*w, target)
-		if l != "" {
-			label = l
-		}
-	}
-	secret := p.createdSecret.Peek()
-	ui.Column().Style(s.Gap(k.Px(12))).Children(func() {
-		ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center)).Children(func() {
-			k.IconButton("arrow-left", L("Back to automations"), 28).OnClick(func() {
-				p.createdID.Set("")
-				p.createdSecret.Set("")
-				p.createdURL.Set("")
-				p.createdPath.Set("")
-				p.notice.Set(wsNotice{})
-			})
-			k.Text(L("Automation created"), k.Dense(13, 14), 20).Style(s.FontWeight(s.Medium))
-		})
-		ui.DynamicOn(func() string { return p.notice.Get().text }, func(text string) {
-			if text == "" {
-				return
-			}
-			ui.Row().Role(ui.RoleStatus).Label(text).Style(
-				s.Gap(k.Px(6)), s.Align(s.Start), s.Padding(k.Px(6), k.Px(8)),
-				s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
-			).Children(func() {
-				k.Icon("circle-check", 14, t.Success)
-				kit.TextOf(k, func() string { return p.notice.Get().text }, 12, 18).Style(s.Grow(1), s.MinWidth(0))
-			})
-		})
-		ui.Column().Style(s.Gap(k.Px(7))).Children(func() {
-			a.wsAutomationFact(L("Name"), func() string { return cold.Name })
-			a.wsAutomationFactWrap(L("Deliver to"), func() string { return label })
-			a.wsAutomationFact(L("Delivery"), func() string { return deliveryModeLabel(cold.DeliveryMode) })
-			ui.Show(func() bool { return cold.OwnedOnly }, func() {
-				a.wsAutomationFact(L("Ownership"), func() string { return L("Only this Workstream's PRs and branches") })
-			})
-			a.wsAutomationFact(L("Trigger"), func() string { return wsAutomationSourceLabel(cold) })
-		})
-		if cold.TriggerMode == automations.TriggerModeWebhook {
-			url := cmp.Or(p.createdURL.Peek(), p.createdPath.Peek())
-			ui.Column().Style(s.Gap(k.Px(6))).Children(func() {
-				a.sectionTitle(L("Webhook URL"), nil)
-				ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
-					kit.TextOf(k, func() string { return cmp.Or(p.createdURL.Get(), p.createdPath.Get()) }, 12, 18).Style(
-						s.Font(k.Mono), s.Grow(1), s.MinWidth(0),
-					)
-					k.IconButton("copy", L("Copy webhook URL"), 26).OnClick(func() {
-						if u := cmp.Or(p.createdURL.Peek(), p.createdPath.Peek()); u != "" {
-							a.copyToClipboard(u)
-							p.notice.Set(wsNotice{text: L("Copied webhook URL."), at: a.now()})
-						}
-					})
-				})
-				ui.Show(func() bool { return p.createdURL.Get() == "" }, func() {
-					k.Text(L("Turn on Remote Access with a Relay in Settings to get a public URL."), 12, 18).Style(
-						s.TextColor(t.MutedForeground),
-					)
-				})
-				ui.Show(func() bool { return url != "" }, func() {
-					ui.Show(func() bool { return secret != "" }, func() {
-						a.sectionTitle(L("Webhook secret"), nil)
-						ui.Column().Style(s.Gap(k.Px(4))).Children(func() {
-							k.Text(L("Copy this secret now. It will not be shown again."), 12, 18).Style(
-								s.TextColor(t.MutedForeground),
-							)
-							ui.Row().Style(
-								s.Gap(k.Px(6)), s.Align(s.Center), s.Padding(k.Px(6), k.Px(8)),
-								s.Radius(k.Px(8)), s.Background(t.Muted.Alpha(0.5)),
-							).Children(func() {
-								kit.TextOf(k, func() string { return secret }, 12, 18).Style(
-									s.Font(k.Mono), s.Grow(1), s.MinWidth(0), s.SingleLine(true),
-								)
-								k.IconButton("copy", L("Copy webhook secret"), 26).OnClick(func() {
-									if sec := p.createdSecret.Peek(); sec != "" {
-										a.copyToClipboard(sec)
-										p.notice.Set(wsNotice{text: L("Copied webhook secret."), at: a.now()})
-									}
-								})
-							})
-						})
-					})
-				})
-			})
-		}
-		ui.Row().Style(s.Gap(k.Px(8)), s.Wrap(true)).Children(func() {
-			k.SmallButton(kit.Primary, L("View automation"), "").Disabled(func() bool { return e == nil }).OnClick(func() {
-				a.wsAutomationOpenDetail(p, id)
-			})
-			k.SmallButton(kit.Outline, L("Open in Automations page"), "external-link").OnClick(func() {
-				a.Go(Route{Name: "automations", Automation: id})
-			})
 		})
 	})
 }

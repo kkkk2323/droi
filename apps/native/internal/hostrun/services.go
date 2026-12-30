@@ -738,6 +738,8 @@ func (s *Services) GatewayWorkstreams() gateway.Workstreams {
 // The Gateway answers 404 for an optional interface its Workstreams lack,
 // which is how a forgotten forwarder would show.
 var (
+	_ gateway.WorkstreamAgentController = (*heldWorkstreams)(nil)
+	_ gateway.WorkstreamListenerCreator = (*heldWorkstreams)(nil)
 	_ gateway.WorkstreamTaskEditor      = (*heldWorkstreams)(nil)
 	_ gateway.WorkstreamExperimentStore = (*heldWorkstreams)(nil)
 	_ gateway.WorkstreamLedgerStore     = (*heldWorkstreams)(nil)
@@ -829,6 +831,14 @@ func (h *heldWorkstreams) ArchiveAgent(ctx context.Context, wsID, agentID string
 		return gateway.WorkstreamAgentArchived{}, err
 	}
 	return ws.ArchiveAgent(ctx, wsID, agentID, force)
+}
+
+func (h *heldWorkstreams) CreateListener(ctx context.Context, in gateway.NewWorkstreamListener) (gateway.WorkstreamAgent, error) {
+	ws, err := h.get()
+	if err != nil {
+		return gateway.WorkstreamAgent{}, err
+	}
+	return ws.CreateListener(ctx, in)
 }
 
 func (h *heldWorkstreams) ListTasks(ctx context.Context, wsID string, statuses []string) ([]gateway.WorkstreamTask, error) {

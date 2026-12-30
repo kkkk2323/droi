@@ -1343,6 +1343,13 @@ func (a *App) Go(r Route) {
 		a.setSettingsBack(prev)
 	}
 	r = a.inWorkstream(r)
+	if r != prev {
+		if r.Name == "automations" && prev.Name == "automations" && r.Automation != "" {
+			a.keepOnlyFreshAutomationSecret(r.Automation)
+		} else {
+			a.clearFreshAutomationSecrets()
+		}
+	}
 	a.closeWorkstreamDrawer()
 	if r.Name == "session" {
 		a.setShownSession(r.SessionID)

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -39,6 +40,8 @@ type fakeWorkstreams struct {
 	interruptGates map[string]chan struct{}
 	renamed        []gateway.WorkstreamAgentAction
 	agentArch      []gateway.WorkstreamAgentAction
+	listeners      []gateway.NewWorkstreamListener
+	listenerSeq    int
 	archConflict   *gateway.ConflictError
 	tasks          []gateway.WorkstreamTask
 	experiments    map[string]gateway.WorkstreamExperiments
@@ -114,6 +117,30 @@ func (f *fakeWorkstreams) ArchiveAgent(_ context.Context, wsID, agentID string, 
 		}
 	}
 	return gateway.WorkstreamAgentArchived{Removed: true}, nil
+}
+
+func (f *fakeWorkstreams) CreateListener(_ context.Context, in gateway.NewWorkstreamListener) (gateway.WorkstreamAgent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listeners = append(f.listeners, in)
+	f.listenerSeq++
+	ag := gateway.WorkstreamAgent{
+		SessionID: fmt.Sprintf("listener-%d", f.listenerSeq), Title: in.Title,
+		Model: in.Model, ReasoningEffort: in.ReasoningEffort,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339), Unattended: true,
+	}
+	for i := range f.list {
+		if f.list[i].ID == in.WorkstreamID {
+			f.list[i].Agents = append(f.list[i].Agents, ag)
+		}
+	}
+	return ag, nil
+}
+
+func (f *fakeWorkstreams) createdListeners() []gateway.NewWorkstreamListener {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.listeners)
 }
 
 func (f *fakeWorkstreams) ListTasks(_ context.Context, _ string, _ []string) ([]gateway.WorkstreamTask, error) {

@@ -85,6 +85,16 @@ func (f *fakeWorkstreams) ArchiveAgent(_ context.Context, wsID, agentID string, 
 	return WorkstreamAgentArchived{Removed: true}, nil
 }
 
+func (f *fakeWorkstreams) CreateListener(_ context.Context, in NewWorkstreamListener) (WorkstreamAgent, error) {
+	if err := f.record(in); err != nil {
+		return WorkstreamAgent{}, err
+	}
+	return WorkstreamAgent{
+		SessionID: "listener-1", Title: in.Title, Model: in.Model, ReasoningEffort: in.ReasoningEffort,
+		CreatedAt: "2026-11-05T10:06:00Z", Unattended: true,
+	}, nil
+}
+
 func (f *fakeWorkstreams) ListTasks(_ context.Context, wsID string, statuses []string) ([]WorkstreamTask, error) {
 	if err := f.record(fmt.Sprintf("tasks %s:%v", wsID, statuses)); err != nil {
 		return nil, err
@@ -218,6 +228,66 @@ func TestAClientListsStartsChangesAndArchivesWorkstreams(t *testing.T) {
 	}
 	if want := []any{"list", in, set, "archive payments-1a2b3c"}; !reflect.DeepEqual(ws.calls, want) {
 		t.Fatalf("calls %#v", ws.calls)
+	}
+}
+
+func TestAClientCreatesAWorkstreamListener(t *testing.T) {
+	g, c, ws := workstreamsGateway(t)
+	in := NewWorkstreamListener{
+		WorkstreamID: "payments-1a2b3c", Title: "Alert watcher",
+		Prompt: "Only report failing checks.", Model: "glm-5.3-flash", ReasoningEffort: "low",
+	}
+	got, err := c.CreateWorkstreamListener(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionID != "listener-1" || got.Title != in.Title || !got.Unattended ||
+		got.Model != in.Model || got.ReasoningEffort != in.ReasoningEffort {
+		t.Fatalf("listener = %+v", got)
+	}
+	if want := []any{in}; !reflect.DeepEqual(ws.calls, want) {
+		t.Fatalf("calls %#v", ws.calls)
+	}
+	if status, _ := do(t, "POST", workstreamURL(g.URL(), testToken, WorkstreamListenerCreatePath, nil), `{"title":"x"}`); status != 400 {
+		t.Errorf("without a workstream: %d", status)
+	}
+	if status, _ := do(t, "GET", workstreamURL(g.URL(), testToken, WorkstreamListenerCreatePath, nil), ""); status != 405 {
+		t.Errorf("GET: %d", status)
+	}
+	_, plain := startClientGateway(t, func(o *Options) { o.Workstreams = plainWorkstreams{&fakeWorkstreams{}} })
+	if _, err := plain.CreateWorkstreamListener(t.Context(), in); !errors.Is(err, ErrNotFound) {
+		t.Errorf("old host: %v", err)
+	}
+}
+
+func TestTheGatewayRejectsInvalidWorkstreamModelSettings(t *testing.T) {
+	g, _, ws := workstreamsGateway(t)
+	tooLong := strings.Repeat("m", 121)
+	cases := []struct {
+		name, path, body string
+	}{
+		{"create long model", WorkstreamCreatePath, `{"title":"x","workspace":"/w","model":"` + tooLong + `"}`},
+		{"create control model", WorkstreamCreatePath, `{"title":"x","workspace":"/w","model":"gpt-5\nnext"}`},
+		{"create invalid agent effort", WorkstreamCreatePath, `{"title":"x","workspace":"/w","agentReasoningEffort":"extreme"}`},
+		{"settings long agent model", WorkstreamSettingsPath, `{"id":"w1","agentModel":"` + tooLong + `"}`},
+		{"settings control agent effort", WorkstreamSettingsPath, `{"id":"w1","agentReasoningEffort":"high\n"}`},
+		{"settings invalid agent effort", WorkstreamSettingsPath, `{"id":"w1","agentReasoningEffort":"extreme"}`},
+		{"listener long model", WorkstreamListenerCreatePath, `{"workstreamId":"w1","title":"Watcher","model":"` + tooLong + `"}`},
+		{"listener control model", WorkstreamListenerCreatePath, `{"workstreamId":"w1","title":"Watcher","model":"gpt-5\nnext"}`},
+		{"listener invalid effort", WorkstreamListenerCreatePath, `{"workstreamId":"w1","title":"Watcher","reasoningEffort":"extreme"}`},
+		{"listener long effort", WorkstreamListenerCreatePath, `{"workstreamId":"w1","title":"Watcher","reasoningEffort":"` + strings.Repeat("e", 5000) + `"}`},
+	}
+	for _, tc := range cases {
+		if status, body := do(t, "POST", workstreamURL(g.URL(), testToken, tc.path, nil), tc.body); status != 400 {
+			t.Errorf("%s: status %d body %s", tc.name, status, body)
+		}
+	}
+	if len(ws.calls) != 0 {
+		t.Fatalf("invalid requests reached the host: %#v", ws.calls)
+	}
+	if status, body := do(t, "POST", workstreamURL(g.URL(), testToken, WorkstreamListenerCreatePath, nil),
+		`{"workstreamId":"w1","title":"Watcher","model":"`+strings.Repeat("m", 120)+`","reasoningEffort":"xhigh"}`); status != 201 {
+		t.Fatalf("valid boundary listener: status %d body %s", status, body)
 	}
 }
 

@@ -374,6 +374,18 @@ func checkSymbol(symbol string) (string, error) {
 	return symbol, nil
 }
 
+// checkModelSettings is model and effort trimmed, or why they cannot be a
+// Workstream's model settings.
+func checkModelSettings(model, effort string) (string, string, error) {
+	if !gateway.ValidModelID(model) {
+		return "", "", refuse("The model name is invalid or too long.")
+	}
+	if !gateway.ValidReasoningEffort(effort) {
+		return "", "", refuse("Unknown reasoning effort.")
+	}
+	return strings.TrimSpace(model), strings.TrimSpace(effort), nil
+}
+
 // Create starts a Workstream: its folders, then its orchestrator in the
 // Workspace, which gets the goal as its first message when there is one;
 // without, the orchestrator waits for the user's.
@@ -394,12 +406,20 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 	if !ok {
 		return gateway.WorkstreamCreated{}, refuse("This Droi has no starter %q.", in.Starter)
 	}
+	model, effort, err := checkModelSettings(in.Model, in.ReasoningEffort)
+	if err != nil {
+		return gateway.WorkstreamCreated{}, err
+	}
+	agentModel, agentEffort, err := checkModelSettings(in.AgentModel, in.AgentReasoningEffort)
+	if err != nil {
+		return gateway.WorkstreamCreated{}, err
+	}
 	if info, err := os.Stat(workspace); err != nil || !info.IsDir() {
 		return gateway.WorkstreamCreated{}, refuse("%s is not a folder on this computer.", workspace)
 	}
 	w := &Workstream{
 		ID: newID(title), Title: title, Workspace: workspace, Symbol: symbol,
-		AgentModel: strings.TrimSpace(in.AgentModel), AgentReasoningEffort: strings.TrimSpace(in.AgentReasoningEffort),
+		AgentModel: agentModel, AgentReasoningEffort: agentEffort,
 		CreatedAt: c.now(), Agents: []*Agent{},
 	}
 	shared := c.SharedFolder(w.ID)
@@ -409,8 +429,8 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 	opened, err := c.cfg.Sessions.Open(ctx, hostsession.Spec{
 		Title:                    title,
 		Cwd:                      workspace,
-		ModelID:                  strings.TrimSpace(in.Model),
-		ReasoningEffort:          protocol.ReasoningEffort(strings.TrimSpace(in.ReasoningEffort)),
+		ModelID:                  model,
+		ReasoningEffort:          protocol.ReasoningEffort(effort),
 		Tags:                     []protocol.SessionTag{orchestratorTag(w)},
 		SystemPrompt:             OrchestratorPrompt(title, workspace, shared, isGitRepo(ctx, workspace), c.visualCapture()),
 		DisabledTools:            orchestratorHidden(),
@@ -744,8 +764,12 @@ func (c *Coordinator) SetAgentSettings(ctx context.Context, s gateway.Workstream
 	if err != nil {
 		return err
 	}
+	model, effort, err := checkModelSettings(s.AgentModel, s.AgentReasoningEffort)
+	if err != nil {
+		return err
+	}
 	c.update(w, func() {
-		w.AgentModel, w.AgentReasoningEffort = strings.TrimSpace(s.AgentModel), strings.TrimSpace(s.AgentReasoningEffort)
+		w.AgentModel, w.AgentReasoningEffort = model, effort
 	})
 	orch := c.newest(ctx, w, nil)
 	c.mu.Lock()
@@ -757,7 +781,7 @@ func (c *Coordinator) SetAgentSettings(ctx context.Context, s gateway.Workstream
 	if err := c.cfg.Sessions.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: orch, Tags: withTag(c.tagsOf(orch), tag)}); err != nil {
 		return err
 	}
-	model, effort, err := c.agentSettings(ctx, w)
+	model, effort, err = c.agentSettings(ctx, w)
 	if err != nil {
 		return err
 	}
@@ -768,6 +792,10 @@ func (c *Coordinator) SetAgentSettings(ctx context.Context, s gateway.Workstream
 		return refuse("This workstream is archived.")
 	}
 	for _, a := range w.Agents {
+		if a.ModelPinned {
+			a.PendingModel, a.PendingReasoningEffort = "", ""
+			continue
+		}
 		if a.ArchivedAt == "" {
 			a.PendingModel, a.PendingReasoningEffort = model, effort
 			agents = append(agents, a)
@@ -920,6 +948,11 @@ func (c *Coordinator) moveAgent(ctx context.Context, w *Workstream, a *Agent) er
 	id := c.newest(ctx, w, a)
 	c.mu.Lock()
 	if w.ArchivedAt != "" || c.archiving[w.ID] || a.ArchivedAt != "" {
+		c.mu.Unlock()
+		return nil
+	}
+	if a.ModelPinned {
+		a.PendingModel, a.PendingReasoningEffort = "", ""
 		c.mu.Unlock()
 		return nil
 	}
@@ -1178,6 +1211,115 @@ func (c *Coordinator) spawn(ctx context.Context, w *Workstream, title, task stri
 		c.update(w, func() { a.LastTurnID = turnID })
 	}
 	return a, nil
+}
+
+// maxListenerPrompt bounds a Client-supplied listener filtering guide, in
+// characters.
+const maxListenerPrompt = 4000
+
+// CreateListener implements gateway.WorkstreamListenerCreator. It opens an
+// unattended read-only listener Session directly in the Workstream's
+// workspace and leaves it idle: no first message is sent, so it spends no
+// model turn until the first event arrives. A model or reasoning effort the
+// user picked is pinned to this listener, so later Workstream agent changes
+// leave it alone.
+func (c *Coordinator) CreateListener(ctx context.Context, in gateway.NewWorkstreamListener) (gateway.WorkstreamAgent, error) {
+	w, err := c.find(in.WorkstreamID)
+	if err != nil {
+		return gateway.WorkstreamAgent{}, err
+	}
+	title := cleanTitle(in.Title)
+	switch {
+	case title == "":
+		return gateway.WorkstreamAgent{}, refuse("Enter a listener name.")
+	case utf8.RuneCountInString(title) > maxAgentTitle:
+		return gateway.WorkstreamAgent{}, refuse("Listener name is longer than %d characters.", maxAgentTitle)
+	}
+	instructions := strings.TrimSpace(in.Prompt)
+	if utf8.RuneCountInString(instructions) > maxListenerPrompt {
+		return gateway.WorkstreamAgent{}, refuse("Listener instructions are longer than %d characters.", maxListenerPrompt)
+	}
+	model, effort, err := checkModelSettings(in.Model, in.ReasoningEffort)
+	if err != nil {
+		return gateway.WorkstreamAgent{}, err
+	}
+	pinned := model != "" || effort != ""
+	defaultModel, defaultEffort, err := c.agentSettings(ctx, w)
+	if err != nil {
+		return gateway.WorkstreamAgent{}, err
+	}
+	model, effort = cmp.Or(model, defaultModel), cmp.Or(effort, defaultEffort)
+	orch := c.newest(ctx, w, nil)
+	c.mu.Lock()
+	if w.ArchivedAt != "" || c.archiving[w.ID] {
+		c.mu.Unlock()
+		return gateway.WorkstreamAgent{}, refuse("The workstream %q is archived.", w.Title)
+	}
+	wsTitle, workspace, savedAutonomy := w.Title, w.Workspace, w.AutonomyLevel
+	c.mu.Unlock()
+	var autonomy protocol.AutonomyLevel
+	if s := c.cfg.Sessions.Session(orch); s != nil {
+		autonomy = s.Settings().AutonomyLevel
+	} else if savedAutonomy != "" {
+		autonomy = protocol.AutonomyLevel(savedAutonomy)
+	} else if s, err := c.follow(ctx, orch, orchestratorHidden()); err == nil {
+		autonomy = s.Settings().AutonomyLevel
+	}
+	if autonomy != "" && string(autonomy) != savedAutonomy {
+		c.update(w, func() { w.AutonomyLevel = string(autonomy) })
+	}
+	prompt := AgentPrompt(title, wsTitle, c.SharedFolder(w.ID), Place{Workspace: workspace}, c.visualCapture(), true)
+	if instructions != "" {
+		prompt += "\n\n# Listener criteria\n\n" + instructions
+	}
+	started := c.startAgent(w.ID, title)
+	defer started()
+	opened, err := c.cfg.Sessions.Open(ctx, hostsession.Spec{
+		Title:                    title,
+		Cwd:                      workspace,
+		ModelID:                  model,
+		ReasoningEffort:          protocol.ReasoningEffort(effort),
+		AutonomyLevel:            autonomy,
+		Tags:                     []protocol.SessionTag{agentTagFor(w.ID, orch, model, effort, true)},
+		SystemPrompt:             prompt,
+		DisabledTools:            listenerHidden(),
+		DisableInactivityTimeout: true,
+	})
+	if err != nil {
+		if opened.SessionID != "" {
+			_ = c.cfg.Sessions.Archive(context.WithoutCancel(ctx), opened.SessionID)
+		}
+		return gateway.WorkstreamAgent{}, err
+	}
+	a := &Agent{
+		SessionID: opened.SessionID, Title: title,
+		Model: cmp.Or(opened.ModelID, model), ReasoningEffort: cmp.Or(opened.ReasoningEffort, effort),
+		CreatedAt: c.now(), Awaiting: false, Unattended: true, ModelPinned: pinned,
+		ToolMode: opened.ToolMode, ToolModeModel: cmp.Or(opened.ModelID, model),
+	}
+	id, took, tookEffort := a.SessionID, a.Model, a.ReasoningEffort
+	if took != model || tookEffort != effort {
+		tags := withTag(c.tagsOf(id), agentTagFor(w.ID, orch, took, tookEffort, true))
+		if err := c.cfg.Sessions.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: id, Tags: tags}); err != nil {
+			c.cfg.Log("tagging listener " + id + ": " + err.Error())
+		}
+	}
+	c.mu.Lock()
+	if w.ArchivedAt != "" || c.archiving[w.ID] {
+		c.mu.Unlock()
+		_ = c.cfg.Sessions.Archive(context.WithoutCancel(ctx), id)
+		return gateway.WorkstreamAgent{}, refuse("The workstream %q is archived.", w.Title)
+	}
+	w.Agents = append(w.Agents, a)
+	c.activity[id] = c.cfg.Now()
+	c.save(w)
+	c.mu.Unlock()
+	started()
+	return gateway.WorkstreamAgent{
+		SessionID: a.SessionID, Title: a.Title, Model: a.Model, ReasoningEffort: a.ReasoningEffort,
+		CreatedAt: a.CreatedAt, Awaiting: a.Awaiting, Unattended: a.Unattended,
+		ToolMode: a.ToolMode, ToolModeModel: a.ToolModeModel,
+	}, nil
 }
 
 // message sends an agent more work, auto-unarchiving it if its worktree remains
