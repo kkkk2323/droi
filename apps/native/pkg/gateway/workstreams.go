@@ -36,6 +36,10 @@ const (
 	WorkstreamAgentRenamePath = "/workstreams/agent/rename"
 	// WorkstreamAgentArchivePath archives a single agent (POST).
 	WorkstreamAgentArchivePath = "/workstreams/agent/archive"
+	// WorkstreamListenerCreatePath creates a read-only listener Agent in a
+	// Workstream, to a POST of a NewWorkstreamListener; it answers 201 with a
+	// WorkstreamAgent.
+	WorkstreamListenerCreatePath = "/workstreams/listener/create"
 	// WorkstreamTasksPath lists a Workstream's structured tasks (GET).
 	WorkstreamTasksPath = "/workstreams/tasks"
 	// WorkstreamTaskPath updates one task's title, notes, status or stage (POST).
@@ -192,6 +196,18 @@ type NewWorkstream struct {
 	ReasoningEffort      string `json:"reasoningEffort"`
 	AgentModel           string `json:"agentModel"`
 	AgentReasoningEffort string `json:"agentReasoningEffort"`
+}
+
+// NewWorkstreamListener is a read-only listener Agent to create from a Client
+// rather than the orchestrator. Prompt holds optional filtering instructions;
+// Model and ReasoningEffort are optional and, when given, stay fixed to this
+// listener while the Workstream's agent settings change.
+type NewWorkstreamListener struct {
+	WorkstreamID    string `json:"workstreamId"`
+	Title           string `json:"title"`
+	Prompt          string `json:"prompt,omitempty"`
+	Model           string `json:"model,omitempty"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
 }
 
 // WorkstreamCreated is a started Workstream.
@@ -388,6 +404,12 @@ type WorkstreamAgentController interface {
 	InterruptAgent(ctx context.Context, workstreamID, agentID string) error
 	RenameAgent(ctx context.Context, workstreamID, agentID, title string) error
 	ArchiveAgent(ctx context.Context, workstreamID, agentID string, force bool) (WorkstreamAgentArchived, error)
+}
+
+// WorkstreamListenerCreator creates a read-only listener Agent directly from
+// a Client. A Host without it answers 404.
+type WorkstreamListenerCreator interface {
+	CreateListener(ctx context.Context, in NewWorkstreamListener) (WorkstreamAgent, error)
 }
 
 // WorkstreamTaskStore lists structured tasks for a Workstream.
@@ -643,6 +665,22 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 				return http.StatusOK, res
 			}
 		}
+	case WorkstreamListenerCreatePath:
+		creator, ok := ws.(WorkstreamListenerCreator)
+		if !ok {
+			return http.StatusNotFound, nil
+		}
+		var in NewWorkstreamListener
+		if status, err := readJSON(w, r, &in, maxWorkstreamBody); err != nil {
+			return status, errorBody{Error: err.Error()}
+		}
+		if in.WorkstreamID == "" {
+			return http.StatusBadRequest, errorBody{Error: "No workstream given"}
+		}
+		var agent WorkstreamAgent
+		if agent, err = creator.CreateListener(ctx, in); err == nil {
+			return http.StatusCreated, agent
+		}
 	case WorkstreamTasksPath:
 		store, ok := ws.(WorkstreamTaskStore)
 		if !ok {
@@ -870,6 +908,14 @@ func (c *Client) CreateWorkstream(ctx context.Context, w NewWorkstream) (Workstr
 	var made WorkstreamCreated
 	err := c.long(ctx, http.MethodPost, WorkstreamCreatePath, nil, w, &made)
 	return made, err
+}
+
+// CreateWorkstreamListener creates a read-only listener Agent in a Workstream,
+// optionally with its own model and reasoning effort.
+func (c *Client) CreateWorkstreamListener(ctx context.Context, in NewWorkstreamListener) (WorkstreamAgent, error) {
+	var out WorkstreamAgent
+	err := c.long(ctx, http.MethodPost, WorkstreamListenerCreatePath, nil, in, &out)
+	return out, err
 }
 
 // SetWorkstreamAgentSettings changes a Workstream's agent model and

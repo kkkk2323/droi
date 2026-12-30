@@ -106,6 +106,11 @@ func TestWorkstreamOwnedOnlyCheckboxDetailAndFilterReason(t *testing.T) {
 		t.Fatalf("duplicate filtered status in workstream events: %q", h.tt.Texts())
 	}
 
+	h.tt.Key(0, ui.KeyEscape)
+	h.until("detail closed", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return !dialog
+	})
 	clickRole(t, h, ui.RoleButton, "New automation")
 	h.until("in-workstream create form", func() bool { return h.finds("Automation name") })
 	h.tt.Resize(1440, 1400)
@@ -131,13 +136,16 @@ func TestWorkstreamOwnedOnlyCheckboxDetailAndFilterReason(t *testing.T) {
 		t.Fatalf("saved workstream hook = %+v", saved)
 	}
 	h.until("created detail ownership fact", func() bool {
-		return h.hasText("Automation created") && h.hasText("Ownership") && h.hasText("Only this Workstream's PRs and branches")
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.hasText("Owned hook") && h.hasText("Ownership") &&
+			h.hasText("Only this Workstream's PRs and branches")
 	})
 
 	// The default is off for a new Webhook Automation.
-	h.click("Back to automations")
-	h.until("automations list again", func() bool {
-		return h.finds("Search automations") && !h.hasText("Automation created")
+	h.tt.Key(0, ui.KeyEscape)
+	h.until("created detail closed", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return !dialog && h.finds("Search automations")
 	})
 	h.click("New automation")
 	h.until("fresh create form", func() bool { return h.finds("Automation name") })

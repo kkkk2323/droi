@@ -81,6 +81,9 @@ type Agent struct {
 	// branch, read-only tools, no Awaiting report expectation, and its
 	// failed turns pause Automations targeting it.
 	Unattended bool `json:"unattended,omitempty"`
+	// ModelPinned is true when the user chose this listener's model or
+	// reasoning effort at creation, so SetAgentSettings leaves it alone.
+	ModelPinned bool `json:"modelPinned,omitempty"`
 }
 
 // Report is what an agent reported last.

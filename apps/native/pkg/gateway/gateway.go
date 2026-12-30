@@ -522,7 +522,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		status, body := g.answerRotateWebhookSecret(r, q)
 		reply(w, status, body)
 	case WorkstreamsPath, WorkstreamCreatePath, WorkstreamSettingsPath, WorkstreamEditPath, WorkstreamArchivePath,
-		WorkstreamAgentInterruptPath, WorkstreamAgentRenamePath, WorkstreamAgentArchivePath,
+		WorkstreamAgentInterruptPath, WorkstreamAgentRenamePath, WorkstreamAgentArchivePath, WorkstreamListenerCreatePath,
 		WorkstreamTasksPath, WorkstreamTaskPath, WorkstreamExperimentsPath, WorkstreamLedgersPath, WorkstreamFilesPath, WorkstreamFilePath:
 		status, body := g.answerWorkstreams(w, r, path, q)
 		reply(w, status, body)

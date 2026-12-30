@@ -149,8 +149,9 @@ func TestWorkstreamAutomationsTabListsFiltersAndQuickPause(t *testing.T) {
 	})
 
 	h.click("Alert triage")
-	h.until("compact detail", func() bool {
-		return h.hasText("Deliver to") && h.hasText("Wake the session") && h.hasText("Summarize the event and say what needs action.") &&
+	h.until("automation details dialog", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.hasText("Deliver to") && h.hasText("Wake the session") && h.hasText("Summarize the event and say what needs action.") &&
 			h.hasText("All statuses") && !h.hasText("Loading events") && h.hasText("Filtered payload filter")
 	})
 	if h.hasText("Nightly review") == false {
@@ -182,7 +183,7 @@ func TestWorkstreamWebhookCreateClearingMaxRunsMeansUnlimited(t *testing.T) {
 	h.tt.Type("Unlimited hook")
 	clickRole(t, h, ui.RoleTextField, "Automation prompt")
 	h.tt.Type("Handle the event.")
-	h.click("Webhook")
+	clickRole(t, h, ui.RoleRadio, "Webhook")
 	h.until("webhook fields", func() bool {
 		return h.finds("Payload filter (regex)") && h.finds("Max runs per hour") && h.finds("Max runs per day")
 	})
@@ -201,6 +202,10 @@ func TestWorkstreamWebhookCreateClearingMaxRunsMeansUnlimited(t *testing.T) {
 	if saved.MaxRunsPerHour != 0 || saved.MaxRunsPerDay != 12 || saved.TargetSessionID != "orch-1" || saved.TriggerMode != automations.TriggerModeWebhook {
 		t.Fatalf("saved unlimited = %+v", saved)
 	}
+	h.until("created automation details dialog", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.finds("Unlimited hook")
+	})
 }
 
 func TestWorkstreamAutomationsDetailLinksEditAndDelete(t *testing.T) {
@@ -208,19 +213,19 @@ func TestWorkstreamAutomationsDetailLinksEditAndDelete(t *testing.T) {
 	openWsAutomationsTab(t, h)
 	h.until("alert row", func() bool { return h.hasText("Alert triage") })
 	h.click("Alert triage")
-	h.until("detail", func() bool { return h.finds("Open in Automations page") })
+	h.until("detail dialog", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.finds("Open in Automations page")
+	})
 
 	clickRole(t, h, ui.RoleLink, "Payment migration · gRPC endpoints")
 	h.until("deliver-to session", func() bool {
 		r := h.a.Route()
 		return r.Name == "session" && r.SessionID == "orch-1" && h.a.wsState("ws-1").Active == "agent-1"
 	})
-	h.until("detail stays open", func() bool { return h.finds("Open in Automations page") })
-	h.click("Edit automation")
-	h.until("edit automation route", func() bool {
-		r := h.a.Route()
-		return r.Name == "automations" && r.Automation == "ws-hook" && r.Tab == editAutomationTab
-	})
+	if _, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details"); dialog {
+		t.Fatal("detail dialog stayed open after opening its target session")
+	}
 
 	h.a.Go(Route{Name: "session", SessionID: "orch-1"})
 	h.frame()
@@ -231,17 +236,33 @@ func TestWorkstreamAutomationsDetailLinksEditAndDelete(t *testing.T) {
 	h.until("alert row third", func() bool { return h.hasText("Alert triage") })
 	h.click("Alert triage")
 	h.until("detail third", func() bool { return h.finds("Open in Automations page") })
+	h.click("Edit automation")
+	h.until("edit automation dialog", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Edit automation")
+		return dialog && h.finds("Automation name")
+	})
+	clickRole(t, h, ui.RoleTextField, "Automation name")
+	h.tt.Key(ui.Cmd, ui.KeyA)
+	h.tt.Type("Alert triage updated")
+	clickRole(t, h, ui.RoleButton, "Save changes")
+	h.until("edited automation detail", func() bool {
+		saved, ok := auto.lastSaved()
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return ok && saved.ID == "ws-hook" && saved.Name == "Alert triage updated" && dialog && h.finds("Alert triage updated")
+	})
 	h.click("Delete automation")
-	h.until("delete dialog", func() bool { return h.hasText("Delete “Alert triage”?") })
+	h.until("delete dialog", func() bool { return h.hasText("Delete “Alert triage updated”?") })
 	h.clickConfirm()
 	h.until("deleted automation", func() bool {
-		return len(auto.calls(&auto.deleted)) == 1 && auto.calls(&auto.deleted)[0] == "ws-hook" && !h.hasText("Pause Alert triage")
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return len(auto.calls(&auto.deleted)) == 1 && auto.calls(&auto.deleted)[0] == "ws-hook" && !dialog
 	})
-	h.until("deleted notice", func() bool { return h.hasText("Deleted “Alert triage”.") })
+	h.until("deleted notice", func() bool { return h.hasText("Deleted “Alert triage updated”.") })
+	if _, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details"); dialog {
+		t.Fatal("detail dialog stayed open after deleting")
+	}
 	h.click("Nightly review")
 	h.until("nightly detail", func() bool { return h.finds("Open in Automations page") })
-	h.tt.Scroll(ui.Point{X: refW - 120, Y: refH / 2}, 0, 900)
-	h.frame()
 	h.click("Open in Automations page")
 	h.until("automations page", func() bool {
 		r := h.a.Route()
@@ -275,9 +296,9 @@ func TestWorkstreamAutomationsCreateWebhookShowsOneTimeSecret(t *testing.T) {
 	}
 	h.click("Payment migration · gRPC endpoints")
 
-	h.click("Webhook")
+	clickRole(t, h, ui.RoleRadio, "Webhook")
 	h.until("webhook fields", func() bool {
-		return h.finds("Payload filter (regex)") && h.hasText("After saving, the webhook URL and a one-time secret appear here. Copy the secret then; it will not be shown again.")
+		return h.finds("Payload filter (regex)") && h.hasText("After saving, the webhook URL and a one-time secret appear in the automation details. Copy the secret then; it will not be shown again.")
 	})
 	h.tt.Resize(1440, 1400)
 	h.frame()
@@ -295,8 +316,9 @@ func TestWorkstreamAutomationsCreateWebhookShowsOneTimeSecret(t *testing.T) {
 	h.frame()
 	h.shot("events-p1b-workstream-create")
 	clickRole(t, h, ui.RoleButton, "Create automation")
-	h.until("automation created", func() bool {
-		return h.hasText("Automation created") && h.hasText("whsec_initial_secret_0001")
+	h.until("automation created and detail opened", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.hasText("whsec_initial_secret_0001") && h.finds("Push triage")
 	})
 	if !h.hasText("Copy this secret now. It will not be shown again.") {
 		t.Errorf("no one-time secret warning: %q", h.tt.Texts())
@@ -323,11 +345,16 @@ func TestWorkstreamAutomationsCreateWebhookShowsOneTimeSecret(t *testing.T) {
 		t.Fatalf("saved automation = %+v", saved)
 	}
 
-	h.click("View automation")
-	h.until("created automation detail", func() bool { return h.finds("Open in Automations page") })
-	if h.hasText("whsec_initial_secret_0001") {
-		t.Fatal("the one-time secret is shown again in the detail")
-	}
+	clickRole(t, h, ui.RoleButton, "Close")
+	h.until("detail closed", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return !dialog && !h.hasText("whsec_initial_secret_0001")
+	})
+	h.click("Push triage")
+	h.until("created automation detail hidden secret", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.hasText("Secret is hidden. Rotate to get a new one.") && !h.hasText("whsec_initial_secret_0001")
+	})
 	if !h.hasText("Push triage") || !h.hasText("action") {
 		t.Fatalf("detail misses the created automation: %q", h.tt.Texts())
 	}

@@ -75,21 +75,28 @@ func TestWorkstreamAutomationDetailTestDeliveryCurlAndPausedReason(t *testing.T)
 	openWsAutomationsTab(t, h)
 	h.until("list", func() bool { return h.hasText("Alert triage") && h.hasText("Paused monitor") })
 	h.click("Paused monitor")
-	h.until("paused reason in compact detail", func() bool {
-		return h.hasText("The session it delivers to was archived.") && h.finds("Open in Automations page")
+	h.until("paused reason in detail dialog", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.hasText("The session it delivers to was archived.") && h.finds("Open in Automations page")
+	})
+	h.tt.Key(0, ui.KeyEscape)
+	h.until("paused dialog closed", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return !dialog
 	})
 	h.click("Alert triage")
 	h.until("webhook detail with curl and test button", func() bool {
-		return h.hasButton("Send test event") && h.finds("curl example") && h.hasButton("Copy curl example")
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.finds("curl example") && h.finds("Copy curl example") && h.hasButton("Send test event")
 	})
 	h.tt.Resize(1440, 1400)
 	h.settle()
-	h.click("Copy curl example")
+	clickRole(t, h, ui.RoleButton, "Copy curl example")
 	if s := h.tt.Clipboard(); !strings.Contains(s, "X-Hub-Signature-256: sha256=<hmac>") || !strings.Contains(s, "X-GitHub-Event: ping") ||
 		strings.Contains(s, "X-Webhook-Secret") || strings.Contains(s, "whsec_") || !strings.Contains(s, "/webhooks/ws-hook") {
 		t.Fatalf("compact curl snippet %q", s)
 	}
-	h.click("Send test event")
+	clickRole(t, h, ui.RoleButton, "Send test event")
 	h.until("compact test delivery notice", func() bool { return h.hasText("Test event delivered.") })
 	h.assertClean()
 }
