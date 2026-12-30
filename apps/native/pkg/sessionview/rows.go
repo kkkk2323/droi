@@ -547,8 +547,21 @@ func (v *View) row(slot *rowSlot) {
 			return t.Foreground
 		}),
 	)
+	var notice *transcript.EventNotice
+	var noticeText string
+	if slot.kind == rowBlock && slot.blockKind == transcript.Text {
+		if init := slot.data.Peek(); init.e != nil && init.block >= 0 && init.block < len(init.e.Blocks) && init.e.Blocks[init.block].Notice {
+			if n, ok := transcript.ReadEventNotice(init.e.Blocks[init.block].Text); ok {
+				notice, noticeText = &n, init.e.Blocks[init.block].Text
+			}
+		}
+	}
 	if slot.kind != rowCall && slot.kind != rowActivitySummary {
-		col.Role(ui.RoleGroup).Label(l10n.L("Assistant"))
+		if notice != nil {
+			col.Role(ui.RoleGroup).Label(l10n.L("Notification"))
+		} else {
+			col.Role(ui.RoleGroup).Label(l10n.L("Assistant"))
+		}
 	}
 	if slot.kind == rowBlock && slot.blockKind == transcript.Text {
 		c := ui.Current()
@@ -589,6 +602,10 @@ func (v *View) row(slot *rowSlot) {
 			switch slot.blockKind {
 			case transcript.Text:
 				init := slot.data.Peek()
+				if notice != nil {
+					v.eventNoticeRow(noticeText, *notice)
+					return
+				}
 				mdStyle := mdReply
 				if init.e != nil && init.e.IsError {
 					mdStyle = mdError
@@ -862,6 +879,9 @@ func activitySummaryTopAfterUser(e *transcript.Entry) float32 {
 		}
 	}
 	joined := strings.Join(parts, "\n")
+	if len(transcript.ReadEventMessages(joined)) > 0 {
+		return 4
+	}
 	if _, ok := transcript.ReadAgentMessage(joined); ok {
 		return 4
 	}
@@ -896,6 +916,12 @@ func (v *View) userEntry(slot *rowSlot) {
 			}
 		}
 		joined := strings.Join(parts, "\n")
+		if msgs := transcript.ReadEventMessages(joined); len(msgs) > 0 && len(images) == 0 {
+			for i, m := range msgs {
+				v.eventMessageCard(e.ID+":"+strconv.Itoa(i), m)
+			}
+			return
+		}
 		if h, ok := transcript.ReadSpecHandoff(joined); ok && len(images) == 0 {
 			v.handoffCard(e.ID, h)
 			return

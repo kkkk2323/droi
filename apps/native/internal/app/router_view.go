@@ -15,6 +15,7 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/kit"
 	"github.com/kkkk2323/droi/apps/native/pkg/l10n"
+	"github.com/kkkk2323/droi/apps/native/pkg/theme"
 )
 
 const (
@@ -931,6 +932,16 @@ func (a *App) routerDetailView(id string) {
 	a.deliveriesList(id)
 }
 
+// routeRepoShortName is the last path segment of a normalized repository
+// text: the short name shown in a narrow coverage card.
+func routeRepoShortName(text string) string {
+	trimmed := strings.TrimRight(text, "/")
+	if i := strings.LastIndexByte(trimmed, '/'); i >= 0 {
+		return trimmed[i+1:]
+	}
+	return trimmed
+}
+
 type routerCoverage struct {
 	AutomationID string
 	Name         string
@@ -968,33 +979,51 @@ func workstreamRouterCoverage(w gateway.Workstream, list []gateway.Automation) [
 
 func (a *App) wsRouterCoverageCard(cov routerCoverage) {
 	k, t := a.kit, a.kit.T
-	ui.Column().Role(ui.RoleGroup).Label(L("Repository router coverage")).Style(
-		s.Gap(k.Px(6)), s.Padding(k.Px(8), k.Px(10)), s.Radius(k.Px(8)),
+	label := L("Repository events for %s are routed by “%s”", cov.Repo, cov.Name)
+	if cov.Paused {
+		label = L("Repository events for %s are not routed by “%s” while it is paused.", cov.Repo, cov.Name)
+	}
+	ui.Column().Role(ui.RoleGroup).Label(label).Style(
+		s.Padding(k.Px(8), k.Px(10)), s.Radius(k.Px(8)),
 		s.BorderWidth(1), s.BorderColor(t.Border), s.Background(t.Muted.Alpha(0.5)),
 	).Children(func() {
-		ui.Row().Style(s.Gap(k.Px(8)), s.Align(s.Start)).Children(func() {
+		ui.Row().Style(s.Gap(k.Px(6)), s.Align(s.Start)).Children(func() {
 			icon := "git-branch"
 			if cov.Paused {
 				icon = "circle-pause"
 			}
 			k.Icon(icon, 13, t.MutedForeground).Style(s.MarginTop(k.Px(3)), s.NoShrink(true))
 			ui.Column().Style(s.Gap(k.Px(2)), s.Grow(1), s.MinWidth(0)).Children(func() {
-				if cov.Paused {
-					kit.TextOf(k, func() string { return L("Repository router is paused") }, k.Dense(12, 13), k.Dense(17, 19)).Style(
+				ui.Row().Style(s.Gap(k.Px(4)), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+					k.Text(routeRepoShortName(cov.Repo), k.Dense(12, 13), k.Dense(17, 19)).Tooltip(cov.Repo).Style(
 						s.FontWeight(s.Medium), s.TextColor(t.Foreground),
+						s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
 					)
-					kit.TextOf(k, func() string {
-						return L("Repository events for %s are not routed by “%s” while it is paused.", cov.Repo, cov.Name)
-					}, k.Dense(10, 11), k.Dense(15, 17)).Style(s.TextColor(t.MutedForeground))
-				} else {
-					kit.TextOf(k, func() string {
-						return L("Repository events for %s are routed by “%s”", cov.Repo, cov.Name)
-					}, k.Dense(12, 13), k.Dense(17, 19)).Style(s.FontWeight(s.Medium), s.TextColor(t.Foreground))
-				}
+					if cov.Paused {
+						ui.Row().Style(
+							s.Height(k.Px(16)), s.PaddingX(k.Px(5)), s.Align(s.Center), s.Justify(s.Center),
+							s.NoShrink(true), theme.Border(t.Border), s.Radius(k.Px(4)),
+						).Children(func() {
+							k.Text(L("Paused"), 10, 14).Style(s.FontWeight(s.Medium), s.TextColor(t.AttentionForeground))
+						})
+					}
+				})
+				ui.Row().Tooltip(L("Repository router · %s", cov.Repo)).Style(
+					s.Gap(k.Px(4)), s.Align(s.Center), s.MinWidth(0),
+				).Children(func() {
+					k.Text(cov.Name, k.Dense(10, 11), k.Dense(15, 17)).Style(
+						s.TextColor(t.MutedForeground), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+						s.MaxWidth(s.Percent(62)),
+					)
+					k.Text("·", k.Dense(10, 11), k.Dense(15, 17)).Style(s.TextColor(t.MutedForeground), s.NoShrink(true))
+					k.Text(cov.Repo, k.Dense(10, 11), k.Dense(15, 17)).Tooltip(cov.Repo).Style(
+						s.TextColor(t.MutedForeground), s.SingleLine(true), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+					)
+				})
 			})
-			k.SmallButton(kit.Outline, L("Open router"), "arrow-up-right").Label(L("Open router")).OnClick(func() {
+			k.IconButton("arrow-up-right", L("Open router"), 24).Tooltip(L("Open router")).OnClick(func() {
 				a.Go(Route{Name: "automations", Automation: cov.AutomationID})
-			}).Style(s.NoShrink(true), s.Height(k.Px(26)))
+			}).Style(s.NoShrink(true), s.MarginTop(-k.Px(1)))
 		})
 	})
 }
