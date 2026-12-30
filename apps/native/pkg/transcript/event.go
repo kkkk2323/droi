@@ -124,7 +124,12 @@ func parseEventAt(text string, pos int) (EventMessage, int, bool) {
 	}
 	bodyStart := len(text) - len(rest)
 	msg := EventMessage{Name: name, ID: id}
-	_, openEnd, hasOpen := findEventLine(rest, eventDataOpenTag)
+	openStart, openEnd, hasOpen := findEventLine(rest, eventDataOpenTag)
+	nextRel, hasNext := findNextEventHeader(rest)
+	if hasNext && (!hasOpen || nextRel < openStart) {
+		msg.Instructions = strings.TrimSpace(rest[:nextRel])
+		return msg, bodyStart + nextRel, true
+	}
 	if !hasOpen {
 		msg.Instructions = strings.TrimSpace(rest)
 		return msg, len(text), true
@@ -141,8 +146,7 @@ func parseEventAt(text string, pos int) (EventMessage, int, bool) {
 	msg.HasData = true
 	afterClose := contentStart + closeEnd
 	remaining := rest[afterClose:]
-	nextRel, hasNext := findNextEventHeader(remaining)
-	if hasNext {
+	if nextRel, hasNext = findNextEventHeader(remaining); hasNext {
 		msg.Instructions = strings.TrimSpace(remaining[:nextRel])
 		return msg, bodyStart + afterClose + nextRel, true
 	}
@@ -179,7 +183,8 @@ func findNextEventHeader(text string) (int, bool) {
 		if j >= 0 {
 			lineEnd = i + j
 		}
-		if i >= 2 && text[i-1] == '\n' && text[i-2] == '\n' && strings.HasPrefix(text[i:], eventHeadPrefix) {
+		if ((i >= 2 && text[i-1] == '\n' && text[i-2] == '\n') || (i == 1 && text[0] == '\n')) &&
+			strings.HasPrefix(text[i:], eventHeadPrefix) {
 			if _, _, _, ok := cutEventHead(text[i:]); ok {
 				return i, true
 			}
@@ -192,66 +197,77 @@ func findNextEventHeader(text string) (int, bool) {
 	return 0, false
 }
 
+// splitEventPayload cuts the Host's optional payload section off the end of a
+// <droi-event-data> block. PromptHeader always writes "### Payload" followed
+// by a ```json fence whose closing fence is the last line before
+// </droi-event-data>, so the last matching tail is the Host's own section even
+// when an untrusted comment quotes "### Payload".
+func splitEventPayload(block string) (head, payload string, ok bool) {
+	lines := strings.Split(block, "\n")
+	end := len(lines) - 1
+	for end >= 0 && strings.TrimSuffix(lines[end], "\r") == "" {
+		end--
+	}
+	if end < 0 || strings.TrimSuffix(lines[end], "\r") != "```" {
+		return block, "", false
+	}
+	for i := end - 2; i >= 0; i-- {
+		if strings.TrimSuffix(lines[i], "\r") != eventPayloadHead ||
+			strings.TrimSuffix(lines[i+1], "\r") != "```json" {
+			continue
+		}
+		if i > 0 && strings.TrimSuffix(lines[i-1], "\r") != "" {
+			continue
+		}
+		return strings.Join(lines[:i], "\n"), strings.Join(lines[i+2:end], "\n"), true
+	}
+	return block, "", false
+}
+
 func parseEventData(block string, d *EventData) {
-	const (
-		modeFields = iota
-		modeComment
-		modePayload
-		modeDone
-	)
-	mode := modeFields
-	inFence := false
-	var comment, payload []string
-	for _, raw := range strings.Split(block, "\n") {
+	if head, payload, ok := splitEventPayload(block); ok {
+		d.Payload = unescapeEventData(strings.TrimSpace(payload))
+		block = head
+	}
+	lines := strings.Split(block, "\n")
+	marker := -1
+	for i, line := range lines {
+		if strings.TrimSpace(strings.TrimSuffix(line, "\r")) == eventDataNotice {
+			marker = i
+			break
+		}
+	}
+	fieldLines := lines
+	var comment []string
+	if marker >= 0 {
+		fieldLines = lines[:marker]
+		comment = lines[marker+1:]
+	}
+	seen := make(map[string]bool)
+	for _, raw := range fieldLines {
 		line := strings.TrimSuffix(raw, "\r")
-		switch mode {
-		case modeComment:
-			if strings.HasPrefix(line, "### ") {
-				mode = modeFields
-			} else {
-				comment = append(comment, line)
-				continue
-			}
-		case modePayload:
-			if !inFence {
-				if strings.HasPrefix(strings.TrimSpace(line), "```") {
-					inFence = true
-				}
-				continue
-			}
-			if strings.TrimSpace(line) == "```" {
-				mode = modeDone
-				continue
-			}
-			payload = append(payload, line)
-			continue
-		case modeDone:
+		if strings.HasPrefix(strings.TrimSpace(line), "### ") {
+			break
+		}
+		if !strings.HasPrefix(line, "- ") {
 			continue
 		}
-		switch {
-		case strings.TrimSpace(line) == "## Webhook Event":
-		case strings.TrimSpace(line) == eventDataNotice:
-			mode = modeComment
-		case strings.TrimSpace(line) == eventPayloadHead:
-			mode = modePayload
-			inFence = false
-		case strings.HasPrefix(line, "- "):
-			key, value, ok := strings.Cut(line[2:], ": ")
-			if !ok {
-				continue
-			}
-			setEventField(d, key, unescapeEventData(value))
+		key, value, ok := strings.Cut(line[2:], ": ")
+		if !ok {
+			continue
 		}
+		setEventField(d, seen, key, unescapeEventData(value))
 	}
 	if len(comment) > 0 {
 		d.Comment = unescapeEventData(strings.TrimSpace(strings.Join(comment, "\n")))
 	}
-	if len(payload) > 0 {
-		d.Payload = unescapeEventData(strings.TrimSpace(strings.Join(payload, "\n")))
-	}
 }
 
-func setEventField(d *EventData, key, value string) {
+func setEventField(d *EventData, seen map[string]bool, key, value string) {
+	if seen[key] {
+		return
+	}
+	seen[key] = true
 	switch key {
 	case "platform":
 		d.Platform = value
@@ -370,7 +386,13 @@ func ParseEventSummary(summary string) (platform, repo string, pr int, action st
 	if repo == "" || len(token) < 2 || (token[0] != '#' && token[0] != '!') {
 		return "", "", 0, "", false
 	}
-	n, err := strconv.Atoi(token[1:])
+	digits := token[1:]
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return "", "", 0, "", false
+		}
+	}
+	n, err := strconv.Atoi(digits)
 	if err != nil || n <= 0 {
 		return "", "", 0, "", false
 	}
