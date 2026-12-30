@@ -1621,6 +1621,7 @@ var zh = map[string]string{
 	"Webhook provider":                                       "Webhook 平台",
 	"GitHub & Codeup":                                        "GitHub 与 Codeup",
 	"GitHub":                                                 "GitHub",
+	"GitLab":                                                 "GitLab",
 	"Codeup":                                                 "Codeup",
 	"Generic":                                                "通用",
 	"The provider verifies each request's signature or token before parsing its event.": "Provider 在解析事件前校验每个请求的签名或令牌。",

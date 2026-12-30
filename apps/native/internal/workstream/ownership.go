@@ -93,18 +93,16 @@ func (c *Coordinator) syncOwnershipIndex(views []ownershipWorkstreamView) {
 		if err == nil {
 			for _, tk := range tasks {
 				ownerID := ownershipTaskOwner(ws, tk)
-				for _, text := range ownershipTaskPRTexts(tk) {
-					for _, link := range ownership.ExtractPRLinks(text) {
-						c.ownership.Record(ownership.Entry{
-							Repo:           link.Repo,
-							PRNumber:       link.Number,
-							URL:            link.URL,
-							WorkstreamID:   ws.ID,
-							AgentSessionID: ownerID,
-							TaskID:         tk.ID,
-							Source:         ownership.SourceTask,
-						})
-					}
+				for _, link := range ownershipTaskPRLinks(tk) {
+					c.ownership.Record(ownership.Entry{
+						Repo:           link.Repo,
+						PRNumber:       link.Number,
+						URL:            link.URL,
+						WorkstreamID:   ws.ID,
+						AgentSessionID: ownerID,
+						TaskID:         tk.ID,
+						Source:         ownership.SourceTask,
+					})
 				}
 			}
 		}
@@ -117,17 +115,33 @@ func (c *Coordinator) syncOwnershipIndex(views []ownershipWorkstreamView) {
 	}
 }
 
-func ownershipTaskPRTexts(tk gateway.WorkstreamTask) []string {
-	var out []string
+// ownershipTaskPRLinks reads a task's explicit pr_url links. Each value holds
+// one URL, so PRLinkFromURL asks a registered parser's ParsePRLink first even
+// when that parser's ExtractPRLinks does not scan bare text; a value with no
+// directly parseable link falls back to text extraction.
+func ownershipTaskPRLinks(tk gateway.WorkstreamTask) []ownership.PRLink {
+	var texts []string
 	for _, ln := range tk.Links {
 		if ln.Type == "pr_url" || ln.Type == "pr" {
-			out = append(out, ln.Value)
+			texts = append(texts, ln.Value)
 		}
 	}
 	for _, key := range []string{"pr_url", "pr"} {
 		if v, ok := tk.Fields[key].(string); ok && strings.TrimSpace(v) != "" {
-			out = append(out, v)
+			texts = append(texts, v)
 		}
+	}
+	var out []ownership.PRLink
+	for _, text := range texts {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
+		}
+		if link, ok := ownership.PRLinkFromURL(text); ok {
+			out = append(out, link)
+			continue
+		}
+		out = append(out, ownership.ExtractPRLinks(text)...)
 	}
 	return out
 }
@@ -211,11 +225,9 @@ func (c *Coordinator) archivedWorkstreamOwnsPR(views []ownershipWorkstreamView, 
 			continue
 		}
 		for _, tk := range tasks {
-			for _, text := range ownershipTaskPRTexts(tk) {
-				for _, link := range ownership.ExtractPRLinks(text) {
-					if link.Number == number && ownership.Matches(link.Repo, repo) {
-						return true
-					}
+			for _, link := range ownershipTaskPRLinks(tk) {
+				if link.Number == number && ownership.Matches(link.Repo, repo) {
+					return true
 				}
 			}
 		}

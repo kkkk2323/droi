@@ -14,9 +14,11 @@ import (
 
 	"github.com/kkkk2323/droid-sdk-go/protocol"
 
+	"github.com/kkkk2323/droi/apps/native/internal/ownership"
 	"github.com/kkkk2323/droi/apps/native/pkg/gateway"
 	"github.com/kkkk2323/droi/apps/native/pkg/sessions"
 	"github.com/kkkk2323/droi/apps/native/pkg/theme"
+	"github.com/kkkk2323/droi/apps/native/pkg/webhook"
 )
 
 func prTestRepo(t *testing.T, remote string) string {
@@ -970,4 +972,389 @@ func TestPRPanelProseIgnoresNonCodeupChangeLinks(t *testing.T) {
 	if len(lookedUp) != 0 {
 		t.Fatalf("LinkOnly prose links sent to Daemon: %v", lookedUp)
 	}
+}
+
+type testPanelPortalParser struct{}
+
+func (testPanelPortalParser) Name() string { return "panel-portal" }
+
+func (testPanelPortalParser) ParsePRLink(raw string) (webhook.PRLink, bool) {
+	switch raw {
+	case "https://portal.example.com/prs/12345/29", "https://portal.example.com/prs/12345/30":
+		n := 29
+		if strings.HasSuffix(raw, "/30") {
+			n = 30
+		}
+		return webhook.PRLink{
+			Platform: "codeup", NativeKey: "12345", Host: "codeup.example.com",
+			Number: n, URL: raw,
+		}, true
+	}
+	return webhook.PRLink{}, false
+}
+
+func (p testPanelPortalParser) ExtractPRLinks(text string) []webhook.PRLink {
+	var out []webhook.PRLink
+	for _, raw := range []string{
+		"https://portal.example.com/prs/12345/29",
+		"https://portal.example.com/prs/12345/30",
+	} {
+		if !strings.Contains(text, raw) {
+			continue
+		}
+		if link, ok := p.ParsePRLink(raw); ok {
+			out = append(out, link)
+		}
+	}
+	return out
+}
+
+// An explicit task pr_url on a custom host stays as a neutral Link only row
+// even with a Git remote configured: no Daemon or gh query, click opens the
+// original link, and bad schemes or credentials are rejected.
+func TestPRPanelShowsCustomTaskPRLinkAsNeutralLinkOnly(t *testing.T) {
+	ownership.ResetPRLinkParsersForTest()
+	t.Cleanup(ownership.ResetPRLinkParsersForTest)
+	repo := prTestRepo(t, "https://codeup.example.com/org/monorepo.git")
+	w := paymentWorkstream()
+	w.Workspace = repo
+	for i := range w.Agents {
+		w.Agents[i].Branch = ""
+		w.Agents[i].LastReport = nil
+	}
+	const customURL = "https://portal.example.com/review/4321?tab=files#diff"
+	const docsURL = "https://docs.example.org/review/88"
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{w},
+		tasks: []gateway.WorkstreamTask{{
+			ID: "TASK-7", Title: "Custom PR links", Status: "in_review",
+			Links: []gateway.WorkstreamTaskLink{
+				{Type: "pr_url", Value: customURL, Label: "Portal\n   review   four two one"},
+				{Type: "pr", Value: docsURL},
+				{Type: "pr_url", Value: "https://gitlab.other.example.com/group/proj/-/merge_requests/9", Label: "Other GitLab"},
+				{Type: "pr_url", Value: "javascript:alert(1)", Label: "Bad scheme"},
+				{Type: "pr_url", Value: "https://user:pass@portal.example.com/review/99", Label: "Creds"},
+				{Type: "pr_url", Value: "ftp://portal.example.com/review/100", Label: "FTP"},
+			},
+		}},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	var mu sync.Mutex
+	var lookedUp []string
+	var ghCalls atomic.Int32
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		mu.Lock()
+		for _, lk := range p.Lookups {
+			if sv, err := lk.Subject.Value(); err == nil {
+				if u, ok := sv.(*protocol.DaemonPullRequestSubjectURL); ok {
+					lookedUp = append(lookedUp, u.URL)
+				}
+			}
+		}
+		mu.Unlock()
+		return &protocol.ResolvePullRequestStatusesResult{}, nil
+	}
+	h.a.workstreams.ghView = func(context.Context, prGHQuery) (prGHMeta, error) {
+		ghCalls.Add(1)
+		return prGHMeta{}, errors.New("gh should not be called")
+	}
+	h.tt.Resize(refW, 820)
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("custom task links shown", func() bool {
+		return h.finds("Portal review four two one, Link only") &&
+			h.finds("docs.example.org/review/88, Link only") &&
+			h.finds("#9 Other GitLab, Link only")
+	})
+	h.until("custom link subtitle", func() bool {
+		return h.hasText("Link only · portal.example.com") &&
+			h.hasText("Link only · docs.example.org") &&
+			h.hasText("Link only · gitlab.other.example.com")
+	})
+	h.settle()
+	for _, rejected := range []string{"Bad scheme", "alert(1)", "Creds", "user:pass", "FTP"} {
+		if h.hasText(rejected) {
+			t.Fatalf("rejected task link text %q shown: %q", rejected, h.tt.Texts())
+		}
+	}
+	mu.Lock()
+	gotLookups := slices.Clone(lookedUp)
+	mu.Unlock()
+	if len(gotLookups) != 0 {
+		t.Fatalf("custom task links sent to Daemon: %v", gotLookups)
+	}
+	if got := ghCalls.Load(); got != 0 {
+		t.Fatalf("custom task links triggered %d gh calls", got)
+	}
+	h.click("Portal review four two one, Link only")
+	h.until("custom link opened", func() bool {
+		return slices.Contains(h.tt.OpenedURLs(), customURL)
+	})
+
+	tokens := theme.Of(theme.Light)
+	for _, kind := range []prLinkKind{prKindCustom, prKindParsed} {
+		icon, color, label := prVisual(tokens, workstreamPR{kind: kind})
+		if icon != "globe" || color != tokens.MutedForeground || label != "Link only" {
+			t.Fatalf("kind %d visual = %q %v %q", kind, icon, color, label)
+		}
+	}
+	if got := prLinkKey(customURL); got != "https://portal.example.com/review/4321?tab=files" {
+		t.Fatalf("prLinkKey custom = %q", got)
+	}
+	if got := cleanLinkLabel("  Portal\n\treview  "); got != "Portal review" {
+		t.Fatalf("cleanLinkLabel = %q", got)
+	}
+}
+
+// Free text in an agent report keeps only built-in Git host links; an ordinary
+// link on a custom host is not shown unless a parser recognizes it.
+func TestPRPanelIgnoresFreeTextOrdinaryLinks(t *testing.T) {
+	ownership.ResetPRLinkParsersForTest()
+	t.Cleanup(ownership.ResetPRLinkParsersForTest)
+	w := paymentWorkstream()
+	for i := range w.Agents {
+		w.Agents[i].Branch = ""
+		w.Agents[i].LastReport = nil
+	}
+	w.Agents[0].LastReport = &gateway.WorkstreamReport{
+		Kind: "done", Text: "See https://portal.example.com/prs/12345/29 and https://docs.example.com/guide", At: w.CreatedAt,
+	}
+	h := workstreamsHarness(t, &fakeWorkstreams{list: []gateway.Workstream{w}}, nil)
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("prs loaded", func() bool { return h.a.workstreams.prsSig.Peek().have })
+	h.settle()
+	if h.hasText("portal.example.com") || h.hasText("docs.example.com") {
+		t.Fatalf("free text ordinary links shown as PRs: %q", h.tt.Texts())
+	}
+}
+
+// A registered PRLinkParser lights up both task pr_url links and agent report
+// links: Number and URL show, the row stays neutral Link only with the parser
+// platform, and neither the Daemon nor gh is queried.
+func TestPRPanelShowsParserLinksFromAgentAndTask(t *testing.T) {
+	ownership.ResetPRLinkParsersForTest()
+	t.Cleanup(ownership.ResetPRLinkParsersForTest)
+	if err := ownership.RegisterPRLinkParser(testPanelPortalParser{}); err != nil {
+		t.Fatal(err)
+	}
+	repo := prTestRepo(t, "https://codeup.example.com/org/monorepo.git")
+	w := paymentWorkstream()
+	w.Workspace = repo
+	for i := range w.Agents {
+		w.Agents[i].Branch = ""
+		w.Agents[i].LastReport = nil
+	}
+	w.Agents[0].LastReport = &gateway.WorkstreamReport{
+		Kind: "done",
+		Text: "Opened https://portal.example.com/prs/12345/30 and https://docs.example.com/guide",
+		At:   w.CreatedAt,
+	}
+	const taskPortalURL = "https://portal.example.com/prs/12345/29"
+	const genericURL = "https://portal.example.com/review/42"
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{w},
+		tasks: []gateway.WorkstreamTask{{
+			ID: "TASK-8", Title: "Portal PRs", Status: "in_review",
+			Links: []gateway.WorkstreamTaskLink{
+				{Type: "pr_url", Value: taskPortalURL, Label: "Portal review 29"},
+				{Type: "pr_url", Value: genericURL},
+			},
+		}},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	var mu sync.Mutex
+	var lookedUp []string
+	var ghCalls atomic.Int32
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		mu.Lock()
+		for _, lk := range p.Lookups {
+			if sv, err := lk.Subject.Value(); err == nil {
+				if u, ok := sv.(*protocol.DaemonPullRequestSubjectURL); ok {
+					lookedUp = append(lookedUp, u.URL)
+				}
+			}
+		}
+		mu.Unlock()
+		return &protocol.ResolvePullRequestStatusesResult{}, nil
+	}
+	h.a.workstreams.ghView = func(context.Context, prGHQuery) (prGHMeta, error) {
+		ghCalls.Add(1)
+		return prGHMeta{}, errors.New("gh should not be called")
+	}
+	h.tt.Resize(refW, 820)
+	h.openOrchestrator()
+	h.click("PRs")
+	h.until("parser links shown", func() bool {
+		return h.finds("#29 Portal review 29, Link only") &&
+			h.finds("#30 portal.example.com/prs/12345/30, Link only") &&
+			h.finds("portal.example.com/review/42, Link only")
+	})
+	h.until("parser subtitles", func() bool {
+		return h.hasText("Link only · Codeup · portal.example.com") &&
+			h.hasText("Link only · Codeup · portal.example.com · gRPC endpoints")
+	})
+	h.settle()
+	if h.hasText("docs.example.com") {
+		t.Fatalf("ordinary report link shown with parser: %q", h.tt.Texts())
+	}
+	mu.Lock()
+	gotLookups := slices.Clone(lookedUp)
+	mu.Unlock()
+	if len(gotLookups) != 0 {
+		t.Fatalf("parser links sent to Daemon: %v", gotLookups)
+	}
+	if got := ghCalls.Load(); got != 0 {
+		t.Fatalf("parser links triggered %d gh calls", got)
+	}
+	h.click("#29 Portal review 29, Link only")
+	h.until("task portal link opened", func() bool {
+		return slices.Contains(h.tt.OpenedURLs(), taskPortalURL)
+	})
+	h.shot("pr-panel-custom-pr-url")
+}
+
+type testCrossRepoPortalParser struct{}
+
+func (testCrossRepoPortalParser) Name() string { return "panel-cross-repo" }
+
+func (testCrossRepoPortalParser) ParsePRLink(raw string) (webhook.PRLink, bool) {
+	switch raw {
+	case "https://portal.example.com/prs/999/1", "https://portal.example.com/prs/999/3", "https://portal.example.com/prs/999/4":
+		n := 1
+		switch {
+		case strings.HasSuffix(raw, "/3"):
+			n = 3
+		case strings.HasSuffix(raw, "/4"):
+			n = 4
+		}
+		return webhook.PRLink{
+			Platform: "github", NativeKey: "other-org/other-repo",
+			URLSlug: "github.com/other-org/other-repo", Host: "github.com",
+			Number: n, URL: raw,
+		}, true
+	case "https://portal.example.com/prs/999/2":
+		return webhook.PRLink{
+			Platform: "codeup", NativeKey: "999",
+			URLSlug: "codeup.example.com/other/repo", Host: "codeup.example.com",
+			Number: 2, URL: raw,
+		}, true
+	}
+	return webhook.PRLink{}, false
+}
+
+func (p testCrossRepoPortalParser) ExtractPRLinks(text string) []webhook.PRLink {
+	var out []webhook.PRLink
+	for _, raw := range []string{
+		"https://portal.example.com/prs/999/1",
+		"https://portal.example.com/prs/999/2",
+		"https://portal.example.com/prs/999/3",
+		"https://portal.example.com/prs/999/4",
+	} {
+		if !strings.Contains(text, raw) {
+			continue
+		}
+		if link, ok := p.ParsePRLink(raw); ok {
+			out = append(out, link)
+		}
+	}
+	return out
+}
+
+// A parser link to another repository does not enter the Workstream's PR
+// panel. An explicit task link whose parser repository lives on a different
+// host than the remotes falls back to a plain Link only row without the
+// parser's repository identity, while a different repository on the same host
+// is excluded like a built-in task link.
+func TestPRPanelCrossRepoParserLinks(t *testing.T) {
+	ownership.ResetPRLinkParsersForTest()
+	t.Cleanup(ownership.ResetPRLinkParsersForTest)
+	if err := ownership.RegisterPRLinkParser(testCrossRepoPortalParser{}); err != nil {
+		t.Fatal(err)
+	}
+	repo := prTestRepo(t, "https://codeup.example.com/org/monorepo.git")
+	w := paymentWorkstream()
+	w.Workspace = repo
+	for i := range w.Agents {
+		w.Agents[i].Branch = ""
+		w.Agents[i].LastReport = nil
+	}
+	w.Agents[0].LastReport = &gateway.WorkstreamReport{
+		Kind: "done", Text: "Opened https://portal.example.com/prs/999/3", At: w.CreatedAt,
+	}
+	const foreignURL = "https://portal.example.com/prs/999/1"
+	fake := &fakeWorkstreams{
+		list: []gateway.Workstream{w},
+		tasks: []gateway.WorkstreamTask{{
+			ID: "TASK-9", Title: "Cross repo parser", Status: "in_review",
+			Links: []gateway.WorkstreamTaskLink{
+				{Type: "pr_url", Value: foreignURL, Label: "Foreign repo portal"},
+				{Type: "pr_url", Value: "https://portal.example.com/prs/999/2", Label: "Same host other repo"},
+			},
+		}},
+	}
+	h := workstreamsHarness(t, fake, nil)
+	var mu sync.Mutex
+	var lookedUp []string
+	var ghCalls atomic.Int32
+	h.a.workstreams.resolvePRs = func(_ context.Context, p protocol.ResolvePullRequestStatusesParams) (*protocol.ResolvePullRequestStatusesResult, error) {
+		mu.Lock()
+		for _, lk := range p.Lookups {
+			if sv, err := lk.Subject.Value(); err == nil {
+				if u, ok := sv.(*protocol.DaemonPullRequestSubjectURL); ok {
+					lookedUp = append(lookedUp, u.URL)
+				}
+			}
+		}
+		mu.Unlock()
+		return &protocol.ResolvePullRequestStatusesResult{}, nil
+	}
+	h.a.workstreams.ghView = func(context.Context, prGHQuery) (prGHMeta, error) {
+		ghCalls.Add(1)
+		return prGHMeta{}, errors.New("gh should not be called")
+	}
+	h.tt.Resize(refW, 820)
+	h.openOrchestrator()
+	h.a.mu.Lock()
+	for i := range h.a.listed {
+		if h.a.listed[i].SessionID == "agent-1" {
+			h.a.listed[i].Artifacts = append(h.a.listed[i].Artifacts, sessions.Artifact{
+				Kind:  string(protocol.SessionArtifactKindPullRequest),
+				URL:   "https://portal.example.com/prs/999/4",
+				Title: "Cross repo artifact",
+			})
+		}
+	}
+	h.a.listVer++
+	h.a.mu.Unlock()
+	h.a.scheduleSync()
+	h.click("PRs")
+	h.until("foreign task portal row shown as plain link", func() bool {
+		return h.finds("#1 Foreign repo portal, Link only")
+	})
+	h.until("foreign task portal subtitle", func() bool {
+		return h.hasText("Link only · portal.example.com")
+	})
+	h.settle()
+	for _, rejected := range []string{
+		"Same host other repo", "999/2", "999/3", "Cross repo artifact", "999/4",
+		"other-org/other-repo", "Link only · GitHub · portal.example.com",
+	} {
+		if h.hasText(rejected) {
+			t.Fatalf("cross-repo parser link leaked %q: %q", rejected, h.tt.Texts())
+		}
+	}
+	mu.Lock()
+	gotLookups := slices.Clone(lookedUp)
+	mu.Unlock()
+	if len(gotLookups) != 0 {
+		t.Fatalf("cross-repo parser links sent to Daemon: %v", gotLookups)
+	}
+	if got := ghCalls.Load(); got != 0 {
+		t.Fatalf("cross-repo parser links triggered %d gh calls", got)
+	}
+	h.click("#1 Foreign repo portal, Link only")
+	h.until("foreign task portal opened", func() bool {
+		return slices.Contains(h.tt.OpenedURLs(), foreignURL)
+	})
 }

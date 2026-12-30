@@ -16,13 +16,15 @@ import (
 	"github.com/kkkk2323/droi/apps/native/pkg/webhook"
 )
 
-// WebhookProvider, WebhookRequest and WebhookEvent let an app implement a
-// webhook provider importing only this package. They are aliases of package
-// webhook's types.
+// WebhookProvider, WebhookRequest, WebhookEvent, PRLinkParser and PRLink let
+// an app implement a webhook provider or a pull request link parser importing
+// only this package. They are aliases of package webhook's types.
 type (
 	WebhookProvider = webhook.Provider
 	WebhookRequest  = webhook.Request
 	WebhookEvent    = webhook.Event
+	PRLinkParser    = webhook.PRLinkParser
+	PRLink          = webhook.PRLink
 )
 
 // Extension is one app's additions. Every field is optional.
@@ -71,6 +73,11 @@ type Extension struct {
 	// Automations. Register fails for duplicate, empty, invalid or reserved
 	// names and skips that provider with a log line.
 	WebhookProviders []webhook.Provider
+	// PRLinkParsers recognize pull request links in a Workstream's tasks and
+	// agent reports beyond the built-in GitHub, GitLab and Codeup links, for
+	// ownership and the PR panel. Register fails for duplicate, empty,
+	// invalid or panicking names and skips that parser with a log line.
+	PRLinkParsers []webhook.PRLinkParser
 	// Chinese are the Chinese words of its own texts, by English key (l10n.Add).
 	Chinese map[string]string
 	// SignIn mounts the sign-in view, in place of Droi's sign-in page, while
