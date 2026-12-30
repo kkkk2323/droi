@@ -486,6 +486,35 @@ func prHostInRemotes(host string, remotes map[string]bool) bool {
 	return false
 }
 
+// prParserRepoMatch checks a parser link's repository against the Workstream's
+// remotes: a URL slug must match a remote slug, else a host must match a remote
+// host. sameHost reports whether the parser link names a repository on a host
+// the Workstream already uses. Without remotes every parser link is allowed.
+func prParserRepoMatch(repo ownership.RepoRef, remotes map[string]bool) (allowed, sameHost bool) {
+	if len(remotes) == 0 {
+		return true, false
+	}
+	if slug := strings.Trim(strings.ToLower(strings.TrimSpace(repo.URLSlug)), "/"); slug != "" {
+		if remotes[slug] {
+			return true, true
+		}
+		if host, _, ok := strings.Cut(slug, "/"); ok && prHostInRemotes(host, remotes) {
+			return false, true
+		}
+		if prHostInRemotes(strings.ToLower(strings.TrimSpace(repo.Host)), remotes) {
+			return false, true
+		}
+		return false, false
+	}
+	if host := strings.ToLower(strings.TrimSpace(repo.Host)); host != "" {
+		if prHostInRemotes(host, remotes) {
+			return true, true
+		}
+		return false, false
+	}
+	return false, true
+}
+
 func prDisplayURL(raw string) string {
 	key := prLinkKey(raw)
 	if key == "" {
@@ -1165,6 +1194,9 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 						continue
 					}
 					if link, ok := ownership.PRLinkFromURL(art.URL); ok && link.Parser != "" {
+						if allowed, _ := prParserRepoMatch(link.Repo, remotes); !allowed {
+							continue
+						}
 						addCandidate(candidatePR{
 							url: link.URL, rawURL: art.URL, title: art.Title, number: link.Number,
 							trusted: true, kind: prKindParsed, provider: prProviderLabel(link.Repo.Platform),
@@ -1176,6 +1208,9 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 		if ag.LastReport != nil {
 			for _, link := range ownership.ExtractPRLinks(ag.LastReport.Text) {
 				if link.Parser != "" {
+					if allowed, _ := prParserRepoMatch(link.Repo, remotes); !allowed {
+						continue
+					}
 					addCandidate(candidatePR{
 						url: link.URL, rawURL: link.URL, number: link.Number,
 						kind: prKindParsed, provider: prProviderLabel(link.Repo.Platform),
@@ -1294,10 +1329,21 @@ func (a *App) buildPRQueryPlanWith(wsID string, w *gateway.Workstream, listed []
 					cand.kind = prKindCustom
 				}
 			} else if link, ok := ownership.PRLinkFromURL(cleanURL); ok && link.Parser != "" {
+				allowed, sameHost := prParserRepoMatch(link.Repo, taskRemotes)
+				if !allowed && sameHost {
+					continue
+				}
 				cand.url = link.URL
 				cand.number = link.Number
-				cand.kind = prKindParsed
-				cand.provider = prProviderLabel(link.Repo.Platform)
+				if allowed {
+					cand.kind = prKindParsed
+					cand.provider = prProviderLabel(link.Repo.Platform)
+				} else {
+					// The parser assigns this link to a different host than the
+					// Workstream's remotes: keep the explicit task link as a
+					// neutral Link only row without that repository identity.
+					cand.kind = prKindCustom
+				}
 			} else {
 				cand.url = cleanURL
 				cand.kind = prKindCustom

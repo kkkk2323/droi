@@ -59,6 +59,74 @@ func (p ownershipPortalParser) ExtractPRLinks(text string) []webhook.PRLink {
 	return out
 }
 
+type ownershipParseOnlyParser struct{}
+
+func (ownershipParseOnlyParser) Name() string { return "ownership-parse-only-test" }
+
+func (ownershipParseOnlyParser) ParsePRLink(raw string) (webhook.PRLink, bool) {
+	const prefix = "https://portal.example.com/prs/12345/"
+	if !strings.HasPrefix(raw, prefix) {
+		return webhook.PRLink{}, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(raw, prefix))
+	if err != nil || n <= 0 {
+		return webhook.PRLink{}, false
+	}
+	return webhook.PRLink{
+		Platform: "codeup", NativeKey: "12345", Host: "codeup.example.com",
+		Number: n, URL: raw,
+	}, true
+}
+
+func (ownershipParseOnlyParser) ExtractPRLinks(string) []webhook.PRLink { return nil }
+
+func TestResolveWebhookOwnershipTaskUsesParsePRLink(t *testing.T) {
+	ownership.ResetPRLinkParsersForTest()
+	t.Cleanup(ownership.ResetPRLinkParsersForTest)
+	if err := ownership.RegisterPRLinkParser(ownershipParseOnlyParser{}); err != nil {
+		t.Fatal(err)
+	}
+	c := newOwnershipTestCoordinator(t)
+	ctx := context.Background()
+	repo := ownershipWorkspaceRepo(t, "https://codeup.example.com/org/monorepo.git")
+	c.all = map[string]*Workstream{
+		"ws-parse": {
+			ID: "ws-parse", Title: "Parse only parser", Workspace: repo,
+			Agents: []*Agent{
+				{SessionID: "ses-link", Title: "Link owner", Branch: "feat/link"},
+				{SessionID: "ses-field", Title: "Field owner", Branch: "feat/field"},
+			},
+		},
+	}
+	writeOwnershipTask(t, c, "ws-parse", "parse-link-task",
+		[]gateway.WorkstreamTaskLink{
+			{Type: "session_id", Value: "ses-link"},
+			{Type: "pr_url", Value: "https://portal.example.com/prs/12345/31"},
+		}, nil)
+	writeOwnershipTask(t, c, "ws-parse", "parse-field-task", nil, map[string]any{
+		"owner_agent": "Field owner",
+		"pr_url":      "https://portal.example.com/prs/12345/32",
+	})
+	for _, tc := range []struct {
+		number int
+		agent  string
+	}{
+		{31, "ses-link"},
+		{32, "ses-field"},
+	} {
+		ev := automations.WebhookEvent{
+			Platform: "codeup", EventType: "merge_request", Action: "opened",
+			Repo: "12345", RepoURL: "https://codeup.example.com/org/monorepo.git",
+			PRNumber: tc.number,
+		}
+		dec := c.ResolveWebhookOwnership(ctx, ev)
+		if !dec.Matched || dec.WorkstreamID != "ws-parse" || dec.AgentSessionID != tc.agent ||
+			dec.Reason != ownership.ReasonPROwner {
+			t.Fatalf("PR %d ownership = %+v", tc.number, dec)
+		}
+	}
+}
+
 func TestResolveWebhookOwnershipCustomPortalParserNoBranch(t *testing.T) {
 	ownership.ResetPRLinkParsersForTest()
 	t.Cleanup(ownership.ResetPRLinkParsersForTest)

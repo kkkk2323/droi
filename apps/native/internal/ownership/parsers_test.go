@@ -125,7 +125,10 @@ func TestPRLinkParserNormalizesLinkAndBuiltinWins(t *testing.T) {
 	greedy := &testPRLinkParser{
 		name: "greedy",
 		parse: func(string) (webhook.PRLink, bool) {
-			return webhook.PRLink{Platform: "github", NativeKey: "hijack/repo", Number: 99, URL: "https://github.com/hijack/repo/pull/99"}, true
+			return webhook.PRLink{
+				Platform: "github", NativeKey: "hijack/repo", URLSlug: "github.com/hijack/repo",
+				Host: "github.com", Number: 99, URL: "https://github.com/hijack/repo/pull/99",
+			}, true
 		},
 	}
 	if err := RegisterPRLinkParser(newTestPortalParser()); err != nil {
@@ -185,8 +188,8 @@ func TestPRLinkParserSanitizesResultsAndRecoversPanics(t *testing.T) {
 		},
 		extract: func(string) []webhook.PRLink {
 			return []webhook.PRLink{
-				{Platform: "codeup", NativeKey: "12345", Number: 6, URL: "https://portal.example.com/prs/12345/6"},
-				{Platform: "codeup", NativeKey: "12345", Number: 7, URL: "javascript:alert(7)"},
+				{Platform: "codeup", NativeKey: "12345", Host: "codeup.example.com", Number: 6, URL: "https://portal.example.com/prs/12345/6"},
+				{Platform: "codeup", NativeKey: "12345", Host: "codeup.example.com", Number: 7, URL: "javascript:alert(7)"},
 			}
 		},
 	}
@@ -332,6 +335,44 @@ func TestPRLinkParserConcurrentAccess(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+}
+
+func TestPRLinkParserRejectsNativeKeyWithoutHost(t *testing.T) {
+	resetTestPRLinkParsers(t)
+	parser := &testPRLinkParser{
+		name: "identity",
+		parse: func(raw string) (webhook.PRLink, bool) {
+			switch raw {
+			case "https://portal.example.com/prs/12345/29":
+				return webhook.PRLink{Platform: "codeup", NativeKey: "12345", Number: 29, URL: raw}, true
+			case "https://portal.example.com/prs/12345/30":
+				return webhook.PRLink{Platform: "codeup", NativeKey: "12345", Host: "codeup.example.com", Number: 30, URL: raw}, true
+			case "https://portal.example.com/prs/777/7":
+				return webhook.PRLink{Platform: "portal", URLSlug: "portal.example.com/team/repo", Number: 7, URL: raw}, true
+			}
+			return webhook.PRLink{}, false
+		},
+	}
+	if err := RegisterPRLinkParser(parser); err != nil {
+		t.Fatal(err)
+	}
+	if link, ok := PRLinkFromURL("https://portal.example.com/prs/12345/29"); ok {
+		t.Fatalf("bare NativeKey without Host accepted: %+v", link)
+	}
+	if link, ok := PRLinkFromURL("https://portal.example.com/prs/12345/30"); !ok ||
+		link.Repo.NativeKey != "12345" || link.Repo.Host != "codeup.example.com" {
+		t.Fatalf("NativeKey with Host = (%+v, %v)", link, ok)
+	}
+	slugLink, ok := PRLinkFromURL("https://portal.example.com/prs/777/7")
+	if !ok || slugLink.Repo.URLSlug != "portal.example.com/team/repo" || slugLink.Repo.Host != "portal.example.com" {
+		t.Fatalf("URLSlug identity = (%+v, %v)", slugLink, ok)
+	}
+	sameHost, ok := EventRepo(automations.WebhookEvent{
+		Platform: "portal", RepoURL: "https://portal.example.com/team/repo.git",
+	})
+	if !ok || !Matches(slugLink.Repo, sameHost) {
+		t.Fatalf("URLSlug identity did not match same host: %+v vs %+v", slugLink.Repo, sameHost)
 	}
 }
 

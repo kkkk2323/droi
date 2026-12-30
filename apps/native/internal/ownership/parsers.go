@@ -145,7 +145,9 @@ func cleanParserField(raw string) (string, bool) {
 
 // sanitizeParserPRLink keeps one parser result only when it is a complete PR
 // link: a positive number, a clean http or https URL, clean repository fields
-// and an identity that can match a normalized repository.
+// and an identity that can match a normalized repository: a URL slug, or a
+// native key with a host. A bare NativeKey without a host is rejected because
+// it would match the same key on any host.
 func sanitizeParserPRLink(name string, in webhook.PRLink) (PRLink, bool) {
 	if in.Number <= 0 || in.Number > maxPRLinkNumber {
 		return PRLink{}, false
@@ -171,7 +173,7 @@ func sanitizeParserPRLink(name string, in webhook.PRLink) (PRLink, bool) {
 		return PRLink{}, false
 	}
 	ref := normalizeRef(RepoRef{Platform: platform, NativeKey: nativeKey, URLSlug: urlSlug, Host: host})
-	if ref.NativeKey == "" && ref.URLSlug == "" {
+	if ref.URLSlug == "" && (ref.NativeKey == "" || ref.Host == "") {
 		return PRLink{}, false
 	}
 	return PRLink{Repo: ref, Number: in.Number, URL: linkURL, Parser: name}, true
