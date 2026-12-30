@@ -1,3 +1,27 @@
+## 1.111.0 - 2026-12-30
+
+### Added
+
+- Workstream PR links: custom PR links from a self-hosted portal remain visible as neutral Link only rows in the Workstream PR panel, and a new `PRLinkParser` extension point lets apps map their portal links for ownership and status with validation, panic recovery and an extraction cap (#430).
+- Image viewer: chat Lightbox and Workstream file image previews support zoom and pan with pinch, Cmd/Ctrl wheel, drag or two-finger panning, double-click fit/fit-width toggling, keyboard shortcuts and a floating toolbar (#432).
+- Workstream Automations: the side panel keeps the automation list and opens detail, create and edit views in centered scrollable dialogs with pause/resume, Send test event, Edit, Delete, Open in Automations page, target links, Webhook URL and secret copy/rotate, curl copy, filters, limits, prompt and recent events (#434).
+- Read-only listeners: create a listener from a new automation's Deliver to field with optional filter instructions and optional model and reasoning effort. The Gateway and Host expose `/workstreams/listener/create`; listeners start idle with no initial model turn, keep an explicitly chosen model or reasoning effort pinned, and appear as `Listener · <name>` targets (#434).
+- Webhook wake cards: webhook wakes render as expandable event cards with merged and changed-files summaries, user-only automation notices render as one-line rows, and new git-merge and webhook icons plus Chinese strings are added (#433).
+
+### Changed
+
+- Lightbox: clicking the picture no longer closes it; close with the backdrop, close button or Escape (#432).
+- Workstream Automations: saving a new Webhook automation opens its detail dialog so the URL and one-time secret can be copied immediately; leaving the detail, unmounting the panel or switching away from the Workstream route clears one-time secrets from memory (#434).
+- Listener settings: the Gateway and Coordinator validate model names and reasoning efforts for length, control characters and supported effort values (#434).
+- Repository router coverage cards on narrow windows wrap into two lines and gain a 24px ghost open button with a 4px tab icon gap (#433).
+
+### Fixed
+
+- Webhook lifecycle deduplication: GitHub and Codeup merged and closed actions now include their action in the EventKey, so lifecycle events on the same head SHA as an opened event are not swallowed by seen-events deduplication (#431).
+- Webhook wake parsing: comment headings stay inside event comments, non-digit PR numbers are rejected and batched events split when an earlier event has no data block (#433).
+- Custom PR links: parser results are ignored unless their repository matches the Workstream's remotes, parser identities without a host or URL slug are rejected, and explicit task `pr_url` links on foreign hosts stay plain Link only rows (#430).
+- Workstream Automation secrets: one-time Webhook secrets no longer reappear after switching tabs or routes, and malformed listener model settings are rejected before a Session is created (#434).
+
 ## 1.110.0 - 2026-12-29
 
 ### Added
