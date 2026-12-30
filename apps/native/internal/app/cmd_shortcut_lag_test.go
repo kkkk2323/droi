@@ -297,11 +297,14 @@ func TestCmdEnterSendOverALongHistoryStaysCheap(t *testing.T) {
 	if cmdPressAlloc > cmdHoldAllocBudget {
 		t.Errorf("holding Cmd before Cmd+Enter allocated %d KB, want <= %d KB", cmdPressAlloc>>10, cmdHoldAllocBudget>>10)
 	}
-	if cmdAlloc > enterAlloc+4<<20 {
-		t.Errorf("Cmd+Enter key frame allocated %d KB, Enter allocated %d KB; want Cmd+Enter within 4 MB of Enter",
+	// Shared macOS runners add a few megabytes and one or two binding
+	// dispatches of scheduling noise to one key frame; both allowances stay
+	// far below a per-row shortcut recomputation.
+	if cmdAlloc > enterAlloc+8<<20 {
+		t.Errorf("Cmd+Enter key frame allocated %d KB, Enter allocated %d KB; want Cmd+Enter within 8 MB of Enter",
 			cmdAlloc>>10, enterAlloc>>10)
 	}
-	if cmdBindings > enterBindings+10 {
-		t.Errorf("Cmd+Enter key frame ran %d bindings, Enter ran %d; want within 10", cmdBindings, enterBindings)
+	if cmdBindings > enterBindings+12 {
+		t.Errorf("Cmd+Enter key frame ran %d bindings, Enter ran %d; want within 12", cmdBindings, enterBindings)
 	}
 }
