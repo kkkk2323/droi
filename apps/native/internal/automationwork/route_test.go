@@ -2,6 +2,9 @@ package automationwork
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -192,6 +195,139 @@ func TestRouteWebhookFilteredRoutedDedupeAndTestPreview(t *testing.T) {
 	if _, err := s.DeliverNow(ctx, saved.ID); !errors.Is(err, ErrRouteAutomation) {
 		t.Fatalf("DeliverNow route = %v", err)
 	}
+}
+
+func TestRouteLifecycleSameSHAIsNotDeduped(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 5, 10, 0, 0, 0, shanghai)
+	newResolver := func() *fakeRouteResolver {
+		return &fakeRouteResolver{fn: func(_ context.Context, _ automations.Automation, ev automations.WebhookEvent) RouteDecision {
+			if ev.Class() == automations.EventClassLifecycle {
+				return RouteDecision{Routed: true, Reason: automations.RouteReasonLifecycleWake, Target: RouteTarget{
+					WorkstreamID: "ws-a", WorkstreamName: "Payments", SessionID: "cur-orch", Mode: automations.DeliveryModeWake,
+				}}
+			}
+			return RouteDecision{Routed: true, Reason: automations.RouteReasonPROwner, Target: RouteTarget{
+				WorkstreamID: "ws-a", WorkstreamName: "Payments", AgentSessionID: "ses-a", AgentName: "API",
+				SessionID: "cur-agent", Mode: automations.DeliveryModeWake,
+			}}
+		}}
+	}
+	check := func(t *testing.T, del *fakeDeliverer, s *Scheduler, id string, opened, merged, replay gateway.WebhookDelivery) {
+		t.Helper()
+		if opened.Status != string(automations.DeliveryDispatched) || opened.RouteReason != automations.RouteReasonPROwner ||
+			opened.RouteTarget != "Payments/API" || opened.RouteAgentSessionID != "ses-a" {
+			t.Fatalf("opened route = %+v", opened)
+		}
+		if merged.Status != string(automations.DeliveryDispatched) || merged.RouteReason != automations.RouteReasonLifecycleWake ||
+			merged.RouteTarget != "Payments/orchestrator" || merged.RouteAgentSessionID != "" || merged.EventKey == opened.EventKey {
+			t.Fatalf("merged route = %+v (opened key %q)", merged, opened.EventKey)
+		}
+		if replay.Status != string(automations.DeliveryDeduped) || replay.RouteReason != automations.RouteReasonLifecycleWake ||
+			replay.RouteTarget != "Payments/orchestrator" {
+			t.Fatalf("merged replay = %+v", replay)
+		}
+		calls := del.calls()
+		if len(calls) != 2 || calls[0].TargetSessionID != "cur-agent" || calls[1].TargetSessionID != "cur-orch" ||
+			calls[1].Mode != automations.DeliveryModeWake {
+			t.Fatalf("deliveries = %+v", calls)
+		}
+		seen, err := s.store.SeenEvents(id)
+		if err != nil || len(seen) != 2 || seen[0] != opened.EventKey || seen[1] != merged.EventKey {
+			t.Fatalf("seen events = %v, %v", seen, err)
+		}
+	}
+
+	t.Run("codeup", func(t *testing.T) {
+		dir := t.TempDir()
+		del := &fakeDeliverer{}
+		s := newRouteTestScheduler(t, dir, &now, del, newResolver())
+		defer s.Close()
+		a := routeTestAutomation()
+		a.WebhookProvider = automations.WebhookProviderGit
+		a.Route = &automations.RouteConfig{
+			Repo:          automations.RepoRef{Platform: "codeup", NativeKey: "12345", URLSlug: "codeup.example.com/team/web"},
+			LifecycleMode: automations.DeliveryModeWake,
+		}
+		saved, err := s.Save(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secret, err := s.WebhookSecret(saved.ID)
+		if err != nil || secret == "" {
+			t.Fatalf("webhook secret = %q, %v", secret, err)
+		}
+		gh := &GatewayHost{Scheduler: s}
+		body := func(action, state string) []byte {
+			return []byte(fmt.Sprintf(`{"object_kind":"merge_request","repository":{"name":"web"},"user":{"name":"Dev"},"object_attributes":{"action":%q,"is_update_by_push":false,"work_in_progress":false,"state":%q,"local_id":29,"project_id":12345,"title":"Fix","source_branch":"fix/pay","target_branch":"main","url":"https://codeup.example.com/team/web/change/29","last_commit":{"id":"abc123"}}}`, action, state))
+		}
+		send := func(payload []byte) gateway.WebhookDelivery {
+			t.Helper()
+			h := http.Header{}
+			h.Set("Codeup-Event", "Merge Request Hook")
+			h.Set("X-Codeup-Token", secret)
+			res, status, err := gh.DeliverWebhook(ctx, saved.ID, h, nil, payload)
+			if err != nil || status != http.StatusAccepted {
+				t.Fatalf("DeliverWebhook = (%+v, %d, %v)", res, status, err)
+			}
+			return res
+		}
+		opened := send(body("open", "opened"))
+		merged := send(body("merge", "merged"))
+		replay := send(body("merge", "merged"))
+		if opened.EventKey != "codeup:12345!29@abc123" || merged.EventKey != "codeup:12345!29:merged@abc123" {
+			t.Fatalf("Codeup event keys = opened %q merged %q", opened.EventKey, merged.EventKey)
+		}
+		check(t, del, s, saved.ID, opened, merged, replay)
+	})
+
+	t.Run("github", func(t *testing.T) {
+		dir := t.TempDir()
+		del := &fakeDeliverer{}
+		s := newRouteTestScheduler(t, dir, &now, del, newResolver())
+		defer s.Close()
+		a := routeTestAutomation()
+		a.WebhookProvider = automations.WebhookProviderGit
+		a.Route = &automations.RouteConfig{
+			Repo: automations.RepoRef{
+				Platform: "github", NativeKey: "example/monorepo",
+				URLSlug: "github.com/example/monorepo", Host: "github.com",
+			},
+			LifecycleMode: automations.DeliveryModeWake,
+		}
+		saved, err := s.Save(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secret, err := s.WebhookSecret(saved.ID)
+		if err != nil || secret == "" {
+			t.Fatalf("webhook secret = %q, %v", secret, err)
+		}
+		gh := &GatewayHost{Scheduler: s}
+		body := func(action string, merged bool, state string) []byte {
+			return []byte(fmt.Sprintf(`{"action":%q,"number":29,"repository":{"full_name":"example/monorepo","name":"monorepo","html_url":"https://github.com/example/monorepo"},"pull_request":{"number":29,"title":"Fix","html_url":"https://github.com/example/monorepo/pull/29","draft":false,"merged":%v,"state":%q,"head":{"ref":"fix/pay","sha":"abc123"},"base":{"ref":"main"}}}`, action, merged, state))
+		}
+		send := func(payload []byte) gateway.WebhookDelivery {
+			t.Helper()
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write(payload)
+			h := http.Header{}
+			h.Set("X-GitHub-Event", "pull_request")
+			h.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+			res, status, err := gh.DeliverWebhook(ctx, saved.ID, h, nil, payload)
+			if err != nil || status != http.StatusAccepted {
+				t.Fatalf("DeliverWebhook = (%+v, %d, %v)", res, status, err)
+			}
+			return res
+		}
+		opened := send(body("opened", false, "open"))
+		merged := send(body("closed", true, "closed"))
+		replay := send(body("closed", true, "closed"))
+		if opened.EventKey != "github:example/monorepo#29@abc123" || merged.EventKey != "github:example/monorepo#29:merged@abc123" {
+			t.Fatalf("GitHub event keys = opened %q merged %q", opened.EventKey, merged.EventKey)
+		}
+		check(t, del, s, saved.ID, opened, merged, replay)
+	})
 }
 
 func TestRoutePerTargetHourlyQuotaAndRestore(t *testing.T) {

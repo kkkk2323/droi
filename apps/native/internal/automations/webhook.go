@@ -524,6 +524,20 @@ func ParseWebhookEvent(platform string, headers http.Header, body []byte) (ev We
 	return ParseWebhookEventFor(platform, platform, headers, nil, body)
 }
 
+// pullRequestEventKey builds the dedup key for a pull or merge request action.
+// Lifecycle actions include the action so an opened event and a merged event
+// for the same head commit do not share a seen-events key.
+func pullRequestEventKey(prKey, action, sha string) string {
+	key := prKey
+	if action == "merged" || action == "closed" {
+		key += ":" + action
+	}
+	if sha != "" {
+		key += "@" + sha
+	}
+	return key
+}
+
 func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, string, error) {
 	event := strings.ToLower(strings.TrimSpace(headers.Get("X-GitHub-Event")))
 	switch event {
@@ -587,10 +601,7 @@ func parseGitHubWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 			return WebhookEvent{}, false, "", fmt.Errorf("GitHub pull_request missing repository or number")
 		}
 		prKey := fmt.Sprintf("github:%s#%d", repo, num)
-		eventKey := prKey
-		if p.PullRequest.Head.SHA != "" {
-			eventKey = prKey + "@" + p.PullRequest.Head.SHA
-		}
+		eventKey := pullRequestEventKey(prKey, action, p.PullRequest.Head.SHA)
 		labels := make([]string, 0, len(p.PullRequest.Labels))
 		for _, l := range p.PullRequest.Labels {
 			labels = append(labels, l.Name)
@@ -817,10 +828,7 @@ func parseCodeupWebhook(headers http.Header, body []byte) (WebhookEvent, bool, s
 			author = envelope.User.Username
 		}
 		prKey := fmt.Sprintf("codeup:%s!%d", repoID, localID)
-		eventKey := prKey
-		if mr.LastCommit.ID != "" {
-			eventKey = prKey + "@" + mr.LastCommit.ID
-		}
+		eventKey := pullRequestEventKey(prKey, normalizedAction, mr.LastCommit.ID)
 		return WebhookEvent{
 			Platform:     WebhookProviderCodeup,
 			EventType:    "merge_request",

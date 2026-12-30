@@ -163,6 +163,104 @@ func TestVerifyAndParseCodeupMergeRequestAndNote(t *testing.T) {
 	}
 }
 
+func TestPullRequestLifecycleEventKeys(t *testing.T) {
+	parseGitHub := func(t *testing.T, action string, merged bool, sha string) WebhookEvent {
+		t.Helper()
+		h := http.Header{}
+		h.Set("X-GitHub-Event", "pull_request")
+		body := []byte(fmt.Sprintf(`{
+			"action": %q,
+			"number": 29,
+			"repository": {"full_name": "example/monorepo", "name": "monorepo"},
+			"pull_request": {
+				"number": 29, "title": "Fix", "draft": false,
+				"merged": %v, "state": "closed",
+				"head": {"ref": "fix/pay", "sha": %q}, "base": {"ref": "main"}
+			}
+		}`, action, merged, sha))
+		ev, rel, reason, err := ParseWebhookEvent(WebhookProviderGitHub, h, body)
+		if err != nil || !rel {
+			t.Fatalf("GitHub %s parse = (%+v, %v, %q, %v)", action, ev, rel, reason, err)
+		}
+		return ev
+	}
+
+	ghOpened := parseGitHub(t, "opened", false, "abc123")
+	ghMerged := parseGitHub(t, "closed", true, "abc123")
+	ghMergedAgain := parseGitHub(t, "closed", true, "abc123")
+	ghClosed := parseGitHub(t, "closed", false, "abc123")
+	if ghOpened.EventKey != "github:example/monorepo#29@abc123" ||
+		ghMerged.EventKey != "github:example/monorepo#29:merged@abc123" ||
+		ghClosed.EventKey != "github:example/monorepo#29:closed@abc123" ||
+		ghMergedAgain.EventKey != ghMerged.EventKey {
+		t.Fatalf("GitHub keys: opened=%q merged=%q mergedAgain=%q closed=%q",
+			ghOpened.EventKey, ghMerged.EventKey, ghMergedAgain.EventKey, ghClosed.EventKey)
+	}
+	ghOpenedNoSHA := parseGitHub(t, "opened", false, "")
+	ghMergedNoSHA := parseGitHub(t, "closed", true, "")
+	ghClosedNoSHA := parseGitHub(t, "closed", false, "")
+	if ghOpenedNoSHA.EventKey != "github:example/monorepo#29" ||
+		ghMergedNoSHA.EventKey != "github:example/monorepo#29:merged" ||
+		ghClosedNoSHA.EventKey != "github:example/monorepo#29:closed" {
+		t.Fatalf("GitHub keys without SHA: opened=%q merged=%q closed=%q",
+			ghOpenedNoSHA.EventKey, ghMergedNoSHA.EventKey, ghClosedNoSHA.EventKey)
+	}
+
+	parseCodeup := func(t *testing.T, action, state, sha string) WebhookEvent {
+		t.Helper()
+		h := http.Header{}
+		h.Set("Codeup-Event", "Merge Request Hook")
+		body := []byte(fmt.Sprintf(`{
+			"object_kind": "merge_request",
+			"repository": {"name": "web"},
+			"user": {"name": "Dev", "username": "dev"},
+			"object_attributes": {
+				"action": %q,
+				"is_update_by_push": false,
+				"work_in_progress": false,
+				"state": %q,
+				"local_id": 29,
+				"project_id": 12345,
+				"title": "Fix",
+				"source_branch": "fix/pay",
+				"target_branch": "main",
+				"url": "https://codeup.example.com/team/web/change/29",
+				"last_commit": {"id": %q}
+			}
+		}`, action, state, sha))
+		ev, rel, reason, err := ParseWebhookEvent(WebhookProviderCodeup, h, body)
+		if err != nil || !rel {
+			t.Fatalf("Codeup %s/%s parse = (%+v, %v, %q, %v)", action, state, ev, rel, reason, err)
+		}
+		return ev
+	}
+
+	cuOpen := parseCodeup(t, "open", "opened", "abc123")
+	cuMerged := parseCodeup(t, "merge", "merged", "abc123")
+	cuMergedAgain := parseCodeup(t, "merge", "merged", "abc123")
+	cuUpdateMerged := parseCodeup(t, "update", "merged", "abc123")
+	cuClosed := parseCodeup(t, "close", "closed", "abc123")
+	cuUpdateClosed := parseCodeup(t, "update", "closed", "abc123")
+	if cuOpen.EventKey != "codeup:12345!29@abc123" ||
+		cuMerged.EventKey != "codeup:12345!29:merged@abc123" ||
+		cuMergedAgain.EventKey != cuMerged.EventKey ||
+		cuUpdateMerged.EventKey != cuMerged.EventKey ||
+		cuClosed.EventKey != "codeup:12345!29:closed@abc123" ||
+		cuUpdateClosed.EventKey != cuClosed.EventKey {
+		t.Fatalf("Codeup keys: open=%q merge=%q mergeAgain=%q updateMerged=%q close=%q updateClosed=%q",
+			cuOpen.EventKey, cuMerged.EventKey, cuMergedAgain.EventKey, cuUpdateMerged.EventKey, cuClosed.EventKey, cuUpdateClosed.EventKey)
+	}
+	cuOpenNoSHA := parseCodeup(t, "open", "opened", "")
+	cuMergedNoSHA := parseCodeup(t, "merge", "merged", "")
+	cuClosedNoSHA := parseCodeup(t, "close", "closed", "")
+	if cuOpenNoSHA.EventKey != "codeup:12345!29" ||
+		cuMergedNoSHA.EventKey != "codeup:12345!29:merged" ||
+		cuClosedNoSHA.EventKey != "codeup:12345!29:closed" {
+		t.Fatalf("Codeup keys without SHA: open=%q merge=%q close=%q",
+			cuOpenNoSHA.EventKey, cuMergedNoSHA.EventKey, cuClosedNoSHA.EventKey)
+	}
+}
+
 func TestStoreSavesWebhookAutomationAndSecret(t *testing.T) {
 	store := Store{Dir: t.TempDir()}
 	saved, err := store.Save(Automation{
