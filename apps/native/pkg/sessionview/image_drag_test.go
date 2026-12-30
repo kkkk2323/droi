@@ -515,11 +515,16 @@ func TestReplyImagesDragOutFromTranscriptAndZoom(t *testing.T) {
 		t.Fatalf("zoom drags = %d, want 2", rec.count())
 	}
 	checkPromise(t, rec.last(t), "droi-image.jpg")
-	// Clicking inside the enlargement closes it.
+	// Clicking the picture itself no longer closes the Lightbox; Escape does.
 	h.tt.ClickAt(big.Center())
 	h.frame()
+	if !h.v.Zoomed() {
+		t.Fatal("clicking the picture closed the enlargement")
+	}
+	h.tt.Key(0, ui.KeyEscape)
+	h.frame()
 	if h.v.Zoomed() {
-		t.Fatal("clicking inside the enlargement did not close it")
+		t.Fatal("Escape did not close the enlargement")
 	}
 
 	// Artifact strip picture: its original Read file name is used.
@@ -549,8 +554,13 @@ func TestReplyImagesDragOutFromTranscriptAndZoom(t *testing.T) {
 	checkPromise(t, rec.last(t), "cat.jpg")
 	h.tt.ClickAt(big.Center())
 	h.frame()
+	if !h.v.Zoomed() {
+		t.Fatal("clicking the artifact picture closed the enlargement")
+	}
+	h.tt.Key(0, ui.KeyEscape)
+	h.frame()
 	if h.v.Zoomed() {
-		t.Fatal("clicking inside the artifact enlargement did not close it")
+		t.Fatal("Escape did not close the artifact enlargement")
 	}
 }
 
@@ -612,8 +622,13 @@ func TestMarkdownReplyImageDragOut(t *testing.T) {
 	}
 	h.tt.ClickAt(big.Center())
 	h.frame()
+	if !h.v.Zoomed() {
+		t.Fatal("clicking the picture closed the enlargement")
+	}
+	h.tt.Key(0, ui.KeyEscape)
+	h.frame()
 	if h.v.Zoomed() {
-		t.Fatal("clicking the enlargement did not close it")
+		t.Fatal("Escape did not close the enlargement")
 	}
 }
 

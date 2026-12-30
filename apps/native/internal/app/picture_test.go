@@ -64,7 +64,8 @@ func TestAReplysImageByPathIsShown(t *testing.T) {
 	}
 }
 
-// Clicking a picture in the transcript shows it enlarged; a click closes it.
+// Clicking a picture in the transcript shows it enlarged; clicking the
+// picture does not close the Lightbox, while clicking the backdrop does.
 func TestClickingAPictureEnlargesIt(t *testing.T) {
 	sc := fakedaemon.Scenario{Sessions: []fakedaemon.SessionSpec{{Title: "Shots", Cwd: "/Users/dev/acme-web",
 		Messages: []fakedaemon.Message{{Role: "user", Content: []map[string]any{
@@ -82,14 +83,19 @@ func TestClickingAPictureEnlargesIt(t *testing.T) {
 		t.Fatal("the picture did not open")
 	}
 	h.frame()
-	big, ok := h.tt.Find("Enlarged image")
-	if !ok || big.W <= small.W*1.5 {
+	big, ok := h.tt.AccessByRole(ui.RoleImage, "Attached image")
+	if !ok || big.Bounds.W <= small.W*1.5 {
 		t.Fatalf("enlarged %+v (found %v), thumbnail %+v", big, ok, small)
 	}
-	h.tt.ClickAt(ui.Point{X: big.X + big.W/2, Y: big.Y + big.H/2})
+	h.tt.ClickAt(big.Bounds.Center())
+	h.frame()
+	if !v.Zoomed() {
+		t.Fatal("clicking the picture closed the Lightbox")
+	}
+	h.tt.ClickAt(ui.Point{X: 20, Y: 20})
 	h.frame()
 	if v.Zoomed() {
-		t.Fatal("a click did not close the picture")
+		t.Fatal("clicking the backdrop did not close the picture")
 	}
 }
 
@@ -118,8 +124,8 @@ func TestClickingAReplysImageEnlargesIt(t *testing.T) {
 		t.Fatal("the picture did not open")
 	}
 	h.frame()
-	big, ok := h.tt.Find("Enlarged image")
-	if !ok || big.W <= small.W {
+	big, ok := h.tt.AccessByRole(ui.RoleImage, "The banner")
+	if !ok || big.Bounds.W <= small.W {
 		t.Fatalf("enlarged %+v (found %v), image %+v", big, ok, small)
 	}
 }

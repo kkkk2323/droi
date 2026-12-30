@@ -2147,6 +2147,7 @@ func (a *App) openRemoteFilePreview(wsID, rel string) {
 		wsID:      wsID,
 		path:      rel,
 		localPath: a.localSharedFilePath(wsID, rel),
+		zoomCtl:   sessionview.NewZoomController(),
 		loading:   true,
 		gen:       gen,
 	}
@@ -2195,6 +2196,10 @@ func (a *App) openRemoteFilePreview(wsID, rel string) {
 				cur.err = L("Failed to load image")
 			default:
 				cur.kind, cur.content, cur.image = kind, content, bm
+				if kind == filePreviewImage && bm != nil && cur.zoomCtl != nil {
+					w, h := bm.Size()
+					cur.zoomCtl.SetContent(float32(w), float32(h))
+				}
 			}
 			ws.filePreviewVerSig.Set(ws.filePreviewVerSig.Peek() + 1)
 		})
