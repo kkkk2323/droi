@@ -252,7 +252,7 @@ func (a *App) workstreamPane(wsID, orchID string, drawer bool) {
 					on := func() bool { return panelMemo.Get() == name }
 					ui.ButtonBase().Role(ui.RoleTab).Label(title).AccessSelected(on).Style(
 						s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-						s.Height(k.Px(28)), s.PaddingX(k.Px(7)), s.Radius(k.Px(7)),
+						s.Height(k.Px(28)), s.PaddingX(k.Px(7)), s.Radius(k.Px(7)), s.Gap(k.Px(4)),
 						s.Cursor(s.CursorPointer), s.TextColor(t.MutedForeground),
 						s.Hover(s.Background(t.SidebarAccent.Alpha(0.5)), s.TextColor(t.Foreground)),
 						s.When(on, s.Background(t.SidebarAccent), s.TextColor(t.Foreground)),

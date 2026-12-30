@@ -275,8 +275,9 @@ func TestWorkstreamRouterCoverageCardStatesAndOpenRouter(t *testing.T) {
 		h, _ := routerWorkstreamHarness(t, &router)
 		openWsAutomationsTab(t, h)
 		h.until("active coverage card", func() bool {
-			return h.hasText("Repository events for github.com/example/monorepo are routed by “Monorepo PR router”") &&
-				h.hasText("Open router")
+			_, group := h.tt.AccessByRole(ui.RoleGroup, "Repository events for github.com/example/monorepo are routed by “Monorepo PR router”")
+			_, open := h.tt.AccessByRole(ui.RoleButton, "Open router")
+			return group && open && h.finds("monorepo") && h.finds("Monorepo PR router") && h.finds("github.com/example/monorepo")
 		})
 		h.tt.Resize(1440, 1100)
 		h.frame()
@@ -294,9 +295,10 @@ func TestWorkstreamRouterCoverageCardStatesAndOpenRouter(t *testing.T) {
 		h, _ := routerWorkstreamHarness(t, &router)
 		openWsAutomationsTab(t, h)
 		h.until("paused coverage card", func() bool {
-			return h.hasText("Repository router is paused") &&
-				h.hasText("Repository events for github.com/example/monorepo are not routed by “Monorepo PR router” while it is paused.") &&
-				h.finds("Open router")
+			_, group := h.tt.AccessByRole(ui.RoleGroup, "Repository events for github.com/example/monorepo are not routed by “Monorepo PR router” while it is paused.")
+			_, open := h.tt.AccessByRole(ui.RoleButton, "Open router")
+			return group && open && h.finds("Paused") && h.finds("monorepo") &&
+				h.finds("Monorepo PR router") && h.finds("github.com/example/monorepo")
 		})
 	})
 	t.Run("none", func(t *testing.T) {
@@ -310,7 +312,9 @@ func TestWorkstreamRouterCoverageCardStatesAndOpenRouter(t *testing.T) {
 		h, _ := routerWorkstreamHarness(t, &router)
 		openWsAutomationsTab(t, h)
 		h.until("workstream automations list", func() bool { return h.hasText("Alert triage") })
-		if h.hasText("Repository events for github.com/example/monorepo") || h.hasText("Repository router is paused") {
+		_, active := h.tt.AccessByRole(ui.RoleGroup, "Repository events for github.com/example/monorepo are routed by “Monorepo PR router”")
+		_, paused := h.tt.AccessByRole(ui.RoleGroup, "Repository events for github.com/example/monorepo are not routed by “Monorepo PR router” while it is paused.")
+		if active || paused || h.hasText("Repository events for github.com/example/monorepo") {
 			t.Fatalf("coverage card shown for an unrelated router: %q", h.tt.Texts())
 		}
 		if _, ok := h.tt.AccessByRole(ui.RoleButton, "Open router"); ok {
