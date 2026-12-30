@@ -30,6 +30,37 @@ func (a *App) clearFreshAutomationSecret(id string) {
 	st.freshSecretSig.Set(secrets)
 }
 
+// clearFreshAutomationSecrets drops every one-time webhook secret held in
+// memory, for when a panel or route showing them is left.
+func (a *App) clearFreshAutomationSecrets() {
+	st := &a.automations
+	st.init()
+	if len(st.freshSecretSig.Peek()) == 0 {
+		return
+	}
+	st.freshSecretSig.Set(map[string]string{})
+}
+
+// keepOnlyFreshAutomationSecret drops every one-time secret except the one
+// for id, for a navigation to its Automations detail page right after create
+// or rotate.
+func (a *App) keepOnlyFreshAutomationSecret(id string) {
+	st := &a.automations
+	st.init()
+	secrets := st.freshSecretSig.Peek()
+	if len(secrets) == 0 {
+		return
+	}
+	if _, ok := secrets[id]; ok && len(secrets) == 1 {
+		return
+	}
+	next := map[string]string{}
+	if sec, ok := secrets[id]; ok {
+		next[id] = sec
+	}
+	st.freshSecretSig.Set(next)
+}
+
 func (a *App) wsAutomationRotateSecret(p *wsAutomationPanelState, id string) {
 	gw := a.cfg.Gateway
 	if gw == nil || p.acting.Peek() != "" {

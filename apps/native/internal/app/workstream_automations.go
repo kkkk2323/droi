@@ -544,6 +544,12 @@ func (a *App) workstreamAutomationsPanel(wsID string) {
 	st := &a.automations
 	st.init()
 	p := newWSAutomationPanelState(wsID)
+	ui.OnCleanup(func() {
+		p.detailOpen.Set(false)
+		p.formOpen.Set(false)
+		p.confirmDelete.Set(false)
+		a.clearFreshAutomationSecrets()
+	})
 	ui.Current().Post(func() { a.loadAutomations(false) })
 
 	queryMemo := ui.NewMemo(func() string { return strings.ToLower(strings.TrimSpace(p.query.Get())) })

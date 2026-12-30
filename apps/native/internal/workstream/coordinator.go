@@ -374,6 +374,18 @@ func checkSymbol(symbol string) (string, error) {
 	return symbol, nil
 }
 
+// checkModelSettings is model and effort trimmed, or why they cannot be a
+// Workstream's model settings.
+func checkModelSettings(model, effort string) (string, string, error) {
+	if !gateway.ValidModelID(model) {
+		return "", "", refuse("The model name is invalid or too long.")
+	}
+	if !gateway.ValidReasoningEffort(effort) {
+		return "", "", refuse("Unknown reasoning effort.")
+	}
+	return strings.TrimSpace(model), strings.TrimSpace(effort), nil
+}
+
 // Create starts a Workstream: its folders, then its orchestrator in the
 // Workspace, which gets the goal as its first message when there is one;
 // without, the orchestrator waits for the user's.
@@ -394,12 +406,20 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 	if !ok {
 		return gateway.WorkstreamCreated{}, refuse("This Droi has no starter %q.", in.Starter)
 	}
+	model, effort, err := checkModelSettings(in.Model, in.ReasoningEffort)
+	if err != nil {
+		return gateway.WorkstreamCreated{}, err
+	}
+	agentModel, agentEffort, err := checkModelSettings(in.AgentModel, in.AgentReasoningEffort)
+	if err != nil {
+		return gateway.WorkstreamCreated{}, err
+	}
 	if info, err := os.Stat(workspace); err != nil || !info.IsDir() {
 		return gateway.WorkstreamCreated{}, refuse("%s is not a folder on this computer.", workspace)
 	}
 	w := &Workstream{
 		ID: newID(title), Title: title, Workspace: workspace, Symbol: symbol,
-		AgentModel: strings.TrimSpace(in.AgentModel), AgentReasoningEffort: strings.TrimSpace(in.AgentReasoningEffort),
+		AgentModel: agentModel, AgentReasoningEffort: agentEffort,
 		CreatedAt: c.now(), Agents: []*Agent{},
 	}
 	shared := c.SharedFolder(w.ID)
@@ -409,8 +429,8 @@ func (c *Coordinator) Create(ctx context.Context, in gateway.NewWorkstream) (gat
 	opened, err := c.cfg.Sessions.Open(ctx, hostsession.Spec{
 		Title:                    title,
 		Cwd:                      workspace,
-		ModelID:                  strings.TrimSpace(in.Model),
-		ReasoningEffort:          protocol.ReasoningEffort(strings.TrimSpace(in.ReasoningEffort)),
+		ModelID:                  model,
+		ReasoningEffort:          protocol.ReasoningEffort(effort),
 		Tags:                     []protocol.SessionTag{orchestratorTag(w)},
 		SystemPrompt:             OrchestratorPrompt(title, workspace, shared, isGitRepo(ctx, workspace), c.visualCapture()),
 		DisabledTools:            orchestratorHidden(),
@@ -744,8 +764,12 @@ func (c *Coordinator) SetAgentSettings(ctx context.Context, s gateway.Workstream
 	if err != nil {
 		return err
 	}
+	model, effort, err := checkModelSettings(s.AgentModel, s.AgentReasoningEffort)
+	if err != nil {
+		return err
+	}
 	c.update(w, func() {
-		w.AgentModel, w.AgentReasoningEffort = strings.TrimSpace(s.AgentModel), strings.TrimSpace(s.AgentReasoningEffort)
+		w.AgentModel, w.AgentReasoningEffort = model, effort
 	})
 	orch := c.newest(ctx, w, nil)
 	c.mu.Lock()
@@ -757,7 +781,7 @@ func (c *Coordinator) SetAgentSettings(ctx context.Context, s gateway.Workstream
 	if err := c.cfg.Sessions.UpdateSettings(ctx, protocol.UpdateSessionSettingsParams{SessionID: orch, Tags: withTag(c.tagsOf(orch), tag)}); err != nil {
 		return err
 	}
-	model, effort, err := c.agentSettings(ctx, w)
+	model, effort, err = c.agentSettings(ctx, w)
 	if err != nil {
 		return err
 	}
@@ -1215,7 +1239,10 @@ func (c *Coordinator) CreateListener(ctx context.Context, in gateway.NewWorkstre
 	if utf8.RuneCountInString(instructions) > maxListenerPrompt {
 		return gateway.WorkstreamAgent{}, refuse("Listener instructions are longer than %d characters.", maxListenerPrompt)
 	}
-	model, effort := strings.TrimSpace(in.Model), strings.TrimSpace(in.ReasoningEffort)
+	model, effort, err := checkModelSettings(in.Model, in.ReasoningEffort)
+	if err != nil {
+		return gateway.WorkstreamAgent{}, err
+	}
 	pinned := model != "" || effort != ""
 	defaultModel, defaultEffort, err := c.agentSettings(ctx, w)
 	if err != nil {

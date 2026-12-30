@@ -89,11 +89,68 @@ func TestCreateListenerOpensIdleReadOnlyListenerWithPinnedModel(t *testing.T) {
 		{WorkstreamID: made.WorkstreamID, Title: " "},
 		{WorkstreamID: made.WorkstreamID, Title: strings.Repeat("x", maxAgentTitle+1)},
 		{WorkstreamID: made.WorkstreamID, Title: "Watcher", Prompt: strings.Repeat("p", maxListenerPrompt+1)},
+		{WorkstreamID: made.WorkstreamID, Title: "Watcher", Model: strings.Repeat("m", 121)},
+		{WorkstreamID: made.WorkstreamID, Title: "Watcher", Model: "gpt-5\nnext"},
+		{WorkstreamID: made.WorkstreamID, Title: "Watcher", ReasoningEffort: "extreme"},
+		{WorkstreamID: made.WorkstreamID, Title: "Watcher", ReasoningEffort: "high\n"},
+		{WorkstreamID: made.WorkstreamID, Title: "Watcher", ReasoningEffort: strings.Repeat("e", 5000)},
 		{WorkstreamID: "missing", Title: "Watcher"},
 	} {
 		if _, err := f.c.CreateListener(f.ctx, bad); err == nil {
 			t.Errorf("CreateListener(%+v) accepted", bad)
 		}
+	}
+}
+
+func TestWorkstreamModelSettingsValidation(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, fakedaemon.Scenario{Turn: reply("ok")})
+	made := f.create("model-a", "high")
+	f.quietAgents(made.OrchestratorID)
+	bad := []struct{ model, effort string }{
+		{strings.Repeat("m", 121), ""},
+		{"gpt-5\nnext", ""},
+		{"gpt-5", "extreme"},
+		{"gpt-5", "high\n"},
+		{"gpt-5", strings.Repeat("e", 5000)},
+	}
+	beforeInits := len(f.requests("daemon.initialize_session"))
+	for _, c := range bad {
+		if _, err := f.c.Create(f.ctx, gateway.NewWorkstream{
+			Title: "Bad model", Workspace: f.repo, Model: c.model, ReasoningEffort: c.effort,
+		}); err == nil {
+			t.Errorf("Create orchestrator model %q effort %q accepted", c.model, c.effort)
+		}
+		if _, err := f.c.Create(f.ctx, gateway.NewWorkstream{
+			Title: "Bad agent model", Workspace: f.repo, AgentModel: c.model, AgentReasoningEffort: c.effort,
+		}); err == nil {
+			t.Errorf("Create agent model %q effort %q accepted", c.model, c.effort)
+		}
+		if _, err := f.c.CreateListener(f.ctx, gateway.NewWorkstreamListener{
+			WorkstreamID: made.WorkstreamID, Title: "Watcher", Model: c.model, ReasoningEffort: c.effort,
+		}); err == nil {
+			t.Errorf("CreateListener model %q effort %q accepted", c.model, c.effort)
+		}
+		if err := f.c.SetAgentSettings(f.ctx, gateway.WorkstreamSettings{
+			ID: made.WorkstreamID, AgentModel: c.model, AgentReasoningEffort: c.effort,
+		}); err == nil {
+			t.Errorf("SetAgentSettings model %q effort %q accepted", c.model, c.effort)
+		}
+	}
+	if got := len(f.requests("daemon.initialize_session")); got != beforeInits {
+		t.Fatalf("%d initialize_session after invalid settings, want %d", got, beforeInits)
+	}
+	list, err := f.c.List(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].AgentModel != "model-a" || list[0].AgentReasoningEffort != "high" {
+		t.Fatalf("invalid settings changed the workstream: %+v", list)
+	}
+	if _, err := f.c.CreateListener(f.ctx, gateway.NewWorkstreamListener{
+		WorkstreamID: made.WorkstreamID, Title: "Watcher", Model: strings.Repeat("m", 120), ReasoningEffort: "xhigh",
+	}); err != nil {
+		t.Fatalf("valid boundary model and effort refused: %v", err)
 	}
 }
 

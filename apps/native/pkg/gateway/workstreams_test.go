@@ -260,6 +260,37 @@ func TestAClientCreatesAWorkstreamListener(t *testing.T) {
 	}
 }
 
+func TestTheGatewayRejectsInvalidWorkstreamModelSettings(t *testing.T) {
+	g, _, ws := workstreamsGateway(t)
+	tooLong := strings.Repeat("m", 121)
+	cases := []struct {
+		name, path, body string
+	}{
+		{"create long model", WorkstreamCreatePath, `{"title":"x","workspace":"/w","model":"` + tooLong + `"}`},
+		{"create control model", WorkstreamCreatePath, `{"title":"x","workspace":"/w","model":"gpt-5\nnext"}`},
+		{"create invalid agent effort", WorkstreamCreatePath, `{"title":"x","workspace":"/w","agentReasoningEffort":"extreme"}`},
+		{"settings long agent model", WorkstreamSettingsPath, `{"id":"w1","agentModel":"` + tooLong + `"}`},
+		{"settings control agent effort", WorkstreamSettingsPath, `{"id":"w1","agentReasoningEffort":"high\n"}`},
+		{"settings invalid agent effort", WorkstreamSettingsPath, `{"id":"w1","agentReasoningEffort":"extreme"}`},
+		{"listener long model", WorkstreamListenerCreatePath, `{"workstreamId":"w1","title":"Watcher","model":"` + tooLong + `"}`},
+		{"listener control model", WorkstreamListenerCreatePath, `{"workstreamId":"w1","title":"Watcher","model":"gpt-5\nnext"}`},
+		{"listener invalid effort", WorkstreamListenerCreatePath, `{"workstreamId":"w1","title":"Watcher","reasoningEffort":"extreme"}`},
+		{"listener long effort", WorkstreamListenerCreatePath, `{"workstreamId":"w1","title":"Watcher","reasoningEffort":"` + strings.Repeat("e", 5000) + `"}`},
+	}
+	for _, tc := range cases {
+		if status, body := do(t, "POST", workstreamURL(g.URL(), testToken, tc.path, nil), tc.body); status != 400 {
+			t.Errorf("%s: status %d body %s", tc.name, status, body)
+		}
+	}
+	if len(ws.calls) != 0 {
+		t.Fatalf("invalid requests reached the host: %#v", ws.calls)
+	}
+	if status, body := do(t, "POST", workstreamURL(g.URL(), testToken, WorkstreamListenerCreatePath, nil),
+		`{"workstreamId":"w1","title":"Watcher","model":"`+strings.Repeat("m", 120)+`","reasoningEffort":"xhigh"}`); status != 201 {
+		t.Fatalf("valid boundary listener: status %d body %s", status, body)
+	}
+}
+
 func TestAClientEditsAWorkstreamsNameAndSymbol(t *testing.T) {
 	g, c, ws := workstreamsGateway(t)
 	title, symbol := "Payments v2", "rocket"

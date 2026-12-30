@@ -30,9 +30,10 @@ func TestWorkstreamAutomationDetailDialogActionsSecretAndEvents(t *testing.T) {
 	openWsAutomationsTab(t, h)
 	h.until("alert row", func() bool { return h.hasText("Alert triage") })
 	h.click("Alert triage")
-	h.until("detail dialog", func() bool {
+	h.until("detail dialog with events", func() bool {
 		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
-		return dialog && h.finds("Open in Automations page")
+		return dialog && h.finds("Open in Automations page") &&
+			h.hasText("github: pull_request opened") && h.hasText("payload filter")
 	})
 	info, ok := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
 	if !ok {
@@ -132,6 +133,69 @@ func TestWorkstreamAutomationDetailDialogActionsSecretAndEvents(t *testing.T) {
 	h.until("backdrop click closes detail", func() bool {
 		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
 		return !dialog
+	})
+}
+
+func TestWorkstreamAutomationFreshSecretClearedOnPanelAndRouteExit(t *testing.T) {
+	h, _ := workstreamAutomationsHarness(t)
+	openWsAutomationsTab(t, h)
+	h.until("alert row", func() bool { return h.hasText("Alert triage") })
+	h.click("Alert triage")
+	h.until("detail dialog", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.finds("Open in Automations page")
+	})
+	clickRole(t, h, ui.RoleButton, "Rotate webhook secret")
+	h.until("rotated secret shown", func() bool {
+		return h.hasText("whsec_rotated_secret_0002") && h.hasText("Copy this secret now. It will not be shown again.")
+	})
+	if got := h.a.automations.freshSecretSig.Peek()["ws-hook"]; got != "whsec_rotated_secret_0002" {
+		t.Fatalf("fresh secret = %q, want rotated secret", got)
+	}
+
+	// Leaving the Automations panel unmounts it and destroys the secret.
+	h.a.showPanel("ws-1", panelAgents)
+	h.settle()
+	h.until("panel cleanup clears secret", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return !dialog && len(h.a.automations.freshSecretSig.Peek()) == 0
+	})
+	openWsAutomationsTab(t, h)
+	h.until("list after tab switch", func() bool { return h.hasText("Alert triage") })
+	h.click("Alert triage")
+	h.until("detail after tab switch hides secret", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.hasText("Secret is hidden. Rotate to get a new one.") && !h.hasText("whsec_rotated_secret_0002")
+	})
+	clickRole(t, h, ui.RoleButton, "Close")
+	h.until("detail closed after tab switch", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return !dialog
+	})
+
+	// Leaving the Workstream route and returning must not show the secret again.
+	h.click("Alert triage")
+	h.until("detail dialog for route exit", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.finds("Open in Automations page")
+	})
+	clickRole(t, h, ui.RoleButton, "Rotate webhook secret")
+	h.until("rotated secret shown before route exit", func() bool {
+		return h.hasText("whsec_rotated_secret_0002") && h.hasText("Copy this secret now. It will not be shown again.")
+	})
+	h.openSettingsTab("general")
+	h.until("route switch clears secret and closes dialog", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return !dialog && len(h.a.automations.freshSecretSig.Peek()) == 0
+	})
+	h.a.Go(Route{Name: "session", SessionID: "orch-1"})
+	h.until("workstream page after route return", func() bool { return h.finds("Workstream tabs") })
+	openWsAutomationsTab(t, h)
+	h.until("list after route return", func() bool { return h.hasText("Alert triage") })
+	h.click("Alert triage")
+	h.until("detail after route return hides secret", func() bool {
+		_, dialog := h.tt.AccessByRole(ui.RoleDialog, "Automation details")
+		return dialog && h.hasText("Secret is hidden. Rotate to get a new one.") && !h.hasText("whsec_rotated_secret_0002")
 	})
 }
 

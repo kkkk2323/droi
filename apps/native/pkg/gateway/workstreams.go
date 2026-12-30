@@ -6,10 +6,14 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/kkkk2323/droid-sdk-go/protocol"
 )
 
 // The Host's Workstreams (ADR 0036), which every Client lists and starts
@@ -75,6 +79,47 @@ const MaxWorkstreamTitle = 120
 
 // maxWorkstreamSymbol is the longest symbol name a Workstream may have.
 const maxWorkstreamSymbol = 32
+
+// maxModelIDCharacters caps a Workstream model name, in characters.
+const maxModelIDCharacters = 120
+
+var workstreamReasoningEfforts = []string{
+	string(protocol.ReasoningEffortNone), string(protocol.ReasoningEffortOff),
+	string(protocol.ReasoningEffortMinimal), string(protocol.ReasoningEffortLow),
+	string(protocol.ReasoningEffortMedium), string(protocol.ReasoningEffortHigh),
+	string(protocol.ReasoningEffortXhigh), string(protocol.ReasoningEffortMax),
+	string(protocol.ReasoningEffortDynamic),
+}
+
+// ValidModelID reports that s can name a Workstream's model: "" or a name of
+// at most maxModelIDCharacters characters with no control characters.
+func ValidModelID(s string) bool {
+	if strings.ContainsFunc(s, unicode.IsControl) {
+		return false
+	}
+	return utf8.RuneCountInString(strings.TrimSpace(s)) <= maxModelIDCharacters
+}
+
+// ValidReasoningEffort reports that s can be a Workstream's reasoning effort:
+// "" or one of the reasoning efforts the Daemon defines, with no control
+// characters.
+func ValidReasoningEffort(s string) bool {
+	if strings.ContainsFunc(s, unicode.IsControl) {
+		return false
+	}
+	s = strings.TrimSpace(s)
+	return s == "" || slices.Contains(workstreamReasoningEfforts, s)
+}
+
+func invalidModelSettings(model, effort string) string {
+	switch {
+	case !ValidModelID(model):
+		return "The model name is invalid or too long."
+	case !ValidReasoningEffort(effort):
+		return "Unknown reasoning effort."
+	}
+	return ""
+}
 
 // ValidWorkstreamSymbol reports that s can be a Workstream's symbol: the name
 // of an icon, lowercase letters, digits and dashes; "" is the Client's own.
@@ -593,6 +638,12 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 		if status, err := readJSON(w, r, &in, maxWorkstreamBody); err != nil {
 			return status, errorBody{Error: err.Error()}
 		}
+		if msg := invalidModelSettings(in.Model, in.ReasoningEffort); msg != "" {
+			return http.StatusBadRequest, errorBody{Error: msg}
+		}
+		if msg := invalidModelSettings(in.AgentModel, in.AgentReasoningEffort); msg != "" {
+			return http.StatusBadRequest, errorBody{Error: msg}
+		}
 		var made WorkstreamCreated
 		if made, err = ws.Create(ctx, in); err == nil {
 			return http.StatusCreated, made
@@ -604,6 +655,9 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 		}
 		if in.ID == "" {
 			return http.StatusBadRequest, errorBody{Error: "No workstream given"}
+		}
+		if msg := invalidModelSettings(in.AgentModel, in.AgentReasoningEffort); msg != "" {
+			return http.StatusBadRequest, errorBody{Error: msg}
 		}
 		if err = ws.SetAgentSettings(ctx, in); err == nil {
 			return http.StatusNoContent, nil
@@ -676,6 +730,9 @@ func (g *Gateway) answerWorkstreams(w http.ResponseWriter, r *http.Request, endp
 		}
 		if in.WorkstreamID == "" {
 			return http.StatusBadRequest, errorBody{Error: "No workstream given"}
+		}
+		if msg := invalidModelSettings(in.Model, in.ReasoningEffort); msg != "" {
+			return http.StatusBadRequest, errorBody{Error: msg}
 		}
 		var agent WorkstreamAgent
 		if agent, err = creator.CreateListener(ctx, in); err == nil {
