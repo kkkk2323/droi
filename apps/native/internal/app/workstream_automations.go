@@ -115,6 +115,17 @@ func wsAutomationsBySession(list []gateway.Automation, w gateway.Workstream) map
 	return out
 }
 
+// wsAutomationRowIcon names the icon on an agent row's automation trigger:
+// a webhook if any automation is event-driven, else a clock for schedules.
+func wsAutomationRowIcon(list []gateway.Automation) string {
+	for _, e := range list {
+		if e.TriggerMode == automations.TriggerModeWebhook {
+			return "webhook"
+		}
+	}
+	return "clock"
+}
+
 func wsAutomationSourceLabel(e gateway.Automation) string {
 	if e.TriggerMode != automations.TriggerModeWebhook {
 		return L("Schedule")
